@@ -433,6 +433,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool headless = desc.headless >= 0 ? desc.headless != 0 : config_get_bool("gfx", "headless", false);
     std::string gpu_want = !desc.gpu.empty() ? desc.gpu : config_get_str("gfx", "gpu", "");
 
+    // FSR through ffx-vk-linux (Linux): RADV reads radv_disable_dcc_stores when the instance is created, so it is set before
+    // anything touches the loader (extras/temporal_ffx.cpp; nothing on Windows)
+    extras::temporal_ffx_prepare_instance();
+
     // DLSS / DLAA: Streamline must see the instance, device and swapchain calls, so the loader functions come from sl.interposer.dll
     const PFN_vkGetInstanceProcAddr sl_gipa = extras::streamline_preinit();
     if (sl_gipa) volkInitializeCustom(sl_gipa);
@@ -773,7 +777,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     a11.pNext = &a12; a12.pNext = &a13; a13.pNext = chain;
     VkPhysicalDeviceFeatures2 avail = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &a11};
     vkGetPhysicalDeviceFeatures2(physical_, &avail);
-    // the same chain, as it was filled in, enables everything that is available (minus robustness, which costs speed)
+    // the same chain, as it was filled in, enables everything that is available (minus robustness, which costs speed). That
+    // includes the 1.3 subgroupSizeControl / computeFullSubgroups where the GPU has them: besides the runtime's own shaders,
+    // ffx-vk-linux needs subgroupSizeControl on this device to run FSR's wave-size-neutral shaders as wave64 on RADV (its README,
+    // "Performance on RADV"). A GPU without it keeps VK_FALSE here and FSR runs at the driver's wave size.
     a13.dynamicRendering = VK_TRUE;
     a13.synchronization2 = VK_TRUE;
     // Device-wide robust buffer/image access, so an out-of-bounds read returns zeros instead of faulting the GPU. On by default

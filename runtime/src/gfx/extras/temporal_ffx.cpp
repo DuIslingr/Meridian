@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AMD FSR 3.1 (temporal.h):
-//   - Windows (_WIN32): loaded at run time through FidelityFX API DLLs.
-//   - Linux (!_WIN32): native Vulkan 1.2 compute implementation using embedded FidelityFX FSR 3.1 SPIR-V shaders (zero external DLLs/SOs).
+// AMD FSR (temporal.h), two backends:
+//   - The FidelityFX API (AMD's FSR SDK Vulkan DLLs, FSR 3.1 / FSR 4): on Windows loaded with LoadLibrary; on Linux through
+//     ffx-vk-linux (libffx_vk_linux.so, dlopen'ed at run time), which runs AMD's Windows DLLs in this native process.
+//   - Linux only: a native Vulkan 1.2 compute FSR 3.1 using embedded FidelityFX FSR 3.1 SPIR-V shaders (no external DLLs/SOs),
+//     used when ffx-vk-linux or AMD's DLLs are not there (or the build has no FidelityFX API headers).
 #ifndef _WIN32
 
 #include <volk.h>
@@ -25,6 +27,7 @@
 
 namespace nxrt::extras {
 namespace {
+namespace native {
 
 constexpr const char* kTag = "fsr3";
 
@@ -801,44 +804,75 @@ private:
     std::vector<gfx::Image*> all_images_;
 };
 
-}  // namespace
-
-void set_ffx_version_live(const char* version) {
-    if (version && *version) {
-        std::lock_guard<std::mutex> lk(g_ver_mu);
-        g_active_version = std::string("FSR ") + version + " (Native Vulkan)";
-    }
+// the native backend's entry points, called from the public ones at the end of this file (Linux tries the FidelityFX API
+// backend through ffx-vk-linux first; this one is the fallback)
+void set_version_live(const char* version) {
+    // this implementation is FSR 3.1 whatever [upscale] fsr_version asks for: say so instead of labelling it "FSR 4.1"
+    if (version && *version && version[0] != '3') NXLOG_I(kTag, "fsr_version %s asked for: the built-in FSR is 3.1 only", version);
 }
-
-std::string temporal_ffx_active_version() {
+std::string active_version() {
     std::lock_guard<std::mutex> lk(g_ver_mu);
     return g_active_version;
 }
-
-bool temporal_ffx_available() { return true; }
-
-TemporalBackend* temporal_ffx(void* gfx_device) {
-    static std::mutex mu;
-    static FfxNativeVulkan* inst = nullptr;
-    static bool tried = false;
-    std::lock_guard<std::mutex> lk(mu);
-    if (!tried && gfx_device) {
-        tried = true;
-        auto* f = new FfxNativeVulkan();
-        if (f->init(*static_cast<gfx::Device*>(gfx_device))) inst = f;
-        else delete f;
-    }
-    return inst;
+TemporalBackend* create(gfx::Device& dev) {
+    auto* f = new FfxNativeVulkan();
+    if (f->init(dev)) return f;
+    delete f;
+    return nullptr;
 }
+}  // namespace native
 
+}  // namespace
 }  // namespace nxrt::extras
 
-#else   // _WIN32
-// AMD FSR 3.1 through the FidelityFX API (temporal.h). The Vulkan DLLs are loaded at run time: the FSR SDK v2.4.0 pair
-// amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll (MIT, signed), or the v1.1.4 amd_fidelityfx_vk.dll; [upscale] fsr_dll names
-// one explicitly, otherwise upscalers\fsr3\ (the release package) or the executable's folder is searched. The upscaler version is the newest the DLL offers for this GPU (FSR 3.1.x; FSR 4 where AMD supports it).
-#include <windows.h>
+#endif  // !_WIN32
 
+// ---- AMD FSR through the FidelityFX API -------------------------------------------------------------------------------------
+// AMD's FSR SDK Vulkan DLLs, loaded at run time: the FSR SDK v2.4.0 pair amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll
+// (MIT, signed), or the v1.1.4 amd_fidelityfx_vk.dll. The upscaler version is the newest the DLL offers for this GPU unless
+// [upscale] fsr_version names one (FSR 3.1.x; FSR 4 where AMD supports it).
+//   Windows: LoadLibrary; [upscale] fsr_dll names the DLL, otherwise upscalers\fsr3\ (the release package) or the executable's
+//            folder is searched.
+//   Linux:   ffx-vk-linux (libffx_vk_linux.so: a PE loader and calling-convention bridge that exports AMD's API) is dlopen'ed and loads the same DLLs; see find_ffx_vk_linux() / find_dll_dir() for the search order and the
+//            [upscale] keys. Nothing is linked at build time, and without AMD's API headers this part is left out of the build
+//            (the native FSR 3.1 above is then the only FSR on Linux).
+#if defined(_WIN32)
+#include <windows.h>
+#define NXRT_FFX_API 1
+#include "../../../third_party/amd_ffx_api/api/include/ffx_api.h"
+#include "../../../third_party/amd_ffx_api/api/include/ffx_api_types.h"
+#include "../../../third_party/amd_ffx_api/api/include/vk/ffx_api_vk.h"
+#include "../../../third_party/amd_ffx_api/upscalers/include/ffx_upscale.h"
+#else
+// AMD's headers mark the entry points __declspec(dllexport); they are only declared here (the calls go through dlsym'ed pointers)
+#include <volk.h>
+#ifndef __declspec
+#define __declspec(x)
+#endif
+#if __has_include("../../../third_party/amd_ffx_api/api/include/ffx_api.h")   // the same copy the Windows build uses
+#define NXRT_FFX_API 1
+#include "../../../third_party/amd_ffx_api/api/include/ffx_api.h"
+#include "../../../third_party/amd_ffx_api/api/include/ffx_api_types.h"
+#include "../../../third_party/amd_ffx_api/api/include/vk/ffx_api_vk.h"
+#include "../../../third_party/amd_ffx_api/upscalers/include/ffx_upscale.h"
+#elif __has_include(<ffx_api.h>) && __has_include(<ffx_upscale.h>) && __has_include(<vk/ffx_api_vk.h>)   // cmake/gfx.cmake NXRT_FFX_API_DIR
+#define NXRT_FFX_API 1
+#include <ffx_api.h>
+#include <ffx_api_types.h>
+#include <vk/ffx_api_vk.h>
+#include <ffx_upscale.h>
+#if __has_include(<ffx_vk_linux.h>)   // (it includes the same headers by these names)
+#include <ffx_vk_linux.h>              // only to check the ffxvk* declarations below against the library's own
+#define NXRT_HAVE_FFX_VK_LINUX_H 1
+#endif
+#else
+#define NXRT_FFX_API 0
+#endif
+#include <dlfcn.h>
+#include <unistd.h>
+#endif   // _WIN32
+
+#if NXRT_FFX_API
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -846,6 +880,8 @@ TemporalBackend* temporal_ffx(void* gfx_device) {
 #include <map>
 #include <mutex>
 #include <string>
+#include <system_error>
+#include <type_traits>
 #include <vector>
 
 #include "extras/temporal.h"
@@ -853,11 +889,6 @@ TemporalBackend* temporal_ffx(void* gfx_device) {
 #include "nxrt/extras.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
-
-#include "../../../third_party/amd_ffx_api/api/include/ffx_api.h"
-#include "../../../third_party/amd_ffx_api/api/include/ffx_api_types.h"
-#include "../../../third_party/amd_ffx_api/api/include/vk/ffx_api_vk.h"
-#include "../../../third_party/amd_ffx_api/upscalers/include/ffx_upscale.h"
 
 namespace nxrt::extras {
 namespace {
@@ -877,6 +908,17 @@ std::string effective_want_version() {
     return nxrt::config_get_str("upscale", "fsr_version", "3.1");
 }
 
+// The API's entry points, from whichever module provides them (ffxConfigure is not used by the upscaler; Linux looks it up
+// all the same, as ffx-vk-linux exports it). `from` names the module for the log.
+struct FfxEntryPoints {
+    PfnFfxCreateContext create = nullptr;
+    PfnFfxDestroyContext destroy = nullptr;
+    PfnFfxQuery query = nullptr;
+    PfnFfxDispatch dispatch = nullptr;
+    std::string from;
+};
+
+#if defined(_WIN32)
 std::wstring exe_dir() {
     wchar_t buf[MAX_PATH];
     const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
@@ -910,12 +952,227 @@ std::wstring find_dll() {
     return {};
 }
 
+bool load_entry_points(FfxEntryPoints* ep) {
+    const std::wstring path = find_dll();
+    if (path.empty()) {
+        NXLOG_W(kTag, "no FidelityFX DLL: put amd_fidelityfx_loader_vk.dll (39 KB) and amd_fidelityfx_upscaler_vk.dll (36 MB) from the "
+                      "FidelityFX SDK v2.4.0 signedbin in upscalers\\fsr3 next to the executable, or name the DLL in [upscale] fsr_dll; "
+                      "the upscaler alone is enough if that is the only file you have");
+        return false;
+    }
+    HMODULE mod = LoadLibraryW(path.c_str());
+    if (!mod) {
+        // Error 126 is "module not found" for the DLL *or one of its dependencies*, so name the file that was tried:
+        // a player cannot tell a wrong folder from a missing dependency otherwise (issue #18).
+        const std::error_code ec(static_cast<int>(GetLastError()), std::system_category());
+        char narrow_path[520] = {};
+        WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, narrow_path, sizeof narrow_path - 1, nullptr, nullptr);
+        NXLOG_E(kTag, "LoadLibrary(%s) failed: %s (error %lu). Error 126 means the file or one of the DLLs it needs is missing",
+                narrow_path, ec.message().c_str(), GetLastError());
+        return false;
+    }
+    ep->create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(mod, "ffxCreateContext"));
+    ep->destroy = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(mod, "ffxDestroyContext"));
+    ep->query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(mod, "ffxQuery"));
+    ep->dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(mod, "ffxDispatch"));
+    if (!ep->create || !ep->destroy || !ep->query || !ep->dispatch) {
+        NXLOG_E(kTag, "the DLL does not export the FidelityFX API");
+        return false;
+    }
+    char n[MAX_PATH];
+    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, n, sizeof n, nullptr, nullptr);
+    ep->from = n;
+    return true;
+}
+
+bool ffx_api_present() { return !find_dll().empty(); }
+
 void on_message(uint32_t type, const wchar_t* msg) {
     char buf[512];
     WideCharToMultiByte(CP_UTF8, 0, msg ? msg : L"", -1, buf, sizeof buf, nullptr, nullptr);
     if (type == FFX_API_MESSAGE_TYPE_ERROR) NXLOG_E(kTag, "%s", buf);
     else NXLOG_W(kTag, "%s", buf);
 }
+
+#else   // Linux: ffx-vk-linux
+// libffx_vk_linux.so's own entry points (include/ffx_vk_linux.h): ffxvkLoad(directory) loads AMD's DLLs (0 = done),
+// ffxvkError() says why it did not, ffxvkFsr4Model("lite" | NULL) picks FSR 4's network for the contexts made after it.
+using PfnFfxvkLoad = int (*)(const char*);
+using PfnFfxvkError = const char* (*)();
+using PfnFfxvkFsr4Model = int (*)(const char*);
+#ifdef NXRT_HAVE_FFX_VK_LINUX_H
+static_assert(std::is_same_v<decltype(&ffxvkLoad), PfnFfxvkLoad> && std::is_same_v<decltype(&ffxvkError), PfnFfxvkError> &&
+                  std::is_same_v<decltype(&ffxvkFsr4Model), PfnFfxvkFsr4Model>,
+              "ffx_vk_linux.h changed: update the ffxvk* declarations");
+#endif
+constexpr const char* kFfxVkLinuxSo = "libffx_vk_linux.so";
+
+std::string exe_dir() {
+    char buf[4096];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n <= 0) return {};
+    std::string p(buf, static_cast<size_t>(n));
+    const size_t s = p.find_last_of('/');
+    return s == std::string::npos ? std::string() : p.substr(0, s + 1);
+}
+std::string cwd_dir() {
+    char buf[4096];
+    return getcwd(buf, sizeof buf) ? std::string(buf) + "/" : std::string();
+}
+bool exists(const std::string& p) { return !p.empty() && access(p.c_str(), F_OK) == 0; }
+std::string with_slash(std::string d) {
+    if (!d.empty() && d.back() != '/') d += '/';
+    return d;
+}
+std::string dir_of(const std::string& p) {
+    const size_t s = p.find_last_of('/');
+    return s == std::string::npos ? std::string("./") : p.substr(0, s + 1);
+}
+bool off_word(const std::string& v) { return v == "off" || v == "0" || v == "false" || v == "no" || v == "none" || v == "native"; }
+
+// The folders searched when no key names one, in order: upscalers/fsr3/ next to the executable (the Windows package's
+// layout), the executable's folder, then upscalers/fsr3/ under the working directory (run/, where the launch scripts start).
+std::vector<std::string> search_dirs() {
+    std::vector<std::string> d;
+    const std::string exe = exe_dir(), cwd = cwd_dir();
+    if (!exe.empty()) d.push_back(exe + "upscalers/fsr3/"), d.push_back(exe);
+    if (!cwd.empty() && cwd != exe) d.push_back(cwd + "upscalers/fsr3/");
+    return d;
+}
+
+// [upscale] ffx_vk_linux: the library's path (or the folder holding it); "off" keeps the native FSR 3.1. Empty: the folders
+// above, then the dynamic linker's own search (LD_LIBRARY_PATH, the system's library folders) by name. `disabled` is set
+// when the key turns the backend off.
+std::string find_ffx_vk_linux(bool* disabled) {
+    *disabled = false;
+    const std::string cfg = nxrt::config_get_str("upscale", "ffx_vk_linux", "");
+    std::string low = cfg;
+    for (char& c : low) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    if (off_word(low)) {
+        *disabled = true;
+        return {};
+    }
+    if (!cfg.empty()) {
+        if (exists(with_slash(cfg) + kFfxVkLinuxSo)) return with_slash(cfg) + kFfxVkLinuxSo;
+        return cfg;   // a file path (or a name for the linker): dlopen says whether it is one
+    }
+    for (const std::string& d : search_dirs())
+        if (exists(d + kFfxVkLinuxSo)) return d + kFfxVkLinuxSo;
+    return kFfxVkLinuxSo;
+}
+
+bool has_amd_dlls(const std::string& dir) {
+    return exists(dir + "amd_fidelityfx_loader_vk.dll") || exists(dir + "amd_fidelityfx_upscaler_vk.dll");
+}
+
+// The folder holding AMD's DLLs for ffxvkLoad, in order: [upscale] fsr_dll_dir; the folder of [upscale] fsr_dll (the
+// Windows key naming the DLL itself); $FFXVK_DLL_DIR (ffx-vk-linux's own variable); the folders above; the library's folder.
+// ffx-vk-linux loads amd_fidelityfx_loader_vk.dll, else amd_fidelityfx_upscaler_vk.dll, from it (amdvkffx64.dll from AMD's
+// Windows driver is used too when it sits beside them). Empty when none has them.
+std::string find_dll_dir(const std::string& lib_path) {
+    const std::string cfg_dir = nxrt::config_get_str("upscale", "fsr_dll_dir", "");
+    if (!cfg_dir.empty()) return with_slash(cfg_dir);
+    const std::string cfg_dll = settings().upscale.fsr_dll;
+    if (!cfg_dll.empty()) return dir_of(cfg_dll);
+    if (const char* env = std::getenv("FFXVK_DLL_DIR"); env && *env) return with_slash(env);
+    for (const std::string& d : search_dirs())
+        if (has_amd_dlls(d)) return d;
+    if (lib_path.find('/') != std::string::npos && has_amd_dlls(dir_of(lib_path))) return dir_of(lib_path);
+    return {};
+}
+
+// the library, opened once (also by radv_prepare_instance(), before the Vulkan instance exists)
+void* g_ffxvk_lib = nullptr;
+std::string g_ffxvk_lib_path, g_ffxvk_lib_error;
+bool g_ffxvk_lib_tried = false, g_ffxvk_lib_disabled = false;
+
+void* open_ffx_vk_linux() {
+    if (g_ffxvk_lib_tried) return g_ffxvk_lib;
+    g_ffxvk_lib_tried = true;
+    g_ffxvk_lib_path = find_ffx_vk_linux(&g_ffxvk_lib_disabled);
+    if (g_ffxvk_lib_disabled) return nullptr;
+    g_ffxvk_lib = dlopen(g_ffxvk_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!g_ffxvk_lib) {
+        const char* e = dlerror();
+        g_ffxvk_lib_error = e ? e : "dlopen failed";
+    }
+    return g_ffxvk_lib;
+}
+
+bool load_entry_points(FfxEntryPoints* ep) {
+    void* lib = open_ffx_vk_linux();
+    if (g_ffxvk_lib_disabled) {
+        NXLOG_I(kTag, "[upscale] ffx_vk_linux = off: using the built-in FSR 3.1");
+        return false;
+    }
+    if (!lib) {
+        NXLOG_I(kTag, "ffx-vk-linux not loaded (%s): using the built-in FSR 3.1. For FSR 4 / AMD's FSR 3.1 put libffx_vk_linux.so in "
+                      "upscalers/fsr3 next to the executable or name it in [upscale] ffx_vk_linux",
+                g_ffxvk_lib_error.c_str());
+        return false;
+    }
+    char where[4096] = {};
+    if (dlinfo(lib, RTLD_DI_ORIGIN, where) == 0 && where[0]) g_ffxvk_lib_path = std::string(where) + "/" + kFfxVkLinuxSo;
+    const auto load = reinterpret_cast<PfnFfxvkLoad>(dlsym(lib, "ffxvkLoad"));
+    const auto error = reinterpret_cast<PfnFfxvkError>(dlsym(lib, "ffxvkError"));
+    const auto model = reinterpret_cast<PfnFfxvkFsr4Model>(dlsym(lib, "ffxvkFsr4Model"));
+    ep->create = reinterpret_cast<PfnFfxCreateContext>(dlsym(lib, "ffxCreateContext"));
+    ep->destroy = reinterpret_cast<PfnFfxDestroyContext>(dlsym(lib, "ffxDestroyContext"));
+    ep->query = reinterpret_cast<PfnFfxQuery>(dlsym(lib, "ffxQuery"));
+    ep->dispatch = reinterpret_cast<PfnFfxDispatch>(dlsym(lib, "ffxDispatch"));
+    const bool has_configure = dlsym(lib, "ffxConfigure") != nullptr;
+    if (!load || !error || !ep->create || !ep->destroy || !ep->query || !ep->dispatch || !has_configure) {
+        NXLOG_E(kTag, "%s does not export the FidelityFX API and ffxvkLoad / ffxvkError (not ffx-vk-linux?): using the built-in FSR 3.1",
+                g_ffxvk_lib_path.c_str());
+        return false;
+    }
+    const std::string dir = find_dll_dir(g_ffxvk_lib_path);
+    if (dir.empty()) {
+        NXLOG_W(kTag, "ffx-vk-linux loaded (%s) but AMD's DLLs were not found: put amd_fidelityfx_loader_vk.dll and "
+                      "amd_fidelityfx_upscaler_vk.dll (FidelityFX SDK v2.4.0 signedbin) in upscalers/fsr3 next to the executable, or "
+                      "name their folder in [upscale] fsr_dll_dir; using the built-in FSR 3.1",
+                g_ffxvk_lib_path.c_str());
+        return false;
+    }
+    if (load(dir.c_str()) != 0) {
+        const char* why = error();
+        NXLOG_W(kTag, "ffx-vk-linux could not load AMD's DLLs from %s: %s; using the built-in FSR 3.1", dir.c_str(), why ? why : "?");
+        return false;
+    }
+    // [upscale] fsr4_model: "lite" = FSR 4 Lite (AMD's smaller network), "default" = the GPU's own; empty leaves the library's
+    // choice ($FFXVK_FSR4_MODEL, else the GPU's own). Applies to the contexts made from now on.
+    std::string fsr4_model = nxrt::config_get_str("upscale", "fsr4_model", "");
+    for (char& c : fsr4_model) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    if (!fsr4_model.empty()) {
+        if (!model) NXLOG_W(kTag, "[upscale] fsr4_model = %s: this ffx-vk-linux has no ffxvkFsr4Model, ignored", fsr4_model.c_str());
+        else if (model(fsr4_model == "lite" ? "lite" : nullptr) != 0) {
+            const char* why = error();
+            NXLOG_W(kTag, "[upscale] fsr4_model = %s not applied: %s", fsr4_model.c_str(), why ? why : "?");
+        } else {
+            NXLOG_I(kTag, "FSR 4 model: %s", fsr4_model == "lite" ? "FSR 4 Lite" : "the GPU's own");
+        }
+    }
+    ep->from = g_ffxvk_lib_path + " (ffx-vk-linux), AMD's DLLs from " + dir;
+    return true;
+}
+
+// AMD's DLLs give UTF-16 text; ffx-vk-linux hands it on as Linux wchar_t (UTF-32)
+void on_message(uint32_t type, const wchar_t* msg) {
+    std::string buf;
+    for (const wchar_t* c = msg; c && *c && buf.size() < 1000; ++c) {
+        const uint32_t u = static_cast<uint32_t>(*c);
+        if (u < 0x80) buf += static_cast<char>(u);
+        else if (u < 0x800) buf += static_cast<char>(0xC0 | (u >> 6)), buf += static_cast<char>(0x80 | (u & 0x3F));
+        else if (u < 0x10000)
+            buf += static_cast<char>(0xE0 | (u >> 12)), buf += static_cast<char>(0x80 | ((u >> 6) & 0x3F)), buf += static_cast<char>(0x80 | (u & 0x3F));
+        else
+            buf += static_cast<char>(0xF0 | (u >> 18)), buf += static_cast<char>(0x80 | ((u >> 12) & 0x3F)),
+                buf += static_cast<char>(0x80 | ((u >> 6) & 0x3F)), buf += static_cast<char>(0x80 | (u & 0x3F));
+    }
+    if (type == FFX_API_MESSAGE_TYPE_ERROR) NXLOG_E(kTag, "%s", buf.c_str());
+    else NXLOG_W(kTag, "%s", buf.c_str());
+}
+#endif  // _WIN32
 
 FfxApiResource resource(const TemporalImage& t, uint32_t state, uint32_t usage) {
     FfxApiResource r = {};
@@ -1155,6 +1412,17 @@ void cmd_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags src_stage, Vk
     g_barrier(cb, src_stage, dst_stage, flags, mem_n, mem, buf_n, bufs, img_n, imgs);
 }
 
+#ifdef _WIN32
+constexpr bool kFsr4AlwaysFollowsSize = true;    // amdvlk (above)
+#else
+constexpr bool kFsr4AlwaysFollowsSize = false;   // RADV: [upscale] fsr_follow_size only
+#endif
+
+// The vkDeviceProcAddr handed to FidelityFX. With barrier_check = 0 (the default) every function is passed through
+// (vkCmdPipelineBarrier / vkCreateImage / vkDestroyImage go through a wrapper that only forwards). The amdvlk diagnostics
+// stay on Linux too: they cost nothing until asked for, and ffx-vk-linux composes with them - it asks this function for the
+// device functions on the DLL's behalf (msGetDeviceProcAddrFor in its vk_thunks.cpp) and calls what it returns, so its own
+// wrappers (linear FSR 4 images, barrier handling) sit between the DLL and these.
 PFN_vkVoidFunction fx_device_proc(VkDevice dev, const char* name) {
     const PFN_vkVoidFunction p = vkGetDeviceProcAddr(dev, name);
     if (name && std::strcmp(name, "vkCmdPipelineBarrier") == 0) {
@@ -1176,43 +1444,54 @@ PFN_vkVoidFunction fx_device_proc(VkDevice dev, const char* name) {
 
 class Ffx final : public TemporalBackend {
 public:
-    const char* name() const override { return version_.empty() ? "FSR 3" : version_.c_str(); }
+    const char* name() const override {
+#ifndef _WIN32
+        if (on_fallback_ && fallback_) return fallback_->name();
+#endif
+        return version_.empty() ? "FSR 3" : version_.c_str();
+    }
 
     bool load(gfx::Device& dev) {
         dev_ = &dev;
-        const std::wstring path = find_dll();
-        if (path.empty()) {
-            NXLOG_W(kTag, "no FidelityFX DLL: put amd_fidelityfx_loader_vk.dll (39 KB) and amd_fidelityfx_upscaler_vk.dll (36 MB) from the "
-                          "FidelityFX SDK v2.4.0 signedbin in upscalers\\fsr3 next to the executable, or name the DLL in [upscale] fsr_dll; "
-                          "the upscaler alone is enough if that is the only file you have");
-            return false;
-        }
-        mod_ = LoadLibraryW(path.c_str());
-        if (!mod_) {
-            // Error 126 is "module not found" for the DLL *or one of its dependencies*, so name the file that was tried:
-            // a player cannot tell a wrong folder from a missing dependency otherwise (issue #18).
-            const std::error_code ec(static_cast<int>(GetLastError()), std::system_category());
-            char narrow_path[520] = {};
-            WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, narrow_path, sizeof narrow_path - 1, nullptr, nullptr);
-            NXLOG_E(kTag, "LoadLibrary(%s) failed: %s (error %lu). Error 126 means the file or one of the DLLs it needs is missing",
-                    narrow_path, ec.message().c_str(), GetLastError());
-            return false;
-        }
-        create_ = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(mod_, "ffxCreateContext"));
-        destroy_ = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(mod_, "ffxDestroyContext"));
-        query_ = reinterpret_cast<PfnFfxQuery>(GetProcAddress(mod_, "ffxQuery"));
-        dispatch_ = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(mod_, "ffxDispatch"));
-        if (!create_ || !destroy_ || !query_ || !dispatch_) {
-            NXLOG_E(kTag, "the DLL does not export the FidelityFX API");
-            return false;
-        }
-        char n[MAX_PATH];
-        WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, n, sizeof n, nullptr, nullptr);
-        NXLOG_I(kTag, "FidelityFX API loaded from %s", n);
+        FfxEntryPoints ep;
+        if (!load_entry_points(&ep)) return false;
+        create_ = ep.create;
+        destroy_ = ep.destroy;
+        query_ = ep.query;
+        dispatch_ = ep.dispatch;
+        NXLOG_I(kTag, "FidelityFX API loaded from %s", ep.from.c_str());
         return true;
     }
 
+#ifndef _WIN32
+    // Linux: when AMD's FSR cannot make a context or dispatch (the GPU or the DLLs refuse it), the built-in FSR 3.1 takes over
+    // until the version is switched again (set_ffx_version_live), instead of the caller's TAAU fallback.
+    bool on_fallback() const { return on_fallback_; }
+
     bool evaluate(VkCommandBuffer cb, const TemporalFrame& f) override {
+        if (evaluate_api(cb, f)) {
+            on_fallback_ = false;
+            return true;
+        }
+        if (!failed_) return false;
+        if (!fallback_ && !fallback_tried_) {
+            fallback_tried_ = true;
+            fallback_ = native::create(*dev_);
+            NXLOG_W(kTag, "AMD's FSR through ffx-vk-linux failed: %s", fallback_ ? "using the built-in FSR 3.1 instead" : "and the built-in FSR 3.1 could not start");
+        }
+        on_fallback_ = fallback_ != nullptr;
+        return fallback_ && fallback_->evaluate(cb, f);
+    }
+
+private:
+    TemporalBackend* fallback_ = nullptr;
+    bool fallback_tried_ = false, on_fallback_ = false;
+
+public:
+    bool evaluate_api(VkCommandBuffer cb, const TemporalFrame& f) {
+#else
+    bool evaluate(VkCommandBuffer cb, const TemporalFrame& f) override {
+#endif
         // HANDOVER 95.14: pin the game's dynamic resolution before the upscaler runs (no-op unless [upscale] pin_render_scale)
         nxrt::extras::pin_render_scale_tick();
         nxrt::extras::pin_render_size_tick();
@@ -1227,9 +1506,11 @@ public:
         // amdvlk dies on the barrier it records a few milliseconds after such a change (docs/handover/41 95.10). The NS1
         // recomp never sees that because it tears the FidelityFX context down whenever the size changes; [upscale]
         // fsr_follow_size does the same here. Always enable per-size isolation for FSR 4.x to protect amdvlk.
+        // Linux (RADV through ffx-vk-linux) has no amdvlk: there only the key turns it on, as up to six FSR 4 contexts would
+        // otherwise be alive at once (about 300 MB each at 4K).
         const std::string want_v = effective_want_version();
-        bool follow_size = nxrt::config_get_bool("upscale", "fsr_follow_size", false) || (!want_v.empty() && want_v[0] == '4') ||
-                           version_.rfind("FSR 4", 0) == 0;
+        const bool fsr4 = (!want_v.empty() && want_v[0] == '4') || version_.rfind("FSR 4", 0) == 0;
+        const bool follow_size = nxrt::config_get_bool("upscale", "fsr_follow_size", false) || (kFsr4AlwaysFollowsSize && fsr4);
         if (follow_size != follow_size_active_) {
             reset_contexts();
             follow_size_active_ = follow_size;
@@ -1244,7 +1525,7 @@ public:
                 failed_ = true;
                 return false;
             }
-            if (version_.rfind("FSR 4", 0) == 0 && !follow_size_active_) {
+            if (kFsr4AlwaysFollowsSize && version_.rfind("FSR 4", 0) == 0 && !follow_size_active_) {
                 // Provider resolved to FSR 4.x even without an explicit fsr_version = 4*: isolate future resizes immediately.
                 follow_size_active_ = true;
                 slots_.push_back(Slot{ctx_, f.render, f.out, ++slot_tick_});
@@ -1306,6 +1587,14 @@ private:
         be.deviceContext.vkDevice = dev_->device();
         be.deviceContext.vkPhysicalDevice = dev_->physical();
         be.deviceContext.vkDeviceProcAddr = fx_device_proc;
+#if !defined(_WIN32) && defined(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION)
+        // ffx-vk-linux: the SDK 2.4 upscaler-API version the program was built against, in the create chain as its README asks
+        // (left out on Windows, where the chain has not had it and the v1.1.4 DLL is still accepted)
+        ffxCreateContextDescUpscaleVersion uv = {};
+        uv.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+        uv.version = FFX_UPSCALER_VERSION;
+        be.header.pNext = &uv.header;
+#endif
         // [upscale] fsr_version = "3.1": the 4.x DLL carries both implementations (its strings list fsr3upscaler and
         // fsr4_*; the provider names are "3.1.6" and "4.1.2"). Without an override the DLL hands out the newest one,
         // which on RDNA2 runs the FSR 4 model (0.1 fps measured, HANDOVER 92). FFX selects a version with
@@ -1405,7 +1694,6 @@ private:
     }
 
     gfx::Device* dev_ = nullptr;
-    HMODULE mod_ = nullptr;
     PfnFfxCreateContext create_ = nullptr;
     PfnFfxDestroyContext destroy_ = nullptr;
     PfnFfxQuery query_ = nullptr;
@@ -1478,8 +1766,31 @@ private:
     bool failed_ = false;
 };
 
+
+#ifndef _WIN32
+// The RADV setting ffx-vk-linux leaves to the program (its README, "Performance on RADV"): radv_disable_dcc_stores keeps DCC
+// compression off storage images, which saves FSR 4 about 0.3 ms per frame at 4K and measured the same for FSR 3 and the
+// game's own rendering. Mesa reads it when the Vulkan instance is created, so this runs before vkCreateInstance (vk_device.cpp).
+// [upscale] radv_disable_dcc_stores: auto (default) = set when ffx-vk-linux can be loaded, on = always, off = never. A value
+// already in the environment is never replaced. Other drivers ignore the variable.
+void radv_prepare_instance() {
+    std::string mode = nxrt::config_get_str("upscale", "radv_disable_dcc_stores", "auto");
+    for (char& c : mode) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    if (off_word(mode)) return;
+    if (const char* have = std::getenv("radv_disable_dcc_stores")) {
+        NXLOG_I(kTag, "radv_disable_dcc_stores=%s from the environment, left as it is", have);
+        return;
+    }
+    const bool on = mode == "on" || mode == "1" || mode == "true" || mode == "yes";
+    if (!on && !open_ffx_vk_linux()) return;   // auto: only when AMD's FSR can run through ffx-vk-linux
+    setenv("radv_disable_dcc_stores", "true", 0);
+    NXLOG_I(kTag, "radv_disable_dcc_stores=true set for RADV (FSR 4 through ffx-vk-linux; [upscale] radv_disable_dcc_stores = off to keep DCC stores)");
+}
+#endif
+
 }  // namespace
 
+#ifdef _WIN32
 void set_ffx_version_live(const char* version) {
     const std::string next = version ? version : "";
     if (effective_want_version() == next) return;
@@ -1495,7 +1806,9 @@ std::string temporal_ffx_active_version() {
     return g_active_version;
 }
 
-bool temporal_ffx_available() { return !find_dll().empty(); }
+bool temporal_ffx_available() { return ffx_api_present(); }
+
+void temporal_ffx_prepare_instance() {}
 
 TemporalBackend* temporal_ffx(void* gfx_device) {
     static Ffx* inst = nullptr;
@@ -1508,6 +1821,81 @@ TemporalBackend* temporal_ffx(void* gfx_device) {
     }
     return inst;
 }
+#endif  // _WIN32
 
 }  // namespace nxrt::extras
-#endif  // _WIN32
+#endif  // NXRT_FFX_API
+
+// ---- Linux: the public entry points over both backends ------------------------------------------------------------------------
+// AMD's FSR through ffx-vk-linux when the library and AMD's DLLs load (and the build has AMD's API headers), else the native FSR 3.1.
+#ifndef _WIN32
+namespace nxrt::extras {
+namespace {
+std::mutex g_pick_mu;
+TemporalBackend* g_pick = nullptr;   // the backend temporal_ffx() returns
+bool g_pick_tried = false;
+#if NXRT_FFX_API
+Ffx* g_pick_api = nullptr;           // set when that is the FidelityFX API one
+#endif
+}  // namespace
+
+void set_ffx_version_live(const char* version) {
+#if NXRT_FFX_API
+    const std::string next = version ? version : "";
+    if (effective_want_version() != next) {
+        {
+            std::lock_guard<std::mutex> lk(g_ver_mu);
+            g_live_want_version = next;
+        }
+        g_ffx_gen.fetch_add(1, std::memory_order_release);
+    }
+    std::lock_guard<std::mutex> lk(g_pick_mu);
+    if (g_pick_api && !g_pick_api->on_fallback()) return;
+#endif
+    native::set_version_live(version);
+}
+
+std::string temporal_ffx_active_version() {
+#if NXRT_FFX_API
+    {
+        std::lock_guard<std::mutex> lk(g_pick_mu);
+        if (g_pick_api && !g_pick_api->on_fallback()) {
+            std::lock_guard<std::mutex> vk(g_ver_mu);
+            return g_active_version;
+        }
+    }
+#endif
+    return native::active_version();
+}
+
+bool temporal_ffx_available() { return true; }   // the native FSR 3.1 needs nothing
+
+void temporal_ffx_prepare_instance() {
+#if NXRT_FFX_API
+    radv_prepare_instance();
+#endif
+}
+
+TemporalBackend* temporal_ffx(void* gfx_device) {
+    std::lock_guard<std::mutex> lk(g_pick_mu);
+    if (g_pick_tried || !gfx_device) return g_pick;
+    g_pick_tried = true;
+    gfx::Device& dev = *static_cast<gfx::Device*>(gfx_device);
+#if NXRT_FFX_API
+    auto* f = new Ffx();
+    if (f->load(dev)) {
+        g_pick = g_pick_api = f;
+        NXLOG_I("fsr3", "FSR: AMD's FidelityFX API through ffx-vk-linux (FSR 4 / FSR 3.1 as [upscale] fsr_version and the GPU allow)");
+        return g_pick;
+    }
+    delete f;   // load_entry_points() logged why
+#else
+    NXLOG_I("fsr3", "FSR: this build has no AMD FidelityFX API headers (third_party/amd_ffx_api or NXRT_FFX_API_DIR), so ffx-vk-linux "
+                    "is not used");
+#endif
+    g_pick = native::create(dev);
+    NXLOG_I("fsr3", "FSR: %s", g_pick ? "the built-in FSR 3.1 (native Vulkan)" : "the built-in FSR 3.1 could not start");
+    return g_pick;
+}
+}  // namespace nxrt::extras
+#endif  // !_WIN32

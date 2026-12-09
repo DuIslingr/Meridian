@@ -87,6 +87,9 @@ std::string dlss_preset_current();
 // Live FSR version override (e.g. "3.1", "4.1", "2.3"): tears down and rebuilds the FidelityFX context on the next evaluation.
 void set_ffx_version_live(const char* version);
 std::string temporal_ffx_active_version();   // e.g. "FSR 3.1.6" / "FSR 4.1.2" once a context has been created
+// Before vkCreateInstance (vk_device.cpp). Linux: sets radv_disable_dcc_stores=true for RADV when AMD's FSR can run through
+// ffx-vk-linux, unless the environment has a value or [upscale] radv_disable_dcc_stores = off (temporal_ffx.cpp). Windows: nothing.
+void temporal_ffx_prepare_instance();
 
 // Streamline must own vkCreateInstance / vkCreateDevice / the swapchain calls: when the start-up mode is DLSS or DLAA, this loads
 // sl.interposer.dll, runs slInit and returns its vkGetInstanceProcAddr for volkInitializeCustom (vk_device.cpp). Null: use the normal loader.

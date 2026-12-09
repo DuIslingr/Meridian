@@ -71,6 +71,25 @@ if(UNIX AND NOT APPLE)
         target_link_libraries(nxrt_gfx PUBLIC "${NXRT_NGX_SDK_DIR}/lib/libnvsdk_ngx.a")
         message(STATUS "nxrt_gfx: native Linux NVIDIA NGX DLSS enabled from ${NXRT_NGX_SDK_DIR}")
     endif()
+    # AMD FSR 4 / FSR 3.1 through ffx-vk-linux (src/gfx/extras/temporal_ffx.cpp): libffx_vk_linux.so is dlopen'ed at run time, so
+    # nothing is linked; the build only needs AMD's FidelityFX API headers (FSR SDK v2.4.0 layout: api/include, upscalers/include).
+    # third_party/amd_ffx_api (the Windows build's copy) is found by the source itself; otherwise NXRT_FFX_API_DIR, by default the
+    # copy inside an ffx-vk-linux checkout next to this repository (NXRT_FFX_VK_LINUX_DIR, whose include/ffx_vk_linux.h is then
+    # used to check the declarations). Without either, Linux FSR is the built-in native FSR 3.1 only.
+    set(NXRT_FFX_VK_LINUX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../ffx-vk-linux" CACHE PATH "ffx-vk-linux checkout (optional: AMD's FidelityFX API headers and ffx_vk_linux.h)")
+    set(NXRT_FFX_API_DIR "${NXRT_FFX_VK_LINUX_DIR}/third_party/ffx" CACHE PATH "AMD FidelityFX API headers (FSR SDK v2.4.0 layout: api/include, upscalers/include)")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/amd_ffx_api/api/include/ffx_api.h")
+        message(STATUS "nxrt_gfx: FSR through ffx-vk-linux enabled (AMD API headers from third_party/amd_ffx_api)")
+    elseif(EXISTS "${NXRT_FFX_API_DIR}/api/include/ffx_api.h" AND EXISTS "${NXRT_FFX_API_DIR}/upscalers/include/ffx_upscale.h")
+        target_include_directories(nxrt_gfx PRIVATE "${NXRT_FFX_API_DIR}/api/include" "${NXRT_FFX_API_DIR}/upscalers/include")
+        message(STATUS "nxrt_gfx: FSR through ffx-vk-linux enabled (AMD API headers from ${NXRT_FFX_API_DIR})")
+    else()
+        message(STATUS "nxrt_gfx: no AMD FidelityFX API headers (NXRT_FFX_API_DIR): Linux FSR is the built-in FSR 3.1 only")
+    endif()
+    if(EXISTS "${NXRT_FFX_VK_LINUX_DIR}/include/ffx_vk_linux.h")
+        target_include_directories(nxrt_gfx PRIVATE "${NXRT_FFX_VK_LINUX_DIR}/include")
+    endif()
+    target_link_libraries(nxrt_gfx PUBLIC ${CMAKE_DL_LIBS})
 endif()
 # The core calls into the graphics shell (src/core/switch2.cpp: the HDR layer luminance; src/testtools: the screenshot wait), so whatever
 # links nxrt (nxrt_tests, the liftrun_* tests) links nxrt_gfx too, as the game exe does. Static libraries may depend on each other.
