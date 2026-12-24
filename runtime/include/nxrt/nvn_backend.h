@@ -31,6 +31,9 @@ struct BackendDesc {
 };
 
 bool install_backend(const BackendDesc& desc);   // idempotent per process: a second call with another device fails
+// Lets the render thread present the splash on its own while the game has not presented yet. Off until play::start has set the present mode and
+// made the overlay: both use the swapchain from another thread, and two threads rebuilding it at once hung the start-up (black screen).
+void allow_boot_present();
 void shutdown_backend();                         // waits for the GPU, destroys every Vulkan object of the back end
 bool backend_installed();
 // Writes the on-disk caches (the pipeline cache) now. For the paths that end the process without shutting the back end down (window closed).

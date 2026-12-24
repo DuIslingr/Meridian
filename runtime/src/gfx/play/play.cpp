@@ -1841,6 +1841,7 @@ bool start(const StartOptions& opt) {
     if (gp && gp->install) gp->install(st.base, &g_game_host, st.settings);
     nxrt::cheats::init_from_config(st.base);
     st.started = true;
+    if (st.window) nvn::allow_boot_present();   // the swapchain and the overlay are ready: the splash may be drawn
 #ifndef _WIN32
     audio::ensure_sdl_audio_sink_registered();
 #endif

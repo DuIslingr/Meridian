@@ -265,6 +265,8 @@ LONG WINAPI render_throw_report(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+std::atomic<bool> g_boot_present{false};   // allow_boot_present
+
 void render_loop() {
     t_render_thread = true;
     static void* veh = AddVectoredExceptionHandler(0, render_throw_report);
@@ -288,7 +290,7 @@ void render_loop() {
                 if (splash_pump) {
                     g->qcv.wait_for(lk, std::chrono::milliseconds(16),
                                     [] { return g->stop || !g->queue.empty() || (g->flush_wanted.load() && !g->batch.empty()); });
-                    if (g->queue.empty() && !g->stop && counters().presents.load(std::memory_order_relaxed) == 0) {
+                    if (g_boot_present.load(std::memory_order_acquire) && g->queue.empty() && !g->stop && counters().presents.load(std::memory_order_relaxed) == 0) {
                         lk.unlock();
                         gfx::FrameInfo fi;
                         if (g->rend->begin_frame(&fi)) {
@@ -1770,7 +1772,11 @@ bool install_backend(const BackendDesc& desc) {
     return true;
 }
 
-void shutdown_backend() { be::gpu::tear_down(); }
+void allow_boot_present() { be::gpu::g_boot_present.store(true, std::memory_order_release); }
+void shutdown_backend() {
+    be::gpu::g_boot_present.store(false, std::memory_order_release);
+    be::gpu::tear_down();
+}
 void present_last_frame_again() {
     if (be::gpu::active()) be::gpu::present_again();
 }
