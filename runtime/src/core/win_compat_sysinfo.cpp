@@ -179,7 +179,10 @@ std::vector<ProcBlock> snapshot_processes() {
                 pb.user_100ns += (uint64_t)t.user_time.QuadPart;
                 pb.kernel_100ns += (uint64_t)t.kernel_time.QuadPart;
                 t.priority = t.base_priority = 9;
-                t.thread_state = state == 'R' ? 1 /*Ready*/ : state == 'D' ? 3 /*Standby*/ : 2 /*Wait*/;
+                // Only R is waiting for a processor. D is uninterruptible sleep: blocked in the kernel (a page fault, swap-in, a driver
+                // ioctl such as a GPU memory import). Reported as Standby it made the starvation guard log such a thread as starved and
+                // boost its priority, which cannot help it.
+                t.thread_state = state == 'R' ? 1 /*Ready*/ : 2 /*Wait*/;
             }
             t.unique_process = reinterpret_cast<PVOID>((uintptr_t)pid);
             t.unique_thread = reinterpret_cast<PVOID>((uintptr_t)tid);
