@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "nxrt/menu_pointer.h"
+
+#include <deque>
+
+#include "test_framework.h"
+
+NXTEST_GROUP(menu_pointer)
+
+using namespace nxrt::input;
+
+namespace {
+// A menu like the game's: rows x cols entries under one part, a frame every `frame` ms, the look follows the stick `lag` frames later.
+struct Menu {
+    int cols = 1, rows = 6, sel = 0, lag = 2, frame = 16, confirmed = -1, steps = 0;
+    bool listens = true, nested = false, wraps = true;
+    uint64_t base = 100;
+    float x0 = 0.1f, y0 = 0.2f, w = 0.3f, h = 0.05f;
+    uint32_t order = 10;
+    int shown = 0;
+    std::deque<int> late;
+    int pdx = 0, pdy = 0;
+    bool pa = false;
+
+    void tick(int dx, int dy, bool a) {
+        if (listens) {
+            const int n = rows * cols;
+            if (dy && !pdy) { ++steps; int s = sel - dy * cols; sel = s < 0 || s >= n ? (wraps ? (s + n) % n : sel) : s; }
+            if (dx && !pdx && cols > 1) { ++steps; const int c = sel % cols + dx; if (c >= 0 && c < cols) sel += dx; }
+            if (a && !pa) confirmed = sel;
+        }
+        pdx = dx; pdy = dy; pa = a;
+        late.push_back(sel);
+        while (static_cast<int>(late.size()) > lag) { shown = late.front(); late.pop_front(); }
+    }
+    Box cell(int i) const {
+        const float x = x0 + w * static_cast<float>(i % cols), y = y0 + h * static_cast<float>(i / cols);
+        return {x, y, x + w * 0.98f, y + h * 0.98f};
+    }
+    void parts(std::vector<Part>& out) const {
+        Part root; root.id = base; root.order = order; root.box = {0, 0, 1, 1};
+        out.push_back(root);
+        for (int i = 0; i < rows * cols; ++i) {
+            Part p; p.id = base + 1 + static_cast<uint64_t>(i); p.parent = base; p.kind = 7; p.box = cell(i); p.order = order + 1 + static_cast<uint32_t>(2 * i);
+            const bool on = i == shown;
+            if (!nested) {
+                p.selectable = true; p.selected = on;
+                if (on) { p.box.y0 -= h * 0.4f; p.box.y1 += h * 0.4f; }   // the glow
+                out.push_back(p);
+            } else {   // mc_List%02d/mc_Cursor: only the cursor part changes, and it is hidden in the other rows
+                out.push_back(p);
+                Part k; k.id = p.id + 50; k.parent = p.id; k.kind = 9; k.order = p.order + 1; k.selectable = true; k.selected = on; k.hidden = !on;
+                if (on) k.box = p.box;
+                out.push_back(k);
+            }
+        }
+    }
+};
+
+struct Rig {
+    std::vector<Menu*> menus;
+    MenuPointer ptr;
+    MenuPointer::In in;
+    uint64_t t = 1000;
+    int a_presses = 0;
+    bool a_was = false;
+    std::vector<MenuPointer::Event> events;
+    explicit Rig(std::vector<Menu*> m) : menus(std::move(m)) { in.ours = true; in.inside = true; in.x = 0.9f; in.y = 0.9f; run(100); }
+    void run(uint64_t ms) {
+        for (const uint64_t end = t + ms; t < end; t += 4) {
+            in.ms = t;
+            std::vector<Part> parts;
+            for (auto* m : menus) m->parts(parts);
+            const auto o = ptr.poll(in, parts);
+            if (o.event != MenuPointer::Event::None) events.push_back(o.event);
+            if (o.a && !a_was) ++a_presses;
+            a_was = o.a;
+            for (auto* m : menus) if (t % static_cast<uint64_t>(m->frame) == 0) m->tick(o.dx, o.dy, o.a);
+        }
+    }
+    void to(const Menu& m, int i) { in.x = m.cell(i).cx(); in.y = m.cell(i).cy(); }
+    void click(uint64_t hold = 80) { in.left = true; run(hold); in.left = false; }
+};
+}  // namespace
+
+NXTEST(hover_moves_the_selection_to_the_entry) {
+    Menu m;
+    Rig r({&m});
+    r.to(m, 4);
+    r.run(1200);
+    CHECK_EQ(m.sel, 4);
+    CHECK_EQ(m.steps, 4);
+    CHECK_EQ(r.a_presses, 0);
+    r.to(m, 1);
+    r.run(1200);
+    CHECK_EQ(m.sel, 1);
+    CHECK_EQ(m.steps, 7);
+}
+
+NXTEST(a_click_confirms_the_entry_under_the_pointer_only) {
+    Menu m;
+    Rig r({&m});
+    r.to(m, 3);
+    r.click(40);          // before the selection could follow
+    r.run(1500);
+    CHECK_EQ(m.confirmed, 3);
+    CHECK_EQ(r.a_presses, 1);
+    r.to(m, 3);
+    m.confirmed = -1;
+    r.click();
+    r.run(300);
+    CHECK_EQ(m.confirmed, 3);
+    CHECK_EQ(r.a_presses, 2);
+}
+
+NXTEST(works_at_30_frames_with_a_slow_answer) {
+    Menu m;
+    m.frame = 32; m.lag = 4;
+    Rig r({&m});
+    r.to(m, 5);
+    r.run(2500);
+    CHECK_EQ(m.sel, 5);
+    CHECK_EQ(m.steps, 5);
+}
+
+NXTEST(a_grid_is_walked_down_then_across) {
+    Menu m;
+    m.cols = 4; m.rows = 3; m.w = 0.1f; m.h = 0.12f;
+    Rig r({&m});
+    r.to(m, 11);
+    r.run(2000);
+    CHECK_EQ(m.sel, 11);
+    r.to(m, 4);
+    r.click();
+    r.run(2000);
+    CHECK_EQ(m.confirmed, 4);
+}
+
+NXTEST(rows_with_a_cursor_part_of_their_own) {
+    Menu m;
+    m.nested = true;
+    Rig r({&m});
+    r.to(m, 2);
+    r.click();
+    r.run(1500);
+    CHECK_EQ(m.confirmed, 2);
+}
+
+NXTEST(beside_the_entries_a_click_does_nothing_once_the_menu_is_in_use) {
+    Menu m;
+    Rig r({&m});
+    r.to(m, 2);
+    r.run(900);
+    r.in.x = 0.8f; r.in.y = 0.9f;
+    r.click();
+    r.run(300);
+    CHECK_EQ(r.a_presses, 0);
+    CHECK(r.events.back() == MenuPointer::Event::ClickNowhere);
+}
+
+NXTEST(without_entries_a_click_is_the_confirm_button) {
+    Menu none;
+    none.rows = 0;
+    Rig r({&none});
+    r.click();
+    r.run(200);
+    CHECK_EQ(r.a_presses, 1);
+}
+
+NXTEST(a_dialog_in_front_gets_the_pointer) {
+    Menu back, front;
+    back.listens = false;
+    front.base = 500; front.order = 1000; front.rows = 2; front.y0 = 0.3f;
+    Rig r({&back, &front});
+    r.to(front, 1);
+    r.click();
+    r.run(900);
+    CHECK_EQ(front.confirmed, 1);
+}
+
+NXTEST(a_menu_that_does_not_react_is_left_alone) {
+    Menu m;
+    m.listens = false;
+    Rig r({&m});
+    r.to(m, 4);
+    r.run(3000);
+    CHECK(!r.events.empty() && r.events.back() == MenuPointer::Event::GaveUp);
+    int moving = 0;
+    for (int i = 0; i < 100; ++i) { r.in.ms = r.t += 4; std::vector<Part> p; m.parts(p); const auto o = r.ptr.poll(r.in, p); moving += o.dx || o.dy; }
+    CHECK_EQ(moving, 0);
+}
+
+NXTEST(the_keys_take_over_until_the_mouse_moves) {
+    Menu m;
+    Rig r({&m});
+    r.to(m, 4);
+    r.run(20);
+    r.in.other_input = true;
+    r.run(50);
+    r.in.other_input = false;
+    const int at = m.sel;
+    r.run(800);
+    CHECK(m.sel - at <= 1);
+    r.in.x += 0.01f;
+    r.run(1200);
+    CHECK_EQ(m.sel, 4);
+}
+
+NXTEST(a_resting_mouse_does_not_fight_a_selection_the_game_moved) {
+    Menu m;
+    Rig r({&m});
+    r.to(m, 3);
+    r.run(1200);
+    m.sel = 0;
+    r.run(800);
+    CHECK_EQ(m.sel, 0);
+}
+
+NXTEST(an_entry_covers_what_the_parts_inside_it_draw) {
+    std::vector<Part> v;
+    auto add = [&](uint64_t id, uint64_t parent, Box b, bool hidden = false) { Part p; p.id = id; p.parent = parent; p.box = b; p.hidden = hidden; p.kind = 1; v.push_back(p); return &v.back(); };
+    v.reserve(16);
+    add(1, 0, {});
+    auto* a = add(2, 1, {}); a->selectable = a->selected = true;
+    auto* b = add(3, 1, {}); b->selectable = true;
+    add(4, 2, {0.1f, 0.10f, 0.2f, 0.15f});
+    add(5, 3, {0.1f, 0.20f, 0.2f, 0.25f});
+    add(6, 5, {0.2f, 0.20f, 0.4f, 0.25f});
+    add(7, 3, {0.4f, 0.20f, 0.9f, 0.25f}, true);   // hidden: not part of it
+    const PartTree t(v);
+    const auto none = [](uint64_t) { return false; };
+    CHECK_EQ(find_entry(t, 0.35f, 0.22f, none).row, uint64_t{3});
+    CHECK(!find_entry(t, 0.5f, 0.22f, none).found());
+    CHECK(find_entry(t, 0.15f, 0.12f, none).selected());
+}
