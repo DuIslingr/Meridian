@@ -295,10 +295,16 @@ void replay_scene_before_draw() {
 void replay_scene_upscale_for_draw(const ProgLayout& pl) {
     g_su_tex = nullptr;
     g_su_view = VK_NULL_HANDLE;
+    if (!extras::temporal_wanted() && !extras::scene_upscale_wanted()) return;
     const ShaderInfo* fs = replay_host_stage(kFragment);
     const uint32_t ncolor = replay_host_ncolor();
     Texture* target = replay_host_color_tex(0);
-    if (!fs || ncolor == 0 || !target || !extras::hdr_is_tonemap(fs->spirv, fs->hash)) return;
+    if (!fs || ncolor == 0 || !target) return;
+    if (fs->tonemap_cached_gen != fs->gen) {
+        fs->tonemap_cached = extras::hdr_is_tonemap(fs->spirv, fs->hash) ? 1 : 0;
+        fs->tonemap_cached_gen = fs->gen;
+    }
+    if (!fs->tonemap_cached) return;
 
     Frame* F = replay_host_frame();
     Texture* cur_depth = replay_host_depth_tex();

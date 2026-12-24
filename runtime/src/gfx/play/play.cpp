@@ -84,11 +84,12 @@ std::atomic<DWORD> g_pump_tid{0};
 // the deltas alone - otherwise the two would toggle the capture against each other every frame.
 std::atomic<bool> g_external_mouse{false};
 std::atomic<uint64_t> g_last_pump_ms{0};
+void keyboard_service_at(uint64_t t);
 void keyboard_service();
 void busy_pump() {
     if (GetCurrentThreadId() != g_pump_tid.load(std::memory_order_relaxed)) return;
-    keyboard_service();
-    const uint64_t t = SDL_GetTicks();
+    const uint64_t t = GetTickCount64();
+    keyboard_service_at(t);
     if (t - g_last_pump_ms.load(std::memory_order_relaxed) < 100) return;
     g_last_pump_ms.store(t, std::memory_order_relaxed);
     platform::pump_events();
@@ -1204,7 +1205,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
     st.update_seq++;
 
     const bool on_pump_thread = std::this_thread::get_id() == st.pump_thread;
-    if (on_pump_thread) g_last_pump_ms.store(SDL_GetTicks(), std::memory_order_relaxed);
+    if (on_pump_thread) g_last_pump_ms.store(GetTickCount64(), std::memory_order_relaxed);
     if (!on_pump_thread && !st.warned_thread) {
         st.warned_thread = true;
         st.thread_mismatch.store(true);
@@ -1374,15 +1375,14 @@ int update_hook(::Ctx*, uint64_t, void*) {
 // (kernel::set_blocked_hook) or about to make an SVC (busy_pump), every 8 ms at most: the window's events and the pads go to the overlay's
 // on-screen keyboard, the mouse is free, typing is on, and the game's last frame is presented again so the keyboard is drawn. Nothing
 // happens while no question is open, or from inside update_hook.
-void keyboard_service() {
+void keyboard_service_at(uint64_t t) {
     static thread_local uint64_t last_ms = 0;
-    const uint64_t t = SDL_GetTicks();
     if (t - last_ms < 8 || t_in_update) return;
-    last_ms = t;
     G& st = g();
     if (!st.started) return;
     const bool swkbd = st.overlay && st.overlay->keyboard_open();
     if (!swkbd && st.hook_update != 0) return;
+    last_ms = t;
     const uint64_t now = now_ns();
     platform::pump_events();          // also headless (scripted runs): SDL's virtual pads update here
     if (st.window && st.quit_on_close && platform::quit_requested()) quit_now("exit requested");
@@ -1446,6 +1446,8 @@ void keyboard_service() {
         }
     }
 }
+
+void keyboard_service() { keyboard_service_at(GetTickCount64()); }
 
 // ---- what the game module gets from play mode (play_game.h GameHost) ----------------------------------------------------------------------
 class GameHostImpl : public GameHost {
