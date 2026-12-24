@@ -871,6 +871,7 @@ TemporalBackend* create(gfx::Device& dev) {
 
 #if NXRT_FFX_API
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -878,6 +879,7 @@ TemporalBackend* create(gfx::Device& dev) {
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -1129,6 +1131,26 @@ void* open_ffx_vk_linux() {
         g_ffxvk_lib_error = e ? e : "dlopen failed";
     }
     return g_ffxvk_lib;
+}
+
+// AMD's DLLs take about 50 ms to load (36 MB, relocated and linked). Loading them with the first upscaled frame drops frames just as the
+// title appears, so a thread does it while the game starts. ffxvkLoad has a lock of its own and does nothing when they are loaded already:
+// a first frame that comes sooner waits for the rest, and a load that fails is tried and reported again by load_entry_points().
+void preload_ffx_dlls() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        void* lib = open_ffx_vk_linux();
+        if (!lib) return;
+        const auto load = reinterpret_cast<PfnFfxvkLoad>(dlsym(lib, "ffxvkLoad"));
+        const std::string dir = find_dll_dir(g_ffxvk_lib_path);
+        if (!load || dir.empty()) return;
+        std::thread([load, dir] {
+            const auto t0 = std::chrono::steady_clock::now();
+            const int rc = load(dir.c_str());
+            NXLOG_I(kTag, "AMD's DLLs loaded ahead of the first frame: %s, %.0f ms", rc == 0 ? "ok" : "failed (tried again when they are needed)",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }).detach();
+    });
 }
 
 bool load_entry_points(FfxEntryPoints* ep) {
@@ -1970,6 +1992,7 @@ bool temporal_ffx_api_available() {
 void temporal_ffx_prepare_instance() {
 #if NXRT_FFX_API
     radv_prepare_instance();
+    if (nxrt::config_get_str("dlss", "upscaler", "") == "fsr3" || nxrt::config_get_str("upscale", "mode", "") == "fsr3") preload_ffx_dlls();
 #endif
 }
 
