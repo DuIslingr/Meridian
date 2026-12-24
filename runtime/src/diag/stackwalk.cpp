@@ -6,6 +6,7 @@ namespace nxrt::detail {
 
 namespace {
 
+#ifdef _WIN32
 bool stack_readable(DWORD64 addr, size_t bytes) {
     if (addr < 0x10000 || (addr & 7) != 0) return false;
     MEMORY_BASIC_INFORMATION mbi{};
@@ -18,6 +19,17 @@ bool stack_readable(DWORD64 addr, size_t bytes) {
     const DWORD64 region_end = static_cast<DWORD64>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)) + mbi.RegionSize;
     return addr + bytes <= region_end;
 }
+#else
+// Reads two stack words through the kernel (process_vm_readv): a bad address is an error, not a fault, and no lock is taken. The
+// walked thread may be paused inside VirtualAlloc with the shim's region table locked; VirtualQuery waits for that lock, so asking it
+// here hung the sampler and, with it, the paused thread for good.
+bool read_pair(DWORD64 addr, uint64_t (&out)[2]) {
+    if (addr < 0x10000 || (addr & 7) != 0) return false;
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(static_cast<uintptr_t>(addr)), out, sizeof out, &got) &&
+           got == sizeof out;
+}
+#endif
 
 }  // namespace
 
@@ -47,22 +59,17 @@ size_t capture_stack(const CONTEXT* ctx, uint64_t* frames, size_t max) {
         // Under Wine/Proton, unwinding a thread suspended inside a unix-call transition can fault in ntdll!RtlVirtualUnwind.
     }
 #else
-    // Linux: walk the frame-pointer chain (rbp -> {next_rbp, return_address}). The runtime keeps frame pointers
-    // (see the CMake Linux flags); a fault in the walk is caught by the NX_TRY emulation, like the SEH above.
-    NX_TRY {
-        while (n < max && c.Rip) {
-            frames[n++] = c.Rip;
-            if (!stack_readable(c.Rbp, 16)) break;
-            uint64_t* fp = reinterpret_cast<uint64_t*>(c.Rbp);
-            uint64_t next = fp[0], ret = fp[1];
-            if (ret <= 0x10000 || next <= c.Rbp) break;   // corrupted or top-of-stack: stop, keep what we have
-            if (!stack_readable(next, 16)) break;
-            c.Rbp = next;
-            c.Rip = ret;
-        }
-    } NX_CATCH {
-        // faulted mid-walk (stale frame pointer): keep the frames collected so far.
-    } NX_END_TRY;
+    // Linux: walk the frame-pointer chain (rbp -> {next_rbp, return_address}). Only code built with -fno-omit-frame-pointer has one
+    // (not the default: add it to CMAKE_CXX_FLAGS for a profiling build); elsewhere rbp holds anything and the walk ends early.
+    while (n < max && c.Rip) {
+        frames[n++] = c.Rip;
+        uint64_t fp[2];
+        if (!read_pair(c.Rbp, fp)) break;
+        const uint64_t next = fp[0], ret = fp[1];
+        if (ret <= 0x10000 || next <= c.Rbp) break;   // corrupted or top-of-stack: stop, keep what we have
+        c.Rbp = next;
+        c.Rip = ret;
+    }
 #endif
     return n;
 }

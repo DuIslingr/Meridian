@@ -853,17 +853,22 @@ std::once_flag g_suspend_sig_once;
 
 void suspend_handler(int, siginfo_t*, void* uc) {
     ThreadObj* t = tls_self;
-    if (!t || t->suspend_want.load(std::memory_order_acquire) != 1) return;  // spurious or already released
+    if (!t) return;
+    const uint32_t mine = t->suspend_want.load(std::memory_order_acquire);
+    if (mine == 0) return;                                                   // spurious or already released
     std::memcpy(&t->saved_ctx, uc, sizeof(ucontext_t));                      // uc points into the signal frame: copy now
-    t->suspend_ack.store(1, std::memory_order_release);
-    while (t->suspend_want.load(std::memory_order_acquire) == 1)
+    t->suspend_ack.store(mine, std::memory_order_release);
+    // Another number means this suspend was resumed and a new one began: return, and its queued signal parks the thread again.
+    while (t->suspend_want.load(std::memory_order_acquire) == mine)
         sched_yield();
 }
 
 void install_suspend_signal() {
     struct sigaction sa {};
     sa.sa_sigaction = suspend_handler;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   // the altstack is installed per thread by the fault layer; SA_ONSTACK is a no-op without one
+    // SA_RESTART: a sampled thread must not see its blocking calls fail with EINTR. The altstack is installed per thread by the fault
+    // layer; SA_ONSTACK is a no-op without one.
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
     sigemptyset(&sa.sa_mask);
     ::sigaction(kSigSuspend(), &sa, nullptr);
 }
@@ -875,8 +880,9 @@ DWORD SuspendThread(HANDLE h) {
     int prev = t->suspend_count.fetch_add(1, std::memory_order_acq_rel);
     if (prev > 0) return prev;   // already parked: the count is all a nested suspend needs
     std::call_once(g_suspend_sig_once, install_suspend_signal);
-    t->suspend_ack.store(0, std::memory_order_relaxed);
-    t->suspend_want.store(1, std::memory_order_release);
+    uint32_t seq = t->suspend_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (seq == 0) seq = t->suspend_seq.fetch_add(1, std::memory_order_relaxed) + 1;   // 0 means none
+    t->suspend_want.store(seq, std::memory_order_release);
     if (pthread_kill(t->pt, kSigSuspend()) != 0) {
         t->suspend_want.store(0, std::memory_order_release);
         t->suspend_count.fetch_sub(1, std::memory_order_acq_rel);
@@ -885,7 +891,7 @@ DWORD SuspendThread(HANDLE h) {
     }
     // Wait for the park, bounded: a thread that exits or never takes the signal must not hang the sampler.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!t->suspend_ack.load(std::memory_order_acquire)) {
+    while (t->suspend_ack.load(std::memory_order_acquire) != seq) {
         if (t->exited || std::chrono::steady_clock::now() >= deadline) {
             t->suspend_want.store(0, std::memory_order_release);   // a late-arriving handler must not park
             t->suspend_count.fetch_sub(1, std::memory_order_acq_rel);
@@ -902,7 +908,7 @@ BOOL GetThreadContext(HANDLE h, CONTEXT* ctx) {
     if (!t || !ctx) { set_errno_win(ERROR_INVALID_PARAMETER); return FALSE; }
     // Windows refuses to read a context the caller has no right to inspect; the shim requires the park: without
     // it there is no trustworthy snapshot to hand over.
-    if (t->suspend_count.load(std::memory_order_acquire) == 0 || t->suspend_ack.load(std::memory_order_acquire) != 1) {
+    if (t->suspend_count.load(std::memory_order_acquire) == 0 || t->suspend_ack.load(std::memory_order_acquire) != t->suspend_want.load(std::memory_order_acquire)) {
         set_errno_win(ERROR_ACCESS_DENIED);
         return FALSE;
     }

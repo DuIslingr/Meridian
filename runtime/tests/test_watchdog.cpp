@@ -2,6 +2,7 @@
 // Tests for the freeze watchdog and thread dump (nxrt/diag.h). Every case stops the watchdog it starts. Fire counts are
 // compared as deltas because the counter is process-wide. The frame counter is process-wide too; the first case runs
 // before any tick in this group, so it also covers a freeze before the first frame.
+#include "../src/diag/stackwalk.h"
 #include "test_framework.h"
 
 #include "nxrt/abi.h"
@@ -375,3 +376,43 @@ NXTEST(second_start_is_ignored) {
     CHECK(!nxrt::watchdog_running());
     nxrt::watchdog_stop();
 }
+
+#ifndef _WIN32
+// The sampler and the freeze watchdog walk a paused thread's stack. The thread may be paused inside VirtualAlloc with the shim's
+// region table locked, so the walk must not take that lock (it hung the game at start-up with [prof] sample_hz on).
+NXTEST(capture_while_thread_is_paused_inside_virtualalloc) {
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> tid{0};
+    std::atomic<uint64_t> loops{0};
+    HANDLE h = nullptr;
+    std::thread worker([&] {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        tid.store(GetCurrentThreadId());
+        while (!stop.load()) {
+            void* p = VirtualAlloc(nullptr, 0x10000, MEM_RESERVE, PAGE_READWRITE);
+            VirtualAlloc(p, 0x10000, MEM_COMMIT, PAGE_READWRITE);
+            VirtualFree(p, 0, MEM_RELEASE);
+            loops.fetch_add(1);
+        }
+    });
+    while (!tid.load()) std::this_thread::yield();
+    int captured = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20000; ++i) {
+        if (SuspendThread(h) == static_cast<DWORD>(-1)) continue;
+        CONTEXT tc{};
+        uint64_t frames[32];
+        const BOOL got = GetThreadContext(h, &tc);
+        tc.Rbp = tc.Rsp & ~7ull;   // built without frame pointers, rbp holds anything: here, always something that looks like a frame
+        if (got && nxrt::detail::capture_stack(&tc, frames, 32) > 0) ++captured;
+        ResumeThread(h);
+        // Let the thread run on for a varying while, so the pauses land all over the memory calls.
+        for (int spin = 0; spin < (i * 37) % 2000; ++spin) std::atomic_signal_fence(std::memory_order_seq_cst);
+    }
+    stop.store(true);
+    worker.join();
+    CHECK(captured == 20000);   // a suspend that the handler misses fails after 2 s
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20));
+    CHECK(loops.load() > 100);
+}
+#endif

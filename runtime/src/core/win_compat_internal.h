@@ -99,8 +99,9 @@ struct ThreadObj {
     // Cross-thread sampling (SuspendThread / GetThreadContext / ResumeThread): a dedicated real-time signal parks
     // the target inside its handler with a copy of its ucontext here, until the sampler resumes it.
     std::atomic<int> suspend_count{0};   // Windows suspend counter; the thread is parked only while it is > 0
-    std::atomic<int> suspend_want{0};    // 1 = the handler must park; 0 = the handler returns (resume)
-    std::atomic<int> suspend_ack{0};     // handler copied the context and parked
+    std::atomic<uint32_t> suspend_want{0};   // the suspend the handler must park for; 0 = none (resumed)
+    std::atomic<uint32_t> suspend_ack{0};    // the suspend the handler copied the context for and parked in
+    std::atomic<uint32_t> suspend_seq{0};    // numbers the suspends: a resume and the next suspend can both pass before the handler looks
     ucontext_t saved_ctx {};
 };
 ThreadObj* self_thread();                    // TLS: this thread's ThreadObj (created for the main thread on demand)
