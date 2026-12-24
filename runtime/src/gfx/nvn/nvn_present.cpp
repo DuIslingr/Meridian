@@ -7,6 +7,7 @@
 #include <mutex>
 #include <vector>
 
+#include "nxrt/fast_start.h"
 #include "nxrt/cheats.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -145,7 +146,8 @@ void present_on_render_thread(Window* w, int index, bool again) {
     uint64_t frame_wait = 0;
     double frame_rate = 0;
     if (FrameLimiter* lim = limiter()) {
-        frame_rate = game_rate(w);
+        if (!again) fast_start::on_present(counters().presents.load(std::memory_order_relaxed));
+        frame_rate = game_rate(w) * fast_start::speed();
         lim->set_game_fps(frame_rate);
         // the pre-frame hook (present mode changes) always runs here; the wait runs here only when no frame boundary has paced this present (S18)
         { NXFT("present.hook"); lim->run_pre_frame_hook(); }

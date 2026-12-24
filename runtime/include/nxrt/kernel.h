@@ -179,6 +179,7 @@ void sched_reset_for_tests();            // forget the slot and re-read the conf
 
 // ---- time --------------------------------------------------------------------------------------------------------------------
 uint64_t system_tick();                  // the console tick (tick_hz()), from QueryPerformanceCounter
+uint64_t raw_system_tick();     // the same clock without fast_start.h's speed-up
 constexpr uint64_t kTickHzSwitch1 = 19200000;   // Switch 1 system tick (CNTFRQ_EL0)
 constexpr uint64_t kTickHzSwitch2 = 31250000;   // Switch 2 system tick (SDK 20.5 for Switch 2 uses 31.25 MHz)
 uint64_t tick_hz();                      // the registered game's platform tick frequency

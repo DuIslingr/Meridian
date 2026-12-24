@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "nxrt/fast_start.h"
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
@@ -176,7 +177,7 @@ void vsync_main() {
     std::unique_lock<std::mutex> lk(s.mu);
     auto next_tick = std::chrono::steady_clock::now();
     while (!s.vsync_stop) {
-        const double hz = active_vsync_hz();
+        const double hz = active_vsync_hz() * nxrt::fast_start::speed();
         const auto period = std::chrono::nanoseconds(static_cast<int64_t>(1e9 / hz));
         next_tick += period;
         const auto now = std::chrono::steady_clock::now();

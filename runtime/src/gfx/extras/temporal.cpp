@@ -12,6 +12,7 @@
 #include <map>
 #include <mutex>
 
+#include "nxrt/fast_start.h"
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "nxrt/gfx.h"
@@ -491,6 +492,7 @@ void temporal_note_gbuffer(const uint32_t* words, size_t n_words) {
     s.have_cam.store(true, std::memory_order_release);
     if (!s.logged_cam) {
         s.logged_cam = true;
+        fast_start::end("the title scene is up");
         NXLOG_I(kTag, "camera from the G-buffer uniform block (vertex slot 0: view-projection floats 0..15, view 52..67): projection x %.4f y %.4f, "
                       "z %.6g w-term %.4f, jitter %+.6f %+.6f NDC, camera at %.1f %.1f %.1f",
                 c.proj_u.at(0, 0), c.proj_u.at(1, 1), c.p22, c.p23, c.jit[0], c.jit[1], c.pos[0], c.pos[1], c.pos[2]);

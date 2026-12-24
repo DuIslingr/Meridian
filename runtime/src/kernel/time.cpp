@@ -11,6 +11,7 @@
 #include "nxrt/tt.h"
 #include "kernel_internal.h"
 #include "nxrt/config.h"
+#include "nxrt/fast_start.h"
 #include "nxrt/log.h"
 
 #include <atomic>
@@ -144,6 +145,10 @@ void tsc_refine(const TscMap* m) {
 
 uint64_t system_tick() {
     if (uint64_t vt; tt::virtual_tick(&vt)) return vt;      // deterministic mode: the virtual clock (test tooling)
+    return fast_start::warp_tick(raw_system_tick());
+}
+
+uint64_t raw_system_tick() {
 #ifndef _WIN32
     if (const TscMap* m = g_tsc_map.load(std::memory_order_acquire)) {
         const uint64_t t = map_tick(m, __rdtsc());
