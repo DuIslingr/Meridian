@@ -2,7 +2,11 @@
 // Save backups (save_backup.h): folder names, the keep policy, dated folders that mirror the save folder, and that a journalled
 // commit stores exactly the same bytes with backups on, off, or failing.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "nxrt/win_compat.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
