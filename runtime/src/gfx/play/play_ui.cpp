@@ -4,6 +4,7 @@
 //
 // Two-pane card-row interaction & layout adapted from totk-pc-recomp (runtime/ui/option_rows.cpp & menu.cpp,
 // MIT License, https://github.com/valentderah/totk-pc-recomp) and SavageWindRecomp (MIT License).
+#include "play_save_state.h"
 #include "play_ui.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -46,6 +48,10 @@ namespace hid = nxrt::hid;
 const ImVec4 kGold(1.000f, 0.467f, 0.000f, 1.0f);       // vivid orange highlight
 const ImVec4 kEmerald(0.887f, 0.414f, 0.000f, 1.0f);    // primary orange
 const ImVec4 kOrange(0.950f, 0.614f, 0.340f, 1.0f);     // warm gold-amber (restart / unsaved notice)
+const ImVec4 kGreen(0.450f, 0.900f, 0.520f, 1.0f);      // saved
+const ImVec4 kRed(1.000f, 0.480f, 0.440f, 1.0f);        // could not be saved
+const ImVec4 kTip(0.780f, 0.760f, 0.810f, 1.0f);        // hints
+const ImVec4 kNotice(0.957f, 0.965f, 0.961f, 1.0f);     // other messages
 const ImVec4 kDimText(0.648f, 0.588f, 0.700f, 1.0f);    // cool-warm muted secondary text
 const ImVec4 kPressed(0.648f, 0.302f, 0.000f, 1.0f);    // pressed orange
 const ImVec4 kReleased(0.159f, 0.111f, 0.202f, 1.0f);   // deep violet surface
@@ -218,7 +224,7 @@ constexpr int kSwitchButtonCount = static_cast<int>(sizeof kSwitchButtons / size
 // ---- Working state ------------------------------------------------------------------------------------------------------------------
 struct Page {
     bool loaded = false;
-    bool dirty = false;
+    SaveState save;
     Settings edit;
     Ctx ctx = Ctx::Play;
     int rebind = -1;
@@ -238,7 +244,7 @@ struct Page {
 
 gfx::Overlay* g_menu_ov = nullptr;
 
-void mark(Page& p) { p.dirty = true; }
+void mark(Page& p) { p.save.changed(); }
 const char* cstr(const char* s) { return s ? s : ""; }
 const char* act_label(Act a) {
     if (a == Act::None) return tr("无 (禁用)", "none");
@@ -320,9 +326,9 @@ void apply_now(UiHost& host, Page& p) {
     stop_rebind(host, p);
     p.edit.fps = host.settings().fps;
     sanitize(p.edit);
+    p.save.asked(host.status().saves);
+    p.notice.clear();
     host.apply(p.edit);
-    p.dirty = false;
-    set_notice(p, tr("设置已应用并保存", "Settings applied and saved"), false);
 }
 
 void sync_character_live(const FastbootSettings& fb) {
@@ -339,7 +345,7 @@ void revert_to_saved(UiHost& host, Page& p) {
     extras::set_picture_live(p.edit.extras.picture);
     sync_character_live(p.edit.fastboot);
     refresh_out_text(p);
-    p.dirty = false;
+    p.save.reverted();
     set_notice(p, tr("已放弃未保存的修改", "Changes discarded"), false);
 }
 
@@ -710,6 +716,52 @@ void pane_begin(const char* id, float bottom_reserve) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, px(7.0f)));
 }
 
+struct StatusLine {
+    std::string text;
+    ImVec4 color = kNotice;
+};
+
+std::string format_line(const char* fmt, ...) {
+    char b[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    return b;
+}
+
+std::vector<StatusLine> status_lines(const LiveStatus& live) {
+    std::vector<StatusLine> v;
+    v.push_back({format_line("%s: %d x %d  (%.1f fps)", tr("画面", "Output"), live.width, live.height, live.fps)});
+    v.push_back({format_line("%s: %.1f Hz  |  %s", tr("显示器", "Display"), live.refresh_hz, cstr(live.present_mode))});
+    const extras::HdrState hs = extras::hdr_state();
+    v.push_back({format_line("HDR: %s  (%s)", hs.scene_hdr ? tr("开", "On") : tr("关", "Off"), extras::output_kind_name(hs.output))});
+    const nvn::DlssLiveInfo dli = nvn::dlss_live_info();
+    v.push_back({std::string(tr("3D 超分", "3D Upscaler")) + ": " +
+                 (!dli.active_name.empty() ? dli.active_name : !dli.upscaler.empty() ? dli.upscaler : std::string("-"))});
+    const nvn::VramLiveInfo vli = nvn::vram_live_info();
+    const auto u = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+    if (vli.vram_total_mb > 0) {
+        v.push_back({vli.budget_live ? format_line("VRAM: %llu / %llu MiB", u(vli.vram_used_mb), u(vli.vram_total_mb))
+                                     : format_line("VRAM: %llu MiB", u(vli.vram_total_mb))});
+        v.push_back({format_line("%s: %llu / %llu MiB%s", tr("拷贝池", "Copies"), u(vli.pool_copy_mb), u(vli.pool_cap_mb),
+                                 vli.capture_on ? ", capture" : "")});
+    }
+    if (const int backlog = gfx::shader_backlog(); backlog > 0)
+        v.push_back({format_line("%s: %d", tr("后台着色器编译剩余", "Shaders left"), backlog), kOrange});
+    if (live.pads > 0) v.push_back({std::string(tr("手柄", "Pad")) + ": " + live.pad_name, kTip});
+    return v;
+}
+
+// The two cards on the right take no focus, so a pad scrolls them with the right stick (the wheel works over them as usual).
+void scroll_with_right_stick() {
+    if (ImGui::GetScrollMaxY() <= 0.0f) return;
+    const float v = ImGui::GetKeyData(ImGuiKey_GamepadRStickDown)->AnalogValue - ImGui::GetKeyData(ImGuiKey_GamepadRStickUp)->AnalogValue;
+    if (v != 0.0f) ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + v * ImGui::GetFontSize() * 24.0f * ImGui::GetIO().DeltaTime, 0.0f, ImGui::GetScrollMaxY()));
+}
+
+float wrapped_height(const std::string& t, float w) { return ImGui::CalcTextSize(t.c_str(), nullptr, false, std::max(1.0f, w)).y; }
+
 void pane_end(const LiveStatus& live) {
     if (g_pane.focus_last && g_pane.last_card_id) {
         focus_widget(g_pane.last_card_id, ImGui::GetCurrentWindow());
@@ -737,9 +789,16 @@ void pane_end(const LiveStatus& live) {
                       ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     // Top: Option explanation + centered circular emblem logo card (uniform 4-sided padding)
-    const float status_h = px(176.0f);
-    const float desc_h = std::max(px(120.0f), avail.y - status_h - px(16.0f));
     const float card_pad = px(20.0f);
+    // The live status card is as tall as its lines, up to 60% of the column; the explanation gets the rest. What still does not fit scrolls.
+    const std::vector<StatusLine> lines = status_lines(live);
+    const float text_w = ImGui::GetContentRegionAvail().x - 2.0f * card_pad;
+    const float line_gap = ImGui::GetStyle().ItemSpacing.y;
+    float status_h = 2.0f * px(14.0f) + ImGui::GetTextLineHeight() + px(2.0f) + 1.0f + 3.0f * line_gap;   // padding, title, separator
+    for (const StatusLine& l : lines) status_h += wrapped_height(l.text, text_w) + line_gap;
+    status_h = std::clamp(status_h, px(110.0f), std::max(px(110.0f), avail.y * 0.60f));
+    const float cards_gap = px(10.0f) + 2.0f * line_gap;
+    const float desc_h = std::max(px(120.0f), avail.y - status_h - cards_gap);
     {
         const ImVec2 cp = ImGui::GetCursorScreenPos();
         const float cw = ImGui::GetContentRegionAvail().x;
@@ -747,16 +806,25 @@ void pane_end(const LiveStatus& live) {
         dl->AddRectFilled(cp, ImVec2(cp.x + cw, cp.y + desc_h), IM_COL32(23, 16, 29, 195), px(16.0f));
         dl->AddRect(cp, ImVec2(cp.x + cw, cp.y + desc_h), IM_COL32(255, 255, 255, 26), px(16.0f), 0, 1.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(card_pad, card_pad));
-        ImGui::BeginChild("##desc_inner", ImVec2(cw, desc_h), ImGuiChildFlags_AlwaysUseWindowPadding,
-                          ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::BeginChild("##desc_inner", ImVec2(cw, desc_h), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoNav);
         ImGui::PopStyleVar();
 
         const float inner_w = ImGui::GetContentRegionAvail().x;
         const float inner_h = ImGui::GetContentRegionAvail().y;
 
-        // Fixed-size, fixed-position circular brand emblem at top of description card (never shifts between options/tabs)
-        if (g_pane.logo_tex && inner_h > px(220.0f)) {
-            const float logo_d = std::clamp(std::min(inner_w * 0.90f, inner_h * 0.56f), px(120.0f), px(420.0f));
+        // A new explanation starts at its top.
+        static std::string shown_title;
+        if (shown_title != g_pane.shown.title) {
+            shown_title = g_pane.shown.title;
+            ImGui::SetScrollY(0.0f);
+        }
+        // Circular brand emblem at the top, in the room the explanation leaves (none when it would push text out of the card)
+        const float text_h = !g_pane.shown.valid ? 0.0f
+                             : wrapped_height(g_pane.shown.title, inner_w) + wrapped_height(g_pane.shown.body, inner_w) +
+                               ImGui::GetTextLineHeight() + px(4.0f) + 4.0f * line_gap;
+        const float logo_room = inner_h - text_h - px(16.0f) - 2.0f * line_gap;
+        if (g_pane.logo_tex && inner_h > px(220.0f) && logo_room >= px(120.0f)) {
+            const float logo_d = std::clamp(std::min({inner_w * 0.90f, inner_h * 0.56f, logo_room}), px(120.0f), px(420.0f));
             const float ox = (inner_w - logo_d) * 0.5f;
             if (ox > 0.5f) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ox);
             ImGui::Image(reinterpret_cast<ImTextureID>(g_pane.logo_tex), ImVec2(logo_d, logo_d));
@@ -795,6 +863,7 @@ void pane_end(const LiveStatus& live) {
             ImGui::PopStyleColor();
             ImGui::PopTextWrapPos();
         }
+        scroll_with_right_stick();
         ImGui::EndChild();
     }
 
@@ -809,8 +878,7 @@ void pane_end(const LiveStatus& live) {
         dl->AddRectFilled(cp, ImVec2(cp.x + cw, cp.y + ch), IM_COL32(23, 16, 29, 195), px(16.0f));
         dl->AddRect(cp, ImVec2(cp.x + cw, cp.y + ch), IM_COL32(255, 255, 255, 26), px(16.0f), 0, 1.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(card_pad, px(14.0f)));
-        ImGui::BeginChild("##status_inner", ImVec2(cw, ch), ImGuiChildFlags_AlwaysUseWindowPadding,
-                          ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::BeginChild("##status_inner", ImVec2(cw, ch), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoNav);
         ImGui::PopStyleVar();
 
         {
@@ -824,36 +892,10 @@ void pane_end(const LiveStatus& live) {
         }
         ImGui::Separator();
         ImGui::Dummy(ImVec2(0.0f, px(2.0f)));
-        ImGui::Text("%s: %d x %d  (%.1f fps)", tr("画面", "Output"), live.width, live.height, live.fps);
-        ImGui::Text("%s: %.1f Hz  |  %s", tr("显示器", "Display"), live.refresh_hz, cstr(live.present_mode));
-        const extras::HdrState hs = extras::hdr_state();
-        ImGui::Text("HDR: %s  (%s)", hs.scene_hdr ? tr("开", "On") : tr("关", "Off"), extras::output_kind_name(hs.output));
-        const nvn::DlssLiveInfo dli = nvn::dlss_live_info();
-        const char* up_txt = !dli.active_name.empty() ? dli.active_name.c_str()
-                           : (!dli.upscaler.empty() ? dli.upscaler.c_str() : "-");
-        ImGui::Text("%s: %s", tr("3D 超分", "3D Upscaler"), up_txt);
-        const nvn::VramLiveInfo vli = nvn::vram_live_info();
-        if (vli.vram_total_mb > 0) {
-            if (vli.budget_live) {
-                ImGui::Text("VRAM: %llu / %llu MiB  (%s %llu / %llu MiB%s)",
-                            static_cast<unsigned long long>(vli.vram_used_mb),
-                            static_cast<unsigned long long>(vli.vram_total_mb),
-                            tr("拷贝池", "Copies"),
-                            static_cast<unsigned long long>(vli.pool_copy_mb),
-                            static_cast<unsigned long long>(vli.pool_cap_mb),
-                            vli.capture_on ? ", capture" : "");
-            } else {
-                ImGui::Text("VRAM: %llu MiB  (%s %llu / %llu MiB%s)",
-                            static_cast<unsigned long long>(vli.vram_total_mb),
-                            tr("拷贝池", "Copies"),
-                            static_cast<unsigned long long>(vli.pool_copy_mb),
-                            static_cast<unsigned long long>(vli.pool_cap_mb),
-                            vli.capture_on ? ", capture" : "");
-            }
-        }
-        const int backlog = gfx::shader_backlog();
-        if (backlog > 0) ImGui::TextColored(kOrange, "%s: %d", tr("后台着色器编译剩余", "Shaders left"), backlog);
-        if (live.pads > 0) ImGui::TextColored(kDimText, "%s: %s", tr("手柄", "Pad"), live.pad_name.c_str());
+        ImGui::PushTextWrapPos(0.0f);
+        for (const StatusLine& l : lines) ImGui::TextColored(l.color, "%s", l.text.c_str());
+        ImGui::PopTextWrapPos();
+        scroll_with_right_stick();
 
         ImGui::EndChild();
     }
@@ -2236,6 +2278,22 @@ void draw_category_tabs(Page& p) {
 
 }  // namespace
 
+// The message beside the save button, in a dark box of its own: the menu's background picture has bright orange streaks right behind it.
+static void draw_status_chip(ImVec2 at, float height, const ImVec4& color, const std::string& text) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* font = ImGui::GetFont();
+    const float size = ImGui::GetFontSize() * 1.12f, pad = px(14.0f);
+    const float room = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - ImGui::GetStyle().WindowPadding.x - at.x;
+    const ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str());
+    const ImVec2 end(at.x + std::min(room, ts.x + 2.0f * pad), at.y + height);
+    const ImU32 col = ImGui::GetColorU32(color);
+    dl->AddRectFilled(at, end, IM_COL32(14, 9, 20, 235), height * 0.5f);
+    dl->AddRect(at, end, col, height * 0.5f, 0, 1.6f);
+    dl->PushClipRect(at, ImVec2(end.x - pad * 0.5f, end.y), true);
+    dl->AddText(font, size, ImVec2(at.x + pad, at.y + (height - size) * 0.5f), col, text.c_str());
+    dl->PopClipRect();
+}
+
 void draw_settings_page(UiHost& host) {
     static Page page;
     Page& p = page;
@@ -2272,8 +2330,12 @@ void draw_settings_page(UiHost& host) {
     ImGuiID apply_id = 0;
     bool apply_foc = false, revert_foc = false, defaults_foc = false;
     const float foot_h = px(36.0f);
-    if (draw_pill_button("##apply_btn", tr("应用并保存", "Apply & Save"), UiIcon::Check, ImVec2(px(148.0f), foot_h),
-                         true, false, &apply_id, &apply_foc) ||
+    p.save.poll(live.saves, live.save_error);
+    const bool saving = p.save.phase == SaveState::Phase::Saving;
+    const char* apply_label = saving ? tr("正在保存...", "Saving...")
+                              : p.save.needs_save() ? tr("应用并保存", "Apply & Save") : tr("已保存", "Saved");
+    if (draw_pill_button("##apply_btn", apply_label, UiIcon::Check, ImVec2(px(148.0f), foot_h),
+                         p.save.needs_save(), false, &apply_id, &apply_foc) ||
         (!host.capturing() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && ImGui::IsKeyPressed(ImGuiKey_GamepadR2, false)))
         apply_now(host, p);
 
@@ -2299,15 +2361,19 @@ void draw_settings_page(UiHost& host) {
     }
 
     ImGui::SameLine(0.0f, px(18.0f));
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (foot_h - ImGui::GetFontSize()) * 0.5f);
+    const ImVec2 chip = ImGui::GetCursorScreenPos();
     if (host.capturing()) {
-        ImGui::TextColored(kGold, "%s", tr("请按下要绑定的按键，按 Esc 取消...", "Press a key to bind, Esc to cancel..."));
-    } else if (p.dirty) {
-        ImGui::TextColored(kOrange, "%s", tr("● 有未保存的修改（点「应用并保存」保存）", "● Unsaved changes (click Apply & Save)"));
+        draw_status_chip(chip, foot_h, kOrange, tr("请按下要绑定的按键，按 Esc 取消...", "Press a key to bind, Esc to cancel..."));
+    } else if (p.save.phase == SaveState::Phase::Failed) {
+        draw_status_chip(chip, foot_h, kRed, tr("保存失败：", "Not saved: ") + p.save.error);
+    } else if (p.save.phase == SaveState::Phase::Dirty) {
+        draw_status_chip(chip, foot_h, kOrange, tr("有未保存的修改", "Unsaved changes"));
     } else if (!p.notice.empty()) {
-        ImGui::TextColored(p.notice_warn ? kOrange : kEmerald, "%s", p.notice.c_str());
+        draw_status_chip(chip, foot_h, p.notice_warn ? kOrange : kNotice, p.notice);
+    } else if (p.save.saved_once && !saving) {
+        draw_status_chip(chip, foot_h, kGreen, tr("设置已应用并保存", "Settings applied and saved"));
     } else {
-        ImGui::TextColored(kDimText, "%s", tr("提示：鼠标点左侧标签换页、点条目修改，滑块可以直接拖；手柄方向键与 L/R 同样可用。", "Tip: click a tab and a row to edit, drag a slider; the gamepad d-pad and L/R also work."));
+        draw_status_chip(chip, foot_h, kTip, tr("提示：鼠标点左侧标签换页、点条目修改，滑块可以直接拖；手柄方向键与 L/R 同样可用。", "Tip: click a tab and a row to edit, drag a slider; the gamepad d-pad and L/R also work."));
     }
 }
 

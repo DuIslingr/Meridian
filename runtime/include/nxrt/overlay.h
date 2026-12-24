@@ -155,9 +155,9 @@ public:
     // The pad for the menu (Switch buttons after the player's mapping, left stick -32767..32767, up = +), on every pad poll after
     // set_keyboard_pad. The chord ([gfx] overlay_pad, default "minus+plus"; "none" turns it off) shows and hides the overlay. While it is
     // visible the pad drives ImGui's gamepad navigation: A activate, B back, the d-pad and the left stick move, L / R and ZL / ZR are the
-    // shoulders (X, Y, + and - are not passed on). Returns the buttons the game must not see: all while visible, then those still held from
+    // shoulders (X, Y, + and - are not passed on), the right stick (ry) scrolls the settings page's side cards. Returns the buttons the game must not see: all while visible, then those still held from
     // the press that closed it until they are released.
-    uint64_t set_menu_pad(uint64_t buttons, int lx, int ly);
+    uint64_t set_menu_pad(uint64_t buttons, int lx, int ly, int ry = 0);
 
     // Applies menu choices that cannot be made in the middle of a frame. Call before Renderer::begin_frame().
     void apply_pending();

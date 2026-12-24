@@ -228,6 +228,8 @@ struct G {
     Settings settings;
     Settings pending;
     bool have_pending = false;
+    uint64_t saves = 0;                      // under mu: writes of applied settings, and the last one's error (the menu shows it)
+    std::string save_error;
     bool dirty = false;                  // settings changed in the game (Alt+Enter): written at stop
     std::string path;
     bool loaded = false, started = false, load_ok = true;
@@ -309,6 +311,7 @@ struct G {
     std::atomic<float> pad_cfg_rumble_scale{1.0f};
 
     std::atomic<bool> ext_pad_active{false};
+    std::atomic<float> ext_wheel{0.f};           // take_external_wheel
     std::atomic<uint64_t> ext_pad_buttons{0};
     std::atomic<int> ext_pad_lx{0}, ext_pad_ly{0}, ext_pad_rx{0}, ext_pad_ry{0};
     std::atomic<uint64_t> ext_menu_mask{0};
@@ -984,6 +987,7 @@ void handle_event(const input::Event& e, uint64_t now) {
             break;
         case EventType::MouseWheel: {
             if (menu_blocked) break;
+            st.ext_wheel.fetch_add(e.u.wheel.dy, std::memory_order_relaxed);
             st.jc2_wheel_x += e.u.wheel.dx;
             st.jc2_wheel_y += e.u.wheel.dy;
             if (jc2_owns_clicks()) break;           // the wheel goes to the Joy-Con 2 mouse only
@@ -1104,7 +1108,7 @@ void poll_pads(uint64_t now) {
         st.overlay->set_keyboard_abxy(st.settings.pad.label_abxy);
         pf.buttons &= ~st.overlay->set_keyboard_pad(pf.buttons, pf.left.x, pf.left.y);
         // the menu's pad chord and its gamepad navigation; the press that opens or closes it stays away from the game until released
-        pf.buttons &= ~st.overlay->set_menu_pad(pf.buttons, pf.left.x, pf.left.y);
+        pf.buttons &= ~st.overlay->set_menu_pad(pf.buttons, pf.left.x, pf.left.y, pf.right.y);
     }
     // The settings menu or the on-screen keyboard is open: the pad does not reach the game (the keyboard and mouse are held back the same way in
     // handle_event).
@@ -1169,8 +1173,12 @@ void apply_pending_settings(uint64_t now) {
         platform::fullscreen_mode() == platform::FullscreenMode::Windowed)
         platform::set_window_size(s.display.width, s.display.height);
     std::string err;
-    if (!save_settings(st.path, s, &err)) NXLOG_W(kTag, "cannot save %s: %s", st.path.c_str(), err.c_str());
+    const bool saved = save_settings(st.path, s, &err);
+    if (!saved) NXLOG_W(kTag, "cannot save %s: %s", st.path.c_str(), err.c_str());
     else NXLOG_I(kTag, "settings applied and saved to %s", st.path.c_str());
+    lk.lock();
+    st.saves++;
+    st.save_error = saved ? "" : err.empty() ? st.path : err;
 }
 
 int update_hook(::Ctx*, uint64_t, void*) {
@@ -1425,7 +1433,7 @@ void keyboard_service_at(uint64_t t) {
             const uint64_t eb = st.ext_pad_buttons.load(std::memory_order_relaxed);
             const int elx = st.ext_pad_lx.load(std::memory_order_relaxed);
             const int ely = st.ext_pad_ly.load(std::memory_order_relaxed);
-            const uint64_t mask = st.overlay->set_menu_pad(eb, elx, ely);
+            const uint64_t mask = st.overlay->set_menu_pad(eb, elx, ely, st.ext_pad_ry.load(std::memory_order_relaxed));
             st.ext_menu_mask.store(mask, std::memory_order_relaxed);
         }
         uint16_t lo = 0, hi = 0;
@@ -1541,6 +1549,11 @@ public:
         }
         s.pitch_deg = gs.pitch_rad * 180.0 / kPi;
         s.input_calls = st.pi_calls.load();
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            s.saves = st.saves;
+            s.save_error = st.save_error;
+        }
         return s;
     }
     std::string settings_path() const override { return g().path; }
@@ -1914,6 +1927,8 @@ uint64_t create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, 
     G& st = g();
     return st.overlay ? st.overlay->create_hud_texture_bc7(w, h, bc7_linear, bytes) : 0;
 }
+
+float take_external_wheel() { return g().ext_wheel.exchange(0.f, std::memory_order_relaxed); }
 
 void set_external_mouse_capture(bool on) {
     const bool was = g_external_mouse.exchange(on, std::memory_order_relaxed);

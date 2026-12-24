@@ -76,6 +76,8 @@ uint64_t act_activations(int act);
 // movement). While this is on, play mode stops capturing and releasing the mouse itself, and stops reading the
 // counts for its own aim, so the two never fight over the same deltas.
 void set_external_mouse_capture(bool on);
+// The wheel turned over the game since the last call, in notches (up is +), for a game whose input comes from outside play mode.
+float take_external_wheel();
 
 // Live gamepad tuning read by external input sources (e.g. xc2_boot's LiveInput). Lock-free snapshot.
 struct LivePadConfig {

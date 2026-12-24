@@ -385,6 +385,7 @@ struct Overlay::Impl {
     std::atomic<bool> want_hide{false};   // request_hide: applied at the start of the next draw (the menu runs with mu held)
 
     // The pad for the menu (set_menu_pad, on the thread that polls the pads)
+    int menu_scroll = 0;              // the right stick last given to ImGui
     uint64_t menu_chord = 0;              // [gfx] overlay_pad as npad bits; 0 = no chord
     uint64_t menu_prev = 0;               // the buttons at the last poll
     uint64_t menu_mask = 0;               // held back from the game until released (the press that opened or closed the menu)
@@ -1358,7 +1359,7 @@ void Overlay::set_menu(std::function<void()> fn) { impl_->menu = std::move(fn); 
 void Overlay::request_hide() { impl_->want_hide.store(true); }
 const Overlay::Context& Overlay::context() const { return impl_->ctx; }
 
-uint64_t Overlay::set_menu_pad(uint64_t b, int lx, int ly) {
+uint64_t Overlay::set_menu_pad(uint64_t b, int lx, int ly, int ry) {
     Impl& s = *impl_;
     if (s.kb_poll()) {               // the on-screen keyboard has the pad (set_keyboard_pad)
         s.menu_prev = b;
@@ -1431,6 +1432,16 @@ uint64_t Overlay::set_menu_pad(uint64_t b, int lx, int ly) {
             }
             ImGui::SetCurrentContext(prev);
         }
+    }
+    if (const int scroll = (s.visible || p_open) && std::abs(ry) > 6000 ? ry : 0; scroll != s.menu_scroll) {
+        s.menu_scroll = scroll;
+        const float v = static_cast<float>(scroll) / 32767.0f;
+        std::lock_guard<std::mutex> lk(s.mu);
+        ImGuiContext* prev = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(s.imgui);
+        ImGui::GetIO().AddKeyAnalogEvent(ImGuiKey_GamepadRStickUp, v > 0.f, std::max(v, 0.f));
+        ImGui::GetIO().AddKeyAnalogEvent(ImGuiKey_GamepadRStickDown, v < 0.f, std::max(-v, 0.f));
+        ImGui::SetCurrentContext(prev);
     }
     s.menu_mask &= eff;              // a button or stick leaves the mask once released
     s.menu_prev = b;

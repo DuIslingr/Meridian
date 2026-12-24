@@ -18,6 +18,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "nxrt/input_source.h"
+#include "play/play_save_state.h"
 #include "play/play_ui.h"
 
 NXTEST_GROUP(play_ui)
@@ -327,4 +328,37 @@ NXTEST(gamepad_dpad_nav_stays_in_rows_pane) {
     // ZR (GamepadR2) applies & saves settings cleanly from gamepad.
     press_key(ImGuiKey_GamepadR2);
     CHECK(host.applies >= 1);
+}
+
+// The save button used to read "Apply & Save" whatever happened, so a save could not be told from no save.
+NXTEST(save_state_follows_the_write) {
+    using play::SaveState;
+    SaveState s;
+    CHECK(!s.needs_save());
+    s.changed();
+    CHECK(s.needs_save());
+    s.asked(4);
+    s.poll(4, "");   // not written yet
+    CHECK(s.phase == SaveState::Phase::Saving);
+    CHECK(!s.saved_once);
+    s.poll(5, "");
+    CHECK(s.phase == SaveState::Phase::Clean);
+    CHECK(s.saved_once);
+    s.poll(6, "disk full");   // another write (the frame rate key's): not this page's save
+    CHECK(s.phase == SaveState::Phase::Clean);
+    s.changed();
+    s.asked(6);
+    s.poll(7, "disk full");
+    CHECK(s.phase == SaveState::Phase::Failed);
+    CHECK(s.needs_save());
+    CHECK(s.error == "disk full");
+}
+
+NXTEST(save_state_a_change_while_saving_stays_unsaved) {
+    play::SaveState s;
+    s.changed();
+    s.asked(0);
+    s.changed();
+    s.poll(1, "");
+    CHECK(s.needs_save());
 }

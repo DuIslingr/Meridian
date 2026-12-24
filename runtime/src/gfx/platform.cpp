@@ -467,7 +467,8 @@ bool client_size(int* w, int* h) {
 // SDL does not pump on a thread that never returns to its event loop, so pump here once per call.
 static SDL_Scancode vk_to_scancode(int vk) {
     if (vk >= 'A' && vk <= 'Z') return static_cast<SDL_Scancode>(SDL_SCANCODE_A + (vk - 'A'));
-    if (vk >= '0' && vk <= '9') return static_cast<SDL_Scancode>(SDL_SCANCODE_0 + (vk - '0'));
+    if (vk == '0') return SDL_SCANCODE_0;       // SDL counts 1..9, then 0
+    if (vk >= '1' && vk <= '9') return static_cast<SDL_Scancode>(SDL_SCANCODE_1 + (vk - '1'));
     switch (vk) {
         case 0x08: return SDL_SCANCODE_BACKSPACE;   // VK_BACK
         case 0x09: return SDL_SCANCODE_TAB;
@@ -502,28 +503,29 @@ static SDL_Scancode vk_to_scancode(int vk) {
 }
 
 bool key_down(int vk) {
+    // Only reads the state: this is called from the input service's thread, and SDL may only be pumped on the window's thread, which play
+    // mode does (keyboard_service).
     if (!g_window) return false;
-    SDL_PumpEvents();
     const bool* keys = SDL_GetKeyboardState(nullptr);
     if (!keys) return false;
-    if (vk == 0x01) {   // VK_LBUTTON maps onto the pointer, not a scancode
+    if (vk == 0x01 || vk == 0x02) {   // VK_LBUTTON, VK_RBUTTON
         float x = 0.f, y = 0.f;
-        return (SDL_GetMouseState(&x, &y) & SDL_BUTTON_LMASK) != 0;
+        return (SDL_GetMouseState(&x, &y) & (vk == 0x01 ? SDL_BUTTON_LMASK : SDL_BUTTON_RMASK)) != 0;
     }
+    if (vk == 0x10) return keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];   // either side, as on Windows
+    if (vk == 0x11) return keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL];
+    if (vk == 0x12) return keys[SDL_SCANCODE_LALT] || keys[SDL_SCANCODE_RALT];
+    if (vk == 0x0D) return keys[SDL_SCANCODE_RETURN] || keys[SDL_SCANCODE_KP_ENTER];
     const SDL_Scancode sc = vk_to_scancode(vk);
     return sc != SDL_SCANCODE_UNKNOWN && keys[sc];
 }
 
 bool cursor_client_pos(int* x, int* y) {
     if (!g_window) return false;
-    SDL_PumpEvents();
     float mx = 0.f, my = 0.f;
-    const SDL_MouseButtonFlags buttons = SDL_GetMouseState(&mx, &my);
-    (void)buttons;
-    int wx = 0, wy = 0;
-    if (!SDL_GetWindowPosition(g_window, &wx, &wy)) return false;
-    if (x) *x = static_cast<int>(mx) - wx;
-    if (y) *y = static_cast<int>(my) - wy;
+    SDL_GetMouseState(&mx, &my);   // already relative to the window
+    if (x) *x = static_cast<int>(mx);
+    if (y) *y = static_cast<int>(my);
     return true;
 }
 
