@@ -1892,6 +1892,14 @@ std::string temporal_ffx_active_version() {
 
 bool temporal_ffx_available() { return true; }   // the native FSR 3.1 needs nothing
 
+bool temporal_ffx_api_available() {
+#if NXRT_FFX_API
+    return open_ffx_vk_linux() != nullptr;
+#else
+    return false;
+#endif
+}
+
 void temporal_ffx_prepare_instance() {
 #if NXRT_FFX_API
     radv_prepare_instance();

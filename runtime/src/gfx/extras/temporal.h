@@ -80,9 +80,9 @@ TemporalBackend* temporal_dlss(void* gfx_device, bool dlaa);
 // True when temporal_ffx() can give an FSR (for the F1 page; does not load anything). FSR always can: without AMD's DLLs (or,
 // on Linux, ffx-vk-linux) it is the built-in native FSR 3.1.
 bool temporal_ffx_available();
-#ifdef _WIN32
-bool temporal_ffx_api_available();   // AMD's FidelityFX API upscaler DLL can be found (frame generation needs the same SDK release)
-#endif
+// AMD's FidelityFX API upscaler can be used (frame generation needs the same SDK release): Windows, its DLL can be found;
+// Linux, ffx-vk-linux loads (false in a build without AMD's API headers).
+bool temporal_ffx_api_available();
 bool temporal_dlss_available();
 bool temporal_dlss_started();   // Streamline was initialised before the Vulkan instance (needed for DLSS; set by streamline_preinit)
 // [dlss] preset: the DLSS model ("default", "J", "K", "L", "M") for every mode; the live call applies on the next evaluation.
