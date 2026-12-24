@@ -856,6 +856,14 @@ float output_scale_now() {
 // The scale a texture gets when its image is made for a render target (after Ryujinx's TextureScaling rules): 2D colour or depth targets
 // of at least 32x32, not block-compressed, not pitch-linear, and not square powers of two (shadow
 // maps, LUTs). Everything else, and every texture first used another way, keeps the NVN size.
+
+// Whether a target is a whole fraction of 1920x1080 (960x540, 480x270, 240x136, 120x68, 192x108, or 240x270 in one direction only) and
+// not of the 1280x720 scene (640x360, 320x180, 160x90...). Heights that do not divide evenly are rounded by the game, up to a texel.
+bool is_1080p_fraction(int w, int h) {
+    if (w <= 0 || h <= 0 || w > 960 || h > 540 || 1920 % w != 0 || 1280 % w == 0) return false;
+    const int k = (1080 + h / 2) / h;
+    return std::abs(h * k - 1080) <= k;
+}
 }  // namespace
 
 float compute_attachment_scale(int w, int h, int target, int flags, bool compressed, int block_w, int block_h,
@@ -865,8 +873,9 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
     // Output-side derivative targets (e.g. XC2's 1536x864 = 0.8 * 1080p) must not inherit `scene` (which assumes 720p base),
     // otherwise 4K native scales 1536x864 -> 4608x2592 and 1440p native scales it -> 3072x1728.
     if (w > 1280 && w < out_min && h > 720) sc = std::min(sc, out);
-    // When [upscale] render_quality locks the 3D ladder at 1280x720, 960x540 belongs to the 1080p half-res path; cap it at `out`.
-    if (quality_set && w == 960 && h == 540) sc = std::min(sc, out);
+    // When [upscale] render_quality locks the 3D ladder at 1280x720, 960x540 and the smaller steps of its blur chain belong to the 1080p
+    // path; cap them at `out`. The whole chain needs one scale: a step at another one is drawn beside the step it is added to.
+    if (quality_set && is_1080p_fraction(w, h)) sc = std::min(sc, out);
     // Output-side targets taller than 1080 lines (XC2's own 4K set) are drawn at the output height, not scaled past it.
     if (w >= out_min && h > 1080) {
         const float hf = static_cast<float>(h);

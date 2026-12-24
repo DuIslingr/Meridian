@@ -1385,6 +1385,16 @@ NXTEST(attachment_scale_xc2_targets) {
     CHECK(near_f(gpu::compute_attachment_scale(1280, 720, T2D, 0, false, 1, 1, 1.0f, 1.0f, 1920, 0, true, 1080), 1.0f));
     // 4K Ultra Performance: scene=1.0, out=2.0 -> 960x540 stays <= scene (1.0x)
     CHECK(near_f(gpu::compute_attachment_scale(960, 540, T2D, 0, false, 1, 1, 1.0f, 2.0f, 1920, 0, true, 2160), 1.0f));
+    // XC3's blur chain below 960x540 keeps the scale of 960x540, and the scene's own fractions keep the scene's scale.
+    const int chain[][2] = {{480, 270}, {240, 136}, {240, 135}, {120, 68}, {60, 34}, {240, 270}, {120, 136}, {192, 108}};
+    for (const auto& c : chain) {
+        CHECK(near_f(gpu::compute_attachment_scale(c[0], c[1], T2D, 0, false, 1, 1, 2.0f, o1440, 1920, 0, true, 1440), o1440));
+        CHECK(near_f(gpu::compute_attachment_scale(c[0], c[1], T2D, 0, false, 1, 1, 3.0f, 2.0f, 1920, 0, true, 2160), 2.0f));
+        CHECK(near_f(gpu::compute_attachment_scale(c[0], c[1], T2D, 0, false, 1, 1, 2.0f, o1440, 1920, 0, false, 0), 2.0f));   // no render_quality: as before
+    }
+    const int scene[][2] = {{640, 360}, {320, 180}, {160, 90}, {80, 45}};
+    for (const auto& c : scene)
+        CHECK(near_f(gpu::compute_attachment_scale(c[0], c[1], T2D, 0, false, 1, 1, 2.0f, o1440, 1920, 0, true, 1440), 2.0f));
     // Power-of-two LUT targets (both square 256x256 and rectangular 512x256 toon ramps, issue #115) stay at 1x.
     CHECK(near_f(gpu::compute_attachment_scale(256, 256, T2D, 0, false, 1, 1, o1440, o1440, 1920, 0, true, 1440), 1.0f));
     CHECK(near_f(gpu::compute_attachment_scale(512, 256, T2D, 0, false, 1, 1, o1440, o1440, 1920, 0, true, 1440), 1.0f));
