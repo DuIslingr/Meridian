@@ -39,6 +39,7 @@
 #include <imgui.h>
 #include <imgui_impl_vulkan.h>
 
+#include "nxrt/boot_progress.h"
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
 #include "nxrt/input_source.h"
@@ -2349,21 +2350,14 @@ bool Overlay::Impl::splash_active(double now_s) {
 }
 
 void Overlay::Impl::draw_splash(const FrameInfo& f, double now_s) {
-    const double elapsed = std::max(0.0, now_s - splash.start_s);
-    const uint64_t presents = nxrt::nvn::backend_stats().presents;
-    float target = 0.0f;
-    const char* stage_lbl = "Iniciando motor y cargando shaders...";
-    if (splash.ready_since_s >= 0.0) {
-        target = 1.0f;
-        stage_lbl = "Listo";
-    } else if (presents == 0) {
-        target = static_cast<float>(std::min(0.45, (elapsed / 3.5) * 0.45));
-        stage_lbl = "Iniciando motor y cargando shaders...";
-    } else {
-        const double frac = std::min(1.0, static_cast<double>(presents) / static_cast<double>(splash.ready_presents));
-        target = static_cast<float>(0.45 + 0.50 * frac);
-        stage_lbl = "Compilando pipelines y preparando 4K DLSS...";
-    }
+    nxrt::boot::Counts work = nxrt::boot::counts();
+    const auto stats = nxrt::nvn::backend_stats();
+    work.frames = stats.presents;
+    work.frames_wanted = splash.ready_presents;
+    work.pipelines = stats.pipelines_created;
+    nxrt::boot::View now = nxrt::boot::view(work);
+    if (splash.ready_since_s >= 0.0) now = {1.0f, "Ready"};
+    const float target = now.fraction;
     splash.progress = std::max(splash.progress, splash.progress + (target - splash.progress) * 0.18f);
     if (splash.ready_since_s >= 0.0) splash.progress = 1.0f;
 
@@ -2407,8 +2401,8 @@ void Overlay::Impl::draw_splash(const FrameInfo& f, double now_s) {
     dl->AddRect(ImVec2(bar_x, bar_y), ImVec2(bar_x + bar_w, bar_y + bar_h), IM_COL32(124, 70, 190, a255), rad, 0, 1.5f);
 
     // Status label + percentage
-    char txt[128];
-    std::snprintf(txt, sizeof txt, "%s  %d%%", stage_lbl, static_cast<int>(std::round(splash.progress * 100.0f)));
+    char txt[176];
+    std::snprintf(txt, sizeof txt, "%s  %d%%", now.label.c_str(), static_cast<int>(std::round(splash.progress * 100.0f)));
     const ImVec2 ts = ImGui::CalcTextSize(txt);
     dl->AddText(ImVec2((fw - ts.x) * 0.5f, bar_y + bar_h + fh * 0.016f), IM_COL32(228, 214, 244, a255), txt);
 }

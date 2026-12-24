@@ -28,6 +28,7 @@
 #include <unordered_set>
 
 #include <nxrt/ftrace.h>
+#include <nxrt/boot_progress.h>
 #include <nxrt/config.h>
 #include <nxrt/gauge.h>
 #include <nxrt/log.h>
@@ -1370,6 +1371,7 @@ void ShaderCache::start_preload() {
     NXLOG_I("nvn", "shader preload: %zu shaders from %s on %lld threads", pre_list_.size(), order_path_.c_str(),
             static_cast<long long>(threads));
     pre_start_ms_ = now_ms();
+    nxrt::boot::g_shaders_total.store(pre_list_.size(), std::memory_order_relaxed);
     pre_live_.store(static_cast<int>(threads));
     if (pack_file_ && !pack_.empty()) pack_prefetch_thread_ = std::thread([this] { pack_prefetch(); });
     if (pack_enabled()) {
@@ -1409,6 +1411,7 @@ void ShaderCache::preload_worker() {
             }
         }
         pre_cv_.notify_all();   // find() may be waiting for this very hash
+        nxrt::boot::g_shaders_done.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
