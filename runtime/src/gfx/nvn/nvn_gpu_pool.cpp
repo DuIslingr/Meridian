@@ -5,6 +5,9 @@
 // the same pages. Measured on the RTX 3080 and the UHD 770 with MapViewOfFile views: imports work with 4096-byte alignment,
 // and GPU writes are visible through every view of the section.
 #include <algorithm>
+#include <atomic>
+#include <climits>
+#include <cstdint>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -85,6 +88,32 @@ std::mutex g_live_mu;
 std::unordered_set<PoolGpu*> g_live;
 nxrt::GaugeCounter g_gauge_pools_live("nvn.pools_live");   // pools imported and not yet destroyed (g_live)
 
+// The memory type of a VK_EXT_external_memory_host import, from the types the driver allows for the pointer. Guest pools are CPU
+// write-back RAM: a host-visible, coherent and cached type first, one without AMD's device-coherent / device-uncached flags
+// before one with them, device-local at equal rank (from TwistTsai/xc2-ns2-recomp f560046). The lowest allowed index was taken
+// before, which is the same type when the driver allows only one.
+uint32_t pick_host_import_memory_type(const VkPhysicalDeviceMemoryProperties& mp, uint32_t type_bits) {
+    uint32_t best = UINT32_MAX;
+    int best_score = -1;
+    const uint32_t count = mp.memoryTypeCount < VK_MAX_MEMORY_TYPES ? mp.memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!(type_bits & (1u << i))) continue;
+        const VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+        if (f & VK_MEMORY_PROPERTY_PROTECTED_BIT) continue;
+        const bool visible = (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+        const bool coherent = (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+        const bool cached = (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        int score = visible && coherent && cached ? 40 : visible && coherent ? 30 : coherent ? 20 : 10;
+        if (!(f & (VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD))) score += 4;
+        if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) score += 2;
+        if (score > best_score) best_score = score, best = i;
+    }
+    if (best != UINT32_MAX) return best;
+    for (uint32_t i = 0; i < 32; ++i)
+        if (type_bits & (1u << i)) return i;
+    return UINT32_MAX;
+}
+
 // [nvn] pool_import_granule_mb (default 32, 4..256): the granularity of a pool import and of a device-local mirror chunk. Import strides
 // are a multiple of it (so a mirror chunk always lies wholly in one import chunk). Every import pins the memory it covers in the driver
 // (about a quarter of a millisecond per MiB), so a 32 MiB chunk costs ~8 ms and avoids allocating 64 MiB VRAM per sparse buffer pool.
@@ -159,8 +188,16 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         c.failed = true;
         return false;
     }
-    uint32_t ty = 0;
-    while (!(hp.memoryTypeBits & (1u << ty))) ++ty;
+    static const VkPhysicalDeviceMemoryProperties mem_props = [&] {
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(dev.physical(), &mp);
+        return mp;
+    }();
+    const uint32_t ty = pick_host_import_memory_type(mem_props, hp.memoryTypeBits);
+    static std::atomic<bool> told_type{false};
+    if (!told_type.exchange(true))
+        NXLOG_I(kTag, "pool imports: memory type %u (flags %#x) of allowed %#x", ty, static_cast<unsigned>(mem_props.memoryTypes[ty].propertyFlags),
+                hp.memoryTypeBits);
     VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     imp.pHostPointer = import_ptr;
