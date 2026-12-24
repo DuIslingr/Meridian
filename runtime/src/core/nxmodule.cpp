@@ -23,6 +23,7 @@
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
+#include "nxrt/tl_counts.h"
 
 namespace nxrt {
 namespace {
@@ -49,7 +50,11 @@ std::unique_ptr<Entry> g_owned[kMaxListed];           // owns the entries, regis
 std::atomic<Entry*> g_list[kMaxListed];               // the same, for lock-free readers: entries [0, g_count) are valid
 std::atomic<size_t> g_count{0};
 std::atomic<Entry*> g_by_index[kMaxModules];
-std::atomic<uint64_t> g_import_calls{0};
+// Imports through the registry, counted per thread (tl_counts.h): every guest thread calls imports at a high rate, and one shared
+// counter made each call a cache-line transfer between cores (host_import was 8.3 % of the game thread's busy samples in the plains
+// flame graph, and _Atomic_integral a further 5.2 %).
+struct ImportCountTag {};
+TlCounts<1, ImportCountTag> g_import_counts;
 std::atomic<uint32_t> g_fns_gen{1};                    // bumped when a lifted function is replaced: every Entry::fns is stale
 std::mutex g_type_lock;                               // resolved imported typeinfo slots (ABI 3 NxEh.type_syms), keyed by slot address
 std::unordered_map<const uint64_t*, uint64_t> g_type_cache;
@@ -62,7 +67,7 @@ struct GaugeHook {
     ~GaugeHook() { nxrt::gauge_unregister(name); }
 };
 GaugeHook gauge_nx_modules("core.nx_modules", [] { return static_cast<int64_t>(g_count.load(std::memory_order_acquire)); });
-GaugeHook gauge_import_calls("core.import_calls", [] { return static_cast<int64_t>(g_import_calls.load(std::memory_order_relaxed)); });
+GaugeHook gauge_import_calls("core.import_calls", [] { return static_cast<int64_t>(g_import_counts.total()); });
 GaugeHook gauge_type_cache("core.type_cache", [] {   // resolved typeinfo slots (only grows)
     std::lock_guard<std::mutex> lk(g_type_lock);
     return static_cast<int64_t>(g_type_cache.size());
@@ -208,7 +213,7 @@ void nxmodules_clear() {
         g_list[k].store(nullptr);
         g_owned[k].reset();
     }
-    g_import_calls = 0;
+    g_import_counts.clear();
     std::lock_guard<std::mutex> tk(g_type_lock);
     g_type_cache.clear();
 }
@@ -285,8 +290,7 @@ bool import_fast_call(Ctx* c, uint32_t import_id) {
     const FastImport& fi = e->fns[sym];
     GuestFn f = fi.fn.load(std::memory_order_acquire);
     if (__builtin_expect(!f || e->fns_gen.load(std::memory_order_relaxed) != g_fns_gen.load(std::memory_order_relaxed), 0)) return false;
-    static thread_local uint32_t n = 0;
-    if (__builtin_expect(++n == 4096, 0)) { g_import_calls.fetch_add(n, std::memory_order_relaxed); n = 0; }
+    g_import_counts.add(0);
     const char* saved_name = c->in_import;
     const uint64_t saved_from = c->import_from;
     c->in_import = fi.name;
@@ -314,21 +318,42 @@ void import_fn_fill(uint32_t import_id, uint64_t target) {
 }
 
 void import_fns_invalidate() { g_fns_gen.fetch_add(1, std::memory_order_acq_rel); }
+uint64_t import_resolve_named(uint32_t import_id, const char** out_name) {
+    Entry* e = by_index(NX_IMPORT_MODULE(import_id));
+    uint32_t sym = NX_IMPORT_SYM(import_id);
+    if (!e || sym >= e->ncache || !e->nx->syms[sym].name) {
+        if (out_name) *out_name = "";
+        return 0;
+    }
+    const char* name = e->nx->syms[sym].name;
+    if (out_name) *out_name = name;
+    g_import_counts.add(0);
+    uint64_t hit = e->cache[sym].load(std::memory_order_acquire);
+    if (hit) return hit;
+    uint64_t target = 0;
+    if (module_symbol_overridden(name)) {
+        target = hle_address(name);
+    } else {
+        target = nxmodule_find_export(name, e->nx);
+        if (!target) {
+            uint64_t a = module_find_symbol(name);
+            if (a && fn_lookup(a)) target = a;
+        }
+        if (!target) target = hle_address(name);
+    }
+    e->cache[sym].store(target, std::memory_order_release);
+    return target;
+}
 
 void import_cache_invalidate() {
     std::lock_guard<std::mutex> lk(g_lock);
     invalidate_caches_locked();
 }
 
-uint64_t import_calls() { return g_import_calls.load(std::memory_order_relaxed); }
+uint64_t import_calls() { return g_import_counts.total(); }
 
 namespace detail {
-// Per-thread count added to the shared one every 4096 calls: one shared atomic add per import made the cores fight over its
-// cache line (several percent of the game threads' time in XC3 NS2).
-void count_import() {
-    static thread_local uint32_t n = 0;
-    if (++n == 4096) { g_import_calls.fetch_add(n, std::memory_order_relaxed); n = 0; }
-}
+void count_import() { g_import_counts.add(0); }
 }  // namespace detail
 
 }  // namespace nxrt

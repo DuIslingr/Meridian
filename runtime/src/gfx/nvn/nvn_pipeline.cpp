@@ -83,7 +83,7 @@ struct GfxFastSlot {
     VkPipeline pipe = VK_NULL_HANDLE;
     GraphicsKey key;
 };
-constexpr size_t kGfxFastSlots = 256;
+constexpr size_t kGfxFastSlots = 2048;
 GfxFastSlot g_gfx_fast[kGfxFastSlots];
 uint64_t g_gfx_fast_gen = 1;
 uint32_t g_gfx_fast_hits = 0;
@@ -324,8 +324,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     // rectangle (HANDOVER 42.21). Only the listed shaders are touched - the general rule crashed amdvlk while it built pipelines.
     std::vector<uint32_t> with_early;
     {
-        static const std::string list = config_get_str("nvn", "early_fragment_tests_fs",
-            "eb74f4cb,077ceb59,d3d6d5bf,a6db222b,1eb6d5fe,238b7791,fe2136f8,3c39992a,b8843fe5,766314ee,a629f4ac");
+        static const std::string list = config_get_str("nvn", "early_fragment_tests_fs", "auto");
         // [nvn] early_fragment_tests = off | early | amd | auto (default off).
         // "amd" (and "auto" on AMD GPUs exposing VK_AMD_shader_early_and_late_fragment_tests) uses EarlyAndLateFragmentTestsAMD.
         static const std::string cfg_mode = config_get_str("nvn", "early_fragment_tests", "off");
@@ -348,7 +347,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
                 }
             }
         }
-        if (want && spirv_add_early_fragment_tests(*code, with_early, amd)) {
+        if (want && spirv_add_early_fragment_tests(*code, with_early, amd, list == "auto")) {
             code = &with_early;
             note_early_fragment_tests_patched(what);
             static std::atomic<int> logged{0};
@@ -356,9 +355,24 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
                 NXLOG_I(kTag, "early_fragment_tests (%s): patched fs %s", amd ? "EarlyAndLateFragmentTestsAMD" : "EarlyFragmentTests", what);
         }
     }
+    // [gfx] render_scale (issue #94): fragment shaders performing 2D storage-image atomics at gl_FragCoord.xy / scale
+    // (XC2's 640x360 light-list registration mask) are rewritten to raw ivec2(gl_FragCoord.xy) so the mask, list, and
+    // shared half-res depth/effect targets stay at the attachment scale instead of falling back to 1x.
+    std::vector<uint32_t> with_scaled_atomic;
+    if (spirv_scale_frag_image_atomic(*code, with_scaled_atomic)) {
+        code = &with_scaled_atomic;
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 20)
+            NXLOG_I(kTag, "frag_image_atomic_scale: patched fs %s to raw gl_FragCoord.xy", what ? what : "?");
+    }
     static const bool init_outputs = config_get_bool("nvn", "init_outputs", true);
     std::vector<uint32_t> initialised;
     if (init_outputs && spirv_init_outputs(*code, initialised)) code = &initialised;
+    // [nvn] nan_safe_minmax (default true, issue #249): rewrite GLSL.std.450 FMin/FMax/FClamp to NMin/NMax/NClamp so
+    // NaN operands are dropped like console FMNMX/.SAT (fixes black hex shield panels on AMD RADV).
+    static const bool nan_safe = config_get_bool("nvn", "nan_safe_minmax", true);
+    std::vector<uint32_t> with_nan_safe;
+    if (nan_safe && spirv_nan_safe_minmax(*code, with_nan_safe)) code = &with_nan_safe;
     // [nvn] spirv_salt (measurement only): an OpSourceExtension with the salt in every module gives the driver a new shader hash, so a run
     // compiles every shader from scratch without touching the driver's own cache on disk.
     static const std::string salt = config_get_str("nvn", "spirv_salt", "");
@@ -649,8 +663,7 @@ bool early_fragment_tests_active() {
             ? (device().features().early_and_late_fragment_tests_amd ? std::string("amd") : std::string("off"))
             : cfg_mode;
         if (mode != "early" && !((mode == "amd") && device().features().early_and_late_fragment_tests_amd)) return false;
-        const std::string list = config_get_str("nvn", "early_fragment_tests_fs",
-            "eb74f4cb,077ceb59,d3d6d5bf,a6db222b,1eb6d5fe,238b7791,fe2136f8,3c39992a,b8843fe5,766314ee,a629f4ac");
+        const std::string list = config_get_str("nvn", "early_fragment_tests_fs", "auto");
         return list == "auto" || list == "*";
     }();
     return on;
@@ -673,6 +686,7 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
         for (size_t i = 0; i < s->refl.bindings.size(); ++i) {
             const DescriptorBinding& b = s->refl.bindings[i];
             if (!b.used || (b.set > 3 && b.set != kPoolSet)) continue;
+            pl.uses_support_buffer |= (b.nvn.source == NvnSource::SupportBuffer);
             const auto k = std::make_pair(b.set, b.binding);
             auto f = index.find(k);
             if (f == index.end()) {
@@ -686,7 +700,7 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
                 d.nvn_stage = st;
                 index[k] = pl.bindings.size();
                 pl.has_sampler |= d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                pl.has_storage_writes |= d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                pl.has_storage_writes |= (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && (d.stages == VK_SHADER_STAGE_COMPUTE_BIT || b.written)) || d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                 pl.bindings.push_back(d);
             } else {
                 pl.bindings[f->second].stages |= stage_bit(s->stage);   // shared binding (the support buffer)
@@ -945,6 +959,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
 
     if (!want_prune && !want_uint_smp) {
         if (key.no_out) return no_output_module(fs);
+        if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
         if (key.dual_src) return dual_source_module(fs);
         return hdr_fragment_module(fs);
@@ -953,7 +968,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     std::vector<SpvSamplerSlot> slots;
     std::vector<uint32_t> id;
     const uint32_t flags = (key.no_out ? 1u : 0u) | (want_int_out ? 2u : 0u) | (key.dual_src ? 4u : 0u) |
-                           (extras::hdr_scene_active() && fs->spirv.size() <= 65536 ? 8u : 0u);
+                           (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536 ? 8u : 0u);
     if (flags) id.push_back(0x30000000u | flags);
     if (want_prune) id.push_back(0x50000000u | keep_mask);
     if (want_uint_smp) {
@@ -981,7 +996,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
         if (spirv_outputs_to_uint(cur, tmp)) { cur = std::move(tmp); changed = true; }
     } else if (key.dual_src) {
         if (spirv_dual_source_output(cur, tmp)) { cur = std::move(tmp); changed = true; }
-    } else if (extras::hdr_scene_active() && fs->spirv.size() <= 65536) {
+    } else if (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536) {
         if (extras::hdr_tonemap_variant(cur, fs->hash, tmp)) { cur = std::move(tmp); changed = true; }
     }
     if (!slots.empty()) {

@@ -13,8 +13,11 @@
 //             camera matrices and the game's own projection jitter (src/gfx/extras/temporal.h, docs/S14.md). XeSS stays unavailable.
 //   Latency   NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (VK_AMD_anti_lag) markers and sleeps around input sampling.
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace nxrt::extras {
 
@@ -36,6 +39,8 @@ void pin_render_size_tick();
 // declares for an HDR TV on Switch 2 (nn::vi layer content luminance ranges, NVN2 window colour space and HDR metadata); see docs/S14.md.
 enum class HdrMode : uint8_t { Off = 0, Auto, On, Native };
 enum class HdrFormat : uint8_t { Auto = 0, Hdr10, ScRgb };     // swapchain flavour (Auto: HDR10 when offered, else scRGB)
+// Accurate: the game's own picture plus the highlights it really has ([hdr] keep_highlights); Vivid: the picture stretched toward the peak
+enum class HdrStyle : uint8_t { Accurate = 0, Vivid };
 
 struct HdrSettings {
     HdrMode mode = HdrMode::Auto;
@@ -45,6 +50,7 @@ struct HdrSettings {
     double highlight_boost = 1.0;    // 0 = the game's SDR look up to its own white, 1 = highlights reach the peak (0 .. 2)
     double ui_white_nits = 0;        // the game UI's white: 0 = paper white, else 80..500 (needs the UI split, [hdr] ui_split)
     bool deband = true;              // hide the 8-bit picture's steps (banding) in HDR with a fine noise
+    HdrStyle style = HdrStyle::Accurate;   // live
 };
 
 // Nis: NVIDIA Image Scaling v1.0.3 (spatial, any GPU). Fsr3, Dlss, Dlaa: temporal (Dlaa = DLSS at the input size).
@@ -79,6 +85,12 @@ struct PictureSettings {
     double black = 0.0;        // -0.5 .. 0.25: below 0 pulls the blacks down (the signal at -black becomes black), above 0 lifts them; white stays
     double gamma = 1.0;        // 0.5 .. 2: mid-tone brightness (signal^(1/gamma)); above 1 brightens
     bool neutral() const { return contrast == 1.0 && saturation == 1.0 && black == 0.0 && gamma == 1.0; }
+    // The "vivid" preset's own values (picture_preset below), so the F1 page can badge its button like the neutral
+    // one. Compared with a tolerance: these numbers come back from controls.ini as text.
+    bool vivid() const {
+        const auto close = [](double a, double b) { const double d = a - b; return d < 1e-6 && d > -1e-6; };
+        return close(contrast, 1.10) && close(saturation, 1.15) && close(black, -0.03) && close(gamma, 1.0);
+    }
 };
 // The named presets ([picture] preset): "neutral" and "vivid". False for any other name (*out unchanged).
 inline bool picture_preset(const std::string& name, PictureSettings* out) {   // inline: the launcher's settings code uses it without nxrt_gfx
@@ -164,5 +176,176 @@ bool hdr_mode_native();
 
 // Resolves the numbers the settings leave at 0 ("auto") against what the display reports.
 void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_peak_nits, float display_sdr_white_nits, float* paper, float* peak);
+
+// ---- T1.2 Single-Frame On-Demand Deep Pick (Draw + Shader + Bound Textures + Blast Radius) ------------------------------------
+struct DeepPickTex {
+    uint8_t set = 0;
+    uint8_t binding = 0;
+    uint32_t tex_id = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t levels = 1;
+    uint64_t content_hash = 0;     // 64-bit FNV-1a over dims/fmt + sample bytes (0 if GPU-only RT)
+    uint32_t frame_uses = 0;       // Blast radius: how many draws in the captured frame bound this tex_id
+    bool is_rt = false;            // True if GPU-only / no CPU backing mem
+    char fmt[24] = {};             // e.g. "BC7", "RGBA8", "RGBA_ASTC_5x4"
+};
+
+struct DeepPickDraw {
+    struct Target {
+        uint32_t format = 0;
+        uint8_t mask = 0, blend = 0;
+        uint8_t src_rgb = 0, dst_rgb = 0, op_rgb = 0;
+        uint8_t src_a = 0, dst_a = 0, op_a = 0;
+    };
+    Target targets[8] = {};
+    uint8_t target_count = 0;
+    uint32_t draw_index = 0;       // 0-based draw sequence in the frame
+    uint64_t samples = 0;          // Hardware occlusion query passed samples at (px, py)
+    uint8_t pass_kind = 0;         // 0=Other, 1=GBuf, 2=DepthOnly, 3=ForwardBlend, 4=ForwardOpaque, 5=Post/FS, 6=DeferredLight
+    uint8_t ncolor = 0;
+    bool blend_enabled = false;
+    bool depth_test = false;
+    bool depth_write = false;
+    uint32_t rt_w = 0, rt_h = 0;
+    uint32_t fs_frame_uses = 0;    // Blast radius: how many draws in the captured frame used this FS hash
+    char vs_hash[20] = {};
+    char fs_hash[20] = {};
+    static constexpr uint32_t kMaxTex = 12;
+    uint32_t tex_count = 0;
+    DeepPickTex tex[kMaxTex] = {};
+};
+
+struct DeepPickResult {
+    bool valid = false;
+    bool pending = false;
+    uint32_t request_id = 0;
+    float qx = 0.0f, qy = 0.0f;
+    uint32_t total_frame_draws = 0;
+    uint32_t queried_draws = 0;
+    uint32_t hit_count = 0;
+    std::vector<DeepPickDraw> hits;
+    bool env_valid = false;
+    uint32_t map_id = 0;
+    uint32_t weather_id = 0;
+    uint32_t weather_slot = 5;
+    int time_hour = 0;
+    int time_minute = 0;
+    char map_name[48] = {};
+    char map_res[16] = {};
+    char status[64] = {};
+};
+
+uint32_t deep_pick_request(float qx, float qy);
+void deep_pick_clear();
+DeepPickResult deep_pick_result();
+bool deep_pick_consume(uint32_t* req_id, float* qx, float* qy);
+void deep_pick_publish(const DeepPickResult& res);
+
+// ---- Where the player is (map, weather, time), for the tools below: a game may tell it --------------------------------------------
+struct WorldEnvDebugSnapshot {
+    bool valid = false;
+    uint32_t map_id = 0;
+    uint32_t current_slot = 5;        // 1..4 = map weather slot, 5 = default/clear
+    uint32_t current_weather_id = 0;  // native FLD_WeatherInfo ID (0 = default/none)
+    uint32_t slot_weather_ids[4] = {};
+    bool weather_locked = false;      // true when auto weather rotation is frozen
+    bool time_stopped = false;        // true when clock progression is frozen
+    int hour = 0;
+    int minute = 0;
+    char map_name[48] = {};
+    char map_res[16] = {};
+    char last_status[96] = {};
+};
+
+void world_env_debug_set_snapshot(const WorldEnvDebugSnapshot& snap);
+WorldEnvDebugSnapshot world_env_debug_snapshot();
+
+// ---- T2 One-Click Texture Export (PNG) & T3 Hash Texture Hot-Replace Loader ------------------------------------------------------
+struct TexExportStatus {
+    bool ok = false;
+    bool pending = false;
+    uint32_t tex_id = 0;
+    uint64_t content_hash = 0;
+    uint32_t queued_remaining = 0;
+    char path[260] = {};
+    char message[160] = {};
+};
+void request_tex_export(uint32_t tex_id, uint64_t content_hash);
+bool take_tex_export_request(uint32_t* tex_id, uint64_t* content_hash);
+void publish_tex_export_status(const TexExportStatus& st);
+TexExportStatus tex_export_status();
+
+struct TexOverrideStats {
+    bool enabled = true;
+    uint32_t scanned_files = 0;
+    uint32_t scanned_dds = 0;
+    uint32_t scanned_png = 0;
+    uint32_t pack_count = 0;
+    uint32_t loaded_gpu = 0;
+    uint32_t active_hits = 0;
+    uint32_t generation = 0;
+    uint64_t vram_bytes = 0;
+    char dir[260] = {};
+    char last_msg[160] = {};
+};
+void tex_override_set_enabled(bool en);
+bool tex_override_enabled();
+void tex_override_request_reload();
+uint32_t tex_override_reload_seq();
+void publish_tex_override_stats(const TexOverrideStats& st);
+TexOverrideStats tex_override_stats();
+
+// ---- T1.5 Single-Frame Scene Scanner & T3 Diagnostic Hash Highlight ---------------------------------------------------------------
+inline constexpr uint32_t kSceneScanMaxGroups = 32;
+
+struct SceneScanGroup {
+    uint8_t pass_kind = 0;      // 0=GBuf, 1=FwdOpaque, 2=FwdBlend, 3=Post
+    uint8_t ncolor = 0;
+    bool blend_enabled = false;
+    char fs_hash[24] = {};
+    uint32_t draw_count = 0;
+    uint32_t score = 0;
+    uint32_t tex_count = 0;
+    DeepPickTex tex[DeepPickDraw::kMaxTex] = {};
+};
+
+struct SceneScanResult {
+    bool valid = false;
+    bool pending = false;
+    uint32_t total_draws = 0;
+    uint32_t total_groups = 0;
+    uint32_t group_count = 0;
+    int32_t map_id = -1;
+    int32_t weather_id = -1;
+    char map_name[64] = {};
+    char map_res[24] = {};
+    char json_path[260] = {};
+    char status[160] = {};
+    SceneScanGroup groups[kSceneScanMaxGroups] = {};
+};
+
+void scene_scan_request();
+bool scene_scan_consume();
+void scene_scan_publish(const SceneScanResult& res);
+SceneScanResult scene_scan_result();
+
+struct TexHighlightState {
+    bool active = false;
+    char fs_hash[24] = {};  // empty = match any FS (single-texture mode); non-empty = match this material group's FS
+    uint32_t count = 0;
+    uint64_t hashes[DeepPickDraw::kMaxTex] = {};
+};
+
+void tex_highlight_set(uint64_t content_hash);
+void tex_highlight_set_group(const char* fs_hash, const uint64_t* hashes, uint32_t count);
+void tex_highlight_clear();
+uint32_t tex_highlight_seq();
+TexHighlightState tex_highlight_state();
+uint64_t tex_highlight_hash();
+
+// Session-only HUD-less present toggle (used by Photo Mode / Free Camera and future VR HUD separation).
+void set_hide_hud(bool on);
+bool hide_hud_enabled();
 
 }  // namespace nxrt::extras

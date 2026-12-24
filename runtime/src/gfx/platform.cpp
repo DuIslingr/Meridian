@@ -25,6 +25,7 @@ constexpr Uint64 kFullscreenWaitMs = 2000;
 bool g_inited = false;
 bool g_quit = false;
 SDL_Window* g_window = nullptr;
+char g_title[192] = {};   // the last title set on the window (window_title()); the overlay's title note reads it back
 
 struct OpenPad {
     SDL_JoystickID id;
@@ -377,6 +378,7 @@ bool create_window(const WindowDesc& desc) {
         NXLOG_E(kTag, "SDL_CreateWindow failed: %s", SDL_GetError());
         return false;
     }
+    std::snprintf(g_title, sizeof g_title, "%s", desc.title ? desc.title : "nxrt");
     int pw = 0, ph = 0;
     current_pixel_size(&pw, &ph);
     NXLOG_I(kTag, "window %dx%d, pixels %dx%d, density %.2f%s", desc.width, desc.height, pw, ph,
@@ -405,12 +407,44 @@ void* native_hwnd() {
 }
 
 void set_window_title(const char* title) {
-    if (g_window && title) SDL_SetWindowTitle(g_window, title);
+    if (!g_window || !title) return;
+    SDL_SetWindowTitle(g_window, title);
+    std::snprintf(g_title, sizeof g_title, "%s", title);
 }
+
+const char* window_title() { return g_title; }
 
 void pixel_size(int* w, int* h) { current_pixel_size(w, h); }
 
-bool set_window_size(int w, int h) { return g_window != nullptr && SDL_SetWindowSize(g_window, w, h); }
+bool set_window_size(int w, int h) {
+    if (!g_window) return false;
+    // A maximized window keeps its maximized client size: SetWindowSize only changes the restored size, so every
+    // later window-size selection from the F1 page looked ignored (measured 2026-12-09: a 3840x2160 selection on a
+    // 3840x2160 desktop came back maximized as 3840x2019, and 1600x900 / 2560x1440 selections did nothing). Leave
+    // the maximized state first, then resize and wait until SDL reports the new size.
+    if (window_flag(SDL_WINDOW_MAXIMIZED)) {
+        SDL_RestoreWindow(g_window);
+        SDL_SyncWindow(g_window);
+    }
+    const bool ok = SDL_SetWindowSize(g_window, w, h);
+    SDL_SyncWindow(g_window);
+    if (!ok || fullscreen_mode() != FullscreenMode::Windowed) return ok;
+    // Grow/shrink around the display centre instead of pinning the top-left corner (the F1 window-size card left the
+    // window lopsided after every change, and the player had to re-centre it by hand). Keep the title bar on screen
+    // when the requested window is at or beyond the usable area (a 3840x2160 window on a 3840x2160 desktop).
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(g_window, &ww, &wh);
+    const SDL_DisplayID id = SDL_GetDisplayForWindow(g_window);
+    SDL_Rect usable{};
+    int x = SDL_WINDOWPOS_CENTERED, y = SDL_WINDOWPOS_CENTERED;
+    if (id && SDL_GetDisplayUsableBounds(id, &usable)) {
+        x = usable.w > ww ? usable.x + (usable.w - ww) / 2 : usable.x;
+        y = usable.h > wh ? usable.y + (usable.h - wh) / 2 : usable.y;
+    }
+    SDL_SetWindowPosition(g_window, x, y);
+    SDL_SyncWindow(g_window);
+    return true;
+}
 
 bool client_size(int* w, int* h) {
     if (!g_window) return false;
@@ -638,6 +672,9 @@ void set_cursor_visible(bool on) {
 void set_text_input(bool on) {
     if (!g_window || SDL_TextInputActive(g_window) == on) return;
     if (!(on ? SDL_StartTextInput(g_window) : SDL_StopTextInput(g_window))) NXLOG_W(kTag, "set_text_input(%d) failed: %s", on ? 1 : 0, SDL_GetError());
+    // One line per change: when the navigator picker used to lose its text input, the cause was a stop the next
+    // frame, and a log that names the wins and losses makes that visible (issue #211).
+    else NXLOG_I(kTag, "text input %s", on ? "on" : "off");
 }
 
 bool relative_mouse_is_raw() {

@@ -53,8 +53,8 @@ void submit_recorded();
 // The present: with [nvn] submit_batch = frame, the batch goes in the present's own vkQueueSubmit2 (one kernel submission a frame).
 // true: p is filled (cmds holds its command buffers); call present_batch_done(p) after Renderer::end_frame(p). false: the batch is
 // submitted already (submit_recorded), call end_frame without a prefix.
-bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::SubmitPrefix* p);
-void present_batch_done(const gfx::Renderer::SubmitPrefix& p);
+bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::SubmitPrefix* p, VkImage present_img = VK_NULL_HANDLE);
+void present_batch_done(const gfx::Renderer::SubmitPrefix& p, bool merged = true);
 // Runs fn on the render thread and waits for it. From the render thread itself it just calls fn.
 void run_on_render_thread(const std::function<void()>& fn);
 // Test and one-shot hook: runs fn(Frame&) on the render thread with a fresh command buffer, submits it and waits for the GPU.
@@ -100,6 +100,8 @@ struct Frame {
 bool split_flush(Frame& f);
 // Destruction: fn runs once every submission made so far (and the one being recorded) has completed.
 void defer_destroy(std::function<void()> fn);
+// Drains pending and deferred destructions after idling the GPU (render thread only; never call from import worker).
+void flush_deferred_destroys();
 uint64_t completed_serial();      // cached timeline value; call poll_completed() for a fresh read
 uint64_t poll_completed();
 uint64_t current_serial();        // the serial of the submission being recorded (or the last one)
@@ -139,6 +141,13 @@ struct BufRef {
 // The buffer and offset of `size` bytes at a GPU address. When the address is in no pool (or size runs past the pool), ok is
 // false and the buffer is the dummy buffer (a zeroed 64 KiB buffer) so the draw can go on; this is logged once per address.
 BufRef resolve_buffer(uint64_t gpu_address, uint64_t size);
+// Plan the entire transfer before recording commands that reference a temporary buffer.
+struct PoolCopyRegion {
+    VkBuffer buffer;
+    VkBufferCopy region;
+};
+std::vector<PoolCopyRegion> plan_pool_copy(uint64_t addr, uint64_t bytes, BufRef first, bool to_pool,
+                                     const std::function<BufRef(uint64_t, uint64_t)>& resolve);
 VkBuffer dummy_buffer();
 // The last 32 bytes of the dummy buffer hold the default of an unset vertex attribute: float (0,0,0,1) and integer (0,0,0,1).
 constexpr VkDeviceSize kDummyAttrFloatOffset = 65504, kDummyAttrIntOffset = 65520;
@@ -152,7 +161,7 @@ void pool_shutdown();             // destroys every imported pool still alive an
 // and mirror_begin_submit before anything else of a submission (it records the copies of the pages draws wanted; on = this submission may
 // read copies).
 bool mirror_enabled();
-enum ReadUse { kReadVertex = 0, kReadIndex = 1, kReadUniform = 2 };
+enum ReadUse { kReadVertex = 0, kReadIndex = 1, kReadUniform = 2, kReadVertexInst = 3 };
 enum WriteUse { kWriteStorage = 0, kWriteXfb = 1, kWriteImageCopy = 2, kWriteUpdate = 3, kWriteFill = 4, kWriteCopy = 5 };
 BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use);
 // The device-local copy of [gpu_address, +size) for the compute shadows (nvn_replay.cpp): its chunk and offset (buf null: no copy for it, or the
@@ -173,7 +182,7 @@ void mirror_end_submit();   // [nvn] mirror_cpu_snapshot: no submission is recor
 void mirror_destroy(PoolGpu* p);
 // [nvn] mirror_capture (nvn_gpu_pool.cpp): every GPU access to a mirrored pool goes through its copy, filled from submit-time captures
 bool mirror_capture_on();
-BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write);
+BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool gfx_no_wb = false, bool is_vertex = false);
 void mirror_capture_update(VkCommandBuffer cb, uint64_t gpu_address, const void* data, uint32_t size);
 void mirror_capture_begin(Frame& f);
 std::shared_ptr<void> mirror_capture_take();          // game thread, in the submit call (null: no submit-time capture)
@@ -259,6 +268,13 @@ float render_scale();                                   // [gfx] render_scale (1
 float render_scale_live();                              // active scene-side scale (1 until known)
 float output_scale_live();                              // active output-side scale (1 until known)
 uint32_t quality_output_height_live();                  // [upscale] render_quality output height (0 if unset/console)
+bool render_quality_bypass_live();                      // true while live render_quality is in 1.0x in-engine bypass
+bool has_scaled_textures();                             // true while any live TexGpu has scale != 1.0f
+bool render_quality_live_supported_impl();
+bool set_render_quality_live_impl(int out_h, const char* quality_key);
+bool set_render_quality_bypass_live_impl();
+uint64_t render_quality_applied_epoch_impl();
+void apply_pending_render_quality();                    // render thread, at frame boundary (after present)
 // Pure helper shared by attachment_scale() and unit tests to decide the resolution scale of a target texture.
 float compute_attachment_scale(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
                                float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h);
@@ -266,9 +282,12 @@ float tex_scale(Texture* t);                            // the image size over t
 VkExtent3D tex_image_extent(Texture* t, uint32_t level = 0);   // the image's own size (tex_extent times tex_scale)
 // The scale a render target should have: its own when it was brought back to 1 for good, else the render scale when it qualifies.
 float tex_scale_wanted(Texture* t);
-// Remakes the image at scale `to`, content blitted over (a render target made unscaled, storage use, a pass mixing scales). Going to 1 is
-// for good. No render pass open.
-bool tex_rescale(Texture* t, Frame& f, float to, const char* why);
+// Remakes the image at scale `to`, content blitted over (a render target made unscaled, storage use, a pass mixing scales, or live
+// resolution changes). When `block_future` is true and `to == 1.0f`, going to 1 is for good (storage image / incompatible pass).
+// No render pass open.
+bool tex_rescale(Texture* t, Frame& f, float to, const char* why, bool block_future = false);
+// Remakes an 8-bit RGBA UNORM render target as float16 (content blitted over), so it keeps HDR highlights above 1. No render pass open.
+bool tex_promote_float(Texture* t, Frame& f, const char* why);
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
 // Must be called with no render pass open on `f.cb`. Leaves the image in SHADER_READ_ONLY_OPTIMAL after an upload.
 void tex_ensure_current(Texture* t, Frame& f);
@@ -292,6 +311,7 @@ uint32_t tex_levels(Texture* t);
 uint32_t tex_layers(Texture* t);
 bool tex_is_depth(Texture* t);
 bool tex_copy_source_ok(Texture* t);   // the image exists, holds content, is single-sampled and can be a copy source
+bool tex_copy_dest_ok(Texture* t);     // the image exists, is single-sampled and can be a copy destination
 // Sampled image view for a binding (cached). Null when impossible (the caller binds the dummy view).
 VkImageView tex_sampled_view(Texture* t, const ViewRequest& req);
 // Single-level, single-layer (or all layers when layer_count > 1) view for use as an attachment.
@@ -340,12 +360,14 @@ VkSampler sampler_for(const SamplerInfo& s);
 // formats show their low bytes as colour) and its per-channel statistics. Render thread; waits for the GPU. False: not dumpable.
 bool dump_texture(Texture* t, const std::string& png_path, std::string* stats);
 // Debug: records, into the frame being replayed, a copy of level 0 / layer 0 of the texture (no pass may be open) and keeps it until
-// snapshot_write(): returns an index (-1: not copyable). snapshot_write writes it as dump_texture does and frees the buffer.
+// snapshot_flush(): returns an index (-1: not copyable). The staging buffer lives until its file is written.
 int snapshot_record(Texture* t, Frame& f);
-bool snapshot_write(int index, const std::string& png_path, std::string* stats);
+struct TraceSnap { int index; int draw; std::string name; std::string desc; };
+// After GPU completion, enqueue the new readbacks and service a slice of pending writes. Drain before device teardown.
+void snapshot_flush(std::vector<TraceSnap>& ready, bool drain);
 // [nvn] trace_dump_tex = <dir>: writes the data prepare_texture builds for t (raw blocks of every level and layer) as t<id>.bin with a t<id>.txt describing it, once per texture.
 void trace_dump_prepared(Texture* t, const std::string& dir);
-int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_write writes the bytes
+int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_flush writes the bytes
 void tex_destroy(TexGpu* g);      // render thread
 void tex_shutdown();              // frees samplers and dummy resources (device idle)
 // Image formats chosen: bool descriptor for tests and logs
@@ -369,6 +391,8 @@ int depth_mode();
 gfx::Renderer* renderer();
 FrameLimiter* limiter();
 PresentPass* present_pass();
+Ref<Texture> take_scene_depth(int* out_depth_mode);
+bool take_scene_camera(float out_vp[16], bool consume = true);
 extras::OutputPass* output_pass();
 bool keep_aspect();
 

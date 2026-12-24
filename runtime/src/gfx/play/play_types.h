@@ -118,6 +118,8 @@ struct MouseSettings {
     bool alt_camera = true;                        // the mouse and the right stick turn the alternate body's camera (mpr: the morph ball camera)
     bool invert_y = false;                         // false: mouse up looks up
     bool invert_x = false;
+    double stick_scale = 8.0;                      // keyboard/mouse camera: mouse counts for a fully deflected right stick (smaller turns faster)
+    bool camera_capture = true;                    // capture pointer (relative mode) for mouse camera while focused (issue #78)
     bool menu_cursor = true;                       // in menus the mouse is a pointer: cursor, hover, click, right click, wheel
     bool wheel_cycles = true;                       // the wheel cycles set A (mpr: the beams; the SetANext / SetAPrev bindings stay either way)
 };
@@ -140,6 +142,11 @@ struct PadSettings {
     uint64_t remap[kPadSrcCount] = {kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault,
                                     kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault, kPadDefault};
     bool label_abxy = false;       // false: by position (the bottom button is the bottom prompt on every pad); true: by the printed label (Xbox A = Switch A, which answers the wrong Arts slot on a pad, issue 14)
+    // Left-stick centre measured by the F1 calibration, in raw axis units (-32767..32767). A worn stick rests off zero,
+    // and a radial dead zone cannot fix that: it removes the small signal but the axis still leans one way, which is why
+    // "push back" turns into a slow walk (issue #76). Subtracted before the dead zone, so the game sees a centred stick.
+    int ls_center_x = 0, ls_center_y = 0;
+    int rs_center_x = 0, rs_center_y = 0;   // same, right stick: a drift there creeps the camera instead
     double stick_deadzone = 0.10;  // left stick, radial, 0..0.5, applied before the game's own dead zone
     double right_deadzone = 0.10;  // right stick (looking), same rule
     double stick_max = 1.0;        // left stick, 0.5..1: the fraction of the travel that counts as full deflection (1 = off). A pad whose stick tops out below 1 reaches full speed with this lowered
@@ -207,8 +214,16 @@ enum class PromptStyle : uint8_t { Switch = 0, Xbox, PlayStation, Keyboard, Auto
 constexpr int kPromptStyleCount = 5;
 const char* prompt_style_name(PromptStyle s);          // "switch" "xbox" "playstation" "keyboard" "auto"
 bool parse_prompt_style(const std::string& s, PromptStyle* out);   // case-insensitive; also accepts ps, ps4, ps5, dualsense, kbm, keyboard_mouse, mouse
+// Which physical button confirms outside battle on a pad that is not a Switch pad (issue #146): South (the Xbox A, the PlayStation Cross;
+// the default and what every build before had) or East (the PlayStation Circle of the Japanese convention, the Xbox B). The pad mapping
+// and the glyphs both follow it, so the icon always names the button that works. Inside battle the diamond stays positional.
+enum class ConfirmButton : uint8_t { South = 0, East };
+constexpr int kConfirmButtonCount = 2;
+const char* confirm_button_name(ConfirmButton c);                    // "south" "east"
+bool parse_confirm_button(const std::string& s, ConfirmButton* out);   // case-insensitive; also accepts a, b, cross, circle, x, o
 struct PromptSettings {
     PromptStyle style = PromptStyle::Auto;     // follows the last used device: keyboard icons until a pad is used (or when none is connected)
+    ConfirmButton confirm = ConfirmButton::South;   // [prompts] confirm: South keeps the pre-#146 behaviour
 };
 
 // ---- frame rate counter ------------------------------------------------------------------------------------------------------------
@@ -233,6 +248,12 @@ using RenderQuality = nxrt::RenderQualityMode;
 inline constexpr const RenderQuality* kRenderQuality = nxrt::kRenderQualityModes;
 inline constexpr int kRenderQualityCount = nxrt::kRenderQualityModeCount;
 int render_output_height();   // [am] resolution's height (the output the share is of), else 1080
+// True when `out_res` ("1920x1080", "2560x1440", "3840x2160", or "" auto on a 16:9 window) can switch live via NVN scaling alone.
+bool resolve_live_output_height(const std::string& out_res, int* out_h = nullptr);
+// True when (out_res, res_preset, ultrawide) can switch live (via game-module callback when registered, else 16:9 NVN scaling).
+bool can_apply_resolution_live(const std::string& out_res, int res_preset, const std::string& ultrawide);
+// Effective output width/height for the F1 Graphics preview line (reflects 16:10 / 21:9 / 24:10 / 32:9 when ultrawide != "off").
+void resolve_preview_output_size(const std::string& out_res, const std::string& ultrawide, int* out_w, int* out_h);
 
 struct Game3dSettings {
     // Index into kRenderQuality: 0 native (100% / DLAA) .. 4 Ultra Performance, 5 console. Saved as [upscale] render_quality; restart.
@@ -241,7 +262,8 @@ struct Game3dSettings {
     std::string fsr_version = "3.1";    // "3.1" | "4.1" | "2.3"
     double sharpness = 0.5;             // [dlss] sharpness (0.0..1.0)
     std::string dlss_preset = "default";   // [dlss] preset: "default" | "J" | "K" | "L" | "M" (live)
-    int out_height = 0;                    // the output resolution ([am] resolution, 16:9): 1080 / 1440 / 2160; 0 = as in the ini (restart)
+    std::string out_res;                   // [am] resolution ("", "1920x1080", "3440x1440", ...); empty = auto display/window (restart)
+    std::string ultrawide = "auto";        // [xc2] ultrawide: "auto" | "off" (restart)
     std::string capture = "auto";          // [nvn] mirror_capture: "auto" | "on" | "off" (restart)
 };
 
@@ -309,6 +331,45 @@ struct GameDefaultChange {
     const char* to;
 };
 struct GameVocabulary;
+// A live boolean nxrt.ini toggle contributed by the title layer to the F1 Gameplay / Extras tab.
+struct GameToggle {
+    const char* id = nullptr;             // unique ImGui widget id ("party_sw")
+    const char* section = nullptr;        // nxrt.ini section ("xc2")
+    const char* key = nullptr;            // nxrt.ini key ("party_switch")
+    bool default_val = false;             // fallback when key is absent
+    const char* label_zh = nullptr;       // Chinese row label (UTF-8)
+    const char* label_en = nullptr;       // English row label (UTF-8)
+    const char* desc_zh = nullptr;        // Chinese description (UTF-8)
+    const char* desc_en = nullptr;        // English description (UTF-8)
+    const char* on_notice_zh = nullptr;   // optional toast when turned on
+    const char* on_notice_en = nullptr;   // optional toast when turned on
+    const char* off_notice_zh = nullptr;  // optional toast when turned off
+    const char* off_notice_en = nullptr;  // optional toast when turned off
+    bool experimental = true;             // true = gameplay-altering / experimental; false = read-only UX enhancement
+    void (*draw_custom)(bool lang_zh) = nullptr;  // optional custom ImGui block rendered indented under the toggle while on
+};
+
+// One value of a GameChoice row.
+struct GameChoiceOption {
+    const char* value = nullptr;     // written to nxrt.ini
+    const char* label_zh = nullptr;  // Chinese label (UTF-8)
+    const char* label_en = nullptr;  // English label (UTF-8)
+};
+
+// A live multi-value nxrt.ini setting, drawn as a cycling row under its parent GameToggle while that toggle is on.
+struct GameChoice {
+    const char* id = nullptr;          // unique ImGui widget id
+    const char* section = nullptr;     // nxrt.ini section, shared with the parent toggle
+    const char* key = nullptr;         // nxrt.ini key
+    const char* parent_key = nullptr;  // the GameToggle key this row belongs to
+    const char* label_zh = nullptr;
+    const char* label_en = nullptr;
+    const char* desc_zh = nullptr;
+    const char* desc_en = nullptr;
+    const GameChoiceOption* options = nullptr;  // options[0] is the default (used when the key is absent or unknown)
+    unsigned option_count = 0;
+};
+
 struct GameDefaults {
     const char* settings_text = "";                  // the factory settings file
     int defaults_rev = 0;                            // the [meta] defaults_rev this build writes; bump it together with a new addition
@@ -317,6 +378,10 @@ struct GameDefaults {
     const GameVocabulary* vocabulary = nullptr;      // the names of the action and context slots (below)
     const struct GameDefaultChange* changes = nullptr;
     unsigned change_count = 0;
+    const GameToggle* toggles = nullptr;             // title-registered live toggles for F1 Gameplay / Extras tab
+    unsigned toggle_count = 0;
+    const GameChoice* choices = nullptr;             // rows shown under their parent toggle while it is on
+    unsigned choice_count = 0;
 };
 const GameDefaults* game_defaults();                 // the registered game's, or nullptr
 
@@ -364,7 +429,7 @@ const char* key_alt_sens();
 //              dynamic_resolution anisotropy lod_bias bloom chromatic_aberration fast_gpu_memory fewer_gpu_waits shader_prewarm astc_quality (fast high uncompressed)
 //              monitor (auto or the display's number, 1 = the first)
 //   [hdr]      mode (off auto on) format (auto hdr10 scrgb) peak_nits (0 = auto, else 200..10000) paper_white_nits (0 = auto, else
-//              80..500) highlight_boost (0..2) ui_white_nits (0 = paper white, else 80..500) deband (1/0)
+//              80..500) highlight_boost (0..2) ui_white_nits (0 = paper white, else 80..500) deband (1/0) style (accurate vivid)
 //   [upscale]  mode (off fsr1 nis, and fsr3 dlss xess kept but not used; spatial = fsr1) sharpness (0..1) fsr_dll dlss_dll xess_dll (paths, kept verbatim)
 //              frame_generation (1/0)
 //   [latency]  mode (off auto on boost) log_timings (1/0)

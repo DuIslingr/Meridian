@@ -67,6 +67,8 @@ GuestFn import_fn(uint32_t import_id, const char** name);
 bool import_fast_call(Ctx* c, uint32_t import_id);
 void import_fn_fill(uint32_t import_id, uint64_t target);
 void import_fns_invalidate();
+// Combined resolve + name + import count for host_import(): avoids three separate cross-TU lookups per call.
+uint64_t import_resolve_named(uint32_t import_id, const char** out_name);
 // Guest address of a DynSym of a registered module (ABI 3: DynSym.value as is), 0 if it is not defined.
 uint64_t nxmodule_symbol_address(const NxModule* nx, int sym);
 // The typeinfo address behind filter `filter` (> 0) of an FDE of module `nx`: types[fde.type_first + filter - 1], or, when that slot

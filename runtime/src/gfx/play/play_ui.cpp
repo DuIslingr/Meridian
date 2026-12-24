@@ -14,11 +14,13 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "nxrt/audio_sink.h"
+#include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "extras/hdr_pattern.h"
 #include "extras/temporal.h"
@@ -28,6 +30,7 @@
 #include "nxrt/nvn_backend.h"
 #include "nvn/nvn_mirror_cap.h"
 #include "nxrt/overlay.h"
+#include "nxrt/play.h"
 #include "nxrt/platform.h"
 #include "nxrt/play.h"
 #include "play_game.h"
@@ -65,9 +68,20 @@ constexpr const char* kWindowModeKeys[kWindowModeCount] = {"windowed", "borderle
 constexpr const char* kWindowModeZh[kWindowModeCount] = {"窗口模式", "无边框全屏", "独占全屏"};
 constexpr const char* kWindowModeEn[kWindowModeCount] = {"Windowed", "Borderless", "Exclusive"};
 
-constexpr int kSizePresets[][2] = {{0, 0}, {1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
-constexpr const char* kSizeLabelsZh[] = {"自动 (显示器 / 上限 1440p)", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
-constexpr const char* kSizeLabelsEn[] = {"Auto (Display / max 1440p)", "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
+constexpr int kSizePresets[][2] = {
+    {0, 0},       {1280, 720},  {1600, 900},  {1920, 1080}, {2560, 1440}, {3840, 2160},
+    {1920, 1200}, {2560, 1600}, {2560, 1080}, {3440, 1440}, {3840, 1600},
+};
+constexpr const char* kSizeLabelsZh[] = {
+    "自动 (显示器 / 上限 1440p)", "1280 x 720 (16:9)",  "1600 x 900 (16:9)",  "1920 x 1080 (16:9)",
+    "2560 x 1440 (16:9)",         "3840 x 2160 (16:9)",  "1920 x 1200 (16:10)", "2560 x 1600 (16:10)",
+    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)",
+};
+constexpr const char* kSizeLabelsEn[] = {
+    "Auto (Display / max 1440p)", "1280 x 720 (16:9)",  "1600 x 900 (16:9)",  "1920 x 1080 (16:9)",
+    "2560 x 1440 (16:9)",         "3840 x 2160 (16:9)",  "1920 x 1200 (16:10)", "2560 x 1600 (16:10)",
+    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)",
+};
 constexpr int kSizePresetCount = static_cast<int>(sizeof kSizePresets / sizeof kSizePresets[0]);
 
 constexpr int kFpsChoices[] = {-1, 0, 30, 60, 72, 90, 120, 144, 165, 240, 360};
@@ -110,6 +124,8 @@ constexpr extras::HdrPattern kHdrPatternKinds[] = {extras::HdrPattern::None, ext
                                                    extras::HdrPattern::Black};
 
 constexpr const char* kHdrFmtZh[] = {"自动", "HDR10", "scRGB"};
+constexpr const char* kHdrStyleZh[] = {"准确", "鲜艳"};
+constexpr const char* kHdrStyleEn[] = {"Accurate", "Vivid"};
 constexpr const char* kHdrFmtEn[] = {"Auto", "HDR10", "scRGB"};
 
 constexpr const char* kLatencyZh[] = {"关闭", "自动", "开启", "增强 (Boost)"};
@@ -217,12 +233,36 @@ struct Page {
     double monitors_at = -1e9;
     std::vector<std::string> audio_devices;
     bool audio_loaded = false;
-    int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Overlay, 5 Character
+    int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Gameplay, 5 Overlay (XC3 has no Character tab)
 };
+
+gfx::Overlay* g_menu_ov = nullptr;
 
 void mark(Page& p) { p.dirty = true; }
 const char* cstr(const char* s) { return s ? s : ""; }
-const char* act_label(Act a) { return a == Act::None ? tr("无 (禁用)", "none") : act_info(a).name; }
+const char* act_label(Act a) {
+    if (a == Act::None) return tr("无 (禁用)", "none");
+    // The game may give a readable name for a slot; act_info(a).name is the settings-file key ("btn_a") and stays that way.
+    if (const GameVocabulary* v = game_vocabulary()) {
+        for (unsigned i = 0; i < v->label_count; ++i)
+            if (v->labels[i].act == a && v->labels[i].label) return v->labels[i].label;
+    }
+    return act_info(a).name;
+}
+
+// "Mouse3" and "WheelUp" read badly next to key names in the generated reference card.
+std::string pretty_input(const InputId& id) {
+    if (id.kind == InKind::Mouse) {
+        switch (id.code) {
+            case 1: return tr("鼠标左键", "Mouse left");
+            case 2: return tr("鼠标中键", "Mouse middle");
+            case 3: return tr("鼠标右键", "Mouse right");
+            default: return tr("鼠标侧键", "Mouse side");
+        }
+    }
+    if (id.kind == InKind::Wheel) return id.code > 0 ? tr("滚轮上", "Wheel up") : tr("滚轮下", "Wheel down");
+    return input_name(id);
+}
 float px(float v) { return v * ImGui::GetFontSize() / 18.0f; }
 
 void stop_rebind(UiHost& host, Page& p) {
@@ -345,18 +385,34 @@ void poll_capture(UiHost& host, Page& p) {
                 host.begin_capture();
                 return;
             }
-            p.edit.bindings[static_cast<std::size_t>(p.rebind)].in = id;
+            const std::size_t row = static_cast<std::size_t>(p.rebind);
+            const Ctx ctx = p.edit.bindings[row].ctx;
+            p.edit.bindings[row].in = id;
             mark(p);
-            const std::vector<int> other = conflicts_of(p, p.rebind);
-            if (other.empty()) {
+            // One input drives one action: whatever else was on this input is unbound rather than left to fight it.
+            std::string unbound;
+            for (int i = static_cast<int>(p.edit.bindings.size()) - 1; i >= 0; --i) {
+                if (i == p.rebind) continue;
+                const Binding& o = p.edit.bindings[static_cast<std::size_t>(i)];
+                if (!(o.in == id) || o.ctx != ctx) continue;
+                if (!unbound.empty()) unbound += " / ";
+                unbound += act_label(o.act);
+                p.edit.bindings.erase(p.edit.bindings.begin() + i);
+            }
+            if (unbound.empty()) {
                 set_notice(p, std::string(tr("已绑定 ", "Bound ")) + name, false);
             } else {
-                const Binding& o = p.edit.bindings[static_cast<std::size_t>(other[0])];
-                set_notice(p, name + tr(" 与以下操作冲突：", " conflicts with: ") + act_label(o.act), true);
+                set_notice(p, std::string(tr("已绑定 ", "Bound ")) + name + tr("，并解绑了 ", "; unbound ") + unbound, false);
             }
         }
         p.rebind = -1;
     } else if ((p.rebind >= 0 || p.fps_capture) && !host.capturing()) {
+        // A row added for "bind another key" carries no input yet: drop it when the capture is cancelled.
+        if (p.rebind >= 0) {
+            p.edit.bindings.erase(std::remove_if(p.edit.bindings.begin(), p.edit.bindings.end(),
+                                                 [](const Binding& b) { return b.in.kind == InKind::None; }),
+                                  p.edit.bindings.end());
+        }
         p.rebind = -1;
         p.fps_capture = false;
         set_notice(p, tr("已取消按键捕获", "Capture cancelled"), false);
@@ -998,13 +1054,13 @@ bool card_choice(const char* id, const char* lzh, const char* len, const char* d
 }
 
 bool card_choice_vec(const char* id, const char* lzh, const char* len, const char* dzh, const char* den,
-                     int* idx, const std::vector<std::string>& items, bool restart = false) {
+                     int* idx, const std::vector<std::string>& items, bool restart = false, bool live = false) {
     const int count = static_cast<int>(items.size());
     if (count <= 0) return false;
     *idx = std::clamp(*idx, 0, count - 1);
     std::string disp = items[static_cast<std::size_t>(*idx)];
     if (disp.size() > 26) disp = disp.substr(0, 23) + "...";
-    const int s = draw_card_raw(id, tr(lzh, len), disp.c_str(), tr(dzh, den), count > 1, restart, false, false, false);
+    const int s = draw_card_raw(id, tr(lzh, len), disp.c_str(), tr(dzh, den), count > 1, restart, live, false, false);
     if (count > 1 && s == -1) {
         *idx = (*idx + count - 1) % count;
         return true;
@@ -1084,21 +1140,57 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     pane_begin("tab_display", bottom_h);
 
     card_group("窗口与输出", "Window & Output");
-    {   // the output resolution: what the game renders its final picture at (and is told its TV is, [am] resolution); the upscaler
-        // modes on the Graphics page are shares of it. Not the window: a 4K output in a smaller window is scaled down to it.
-        static constexpr int kOutH[] = {1080, 1440, 2160};
-        static constexpr const char* kOutZh[] = {"1920x1080 (1080p)", "2560x1440 (1440p)", "3840x2160 (4K)"};
-        static constexpr const char* kOutEn[] = {"1920x1080 (1080p)", "2560x1440 (1440p)", "3840x2160 (4K)"};
-        int oi = 0;
-        for (int i = 0; i < 3; ++i)
-            if (std::abs(kOutH[i] - p.edit.game3d.out_height) < std::abs(kOutH[oi] - p.edit.game3d.out_height)) oi = i;
-        if (card_choice("out_res", "输出分辨率", "Output resolution",
-                        "游戏最终画面的分辨率（相当于主机所接电视的分辨率）。「画质」页的超分模式按它的百分比渲染 3D 场景。通常设为显示器的分辨率；它与窗口大小无关，窗口更小时画面会缩小显示。重启后生效。",
-                        "The resolution the game renders its final picture at (the TV resolution the console would be connected to). The "
-                        "upscaler modes on the Graphics page render the 3D scene at a share of it. Usually your monitor's resolution; it is "
-                        "not the window size - a smaller window shows it scaled down. Takes effect after a restart.",
-                        &oi, kOutZh, kOutEn, 3, true)) {
-            p.edit.game3d.out_height = kOutH[oi];
+    {   // the output resolution: what the game renders its final picture at (and initial window size); the upscaler
+        // modes on the Graphics page are shares of it. Not the window when smaller: a 4K output in a smaller window scales down.
+        static constexpr const char* kOutKeys[] = {
+            "", "1920x1080", "2560x1440", "3840x2160",
+            "1920x1200", "2560x1600",
+            "2560x1080", "3440x1440", "3840x1600", "5120x1440",
+        };
+        static constexpr const char* kOutZh[] = {
+            "自动 (跟随窗口/显示尺寸)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3840x2160 (4K 16:9)",
+            "1920x1200 (16:10)",          "2560x1600 (16:10)",
+            "2560x1080 (21:9)",           "3440x1440 (21:9)",  "3840x1600 (24:10)", "5120x1440 (32:9)",
+        };
+        static constexpr const char* kOutEn[] = {
+            "Auto (follow the window)", "1920x1080 (16:9)", "2560x1440 (16:9)", "3840x2160 (4K 16:9)",
+            "1920x1200 (16:10)",       "2560x1600 (16:10)",
+            "2560x1080 (21:9)",        "3440x1440 (21:9)",  "3840x1600 (24:10)", "5120x1440 (32:9)",
+        };
+        std::vector<std::string> keys(kOutKeys, kOutKeys + (sizeof kOutKeys / sizeof kOutKeys[0]));
+        std::vector<std::string> labels;
+        labels.reserve(keys.size() + 1);
+        for (size_t i = 0; i < keys.size(); ++i) labels.emplace_back(g_zh ? kOutZh[i] : kOutEn[i]);
+        int oi = -1;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (p.edit.game3d.out_res == keys[i]) { oi = static_cast<int>(i); break; }
+        }
+        if (oi < 0) {
+            oi = static_cast<int>(keys.size());
+            keys.push_back(p.edit.game3d.out_res);
+            labels.push_back(p.edit.game3d.out_res);
+        }
+        const bool out_live = can_apply_resolution_live(p.edit.game3d.out_res, p.edit.game3d.res_preset, p.edit.game3d.ultrawide);
+        if (card_choice_vec("out_res", "输出分辨率", "Output resolution",
+                            "游戏最终画面的分辨率（支持 16:9、16:10、21:9、24:10 与 32:9）。「自动」跟随窗口/显示尺寸（窗口改大小后实时跟随）；固定档位只固定画面尺寸、不改变窗口：窗口更大时整体放大（例如 4K 窗口配 1080p 输出，2D 界面会略糊，想保持界面锐利请用「画质」页的渲染档位），窗口更小时缩小显示。「画质」页的超分模式按它的百分比渲染 3D 场景。各固定超分档位下点「应用并保存」后实时生效；主机原版动态分辨率或手动覆盖配置需重启生效。",
+                            "The resolution the game renders its final picture at (supports 16:9, 16:10, 21:9, 24:10 and 32:9). Auto follows the window/display size live when the window is resized; a fixed preset only fixes the picture size and leaves the window alone: a larger window scales the picture up (e.g. a 4K window with a 1080p output makes the 2D UI softer - use the Graphics render tier to keep the UI sharp), a smaller window scales it down. The upscaler renders 3D scenes as a share of it. Fixed upscaler tiers apply live; Console dynamic resolution or manual scale overrides require a restart.",
+                            &oi, labels, !out_live, out_live)) {
+            p.edit.game3d.out_res = keys[static_cast<size_t>(oi)];
+            mark(p);
+        }
+    }
+
+    {
+        static constexpr const char* kUwZh[] = {"自动 (超宽 / 16:10 自适应)", "关闭 (锁定 16:9)"};
+        static constexpr const char* kUwEn[] = {"Auto (Ultrawide / 16:10 adaptive)", "Off (Lock 16:9)"};
+        int uwi = (p.edit.game3d.ultrawide == "off") ? 1 : 0;
+        const bool uw_live = has_live_resolution_callback() &&
+                             can_apply_resolution_live(p.edit.game3d.out_res, p.edit.game3d.res_preset, p.edit.game3d.ultrawide);
+        if (card_choice("uw_mode", "超宽屏 / 非 16:9 自适应", "Ultrawide / non-16:9 adaptive",
+                        "当屏幕或窗口宽于/窄于 16:9（如 21:9、32:9 或 16:10）时，3D 场景按实际视野比例铺满，2D 界面、HUD、菜单与 CG 影片保持居中 16:9 并在两侧或上下留黑边。关闭则始终按 16:9 渲染。固定超分档位下点「应用并保存」后实时生效。",
+                        "When the display or window is wider or taller than 16:9 (e.g. 21:9, 32:9 or 16:10), 3D scenes fill the active aspect ratio while 2D UI, HUD, menus and CG movies stay centered at 16:9 with black bars. Off forces 16:9. Applies live under fixed upscaler tiers.",
+                        &uwi, kUwZh, kUwEn, 2, !uw_live, uw_live)) {
+            p.edit.game3d.ultrawide = (uwi == 1) ? "off" : "auto";
             mark(p);
         }
     }
@@ -1131,8 +1223,8 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     for (int i = 0; i < kSizePresetCount; ++i)
         if (kSizePresets[i][0] == d.width && kSizePresets[i][1] == d.height) preset = i;
     if (card_choice("wsize", "窗口大小 (仅窗口模式)", "Window size (windowed mode only)",
-                    "窗口模式下窗口在桌面上的大小（重启后会记住）；自动模式跟随显示器分辨率（上限 1440p）。全屏时不起作用；不改变游戏的输出分辨率，只改变画面显示的大小。",
-                    "How large the window is on the desktop in windowed mode (remembered on restart); Auto follows display (capped at 1440p). No effect in fullscreen; it does not change the game's output resolution, only how large the picture is shown.",
+                    "窗口模式下窗口在桌面上的大小（重启后会记住）；自动模式跟随显示器分辨率（上限 1440p）。全屏时不起作用。不改变游戏的输出分辨率；「输出分辨率：自动」会跟随本设置实时变化，固定档位下本设置只缩放画面（「保持画面比例」加黑边）。",
+                    "How large the window is on the desktop in windowed mode (remembered on restart); Auto follows display (capped at 1440p). No effect in fullscreen. It does not change the game's output resolution: Auto output follows it live, a fixed output is only scaled to this window (Keep aspect ratio adds the bars).",
                     &preset, kSizeLabelsZh, kSizeLabelsEn, kSizePresetCount)) {
         d.width = kSizePresets[preset][0];
         d.height = kSizePresets[preset][1];
@@ -1151,9 +1243,9 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
         }
     }
 
-    if (card_toggle("keep_ar", "保持 16:9 画面比例", "Keep 16:9 aspect ratio",
-                    "在非 16:9 屏幕上两侧/上下留黑边，避免画面拉伸变形。点击应用后实时生效。",
-                    "Letterbox / pillarbox on non-16:9 displays instead of stretching. Applies live.", &d.keep_aspect)) {
+    if (card_toggle("keep_ar", "保持画面比例", "Keep aspect ratio",
+                    "按当前输出比例居中显示（超宽屏或 16:10 下保持实际画面比例，16:9 模式下保留黑边），避免窗口缩放导致拉伸变形。点击应用后实时生效。",
+                    "Letterbox / pillarbox to preserve the active output aspect ratio instead of stretching. Applies live.", &d.keep_aspect)) {
         mark(p);
     }
 
@@ -1217,6 +1309,8 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
 }
 
 // ---- Tab 1: Graphics ----------------------------------------------------------------------------------------------------------------
+void draw_game_choices(const GameDefaults& gd, const GameToggle& t, Page& p);
+
 void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     DisplaySettings& d = p.edit.display;
     Game3dSettings& g3d = p.edit.game3d;
@@ -1241,21 +1335,27 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         const bool is_dlss = g3d.upscaler == "dlss", is_off = g3d.upscaler == "bilinear";
         const char* const* mzh = is_dlss ? kModeDlssZh : is_off ? kModeOffZh : kModeTemporalZh;
         const char* const* men = is_dlss ? kModeDlssEn : is_off ? kModeOffEn : kModeTemporalEn;
+        const double cur_share = kRenderQuality[std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1)].share;
+        const bool rq_live = cur_share > 0.0 && (has_live_resolution_callback()
+                                                     ? can_apply_resolution_live(g3d.out_res, g3d.res_preset, g3d.ultrawide)
+                                                     : nvn::render_quality_live_supported());
         if (card_choice("game_res", is_dlss ? "DLSS 模式" : is_off ? "渲染分辨率" : "超分模式",
                         is_dlss ? "DLSS mode" : is_off ? "Render resolution" : "Upscaler mode",
-                        "3D 场景按输出分辨率的百分比渲染，再放大到输出；百分比越低越快、越模糊。分辨率固定，不会动态下降。「主机原版」= 游戏自己的动态 720p。重启后生效。",
+                        "3D 场景按输出分辨率的百分比渲染，再放大到输出；百分比越低越快、越模糊。分辨率固定，不会动态下降。各固定档位点「应用并保存」后实时生效；「主机原版」= 游戏自己的动态 720p（需重启生效）。",
                         "The 3D scene renders at this share of the output and is brought up to it: lower is faster and softer. The resolution "
-                        "stays fixed (no dynamic drops). Console = the game's own dynamic 720p. Takes effect after a restart.",
-                        &g3d.res_preset, mzh, men, kGameResCount, true)) {
+                        "stays fixed (no dynamic drops). Fixed presets apply live; Console = the game's own dynamic 720p (restart).",
+                        &g3d.res_preset, mzh, men, kGameResCount, !rq_live, rq_live)) {
             mark(p);
         }
+        int prev_out_w = 1920, prev_out_h = 1080;
+        resolve_preview_output_size(g3d.out_res, g3d.ultrawide, &prev_out_w, &prev_out_h);
         {   // the size this mode renders at, so the percentages mean something
-            const int out_h = render_output_height(), out_w = out_h * 16 / 9;
-            const double share = kRenderQuality[std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1)].share;
+            const double share = cur_share;
             char line[160];
             if (share > 0.0) {
-                const int in_h = static_cast<int>(std::lround(out_h * share)), in_w = static_cast<int>(std::lround(out_w * share));
-                std::snprintf(line, sizeof line, tr("渲染 %dx%d -> 输出 %dx%d（输出分辨率见「显示」页）", "Renders %dx%d -> output %dx%d (output resolution: Display page)"), in_w, in_h, out_w, out_h);
+                const int in_w = static_cast<int>(std::llround(prev_out_w * share * 0.5) * 2);
+                const int in_h = static_cast<int>(std::llround(prev_out_h * share * 0.5) * 2);
+                std::snprintf(line, sizeof line, tr("渲染 %dx%d -> 输出 %dx%d（输出分辨率见「显示」页）", "Renders %dx%d -> output %dx%d (output resolution: Display page)"), in_w, in_h, prev_out_w, prev_out_h);
             } else {
                 std::snprintf(line, sizeof line, "%s", tr("渲染 最高 1280x720（游戏动态分辨率）-> 1920x1080 -> 窗口",
                                                          "Renders up to 1280x720 (the game's dynamic resolution) -> 1920x1080 -> the window"));
@@ -1263,7 +1363,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             ImGui::TextDisabled("%s", line);
         }
         // A hint, not a gate: native 4K plus the capture's copies is what runs out of video memory first on small cards.
-        if (g3d.res_preset == 0 && render_output_height() >= 2160 && nvn::mirror_device_vram() < (10ull << 30)) {
+        if (g3d.res_preset == 0 && (prev_out_w >= 3840 || prev_out_h >= 2160) && nvn::mirror_device_vram() < (10ull << 30)) {
             ImGui::PushStyleColor(ImGuiCol_Text, kGold);
             ImGui::TextWrapped("%s", tr("注意：这台显卡的显存不到 10 GB，4K 会与 mirror capture 的拷贝（约 2–3.5 GiB）叠加，"
                                         "附加内容场景最容易撑不住；较低的档位更稳。",
@@ -1311,7 +1411,8 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     if (card_button("pic_vivid", "鲜艳通透预设", "Preset: Vivid",
                     "适度提升通透度：对比度 1.10、饱和度 1.15、黑位 -0.03，可有效消除画面灰蒙感，实时生效。",
-                    "Modest boost: contrast 1.10, saturation 1.15, black level -0.03. Live preview.")) {
+                    "Modest boost: contrast 1.10, saturation 1.15, black level -0.03. Live preview.",
+                    pic.vivid() ? tr("当前", "Active") : "")) {
         if (extras::picture_preset("vivid", &pic)) {
             extras::set_picture_live(pic);
             mark(p);
@@ -1423,21 +1524,35 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
 
     card_group("HDR 高动态范围输出", "HDR Output");
+    // Native uses the HDR levels a game declares (nn::vi / NVN window metadata); offered only when the running game declares them
+    const extras::HdrState hst = extras::hdr_state();
+    const bool game_levels = hst.game_standard_nits >= 80.0f || hst.game_max_cll > 0.0f;
+    // started in HDR: mode and format switch live; started with HDR off: turning it on needs a restart
+    const bool hdr_live = hst.scene_hdr;
     int hmode = static_cast<int>(hdr.mode);
     if (card_choice("hdr_mode", "HDR 模式", "HDR mode",
-                    "开启需显示器及 Windows 系统均开启 HDR。「Switch 2 原生 HDR」使用游戏原版 HDR 色调映射参数。\n\n选「自动」，Windows 开启 HDR 时就会使用 HDR。修改后需重启游戏。",
-                    "Requires an HDR display with Windows HDR enabled.\n\n"
-                    "Choose Auto to use HDR whenever Windows has HDR on. Restart the game after changing it.",
-                    &hmode, kHdrModeZh, kHdrModeEn, 4, true)) {
+                    "需要显示器和 Windows 都开启 HDR。游戏以 HDR 启动时可随时切换；以「关闭」启动时，开启 HDR 需要重启游戏。\n\n选「自动」，Windows 开启 HDR 时就会使用 HDR。",
+                    "Needs an HDR display with Windows HDR turned on. Switches right away when the game started with HDR; if it started with HDR off, "
+                    "turning HDR on needs a restart.\n\nChoose Auto to use HDR whenever Windows has HDR on.",
+                    &hmode, kHdrModeZh, kHdrModeEn, game_levels || hmode == 3 ? 4 : 3, !hdr_live, hdr_live)) {
         hdr.mode = static_cast<extras::HdrMode>(hmode);
+        mark(p);
+    }
+    int hstyle = static_cast<int>(hdr.style);
+    if (card_choice("hdr_style", "HDR 风格", "HDR style",
+                    "「准确」保留游戏原本的画面，只加上游戏里真实存在的高光亮度。「鲜艳」把画面拉伸得更亮、更有冲击力。\n\n想看到美术设计的原貌就选「准确」；想要更亮的画面就选「鲜艳」，再用「HDR 高光增强」调整。",
+                    "Accurate keeps the game's own picture and adds only the brightness its highlights really have. Vivid stretches the picture for a brighter, punchier look.\n\n"
+                    "Choose Accurate to see the game as its artists made it. Choose Vivid for a brighter look, then adjust it with HDR highlight boost.",
+                    &hstyle, kHdrStyleZh, kHdrStyleEn, 2, false, true)) {
+        hdr.style = static_cast<extras::HdrStyle>(hstyle);
         mark(p);
     }
     int hfmt = static_cast<int>(hdr.format);
     if (card_choice("hdr_fmt", "HDR 信号格式", "HDR format",
-                    "发送给显示器的信号格式：HDR10 或 scRGB，自动会优先选用显示器原生支持的 HDR10。\n\n保持「自动」。只有显示器或录制软件需要 scRGB 时才修改。修改后需重启游戏。",
+                    "发送给显示器的信号格式：HDR10 或 scRGB，自动会优先选用显示器原生支持的 HDR10。\n\n保持「自动」。只有显示器或录制软件需要 scRGB 时才修改。",
                     "Signal format sent to display (HDR10 or scRGB).\n\n"
-                    "Leave this on Auto. Only change it if your display or recording software needs scRGB. Restart the game after changing it.",
-                    &hfmt, kHdrFmtZh, kHdrFmtEn, 3, true)) {
+                    "Leave this on Auto. Only change it if your display or recording software needs scRGB.",
+                    &hfmt, kHdrFmtZh, kHdrFmtEn, 3, !hdr_live, hdr_live)) {
         hdr.format = static_cast<extras::HdrFormat>(hfmt);
         mark(p);
     }
@@ -1462,7 +1577,7 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         mark(p);
     }
     const SliderHint h_boost = hint_boost(hdr.highlight_boost);
-    if (card_slider_f("hdr_boost", "HDR 高光增强", "HDR highlight boost",
+    if (hdr.style == extras::HdrStyle::Vivid && card_slider_f("hdr_boost", "HDR 高光增强", "HDR highlight boost",
                       "控制高光向峰值亮度扩展的幅度，0.00 接近 SDR，1.00 标准 HDR。\n\n调高直到太阳和反光闪耀；如果明亮的天空变成一片白，就调低。",
                       "Expands highlights toward peak brightness.\n\n"
                       "Raise it until the sun and reflections sparkle. Lower it if bright skies turn into plain white.",
@@ -1511,6 +1626,33 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                         &ci, kCapZh, kCapEn, 3, true)) {
             g3d.capture = kCapKeys[ci];
             mark(p);
+        }
+    }
+    {
+        static const char* const kHwVals[] = {"auto", "vulkan", "cuda", "d3d11va"};
+        static const char* const kHwZh[] = {"自动（按显卡阶梯）", "Vulkan Video", "CUDA / NVDEC（N 卡）", "D3D11VA"};
+        static const char* const kHwEn[] = {"Auto (per-GPU ladder)", "Vulkan Video", "CUDA / NVDEC (NVIDIA)", "D3D11VA"};
+        std::string b = config_get_str("media", "hwdec_backend", "auto");
+        for (char& ch : b) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        int cur = 0;
+        if (b == "vulkan") cur = 1;
+        else if (b == "cuda" || b == "nvdec") cur = 2;
+        else if (b == "d3d11va" || b == "d3d11") cur = 3;
+        if (card_choice("hwdec_backend", "过场视频硬解后端", "Cutscene hwdec backend",
+                        "控制播片与回忆过场（VP8/VP9/AV1）的 GPU 硬解接口。自动按显卡阶梯回退（N 卡为 Vulkan -> CUDA -> D3D11VA）。"
+                        "若 N 卡在回忆/过场中出现花屏或色块（#206），请切为 CUDA / NVDEC 并重启游戏。写入 [media] hwdec_backend。",
+                        "Selects the GPU hardware decode API for cutscenes and flashbacks (VP8/VP9/AV1). Auto walks the per-GPU ladder "
+                        "(NVIDIA: Vulkan -> CUDA -> D3D11VA). If NVIDIA shows corrupted or garbled cutscene video (#206), switch to "
+                        "CUDA / NVDEC and restart. Writes [media] hwdec_backend.",
+                        &cur, kHwZh, kHwEn, 4, true)) {
+            std::string err;
+            if (!config_write("media", "hwdec_backend", kHwVals[cur], &err)) {
+                set_notice(p, std::string(tr("无法写入 media/hwdec_backend：", "Could not save media/hwdec_backend: ")) + err, true);
+            } else {
+                set_notice(p, tr("过场硬解后端已保存，重启游戏生效", "Cutscene hwdec backend saved; takes effect after restart"), false);
+            }
         }
     }
 
@@ -1577,16 +1719,57 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
 
     pane_begin("tab_controls", bottom_h);
 
-    card_group("手柄参数设置 (应用后实时生效)", "Gamepad Tuning (Live)");
-    if (card_toggle("abxy_lbl", "按键按标识映射 (Xbox A = Switch A)", "Buttons by label (A=A)",
-                    "开启：Xbox 手柄下键 A 对应 Switch A（确认）、右键 B 对应取消。关闭：按任天堂物理位置，右键对应 A（确认）、下键对应 B（取消）。",
-                    "On: Xbox bottom A acts as Switch A. Off: Nintendo positional layout (east button = Switch A).",
-                    &pad.label_abxy, false, true)) {
-        mark(p);
+    card_group("手柄参数设置 (实时生效)", "Gamepad Tuning (Live)");
+    {
+        static const char* const kPromptZh[] = {"自动识别 (推荐)", "任天堂 Switch", "微软 Xbox", "索尼 PlayStation", "键盘鼠标"};
+        static const char* const kPromptEn[] = {"Auto (recommended)", "Nintendo Switch", "Xbox", "PlayStation", "Keyboard & Mouse"};
+        int ps_idx = 0;
+        switch (p.edit.prompts.style) {
+            case PromptStyle::Switch:      ps_idx = 1; break;
+            case PromptStyle::Xbox:        ps_idx = 2; break;
+            case PromptStyle::PlayStation: ps_idx = 3; break;
+            case PromptStyle::Keyboard:    ps_idx = 4; break;
+            default:                       ps_idx = 0; break;
+        }
+        if (card_choice("prompt_style", "手柄类型 / 按键提示", "Controller / Prompts",
+                        "只需选择你正在使用的手柄（或保持自动识别）。微软/索尼手柄在菜单与大地图自动采用 A/× 确定、B/○ 取消，进入战斗后自动切换为与手柄位置对齐的菱形战技盘与 QTE 提示；选「键盘鼠标」则每个按键提示直接显示你在控制设置里绑定的键（如 E、空格、鼠标左键），改键后立即跟随。切换立即生效。",
+                        "Pick your controller (or leave on Auto). Xbox/PlayStation use A/Cross to confirm and B/Circle to cancel outside battle, and automatically align battle arts diamond & QTE prompts in combat. Keyboard & Mouse shows the key you bound for each button instead of a pad glyph, and follows a rebind at once.",
+                        &ps_idx, kPromptZh, kPromptEn, 5, false, true)) {
+            static const PromptStyle kMap[] = {PromptStyle::Auto, PromptStyle::Switch, PromptStyle::Xbox, PromptStyle::PlayStation,
+                                               PromptStyle::Keyboard};
+            p.edit.prompts.style = kMap[ps_idx];
+            p.edit.pad.label_abxy = false;
+            Settings cur = host.settings();
+            cur.prompts.style = p.edit.prompts.style;
+            cur.pad.label_abxy = false;
+            host.apply(cur);
+        }
+        // Issue #146: which button confirms on a pad that is not a Switch pad. The pad mapping and the glyphs both follow this, so the
+        // icon on screen always names the button that works. Hidden for the Switch style, where the diamond is the console's own.
+        if (p.edit.prompts.style != PromptStyle::Switch && p.edit.prompts.style != PromptStyle::Keyboard) {
+            static const char* const kConfirmZh[] = {"南侧确认 (A / ✕)", "东侧确认 (B / ○)"};
+            static const char* const kConfirmEn[] = {"South confirms (A / Cross)", "East confirms (B / Circle)"};
+            int cf_idx = (p.edit.prompts.confirm == ConfirmButton::East) ? 1 : 0;
+            if (card_choice("prompt_confirm", "确认键", "Confirm button",
+                            "非 Switch 手柄在菜单与野外用哪个键确认：南侧是 Xbox A / PlayStation ✕（默认，与之前所有版本一致），东侧是 Xbox B / PlayStation ○（日式习惯）。手柄映射和屏幕上的按键图标会一起改，选完立即生效；战斗里的战技盘与 QTE 始终按菱形位置排列，不受此项影响。",
+                            "On a pad that is not a Switch pad, which button confirms in menus and the field: South is the Xbox A / PlayStation Cross (the default, as every build before), East is the Xbox B / PlayStation Circle (the Japanese convention). The pad mapping and the on-screen icons change together and take effect at once; the battle arts diamond and QTE stay positional either way.",
+                            &cf_idx, kConfirmZh, kConfirmEn, 2, false, true)) {
+                p.edit.prompts.confirm = (cf_idx == 1) ? ConfirmButton::East : ConfirmButton::South;
+                Settings cur = host.settings();
+                cur.prompts.confirm = p.edit.prompts.confirm;
+                host.apply(cur);
+            }
+        }
     }
     if (card_slider_f("ls_dz", "左摇杆死区", "Left stick dead zone",
                       "过滤左摇杆（移动）中心轻微漂移，数值越大需要推得越远才开始响应。",
                       "Filters minor left-stick drift near centre.", &pad.stick_deadzone, 0.0, 0.50, 0.02, "%.2f", false, true)) {
+        mark(p);
+    }
+    if (card_slider_f("ls_max", "左摇杆满推量程", "Left stick outer range",
+                      "达到满速奔跑所需的推杆幅度（0.50 ~ 1.00，实时生效）。如果摇杆推到底只报 0.90 导致人物只能慢走，调低此项即可。",
+                      "Stick travel that counts as full deflection (0.50 - 1.00, live). Lower this if full tilt only reaches ~0.9 and makes the character walk.",
+                      &pad.stick_max, 0.50, 1.00, 0.02, "%.2f", false, true)) {
         mark(p);
     }
     if (card_slider_f("rs_dz", "右摇杆死区", "Right stick dead zone",
@@ -1594,9 +1777,63 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
                       "Filters minor right-stick drift near centre.", &pad.right_deadzone, 0.0, 0.50, 0.02, "%.2f", false, true)) {
         mark(p);
     }
+    {   // Stick calibration (issue #76): a stick that rests off zero cannot be fixed by a dead zone - the dead zone
+        // removes the small signal, but the axis still leans, so one direction walks slowly (left) or the camera
+        // creeps (right). The measured rest position is subtracted from the raw axis before the dead zone.
+        const nxrt::play::LivePadConfig lp = nxrt::play::live_pad_config();
+        auto stick_calibration = [&](const char* id, const char* zh, const char* en, float rawX, float rawY, int* cx, int* cy) {
+            ImGui::PushID(id);
+            ImGui::TextColored(kDimText, "%s  x %+.2f  y %+.2f", tr(zh, en), rawX, rawY);
+            ImGui::SameLine();
+            if (ImGui::SmallButton(tr("以此为中位", "Set centre here"))) {
+                *cx = static_cast<int>(std::lround(static_cast<double>(rawX) * 32767.0));
+                *cy = static_cast<int>(std::lround(static_cast<double>(rawY) * 32767.0));
+                mark(p);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton(tr("清除校准", "Clear"))) {
+                *cx = *cy = 0;
+                mark(p);
+            }
+            double dx = static_cast<double>(*cx), dy = static_cast<double>(*cy);
+            const std::string sid_x = std::string(id) + "_x", sid_y = std::string(id) + "_y";
+            if (card_slider_f(sid_x.c_str(), "中位 X", "Centre X",
+                              "静止时摇杆报出的 X 值（原始单位）。手柄用久了会偏向一侧，把静止位置设成中位即可抵消。",
+                              "The X the stick reports at rest, in raw units. A worn stick leans one way and that direction then walks slowly.",
+                              &dx, -8000.0, 8000.0, 25.0, "%.0f", false, true)) {
+                *cx = static_cast<int>(std::lround(dx));
+                mark(p);
+            }
+            if (card_slider_f(sid_y.c_str(), "中位 Y", "Centre Y",
+                              "同上，Y 轴。先按住不动，看上面的原始值稳定后点「以此为中位」。",
+                              "Same for Y. Hold the stick still, watch the raw value settle, then press Set centre here.",
+                              &dy, -8000.0, 8000.0, 25.0, "%.0f", false, true)) {
+                *cy = static_cast<int>(std::lround(dy));
+                mark(p);
+            }
+            ImGui::PopID();
+        };
+        stick_calibration("ls_cal", "左摇杆原始值:", "Left stick, raw:", lp.raw_ls_x, lp.raw_ls_y,
+                          &p.edit.pad.ls_center_x, &p.edit.pad.ls_center_y);
+        stick_calibration("rs_cal", "右摇杆原始值:", "Right stick, raw:", lp.raw_rs_x, lp.raw_rs_y,
+                          &p.edit.pad.rs_center_x, &p.edit.pad.rs_center_y);
+    }
     if (card_slider_f("look_s", "右摇杆视角灵敏度", "Right-stick look sensitivity",
                       "控制手柄右摇杆旋转镜头的速度倍率（0.25x ~ 3.00x，实时生效）。",
                       "Multiplier for right-stick camera rotation speed (0.25x - 3.00x).", &pad.look_sens, 0.25, 3.00, 0.05, "%.2fx", false, true)) {
+        mark(p);
+    }
+    card_group("鼠标 (应用后实时生效)", "Mouse (Live)");
+    if (card_toggle("mouse_cap", "鼠标锁定视角", "Mouse camera capture",
+                    "开启：游戏聚焦时锁定指针并旋转视角。关闭：释放鼠标指针，适合纯手柄或窗口多任务（实时生效）。",
+                    "On: capture pointer for mouse camera while focused. Off: leave the cursor free (applies live).",
+                    &p.edit.mouse.camera_capture, false, true)) {
+        mark(p);
+    }
+    if (card_slider_f("mouse_scale", "鼠标灵敏度", "Mouse sensitivity",
+                      "鼠标移动多少计数让右摇杆满偏：数值越小转得越快（1 ~ 60）。",
+                      "Mouse counts for a fully deflected right stick: smaller turns faster (1 - 60).",
+                      &p.edit.mouse.stick_scale, 1.0, 60.0, 1.0, "%.0f", false, true)) {
         mark(p);
     }
     if (card_toggle("pad_invy", "反转手柄垂直视角", "Invert right-stick Y",
@@ -1631,27 +1868,204 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
     }
     ImGui::PopItemFlag();
 
-    card_group("当前键位速查表 (实时映射)", "Active Controls Reference");
-    card_button("kb_move", "角色移动 (左摇杆)", "Move (Left Stick)",
-                "键盘 WASD 或方向键控制左摇杆移动；连接手柄后直接用左摇杆。",
-                "Keyboard WASD or Arrow keys control Left Stick.", "WASD / 方向键");
-    card_button("kb_cam", "旋转视角 (右摇杆)", "Camera (Right Stick)",
-                "键盘 I / J / K / L 控制视角转动；连接手柄后直接用右摇杆。",
-                "Keyboard I / J / K / L control Right Stick camera.", "I / J / K / L");
-    card_button("kb_abxy", "确认 / 取消 / 功用键 (A B X Y)", "Face Buttons (A B X Y)",
-                "空格或回车 = A（确认），退格或 Esc = B（取消），U = X（快传/菜单），O = Y。",
-                "Space/Enter = A, Backspace/Esc = B, U = X, O = Y.", "Space / Back / U / O");
-    card_button("kb_shld", "肩键与扳机 (L / R / ZL / ZR)", "Shoulders & Triggers",
-                "Q = L，E = R，数字键 1 = ZL，数字键 2 = ZR。",
-                "Q = L, E = R, 1 = ZL, 2 = ZR.", "Q / E / 1 / 2");
-    card_button("kb_sys", "菜单 / 地图 / 摇杆下压", "PLUS / MINUS / L3 / R3",
-                "Tab 或 + = PLUS（主菜单），- = MINUS，Shift = 左摇杆按下，Ctrl = 右摇杆按下；手柄同时按 - 与 + 可呼出本 F1 菜单。",
-                "Tab/+ = PLUS, - = MINUS, Shift/Ctrl = L3/R3. Gamepad MINUS + PLUS toggles F1 menu.", "Tab / - / Shift / Ctrl");
+    // Generated from the bindings that are actually loaded, and editable in place: a key chip starts a capture for
+    // that row, "x" removes it, "+" adds another key to the action. Conflicts unbind the other action (see
+    // poll_capture), so one input never drives two things.
+    card_group("按键绑定（点按键重新绑定 · × 移除 · + 增加）", "Key bindings (click a key to rebind · × remove · + add)");
+    // Resetting the keys is its own action: the footer's Defaults button reloads every setting, which is a heavy way
+    // to undo one bad rebind.
+    if (ImGui::SmallButton(tr("恢复默认按键", "Reset keys"))) {
+        p.edit.bindings = host.factory().bindings;
+        mark(p);
+        set_notice(p, tr("按键已恢复默认，点「应用并保存」生效", "Keys back to the factory set; Apply & Save to keep it"), false);
+    }
+    {
+        static const Act kOrder[] = {
+            Act::MoveForward, Act::MoveBack, Act::MoveLeft, Act::MoveRight,
+            Act::LookUp, Act::LookDown, Act::LookLeft, Act::LookRight,
+            Act::BtnA, Act::BtnB, Act::BtnX, Act::BtnY,
+            Act::BtnL, Act::BtnR, Act::BtnZL, Act::BtnZR,
+            Act::DpadUp, Act::DpadDown, Act::DpadLeft, Act::DpadRight,
+            Act::BtnPlus, Act::BtnMinus, Act::BtnLStick, Act::BtnRStick,
+            Act::SetA1, Act::SetA2, Act::SetA3, Act::SetA4,
+        };
+        auto is_game_labeled = [](Act a) {
+            const GameVocabulary* v = game_vocabulary();
+            if (!v || !v->labels) return false;
+            for (unsigned i = 0; i < v->label_count; ++i)
+                if (v->labels[i].act == a && v->labels[i].label) return true;
+            return false;
+        };
+        int shown = 0;
+        int erase_at = -1;
+        for (Act a : kOrder) {
+            if ((a == Act::SetA1 || a == Act::SetA2 || a == Act::SetA3 || a == Act::SetA4) && !is_game_labeled(a))
+                continue;
+            std::vector<int> rows;
+            for (int i = 0; i < static_cast<int>(p.edit.bindings.size()); ++i) {
+                const Binding& b = p.edit.bindings[static_cast<std::size_t>(i)];
+                if (b.act != a || b.in.kind == InKind::None) continue;
+                if (b.ctx != Ctx::All && b.ctx != Ctx::Menu) continue;   // the layers that apply while the game runs
+                rows.push_back(i);
+            }
+            ++shown;
+            ImGui::TextUnformatted(act_label(a));
+            ImGui::SameLine(230.0f);
+            if (rows.empty()) {
+                ImGui::TextColored(kDimText, "%s", tr("（未绑定）", "(unbound)"));
+                ImGui::SameLine();
+            }
+            for (int idx : rows) {
+                ImGui::PushID(idx);
+                const std::string nm = pretty_input(p.edit.bindings[static_cast<std::size_t>(idx)].in);
+                if (ImGui::SmallButton(nm.c_str())) {
+                    p.rebind = idx;
+                    host.begin_capture();
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("×")) erase_at = idx;
+                ImGui::PopID();
+                ImGui::SameLine();
+            }
+            ImGui::PushID(1000 + static_cast<int>(a));
+            if (ImGui::SmallButton("+")) {
+                p.edit.bindings.push_back(Binding{InputId{}, Ctx::All, a, Trig::Press, 0});
+                p.rebind = static_cast<int>(p.edit.bindings.size()) - 1;
+                mark(p);
+                host.begin_capture();
+            }
+            ImGui::PopID();
+        }
+        if (shown == 0) ImGui::TextColored(kDimText, "%s", tr("（没有任何绑定）", "(no bindings)"));
+        if (erase_at >= 0) {
+            p.edit.bindings.erase(p.edit.bindings.begin() + erase_at);
+            mark(p);
+            set_notice(p, tr("已删除该按键绑定", "Binding removed"), false);
+        }
+    }
+    ImGui::TextColored(kDimText, "%s", tr("鼠标灵敏度在「鼠标」分组里调；按 F1（或手柄同时按 - 与 +）呼出本菜单。",
+                                         "Mouse sensitivity is in the Mouse group above; gamepad MINUS + PLUS opens this menu."));
 
     pane_end(live);
 }
 
-// ---- Tab 4: Overlay, Hotkeys & Language ---------------------------------------------------------------------------------------------
+// The GameChoice rows that belong to toggle `t`, indented under it; each cycles its options and writes the value live.
+void draw_game_choices(const GameDefaults& gd, const GameToggle& t, Page& p) {
+    if (!gd.choices || gd.choice_count == 0 || !t.key) return;
+    bool indented = false;
+    for (unsigned i = 0; i < gd.choice_count; ++i) {
+        const GameChoice& c = gd.choices[i];
+        if (!c.id || !c.section || !c.key || !c.parent_key || !c.options || c.option_count == 0) continue;
+        if ((t.section && std::strcmp(c.section, t.section) != 0) || std::strcmp(c.parent_key, t.key) != 0) continue;
+        if (!indented) {
+            ImGui::Indent(px(22.0f));
+            indented = true;
+        }
+        const std::string cur = config_get_str(c.section, c.key, c.options[0].value);
+        int idx = 0;
+        for (unsigned k = 0; k < c.option_count; ++k) {
+            if (c.options[k].value && cur == c.options[k].value) {
+                idx = static_cast<int>(k);
+                break;
+            }
+        }
+        std::vector<const char*> zh(c.option_count), en(c.option_count);
+        for (unsigned k = 0; k < c.option_count; ++k) {
+            const GameChoiceOption& o = c.options[k];
+            zh[k] = o.label_zh ? o.label_zh : (o.value ? o.value : "");
+            en[k] = o.label_en ? o.label_en : zh[k];
+        }
+        const char* lzh = c.label_zh ? c.label_zh : c.key;
+        const char* len = c.label_en ? c.label_en : lzh;
+        const char* dzh = c.desc_zh ? c.desc_zh : "";
+        const char* den = c.desc_en ? c.desc_en : dzh;
+        if (card_choice(c.id, lzh, len, dzh, den, &idx, zh.data(), en.data(), static_cast<int>(c.option_count), false, true)) {
+            const char* v = c.options[idx].value ? c.options[idx].value : "";
+            std::string err;
+            if (!config_write(c.section, c.key, v, &err)) {
+                set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + c.key + ": " + err, true);
+            } else {
+                set_notice(p, std::string(tr(lzh, len)) + ": " + tr(zh[idx], en[idx]), false);
+            }
+        }
+    }
+    if (indented) ImGui::Unindent(px(22.0f));
+}
+
+// ---- Tab 4: Gameplay & Extras (runtime save safety + title-registered live toggles) ------------------------------------------------
+void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
+    pane_begin("tab_gameplay", bottom_h);
+
+    auto draw_game_toggles = [&](bool experimental, const char* zh_group, const char* en_group) {
+        const GameDefaults* gd = game_defaults();
+        if (!gd || !gd->toggles || gd->toggle_count == 0) return;
+        bool any = false;
+        for (unsigned i = 0; i < gd->toggle_count; ++i) {
+            const GameToggle& t = gd->toggles[i];
+            if (t.id && t.section && t.key && t.experimental == experimental) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return;
+        card_group(zh_group, en_group);
+        for (unsigned i = 0; i < gd->toggle_count; ++i) {
+            const GameToggle& t = gd->toggles[i];
+            if (!t.id || !t.section || !t.key || t.experimental != experimental) continue;
+            bool val = config_get_bool(t.section, t.key, t.default_val);
+            const char* lzh = t.label_zh ? t.label_zh : t.key;
+            const char* len = t.label_en ? t.label_en : lzh;
+            const char* dzh = t.desc_zh ? t.desc_zh : "";
+            const char* den = t.desc_en ? t.desc_en : dzh;
+            if (card_toggle(t.id, lzh, len, dzh, den, &val, false, true)) {
+                std::string err;
+                if (!config_write(t.section, t.key, val ? "true" : "false", &err)) {
+                    set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + t.key + ": " + err, true);
+                } else {
+                    const char* nzh = val ? t.on_notice_zh : t.off_notice_zh;
+                    const char* nen = val ? t.on_notice_en : t.off_notice_en;
+                    if (nzh || nen) {
+                        set_notice(p, tr(nzh ? nzh : nen, nen ? nen : nzh), false);
+                    } else {
+                        set_notice(p, std::string(tr(lzh, len)) + (val ? tr(" 已开启", " on") : tr(" 已关闭", " off")), false);
+                    }
+                }
+            }
+            if (val) draw_game_choices(*gd, t, p);
+            if (val && t.draw_custom) {
+                ImGui::Indent(px(22.0f));
+                t.draw_custom(g_zh);
+                ImGui::Unindent(px(22.0f));
+            }
+        }
+    };
+
+    draw_game_toggles(false, "游戏体验增强 (实时生效)", "Game Enhancements (Live)");
+    draw_game_toggles(true, "实验性玩法功能 (实时生效)", "Experimental Gameplay (Live)");
+
+    card_group("存档与系统 (实时生效)", "Save & System (Live)");
+    {
+        bool backups = config_get_bool("fs", "save_backups", true);
+        if (card_toggle("save_bak", "自动备份存档", "Save backups",
+                        "每次存档前，把整个存档文件夹复制到旁边的 save_backups 里一个以日期时间命名的文件夹：保留最近 10 份，以及最近 7 个游玩日每天一份。"
+                        "要回到某份存档，把其中一个文件夹里的全部内容复制到 save 文件夹并覆盖。写入 [fs] save_backups，实时生效。",
+                        "Before each save, the save folder as it was is copied to a folder named by date and time, in save_backups next "
+                        "to it: the last 10, plus one for each of the last 7 days you played. To go back, copy everything inside one "
+                        "of those folders into the save folder and replace. Writes [fs] save_backups; applies live.",
+                        &backups, false, true)) {
+            std::string err;
+            if (!config_write("fs", "save_backups", backups ? "true" : "false", &err)) {
+                set_notice(p, tr("无法写入 save_backups：", "Could not save save_backups: ") + err, true);
+            } else {
+                set_notice(p, backups ? tr("自动备份存档已开启", "Save backups on") : tr("自动备份存档已关闭", "Save backups off"), false);
+            }
+        }
+    }
+
+    pane_end(live);
+}
+
+// ---- Tab 5: Overlay, Hotkeys & Language ---------------------------------------------------------------------------------------------
 void tab_overlay(UiHost& host, const LiveStatus& live, Page& p, float bottom_h) {
     const FpsSettings fps = host.settings().fps;
 
@@ -1752,6 +2166,7 @@ void draw_category_tabs(Page& p) {
         {"画质", "Graphics", UiIcon::Picture},
         {"音频", "Audio", UiIcon::Audio},
         {"控制", "Controls", UiIcon::Gamepad},
+        {"玩法", "Gameplay", UiIcon::Bolt},
         {"界面", "Overlay", UiIcon::Layers},
     };   // XC3: sin la pestaña de personaje (los ajustes de busto y cadera son del XCX y en este juego no hacen nada)
     constexpr int kTabCount = static_cast<int>(sizeof kTabs / sizeof kTabs[0]);
@@ -1847,6 +2262,7 @@ void draw_settings_page(UiHost& host) {
         case 1: tab_graphics(live, p, bottom_h); break;
         case 2: tab_audio(live, p, bottom_h); break;
         case 3: tab_controls(host, live, p, bottom_h); break;
+        case 4: tab_gameplay(live, p, bottom_h); break;
         default: tab_overlay(host, live, p, bottom_h); break;
     }
 
@@ -1887,11 +2303,11 @@ void draw_settings_page(UiHost& host) {
     if (host.capturing()) {
         ImGui::TextColored(kGold, "%s", tr("请按下要绑定的按键，按 Esc 取消...", "Press a key to bind, Esc to cancel..."));
     } else if (p.dirty) {
-        ImGui::TextColored(kOrange, "%s", tr("● 有未保存的修改 (按 ZR 应用并保存)", "● Unsaved changes (ZR to apply)"));
+        ImGui::TextColored(kOrange, "%s", tr("● 有未保存的修改（点「应用并保存」保存）", "● Unsaved changes (click Apply & Save)"));
     } else if (!p.notice.empty()) {
         ImGui::TextColored(p.notice_warn ? kOrange : kEmerald, "%s", p.notice.c_str());
     } else {
-        ImGui::TextColored(kDimText, "%s", tr("提示：方向键选条，左右调节，L/R 换页，ZR 应用保存", "Tip: D-pad select, Left/Right adjust, L/R tabs, ZR apply"));
+        ImGui::TextColored(kDimText, "%s", tr("提示：鼠标点左侧标签换页、点条目修改，滑块可以直接拖；手柄方向键与 L/R 同样可用。", "Tip: click a tab and a row to edit, drag a slider; the gamepad d-pad and L/R also work."));
     }
 }
 
@@ -2033,7 +2449,9 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
             ImGui::NavMoveRequestCancel();
         }
 
+        g_menu_ov = &ov;
         draw_settings_page(host);
+        g_menu_ov = nullptr;
     }
     ImGui::End();
 }

@@ -491,10 +491,14 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         case OpTypeBool: case OpTypeInt: case OpTypeFloat: case OpTypeVector: case OpTypeMatrix: case OpTypeImage:
         case OpTypeSampler: case OpTypeSampledImage: case OpTypeArray: case OpTypeRuntimeArray: case OpTypeStruct:
         case OpTypePointer:
-            if (n >= 1) types[w[0]] = Type{op, std::vector<uint32_t>(w + 1, w + n)};
+            if (n >= 1) {
+                types[w[0]] = Type{op, std::vector<uint32_t>(w + 1, w + n)};
+            }
             break;
         case OpConstant:
-            if (n >= 3) constants[w[1]] = w[2];  // low word is enough for array lengths
+            if (n >= 3) {
+                constants[w[1]] = w[2];  // low word is enough for array lengths
+            }
             break;
         case OpVariable:
             if (n >= 3) vars.push_back({w[1], w[0], w[2]});

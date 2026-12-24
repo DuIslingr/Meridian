@@ -9,12 +9,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,6 +29,7 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/extras.h"
 #include "nxrt/render_quality.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gfx_tuning.h"
@@ -54,6 +57,7 @@ static std::set<struct TexGpu*> g_live_set;
 
 struct TexGpu {
     bool promoted = false;                              // HDR scene pipeline: an 8-bit sRGB render target kept as RGBA16F (src/gfx/extras/hdr_nvn.h)
+    bool float_tried = false;                           // tex_promote_float could not make the float16 image
     gfx::Image img;                                     // the image; created without a view (views are cached below)
     const FormatInfo* fmt = nullptr;
     VkFormat format = VK_FORMAT_UNDEFINED;              // the image format: the NVN one, its fallback, or BC7 for ASTC
@@ -126,8 +130,9 @@ namespace {
 
 constexpr const char* kTag = "nvn.tex";
 std::atomic<uint64_t> g_live_images{0};
+std::atomic<int64_t> g_scaled_tex_count{0};
 nxrt::GaugeCounter g_gauge_textures_live("nvn.textures_live");               // TexGpu objects alive (g_live_set)
-nxrt::GaugeCounter g_gauge_texture_snapshots("nvn.texture_snapshots");       // debug snapshots kept (g_snaps; the list never shrinks)
+nxrt::GaugeCounter g_gauge_texture_snapshots("nvn.texture_snapshots");       // snapshot readbacks awaiting export
 
 // Logs a message only the first time its key is seen (render thread only).
 bool first_time(const std::string& key) {
@@ -707,8 +712,11 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         }
     }
     std::string why2;
-    if (device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2) != VK_SUCCESS)
+    if (device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2) != VK_SUCCESS) {
+        g->scale = 1.0f;
         return fail("create_image: " + why2);
+    }
+    if (g->scale != 1.0f) g_scaled_tex_count.fetch_add(1, std::memory_order_relaxed);
     g_live_images.fetch_add(1);
     counters().textures_created.fetch_add(1);
     return g;
@@ -737,75 +745,107 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
 }
 
 // The resolution scale: the game's play settings ([display] render_scale, turned into a factor by the game module and handed over in
-// gfx::tuning) or, for tests, [gfx] render_scale (a number, NXRT_GFX_RENDER_SCALE), which wins. Fixed once known: images keep their size.
-// Stays 1 (not fixed) until one of them is there.
-// [upscale] render_quality, when set, decides both scales from [am] resolution's height.
-struct QualityScales { bool set = false; float scene = 1.0f, out = 1.0f; const char* key = ""; int out_h = 0; };
-const QualityScales& quality_scales() {
-    static const QualityScales q = [] {
-        QualityScales r;
-        if (nxrt::gfx::tuning().game_handles_render_quality.load(std::memory_order_relaxed)) {
-            NXLOG_I(kTag, "[upscale] render_quality handled in-engine by game module (NVN attachment scale 1.000)");
-            return r;
-        }
-        const std::string key = nxrt::config_get_str("upscale", "render_quality", "");
-        const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(key.c_str());
-        if (!m) return r;
-        r.set = true;
-        r.key = m->key;
-        const std::string am = nxrt::config_get_str("am", "resolution", "");
-        const size_t x = am.find_first_of("xX");
-        const int h = x == std::string::npos ? 0 : std::atoi(am.c_str() + x + 1);
-        r.out_h = h >= 720 && h <= 4320 ? h : 1080;
-        double scene = 1.0, out = 1.0;
-        if (nxrt::render_quality_scales(*m, r.out_h, &scene, &out)) {
-            r.scene = static_cast<float>(scene);
-            r.out = static_cast<float>(out);
-        }
-        NXLOG_I(kTag, "render quality %s at a %dp output: scene scale %.3f, output scale %.3f ([upscale] render_quality)", r.key, r.out_h,
-                static_cast<double>(r.scene), static_cast<double>(r.out));
-        return r;
-    }();
-    return q;
+// gfx::tuning) or, for tests, [gfx] render_scale (a number, NXRT_GFX_RENDER_SCALE), which wins.
+// [upscale] render_quality, when set (and not overridden by explicit [gfx] render_scale/output_scale or game_handles_render_quality),
+// decides both scales from [am] resolution's height and can be updated live on the render thread at frame boundaries.
+float normalize_scale(float s) {
+    if (!(s > 0.0f)) return 1.0f;
+    s = std::clamp(s, 0.25f, 4.0f);
+    s = std::round(s * 1080.0f) / 1080.0f;   // a whole number of lines at 1080 (1.333 -> 4/3: 1440, not 1439)
+    if (std::fabs(s - 1.0f) < 0.01f) s = 1.0f;
+    return s;
+}
+
+std::mutex g_qs_mu;
+std::atomic<bool> g_qs_inited{false};
+std::atomic<bool> g_qs_set_live{false};
+std::atomic<bool> g_qs_bypass_live{false};
+std::atomic<bool> g_qs_live_capable{false};
+std::atomic<float> g_qs_scene_live{1.0f};
+std::atomic<float> g_qs_out_live{1.0f};
+std::atomic<int> g_qs_out_h_live{0};
+std::atomic<uint64_t> g_qs_applied_epoch{0};
+std::string g_qs_cur_key;
+int g_qs_cur_out_h = 0;
+
+std::atomic<bool> g_qs_pending{false};
+bool g_qs_pend_bypass = false;
+std::string g_qs_pend_key;
+int g_qs_pend_out_h = 0;
+float g_qs_pend_scene = 1.0f;
+float g_qs_pend_out = 1.0f;
+
+void ensure_quality_init() {
+    if (g_qs_inited.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_qs_mu);
+    if (g_qs_inited.load(std::memory_order_relaxed)) return;
+    const bool explicit_scale = !nxrt::config_get_str("gfx", "render_scale", "").empty() ||
+                                !nxrt::config_get_str("gfx", "output_scale", "").empty();
+    const std::string key = nxrt::config_get_str("upscale", "render_quality", "");
+    const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(key.c_str());
+    const std::string am = nxrt::config_get_str("am", "resolution", "");
+    const size_t x = am.find_first_of("xX");
+    const int h = x == std::string::npos ? 0 : std::atoi(am.c_str() + x + 1);
+    const int out_h = h >= 720 && h <= 4320 ? h : 1080;
+    if (nxrt::gfx::tuning().game_handles_render_quality.load(std::memory_order_relaxed)) {
+        g_qs_cur_key = (m && m->share > 0.0) ? m->key : "native";
+        g_qs_cur_out_h = std::clamp(out_h, 720, 2160);
+        g_qs_bypass_live.store(true, std::memory_order_relaxed);
+        g_qs_live_capable.store(!explicit_scale, std::memory_order_relaxed);
+        NXLOG_I(kTag, "[upscale] render_quality handled in-engine by game module (NVN attachment scale 1.000)");
+        g_qs_inited.store(true, std::memory_order_release);
+        return;
+    }
+    if (m) {
+        double scene_d = 1.0, out_d = 1.0;
+        const bool fixed_tier = nxrt::render_quality_scales(*m, out_h, &scene_d, &out_d);
+        const float scene = fixed_tier ? normalize_scale(static_cast<float>(scene_d)) : 1.0f;
+        const float out = fixed_tier ? normalize_scale(static_cast<float>(out_d)) : 1.0f;
+        g_qs_cur_key = m->key;
+        g_qs_cur_out_h = out_h;
+        g_qs_scene_live.store(scene, std::memory_order_relaxed);
+        g_qs_out_live.store(out, std::memory_order_relaxed);
+        g_qs_out_h_live.store(out_h, std::memory_order_relaxed);
+        g_qs_set_live.store(true, std::memory_order_relaxed);
+        g_qs_live_capable.store(fixed_tier && !explicit_scale, std::memory_order_relaxed);
+        NXLOG_I(kTag, "render quality %s at a %dp output: scene scale %.3f, output scale %.3f ([upscale] render_quality)",
+                m->key, out_h, static_cast<double>(scene), static_cast<double>(out));
+    }
+    g_qs_inited.store(true, std::memory_order_release);
 }
 
 float g_render_scale = 0.0f;
 float render_scale_now() {
+    ensure_quality_init();
+    if (g_qs_bypass_live.load(std::memory_order_acquire)) return 1.0f;
+    if (g_qs_set_live.load(std::memory_order_acquire)) return g_qs_scene_live.load(std::memory_order_relaxed);
     if (g_render_scale > 0.0f) return g_render_scale;
     static const std::string v = nxrt::config_get_str("gfx", "render_scale", "");   // once: every draw asks (support_for_draw), and a lookup is a getenv
     float sc = 1.0f;
-    if (quality_scales().set) {
-        sc = quality_scales().scene;
-    } else if (!v.empty()) {
+    if (!v.empty()) {
         sc = static_cast<float>(std::atof(v.c_str()));
     } else {
         sc = nxrt::gfx::tuning().render_scale.load();
         if (!(sc > 0.0f)) return 1.0f;
     }
-    if (!(sc > 0.0f)) sc = 1.0f;
-    sc = std::clamp(sc, 0.25f, 4.0f);
-    sc = std::round(sc * 1080.0f) / 1080.0f;   // a whole number of lines at 1080 (1.333 -> 4/3: 1440, not 1439)
-    if (std::fabs(sc - 1.0f) < 0.01f) sc = 1.0f;
+    sc = normalize_scale(sc);
     g_render_scale = sc;
-    NXLOG_I(kTag, "render scale %.3f (%s)", sc, quality_scales().set ? "[upscale] render_quality" : v.empty() ? "play settings" : "[gfx] render_scale");
+    NXLOG_I(kTag, "render scale %.3f (%s)", sc, v.empty() ? "play settings" : "[gfx] render_scale");
     return sc;
 }
 
 // [gfx] output_scale (default: render_scale): scale of targets at least output_min_width wide (the output side); narrower ones keep
-// render_scale, so the upscaler's input and output sizes can differ. Fixed once read.
+// render_scale, so the upscaler's input and output sizes can differ. Fixed once read unless driven by [upscale] render_quality.
 float output_scale_now() {
+    ensure_quality_init();
+    if (g_qs_bypass_live.load(std::memory_order_acquire)) return 1.0f;
+    if (g_qs_set_live.load(std::memory_order_acquire)) return g_qs_out_live.load(std::memory_order_relaxed);
     static const float out = [] {
-        if (quality_scales().set) {   // [upscale] render_quality decides it (the console mode: 1)
-            const float q = quality_scales().out;
-            return std::fabs(q - 1.0f) < 0.01f ? 1.0f : std::round(q * 1080.0f) / 1080.0f;
-        }
         const std::string v = nxrt::config_get_str("gfx", "output_scale", "");
         if (v.empty()) return 0.0f;   // follows render_scale
         float s = static_cast<float>(std::atof(v.c_str()));
         if (!(s > 0.0f)) return 0.0f;
-        s = std::clamp(s, 0.25f, 4.0f);
-        s = std::round(s * 1080.0f) / 1080.0f;
-        if (std::fabs(s - 1.0f) < 0.01f) s = 1.0f;
+        s = normalize_scale(s);
         NXLOG_I(kTag, "output scale %.3f ([gfx] output_scale, targets from %lld wide)", s,
                 static_cast<long long>(nxrt::config_get_int("gfx", "output_min_width", 1920)));
         return s;
@@ -849,7 +889,11 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
     // the effects that mix it with scaled masks read every other pixel (a dot grid over the shadows). 1920 keeps that set together
     // at 1x and scales the 1920x1080 post chain and the 3840x2160 targets: the upscaler then writes the 4K output directly.
     if (w < min_w) return 1.0f;
-    if (w == h && (w & (w - 1)) == 0) return 1.0f;
+    // Power-of-two render targets (square shadow/probe maps and rectangular LUTs such as XC2's 512x256 toon ramps
+    // t158/t159) are never screen-aspect scene targets. Scaling 512x256 by a non-integer render_scale (e.g. 1.333x ->
+    // 683x341) leaves the rightmost column (x=682, u=1.0) unwritten [0,0,0], turning NdotL==1.0 character highlights
+    // into pitch-black ovals/slits (issue #115).
+    if ((w & (w - 1)) == 0 && (h & (h - 1)) == 0) return 1.0f;
     return sc;
 }
 
@@ -859,13 +903,14 @@ float attachment_scale(const Texture& t) {
     const float scene = render_scale_now(), out = output_scale_now();
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
     static const int min_w = static_cast<int>(nxrt::config_get_int("gfx", "render_scale_min_width", 0));
-    const QualityScales& qs = quality_scales();
+    const bool q_set = g_qs_set_live.load(std::memory_order_acquire);
+    const int q_out_h = g_qs_out_h_live.load(std::memory_order_relaxed);
     const TextureBuilderInfo& b = t.b;
     const bool compressed = !t.fmt || t.fmt->compressed;
     const int blk_w = t.fmt ? t.fmt->block_w : 1;
     const int blk_h = t.fmt ? t.fmt->block_h : 1;
     return compute_attachment_scale(b.width, b.height, b.target, b.flags, compressed, blk_w, blk_h,
-                                    scene, out, out_min, min_w, qs.set, qs.out_h);
+                                    scene, out, out_min, min_w, q_set, q_out_h);
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------
@@ -1581,8 +1626,98 @@ float render_scale_live() { return render_scale_now(); }
 float output_scale_live() { return output_scale_now(); }
 
 uint32_t quality_output_height_live() {
-    const QualityScales& q = quality_scales();
-    return (q.set && q.out_h > 0) ? static_cast<uint32_t>(q.out_h) : 0u;
+    ensure_quality_init();
+    if (!g_qs_set_live.load(std::memory_order_acquire)) return 0u;
+    const int h = g_qs_out_h_live.load(std::memory_order_relaxed);
+    return h > 0 ? static_cast<uint32_t>(h) : 0u;
+}
+
+bool render_quality_bypass_live() {
+    ensure_quality_init();
+    return g_qs_bypass_live.load(std::memory_order_acquire);
+}
+
+bool has_scaled_textures() {
+    return g_scaled_tex_count.load(std::memory_order_relaxed) > 0;
+}
+
+bool render_quality_live_supported_impl() {
+    ensure_quality_init();
+    return g_qs_live_capable.load(std::memory_order_acquire);
+}
+
+bool set_render_quality_live_impl(int out_h, const char* quality_key) {
+    ensure_quality_init();
+    if (!g_qs_live_capable.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(g_qs_mu);
+    const bool has_pend = g_qs_pending.load(std::memory_order_relaxed) && !g_qs_pend_bypass;
+    const std::string key = (quality_key && *quality_key) ? std::string(quality_key) : (has_pend ? g_qs_pend_key : g_qs_cur_key);
+    const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(key.c_str());
+    if (!m || m->share <= 0.0) return false;
+    const int target_h = (out_h >= 720 && out_h <= 2160) ? out_h : (has_pend ? g_qs_pend_out_h : g_qs_cur_out_h);
+    if (target_h < 720 || target_h > 2160) return false;
+    double scene_d = 1.0, out_d = 1.0;
+    if (!nxrt::render_quality_scales(*m, target_h, &scene_d, &out_d)) return false;
+    g_qs_pend_bypass = false;
+    g_qs_pend_key = m->key;
+    g_qs_pend_out_h = target_h;
+    g_qs_pend_scene = normalize_scale(static_cast<float>(scene_d));
+    g_qs_pend_out = normalize_scale(static_cast<float>(out_d));
+    g_qs_pending.store(true, std::memory_order_release);
+    return true;
+}
+
+bool set_render_quality_bypass_live_impl() {
+    ensure_quality_init();
+    if (!g_qs_live_capable.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(g_qs_mu);
+    g_qs_pend_bypass = true;
+    g_qs_pending.store(true, std::memory_order_release);
+    return true;
+}
+
+uint64_t render_quality_applied_epoch_impl() {
+    return g_qs_applied_epoch.load(std::memory_order_acquire);
+}
+
+void apply_pending_render_quality() {
+    if (!g_qs_pending.exchange(false, std::memory_order_acquire)) return;
+    bool bypass = false;
+    std::string key;
+    int out_h = 0;
+    float scene = 1.0f, out = 1.0f;
+    {
+        std::lock_guard<std::mutex> lk(g_qs_mu);
+        bypass = g_qs_pend_bypass;
+        if (!bypass) {
+            key = g_qs_pend_key;
+            out_h = g_qs_pend_out_h;
+            scene = g_qs_pend_scene;
+            out = g_qs_pend_out;
+            g_qs_cur_key = key;
+            g_qs_cur_out_h = out_h;
+        }
+    }
+    if (bypass) {
+        g_qs_scene_live.store(1.0f, std::memory_order_relaxed);
+        g_qs_out_live.store(1.0f, std::memory_order_relaxed);
+        g_qs_out_h_live.store(0, std::memory_order_relaxed);
+        g_qs_set_live.store(false, std::memory_order_relaxed);
+        g_qs_bypass_live.store(true, std::memory_order_release);
+        nxrt::gfx::tuning().game_handles_render_quality.store(true, std::memory_order_relaxed);
+        g_qs_applied_epoch.fetch_add(1, std::memory_order_release);
+        NXLOG_I(kTag, "live render quality -> bypass (NVN attachment scale 1.000, handled in-engine)");
+        return;
+    }
+    g_qs_scene_live.store(scene, std::memory_order_relaxed);
+    g_qs_out_live.store(out, std::memory_order_relaxed);
+    g_qs_out_h_live.store(out_h, std::memory_order_relaxed);
+    g_qs_bypass_live.store(false, std::memory_order_relaxed);
+    g_qs_set_live.store(true, std::memory_order_release);
+    nxrt::gfx::tuning().game_handles_render_quality.store(false, std::memory_order_relaxed);
+    g_qs_applied_epoch.fetch_add(1, std::memory_order_release);
+    NXLOG_I(kTag, "live render quality -> %s at a %dp output: scene scale %.3f, output scale %.3f",
+            key.c_str(), out_h, static_cast<double>(scene), static_cast<double>(out));
 }
 
 float tex_scale(Texture* t) {
@@ -1600,32 +1735,14 @@ float tex_scale_wanted(Texture* t) {
     return attachment_scale(*t);
 }
 
-// Remakes the image at another scale (Ryujinx scales a texture when it becomes a render target and blacklists one that cannot be
-// scaled). The content is blitted over when the format allows it (otherwise it starts undefined). Going to 1 is for good. The old image
-// and its views are destroyed after the frames that use them.
-bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
-    TexGpu* g = tex_or_null(t);
-    if (!g || g->scale == to) return false;
-    if (to != 1.0f && (g->scale_blocked || g->transcoded || is_block_format(g->format))) return false;
-    Shape s = shape_of(*t);
-    if (to != 1.0f) {
-        s.base.width = static_cast<uint32_t>(std::lround(s.base.width * to));
-        s.base.height = static_cast<uint32_t>(std::lround(s.base.height * to));
-    }
-    gfx::Image ni;
-    std::string err;
-    if (device().create_image(make_desc(s, g->format, g->usage, base_flags(s, g->format)), &ni, &err) != VK_SUCCESS) {
-        NXLOG_W(kTag, "texture %u: cannot remake it at %ux%u (%s): it keeps scale %.3f", t->id, s.base.width, s.base.height, err.c_str(), g->scale);
-        if (to == 1.0f) g->scale_blocked = true;
-        return false;
-    }
-    static int logged = 0;
-    if (logged++ < 60)
-        NXLOG_I(kTag, "texture %u: %s %dx%d now rendered at %ux%u (%s)", t->id, g->fmt ? g->fmt->name : "?", t->b.width, t->b.height, s.base.width, s.base.height, why);
-    VkFormatProperties fp = {};
+// Puts `ni` (shape s, format nf) in place of the texture's image, the content blitted over when the formats allow it. The old image and its
+// views are destroyed after the frames that use them.
+static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gfx::Image& ni, VkFormat nf) {
+    VkFormatProperties fp = {}, fq = {};
     vkGetPhysicalDeviceFormatProperties(device().physical(), g->format, &fp);
-    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-    const bool can_blit = g->layout != VK_IMAGE_LAYOUT_UNDEFINED && s.samples <= 1 && (fp.optimalTilingFeatures & need) == need &&
+    vkGetPhysicalDeviceFormatProperties(device().physical(), nf, &fq);
+    const bool can_blit = g->layout != VK_IMAGE_LAYOUT_UNDEFINED && s.samples <= 1 && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                          (fq.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
                           (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && (g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     VkImageLayout nl = VK_IMAGE_LAYOUT_UNDEFINED;
     if (can_blit) {
@@ -1661,9 +1778,70 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
     g->img = ni;
     g->base = s.base;
     g->layout = nl;
-    g->scale = to;
-    if (to == 1.0f) g->scale_blocked = true;
     pool_texture_remade(t);
+}
+
+// Remakes the image at another scale (Ryujinx scales a texture when it becomes a render target and blacklists one that cannot be
+// scaled). The content is blitted over when the format allows it (otherwise it starts undefined). When `block_future` is true and
+// `to == 1.0f`, going to 1 is for good (storage image / incompatible pass). The old image and its views are destroyed after the
+// frames that use them.
+bool tex_rescale(Texture* t, Frame& f, float to, const char* why, bool block_future) {
+    TexGpu* g = tex_or_null(t);
+    if (!g) return false;
+    if (std::fabs(g->scale - to) < 1e-4f) {
+        if (block_future && to == 1.0f) g->scale_blocked = true;
+        return false;
+    }
+    if (to != 1.0f && (g->scale_blocked || g->transcoded || is_block_format(g->format))) return false;
+    Shape s = shape_of(*t);
+    if (to != 1.0f) {
+        const uint32_t lim = device().properties().limits.maxImageDimension2D;
+        s.base.width = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(s.base.width * to)), 1u, lim);
+        s.base.height = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(s.base.height * to)), 1u, lim);
+    }
+    gfx::Image ni;
+    std::string err;
+    if (device().create_image(make_desc(s, g->format, g->usage, base_flags(s, g->format)), &ni, &err) != VK_SUCCESS) {
+        NXLOG_W(kTag, "texture %u: cannot remake it at %ux%u (%s): it keeps scale %.3f", t->id, s.base.width, s.base.height, err.c_str(), g->scale);
+        if (block_future && to == 1.0f) g->scale_blocked = true;
+        return false;
+    }
+    static int logged = 0;
+    if (logged++ < 60)
+        NXLOG_I(kTag, "texture %u: %s %dx%d now rendered at %ux%u (%s)", t->id, g->fmt ? g->fmt->name : "?", t->b.width, t->b.height, s.base.width, s.base.height, why);
+    swap_image(t, g, f, s, ni, g->format);
+    const bool was_scaled = (g->scale != 1.0f);
+    const bool now_scaled = (to != 1.0f);
+    if (!was_scaled && now_scaled) g_scaled_tex_count.fetch_add(1, std::memory_order_relaxed);
+    else if (was_scaled && !now_scaled) g_scaled_tex_count.fetch_sub(1, std::memory_order_relaxed);
+    g->scale = to;
+    if (block_future && to == 1.0f) g->scale_blocked = true;
+    return true;
+}
+
+bool tex_promote_float(Texture* t, Frame& f, const char* why) {
+    TexGpu* g = tex_or_null(t);
+    if (!g || g->promoted || g->float_tried || g->format != VK_FORMAT_R8G8B8A8_UNORM || g->type != VK_IMAGE_TYPE_2D || g->levels != 1 || g->layers != 1 || g->sparse) return false;
+    constexpr VkFormat kFloat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    Shape s = shape_of(*t);
+    if (s.samples > 1) return false;
+    s.base = g->base;   // the scaled size
+    const VkImageCreateFlags flags = base_flags(s, kFloat);
+    gfx::Image ni;
+    std::string err;
+    if (!device().image_supported(make_desc(s, kFloat, g->usage, flags)) ||
+        device().create_image(make_desc(s, kFloat, g->usage, flags), &ni, &err) != VK_SUCCESS) {
+        NXLOG_W(kTag, "texture %u: cannot keep it as float16 (%s): it stays 8-bit", t->id, err.empty() ? "usage not supported" : err.c_str());
+        g->float_tried = true;   // not tried again
+        return false;
+    }
+    NXLOG_I(kTag, "texture %u: %s %ux%u now float16 for the HDR scene (%s)", t->id, g->fmt ? g->fmt->name : "?", s.base.width, s.base.height, why);
+    swap_image(t, g, f, s, ni, kFloat);
+    g->format = kFloat;
+    g->promoted = true;
+    g->mutable_fmt = srgb_partner(kFloat) != VK_FORMAT_UNDEFINED || bit_alias_class(kFloat);
+    g->sampled_formats.clear();
+    g->last_sampled_fmt = VK_FORMAT_MAX_ENUM;
     return true;
 }
 
@@ -2076,50 +2254,6 @@ void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level) {
 void tex_mark_gpu_written(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
-    // Is the film's own picture texture being written by the GPU? Its storage is never written by the CPU (measured: zero
-    // rewrites over a whole run, 2026-11-21), so if anything produces its content it is a draw or a copy on the GPU - and
-    // this counter says whether that still happens when the picture freezes.
-    // Whatever the film's target turns out to be, this names it: every 4K texture the GPU writes, once a second each, for the
-    // first 24 ids. The film-specific watch above kept pointing at the wrong texture, so the honest question is "which 4K
-    // targets are being drawn at all, and when do they stop" (2026-11-21).
-    if (t->b.width >= 1920) {
-        static std::mutex mu;
-        static std::map<uint32_t, std::pair<uint64_t, int64_t>> seen;
-        static int ids = 0;
-        bool log_it = false;
-        uint64_t n = 0;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch()).count();
-            auto it = seen.find(t->id);
-            if (it == seen.end()) {
-                if (ids >= 24) { seen[t->id] = {0, 0}; it = seen.find(t->id); }
-                else { ++ids; it = seen.emplace(t->id, std::make_pair<uint64_t, int64_t>(0, 0)).first; }
-            }
-            if (it != seen.end() && (ms - it->second.second) >= 1000) {
-                it->second.second = ms;
-                n = ++it->second.first;
-                log_it = true;
-            } else if (it != seen.end()) {
-                ++it->second.first;
-            }
-        }
-        if (log_it)
-            NXLOG_I("nvn.tex", "4k target %u (%dx%d): written %llu time(s)", t->id, t->b.width, t->b.height,
-                    static_cast<unsigned long long>(n));
-    }
-    if (film_texture_is(t->id)) {
-        static std::atomic<uint64_t> n{0};
-        static std::atomic<int64_t> last{0};
-        const uint64_t k = n.fetch_add(1, std::memory_order_relaxed) + 1;
-        const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch()).count();
-        int64_t prev = last.load(std::memory_order_relaxed);
-        if (ms - prev >= 1000 && last.compare_exchange_strong(prev, ms))
-            NXLOG_I("nvn.tex", "film texture %u: written by the GPU %llu time(s) so far", t->id,
-                    static_cast<unsigned long long>(k));
-    }
     ++g->h_gpu_writes;
     g->gpu_written = true;
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
@@ -2151,6 +2285,11 @@ bool tex_is_depth(Texture* t) { return t->fmt && t->fmt->aspect != kAspectColor;
 bool tex_copy_source_ok(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g && (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && g->layout != VK_IMAGE_LAYOUT_UNDEFINED && shape_of(*t).samples <= 1;
+}
+
+bool tex_copy_dest_ok(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    return g && (g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && shape_of(*t).samples <= 1;
 }
 
 VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
@@ -2447,17 +2586,23 @@ SamplerInfo tuned_sampler(const SamplerInfo& in) {
     SamplerInfo s = in;
     const int aniso = gfx::tuning().anisotropy.load(std::memory_order_relaxed);
     const float bias = gfx::tuning().lod_bias.load(std::memory_order_relaxed);
+    const float up_bias = gfx::tuning().upscale_lod_bias.load(std::memory_order_relaxed);
     if (s.compare_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE) return s;
     const bool mips = min_filter_uses_mips(s.min_filter);
-    if (aniso > 1 && mips && vk_min_filter(s.min_filter) == VK_FILTER_LINEAR && vk_mag_filter(s.mag_filter) == VK_FILTER_LINEAR)
+    const bool linear_mip = mips && vk_min_filter(s.min_filter) == VK_FILTER_LINEAR && vk_mag_filter(s.mag_filter) == VK_FILTER_LINEAR;
+    // Check the game's original anisotropy before our override: reflection cubemaps and blur chains do not ask
+    // for anisotropy, so restricting auto upscaler mip bias to game-aniso material samplers avoids corrupting them (#79).
+    const bool game_aniso = (in.max_anisotropy > 1.0f);
+    if (aniso > 1 && linear_mip)
         s.max_anisotropy = std::max(s.max_anisotropy, static_cast<float>(aniso));
+    if (up_bias != 0.0f && game_aniso && linear_mip) s.lod_bias += up_bias;
     if (bias != 0.0f && mips) s.lod_bias += bias;
     return s;
 }
 
 // sampler_for's last few answers, for the game's sampler and the tuning tuned_sampler applies (render thread, as the map): a draw's
 // samplers repeat from draw to draw (rt agent, notes/rt.md). Emptied with the map (tex_shutdown).
-struct SamplerLast { SamplerInfo in; int aniso = 0; float bias = 0.0f; VkSampler out = VK_NULL_HANDLE; };
+struct SamplerLast { SamplerInfo in; int aniso = 0; float bias = 0.0f; float up_bias = 0.0f; VkSampler out = VK_NULL_HANDLE; };
 static SamplerLast g_sampler_last[4];
 static unsigned g_sampler_last_next = 0;
 
@@ -2466,9 +2611,10 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     unsigned& last_next = g_sampler_last_next;
     const int aniso = gfx::tuning().anisotropy.load(std::memory_order_relaxed);
     const float bias = gfx::tuning().lod_bias.load(std::memory_order_relaxed);
+    const float up_bias = gfx::tuning().upscale_lod_bias.load(std::memory_order_relaxed);
     for (int i = 0; i < 4; ++i) {
         const SamplerLast& l = last[i];
-        if (l.out && l.aniso == aniso && l.bias == bias && l.in == game_sampler) {
+        if (l.out && l.aniso == aniso && l.bias == bias && l.up_bias == up_bias && l.in == game_sampler) {
             if (rt_check_on()) {   // [nvn] rt_check: the map gives the same sampler
                 const SamplerInfo s = tuned_sampler(game_sampler);
                 VkSampler m = VK_NULL_HANDLE;
@@ -2482,13 +2628,13 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     auto& bucket = g_sh.samplers[sampler_hash(s)];
     for (const auto& e : bucket)
         if (e.first == s) {
-            last[last_next++ % 4] = {game_sampler, aniso, bias, e.second};
+            last[last_next++ % 4] = {game_sampler, aniso, bias, up_bias, e.second};
             return e.second;
         }
     const VkSampler v = create_sampler(s);
     if (v == VK_NULL_HANDLE) return dummy_sampler();
     bucket.emplace_back(s, v);
-    last[last_next++ % 4] = {game_sampler, aniso, bias, v};
+    last[last_next++ % 4] = {game_sampler, aniso, bias, up_bias, v};
     return v;
 }
 
@@ -2499,6 +2645,7 @@ void tex_destroy(TexGpu* g) {
         std::lock_guard<std::mutex> lk(g_live_mu);
         if (!g_live_set.erase(g)) return;   // already destroyed by tex_shutdown
     }
+    if (g->scale != 1.0f) g_scaled_tex_count.fetch_sub(1, std::memory_order_relaxed);
     g_gauge_textures_live.sub(1);
     for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
     g->views.clear();
@@ -2647,9 +2794,7 @@ static uint32_t dump_bpp(VkFormat f, VkImageAspectFlags* aspect) {
         case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: return 2;
         case VK_FORMAT_R8_UNORM: return 1;
         case VK_FORMAT_D16_UNORM: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT; return 2;
-        // DEPTH24_STENCIL8 / DEPTH32F_STENCIL8: copy both aspects, so a dump's fourth byte is the stencil the game's passes are
-        // gated on (the light bitmask t50 is built with "stencil EQUAL 64" - HANDOVER 42.9). Depth-only copies left that byte
-        // as filler (0x3F) and made "is the mark set here?" unanswerable.
+        // Four bytes of depth per texel. Snapshot staging reserves a separate byte for stencil.
         case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; return 4;
         case VK_FORMAT_D32_SFLOAT: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT; return 4;
         default: return 0;
@@ -2679,14 +2824,22 @@ int snapshot_record(Texture* t, Frame& fr) {
     const bool is3d = g->type == VK_IMAGE_TYPE_3D;
     const uint32_t slices = is3d ? full.depth : std::max<uint32_t>(1, g->layers);   // a 3D texture's slices or an array's layers, stacked into one tall image
     s.e = {full.width, full.height * slices, 1};
-    const uint64_t size = static_cast<uint64_t>(s.e.width) * s.e.height * s.bpp;
+    const uint64_t pixels = static_cast<uint64_t>(s.e.width) * s.e.height;
+    const bool stencil = (s.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    const uint64_t size = pixels * (s.bpp + (stencil ? 1u : 0u));
     if (device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &s.buf, "nvn snapshot") != VK_SUCCESS) return -1;
     const VkImageLayout prev = g->layout;
     move_layout(fr, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy r = {};
-    r.imageSubresource = {s.aspect, 0, 0, is3d ? 1u : slices};
-    r.imageExtent = {full.width, full.height, is3d ? slices : 1u};
-    vkCmdCopyImageToBuffer(fr.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.buf.buffer, 1, &r);
+    // Each image-to-buffer region must select exactly one aspect.
+    VkBufferImageCopy regions[2] = {};
+    regions[0].imageSubresource = {s.aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, is3d ? 1u : slices};
+    regions[0].imageExtent = {full.width, full.height, is3d ? slices : 1u};
+    if (stencil) {
+        regions[1] = regions[0];
+        regions[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        regions[1].bufferOffset = pixels * s.bpp;
+    }
+    vkCmdCopyImageToBuffer(fr.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.buf.buffer, stencil ? 2u : 1u, regions);
     move_layout(fr, *g, prev);
     g_snaps.push_back(std::move(s));
     g_gauge_texture_snapshots.add(1);
@@ -2778,36 +2931,97 @@ void trace_dump_prepared(Texture* t, const std::string& dir) {
     }
 }
 
-bool snapshot_write(int index, const std::string& path, std::string* stats) {
-    if (index < 0 || index >= static_cast<int>(g_snaps.size())) return false;
-    Snapshot& s = g_snaps[static_cast<size_t>(index)];
-    if (!s.buf) return false;
-    device().invalidate_buffer(s.buf);
+// Only CPU conversion and file I/O run on workers. No Vulkan calls or changes to the snapshot list.
+static bool write_snapshot_file(const Snapshot& s, const std::string& path, std::string* stats) {
     if (s.raw) {
         bool wrote = false;
         if (FILE* f = std::fopen(path.c_str(), "wb")) {
             wrote = std::fwrite(s.buf.mapped, 1, static_cast<size_t>(s.e.width), f) == s.e.width;   // e.width holds the byte count of a raw copy
-            std::fclose(f);
+            if (std::fclose(f) != 0) wrote = false;
         }
         if (stats) *stats = "raw " + std::to_string(s.e.width) + " bytes";
-        device().destroy_buffer(s.buf);
-        s.buf = gfx::Buffer();
         return wrote;
     }
-    const bool ok = convert_png_impl(static_cast<const uint8_t*>(s.buf.mapped), s.format, s.e, s.bpp, s.aspect, path, stats);
+    const size_t pixels = static_cast<size_t>(s.e.width) * s.e.height;
+    auto* data = static_cast<uint8_t*>(s.buf.mapped);
+    const auto* stencil = data + pixels * s.bpp;
+    if (s.format == VK_FORMAT_D24_UNORM_S8_UINT) {
+        // Preserve packed D24S8 dumps. The depth copy leaves the high byte undefined.
+        for (size_t i = 0; i < pixels; ++i) data[4 * i + 3] = stencil[i];
+    }
+    bool ok = convert_png_impl(static_cast<const uint8_t*>(s.buf.mapped), s.format, s.e, s.bpp, s.aspect, path, stats);
     const bool hdr = s.format == VK_FORMAT_R16G16B16A16_SFLOAT || s.format == VK_FORMAT_R16_SFLOAT || s.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
                      s.format == VK_FORMAT_R32_SFLOAT || s.format == VK_FORMAT_R16G16_SFLOAT;
     // integer targets too (the light-probe list t50 is RG32UI; a PNG keeps 8 of the 32 bits per channel)
     const bool integer = s.format == VK_FORMAT_R32G32_UINT || s.format == VK_FORMAT_R32_UINT || s.format == VK_FORMAT_R32G32B32A32_UINT;
     if ((s.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || s.format == VK_FORMAT_R16G16B16A16_UNORM || hdr || integer) {   // depth, 16-bit colour, float: the texel bytes too (<path>.bin), an 8-bit PNG loses the precision
-        if (FILE* f = std::fopen((path + ".bin").c_str(), "wb")) {
-            std::fwrite(s.buf.mapped, 1, static_cast<size_t>(s.e.width) * s.e.height * s.bpp, f);
-            std::fclose(f);
-        }
+        auto write_plane = [&](const char* suffix, const uint8_t* bytes, size_t size) {
+            FILE* f = std::fopen((path + suffix).c_str(), "wb");
+            if (!f) return false;
+            const bool complete = std::fwrite(bytes, 1, size, f) == size;
+            return std::fclose(f) == 0 && complete;
+        };
+        if (!write_plane(".bin", data, pixels * s.bpp)) ok = false;
+        // D32 has no spare byte. Keep the float file tightly packed.
+        if (s.format == VK_FORMAT_D32_SFLOAT_S8_UINT && !write_plane(".stencil.u8", stencil, pixels)) ok = false;
     }
-    device().destroy_buffer(s.buf);
-    s.buf = gfx::Buffer();
     return ok;
+}
+
+void snapshot_flush(std::vector<TraceSnap>& ready, bool drain) {
+    static std::deque<TraceSnap> pending;
+    if (ready.empty() && pending.empty()) return;
+    // Consecutive traces need backpressure: never carry more than one capture's staging buffers
+    // over to the next present. An isolated trace can use the entire gap before the next capture.
+    const size_t carry_limit = ready.empty() ? pending.size() : ready.size();
+    for (auto& sn : ready) pending.push_back(std::move(sn));
+    ready.clear();
+
+    // One frame can produce hundreds of large PNGs. Limit both scratch memory and the time spent
+    // between presents. A wave always finishes before we release buffers or resume replay.
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const size_t before = pending.size();
+    constexpr size_t max_jobs = 6;
+    const size_t jobs = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 1, max_jobs);
+    do {
+        struct Result { std::string stats; bool ok = false; };
+        std::array<Result, max_jobs> results;
+        std::array<std::future<void>, max_jobs> workers;
+        size_t count = 0;
+        while (count < jobs && count < pending.size()) {
+            const TraceSnap& sn = pending[count];
+            // A sampled texture can also be explicitly requested. Preserve last-writer order.
+            bool duplicate = false;
+            for (size_t j = 0; j < count; ++j) duplicate |= pending[j].name == sn.name;
+            if (duplicate) break;
+            Snapshot& s = g_snaps[static_cast<size_t>(sn.index)];
+            device().invalidate_buffer(s.buf);
+            auto write = [&s, &sn, &result = results[count]] {
+                result.ok = write_snapshot_file(s, sn.name, &result.stats);
+            };
+            if (count + 1 == jobs || count + 1 == pending.size()) write();
+            else workers[count] = std::async(std::launch::async | std::launch::deferred, write);
+            ++count;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (workers[i].valid()) workers[i].get();
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const TraceSnap& sn = pending.front();
+            const auto& result = results[i];
+            NXLOG_I("nvn.trace", "snapshot after draw %d: %s -> %s: %s", sn.draw, sn.desc.c_str(),
+                    result.ok ? sn.name.c_str() : "(not written)", result.ok ? result.stats.c_str() : "");
+            Snapshot& s = g_snaps[static_cast<size_t>(sn.index)];
+            device().destroy_buffer(s.buf);
+            s.buf = gfx::Buffer();
+            pending.pop_front();
+        }
+        g_gauge_texture_snapshots.sub(static_cast<int64_t>(count));
+    } while (!pending.empty() && (drain || pending.size() > carry_limit || Clock::now() - start < std::chrono::milliseconds(500)));
+    if (pending.empty()) g_snaps.clear();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    NXLOG_I("nvn.trace", "snapshot export: %zu processed, %zu pending, %lld ms", before - pending.size(), pending.size(), static_cast<long long>(ms));
 }
 
 bool dump_texture(Texture* t, const std::string& path, std::string* stats) {

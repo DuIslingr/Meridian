@@ -21,8 +21,10 @@
 
 // VMA handles (the allocator header is only included by the .cpp files).
 struct VmaAllocator_T;
+struct VmaPool_T;
 struct VmaAllocation_T;
 typedef struct VmaAllocator_T* VmaAllocator;
+typedef struct VmaPool_T* VmaPool;
 typedef struct VmaAllocation_T* VmaAllocation;
 
 namespace nxrt::extras { class LowLatency; }
@@ -219,6 +221,10 @@ public:
     // Live allocation counters of the allocator (for leak checks).
     struct MemoryStats { uint64_t allocations = 0, blocks = 0, bytes = 0; };
     MemoryStats memory_stats();
+    // The dedicated [gfx] vma_tex_pool pool of sampled-only images (vk_device.cpp): whether it is in use, and what it
+    // holds. Empty counters when the switch is off or the device has no memory type for it.
+    bool stream_texture_pool_active() const { return stream_tex_pool_ != nullptr; }
+    MemoryStats stream_texture_pool_stats();
 
     struct Impl;                          // implementation detail (vk_device.cpp)
 
@@ -236,6 +242,7 @@ private:
     uint32_t timestamp_valid_bits_ = 0;
     mutable std::mutex queue_mutex_;
     VmaAllocator vma_ = nullptr;
+    VmaPool stream_tex_pool_ = nullptr;   // [gfx] vma_tex_pool; null when off or unsupported
     VkPhysicalDeviceProperties props_ = {};
     DeviceFeatures features_;
     DeviceLimitsExt limits_;
@@ -271,6 +278,12 @@ struct FrameInfo {
     uint32_t image_index = 0;
     uint64_t frame_number = 0;            // counts successful begin_frame calls from 0
     bool hdr_output = false;              // the target is an HDR swapchain image (HDR10 / scRGB): colours are encoded, not sRGB
+    VkImageView scene_depth_view = VK_NULL_HANDLE;        // optional read-only 3D scene depth view for overlay depth occlusion
+    VkImageLayout scene_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool scene_depth_flip_y = false;
+    int scene_depth_mode = 0;             // 0=fwd [0,1], 1=rev [0,1], 2=fwd [-1,1], 3=rev [-1,1]
+    bool has_scene_vp = false;            // true when scene_vp holds the current render frame's unjittered view-proj
+    float scene_vp[16] = {};              // column-major view-projection matrix captured from the frame's G-Buffer draw
 };
 
 struct RendererStats {
@@ -308,6 +321,12 @@ public:
         // window texture could start while the draws that fill it were still running.
         VkSemaphore wait = VK_NULL_HANDLE;
         uint64_t wait_value = 0;
+        // Present-timeline ordering: waits for the last present of a reused window texture before the frame overwrites it,
+        // and signals this present's completion on the present timeline.
+        VkSemaphore extra_wait = VK_NULL_HANDLE;
+        uint64_t extra_wait_value = 0;
+        VkSemaphore extra_signal = VK_NULL_HANDLE;
+        uint64_t extra_signal_value = 0;
     };
     // Runs the overlay hook, finishes and submits the command buffer (GPU timestamp 1), saves a requested screenshot and
     // presents.
@@ -316,6 +335,10 @@ public:
     // Called from end_frame, after the caller's drawing, with the image still in COLOR_ATTACHMENT_OPTIMAL: record draws that
     // go on top (the ImGui overlay) with a dynamic-rendering pass that loads the image.
     void set_overlay_hook(std::function<void(const FrameInfo&)> hook);
+    // Optional per-frame read-only 3D scene depth view handed to the overlay hook (cleared after end_frame).
+    void set_scene_depth(VkImageView view, VkImageLayout layout, bool flip_y, int depth_mode);
+    // Optional per-frame unjittered column-major view-projection matrix handed to the overlay hook (cleared after end_frame).
+    void set_scene_camera(const float vp[16]);
 
     // Present mode. The request is remembered; the mode in use is the closest the surface supports (Mailbox -> Immediate ->
     // Fifo, Immediate -> Mailbox -> Fifo, FifoRelaxed -> Fifo). Recreates the swapchain; false if recreation failed.

@@ -2,6 +2,7 @@
 #include "nxrt/runtime.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 #include "nxrt/audio_sink.h"
@@ -57,12 +58,19 @@ bool init(const InitOptions& opt) {
     if (opt.load_symbols) {
         const size_t n = symbols_load_map();
         const size_t g = symbols_guest_count();
-        if (!n) {
-            NXLOG_I("runtime", "host symbols: no map next to the exe or in its PDB's folder: host frames show module+offset only");
-        } else if (!g) {
-            NXLOG_I("runtime", "host symbols: %zu from the linker map %s; no guest names next to it (lifted frames stay f_<VA>; tools/build/guest-symbols.ps1 writes them)", n, symbols_map_path().c_str());
+        const std::string maps = symbols_maps_report();
+        if (!n || maps.empty()) {
+            NXLOG_I("runtime", "host symbols: no map beside the exe, in the folder its PDB names, or beside the runtime DLL: host frames show module+offset only");
         } else {
-            NXLOG_I("runtime", "host symbols: %zu from the linker map %s; %zu guest names", n, symbols_map_path().c_str(), g);
+            NXLOG_I("runtime", "host symbols: %zu in %s", n, maps.c_str());
+            // A map that was found can still be the wrong one. One line says whether it resolves a function of this very
+            // module, so a stale map shows up in every log instead of in the one dump that needed it.
+            NXLOG_I("runtime", "host symbols: self-check %s", symbols_self_check().c_str());
+        }
+        if (!g) {
+            NXLOG_I("runtime", "guest names: none (lifted frames stay f_<VA>; tools/build/guest-symbols.ps1 writes them)");
+        } else {
+            NXLOG_I("runtime", "guest names: %zu", g);
         }
     }
     if (opt.crash_handler) crash_install();
@@ -77,6 +85,28 @@ bool init(const InitOptions& opt) {
     if (opt.services) {
         services::register_all();
         kernel::install_busy_mutex_hle();   // the SDK's spin lock yields under the console core model
+        // Native host implementations for standard ISO C memory/string routines exported by sdk.
+        for (const auto& e : std::initializer_list<std::pair<const char*, HleFn>>{
+                 {"memset", [](::Ctx* c) {
+                     if (c->x[2]) std::memset(reinterpret_cast<void*>(c->x[0]), static_cast<int>(c->x[1] & 0xFF), static_cast<size_t>(c->x[2]));
+                 }},
+                 {"memcpy", [](::Ctx* c) {
+                     if (c->x[2]) std::memmove(reinterpret_cast<void*>(c->x[0]), reinterpret_cast<const void*>(c->x[1]), static_cast<size_t>(c->x[2]));
+                 }},
+                 {"memmove", [](::Ctx* c) {
+                     if (c->x[2]) std::memmove(reinterpret_cast<void*>(c->x[0]), reinterpret_cast<const void*>(c->x[1]), static_cast<size_t>(c->x[2]));
+                 }},
+                 {"memcmp", [](::Ctx* c) {
+                     const int r = c->x[2] ? std::memcmp(reinterpret_cast<const void*>(c->x[0]), reinterpret_cast<const void*>(c->x[1]), static_cast<size_t>(c->x[2])) : 0;
+                     c->x[0] = static_cast<uint64_t>(static_cast<int64_t>(r));
+                 }},
+                 {"strlen", [](::Ctx* c) {
+                     c->x[0] = static_cast<uint64_t>(std::strlen(reinterpret_cast<const char*>(c->x[0])));
+                 }},
+             }) {
+            hle_register(e.first, e.second);
+            module_override_symbol(e.first);
+        }
         media::install_movie_hle();   // movie:: on Media Foundation ([media] movie = off keeps the library in subsdk0); Switch 1 only
         media::install_video_codec_hle();   // Switch 2: nn::codec VP9/VP8 decoders + fences on libvpx (src/media/video_codec.cpp)
         media::install_movie_decoder_hle();   // Switch 2: movie::VideoDecoder on dav1d for AV1 movies (src/media/movie_vdec.cpp)

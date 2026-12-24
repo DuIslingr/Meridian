@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -78,6 +79,10 @@ namespace {
 // more without one, and Windows then calls the window "Not Responding". busy_pump runs before every SVC (svc_set_busy_hook); on the
 // thread that owns the window it pumps the events when the last pump is 100 ms old. Elsewhere it costs a thread-id compare.
 std::atomic<DWORD> g_pump_tid{0};
+// Set by an external input source that drives the pointer itself (xc2_boot's LiveInput, which turns the counts into
+// right-stick camera movement). While on, play mode neither captures nor releases the mouse and its aim path leaves
+// the deltas alone - otherwise the two would toggle the capture against each other every frame.
+std::atomic<bool> g_external_mouse{false};
 std::atomic<uint64_t> g_last_pump_ms{0};
 void keyboard_service();
 void busy_pump() {
@@ -265,6 +270,14 @@ struct G {
 
     // button prompts: the device the player used last (Auto style) and a counter that changes with the bindings
     LastDevice last_dev = LastDevice::None;
+    // [prompts] style keyboard: the short label per prompt slot, and the settings epoch it was computed for (guarded by mu).
+    // key_labels_pub lets a per-frame caller skip the lock while the bindings have not changed.
+    // Rows: 0..11 are the twelve button cells, 12..15 the four axis pairs. It must match PromptKeyLabels::label exactly: a
+    // shorter array here let the axis rows run past the end and wrote their characters into the next member, which is how
+    // pad_cfg_prompt_style below ended up holding 'L' or 0 instead of the saved style (#182).
+    uint64_t key_labels_epoch = ~0ull;
+    std::atomic<uint64_t> key_labels_pub{0};
+    char key_labels[16][16] = {};
     int last_pad_kind = 0;
     uint64_t settings_epoch = 1;
 
@@ -280,9 +293,16 @@ struct G {
 
     // external input source bridge (xc2_boot's LiveInput): lock-free pad config & pad state -> F1 menu/monitor
     std::atomic<bool> pad_cfg_label_abxy{false};
+    std::atomic<int> pad_cfg_prompt_style{static_cast<int>(PromptStyle::Auto)};
+    std::atomic<int> pad_cfg_prompt_confirm{static_cast<int>(ConfirmButton::South)};
     std::atomic<float> pad_cfg_ls_dz{0.10f};
     std::atomic<float> pad_cfg_rs_dz{0.10f};
+    std::atomic<float> pad_cfg_stick_max{1.0f};
     std::atomic<float> pad_cfg_look_sens{1.0f};
+    std::atomic<float> mouse_cfg_stick_scale{8.0f};
+    std::atomic<bool> mouse_cfg_camera_capture{true};
+    std::atomic<int> pad_cfg_ls_cx{0}, pad_cfg_ls_cy{0}, pad_cfg_rs_cx{0}, pad_cfg_rs_cy{0};
+    std::atomic<float> pad_raw_ls_x{0.0f}, pad_raw_ls_y{0.0f}, pad_raw_rs_x{0.0f}, pad_raw_rs_y{0.0f};
     std::atomic<bool> pad_cfg_invert_y{false};
     std::atomic<bool> pad_cfg_rumble{true};
     std::atomic<float> pad_cfg_rumble_scale{1.0f};
@@ -314,6 +334,14 @@ struct G {
     // counters
     std::atomic<uint64_t> frames{0}, pi_calls{0}, aim_frames{0}, events{0}, counts{0};
     std::atomic<bool> thread_mismatch{false};
+    // the external frame boundary (frame_boundary_tick), which is the only frame clock a game without a frame_update
+    // site has: one tick per presented frame, and the time it ran
+    std::atomic<uint64_t> boundary_frames{0}, boundary_ns{0};
+
+    // game-module live output resolution / ultrawide / render-quality hooks
+    std::mutex live_res_mu;
+    LiveResolutionCallback live_res_cb;
+    LiveResolutionQuery live_res_query;
 };
 
 SelfTestHost* selftest_host();      // defined after the settings page host
@@ -356,10 +384,36 @@ void publish_live_pad_config(const PadSettings& p) {
     st.pad_cfg_label_abxy.store(p.label_abxy, std::memory_order_relaxed);
     st.pad_cfg_ls_dz.store(static_cast<float>(std::clamp(p.stick_deadzone, 0.0, 0.5)), std::memory_order_relaxed);
     st.pad_cfg_rs_dz.store(static_cast<float>(std::clamp(p.right_deadzone, 0.0, 0.5)), std::memory_order_relaxed);
+    st.pad_cfg_stick_max.store(static_cast<float>(std::clamp(p.stick_max, 0.5, 1.0)), std::memory_order_relaxed);
     st.pad_cfg_look_sens.store(static_cast<float>(std::clamp(p.look_sens, 0.25, 3.0)), std::memory_order_relaxed);
     st.pad_cfg_invert_y.store(p.invert_y, std::memory_order_relaxed);
     st.pad_cfg_rumble.store(p.rumble, std::memory_order_relaxed);
     st.pad_cfg_rumble_scale.store(static_cast<float>(std::clamp(p.rumble_scale, 0.0, 1.0)), std::memory_order_relaxed);
+    st.pad_cfg_ls_cx.store(std::clamp(p.ls_center_x, -32767, 32767), std::memory_order_relaxed);
+    st.pad_cfg_ls_cy.store(std::clamp(p.ls_center_y, -32767, 32767), std::memory_order_relaxed);
+    st.pad_cfg_rs_cx.store(std::clamp(p.rs_center_x, -32767, 32767), std::memory_order_relaxed);
+    st.pad_cfg_rs_cy.store(std::clamp(p.rs_center_y, -32767, 32767), std::memory_order_relaxed);
+}
+
+void publish_live_mouse_config(const MouseSettings& m) {
+    G& st = g();
+    st.mouse_cfg_stick_scale.store(static_cast<float>(std::clamp(m.stick_scale, 1.0, 200.0)), std::memory_order_relaxed);
+    st.mouse_cfg_camera_capture.store(m.camera_capture, std::memory_order_relaxed);
+}
+
+bool resolve_target_output_dims(const std::string& out_res, int* out_w, int* out_h) {
+    int ow = 0, oh = 0;
+    if (!out_res.empty()) {
+        if (std::sscanf(out_res.c_str(), "%dx%d", &ow, &oh) != 2) return false;
+    } else {
+        G& st = g();
+        if (!st.window) return false;
+        platform::pixel_size(&ow, &oh);
+    }
+    if (ow < 1280 || oh < 720 || ow > 7680 || oh > 4320) return false;
+    if (out_w) *out_w = ow;
+    if (out_h) *out_h = oh;
+    return true;
 }
 
 // The F1 render quality: the upscaler's input as a share of the output height (table in nxrt/render_quality.h).
@@ -370,7 +424,65 @@ int render_output_height() {
     const std::string am = config_get_str("am", "resolution", "");
     const size_t x = am.find_first_of("xX");
     const int h = x == std::string::npos ? 0 : std::atoi(am.c_str() + x + 1);
-    return h >= 720 && h <= 4320 ? h : 1080;
+    if (h >= 720 && h <= 4320) return h;
+    int ow = 0, oh = 0;
+    if (resolve_target_output_dims("", &ow, &oh)) return oh;
+    return 1080;
+}
+
+bool resolve_live_output_height(const std::string& out_res, int* out_h) {
+    if (!nvn::render_quality_live_supported()) return false;
+    int ow = 0, oh = 0;
+    if (!resolve_target_output_dims(out_res, &ow, &oh)) return false;
+    if (ow > 3840 || oh > 2160) return false;
+    const double asp = static_cast<double>(ow) / static_cast<double>(oh);
+    if (std::fabs(asp - (16.0 / 9.0)) > 0.03) return false;
+    if (out_h) *out_h = oh;
+    return true;
+}
+
+bool can_apply_resolution_live(const std::string& out_res, int res_preset, const std::string& ultrawide) {
+    const int rq_idx = std::clamp(res_preset, 0, kRenderQualityCount - 1);
+    const RenderQuality& rq = kRenderQuality[rq_idx];
+    if (rq.share <= 0.0) return false;
+    LiveResolutionQuery q;
+    {
+        G& st = g();
+        std::lock_guard<std::mutex> lk(st.live_res_mu);
+        q = st.live_res_query;
+    }
+    if (q) {
+        int ow = 0, oh = 0;
+        if (!resolve_target_output_dims(out_res, &ow, &oh)) return false;
+        return q(ow, oh, rq.key, ultrawide != "off");
+    }
+    return resolve_live_output_height(out_res);
+}
+
+void resolve_preview_output_size(const std::string& out_res, const std::string& ultrawide, int* out_w, int* out_h) {
+    int ow = 0, oh = 0;
+    if (!resolve_target_output_dims(out_res, &ow, &oh)) {
+        oh = render_output_height();
+        ow = oh * 16 / 9;
+    }
+    const double asp = static_cast<double>(ow) / static_cast<double>(oh);
+    const bool is_non_16_9 = (asp > 1.85 || asp < 1.72);
+    if (is_non_16_9 && ultrawide != "off") {
+        double tw = static_cast<double>(ow);
+        double th = static_cast<double>(oh);
+        if (tw > 3840.0) { th *= 3840.0 / tw; tw = 3840.0; }
+        if (th > 2160.0) { tw *= 2160.0 / th; th = 2160.0; }
+        ow = std::clamp<int>((static_cast<int>(std::llround(tw)) + 8) & ~15, 640, 3840);
+        oh = std::clamp<int>((static_cast<int>(std::llround(th)) + 4) & ~7, 360, 2160);
+    } else {
+        int h16 = oh;
+        if (asp < 1.72) h16 = static_cast<int>(std::llround(static_cast<double>(ow) * 9.0 / 16.0));
+        h16 = std::clamp(h16, 720, 2160);
+        ow = h16 * 16 / 9;
+        oh = h16;
+    }
+    if (out_w) *out_w = ow;
+    if (out_h) *out_h = oh;
 }
 
 namespace {
@@ -405,7 +517,18 @@ Game3dSettings hydrate_game3d_from_config() {
     else fv = "3.1";
     r.fsr_version = fv;
     r.sharpness = std::clamp(config_get_double("dlss", "sharpness", 0.5), 0.0, 1.0);
-    r.out_height = render_output_height();
+    {
+        std::string ores = config_get_str("am", "resolution", "");
+        const auto first = ores.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) ores.clear();
+        else ores = ores.substr(first, ores.find_last_not_of(" \t\r\n") - first + 1);
+        r.out_res = ores;
+    }
+    {
+        std::string uw = config_get_str("xc2", "ultrawide", "auto");
+        for (char& c : uw) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        r.ultrawide = (uw == "off" || uw == "0" || uw == "false") ? "off" : "auto";
+    }
     std::string cap = config_get_str("nvn", "mirror_capture", "auto");
     for (char& c : cap) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     r.capture = cap == "auto" ? "auto" : (cap == "1" || cap == "on" || cap == "true" || cap == "yes") ? "on" : "off";
@@ -436,25 +559,105 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
         if (!config_write("nvn", "mirror_capture", g3d.capture, &err)) NXLOG_W(kTag, "cannot persist [nvn] mirror_capture to nxrt.ini: %s", err.c_str());
         else NXLOG_I(kTag, "mirror_capture -> %s saved to nxrt.ini (takes effect on restart)", g3d.capture.c_str());
     }
-    if (g3d.out_height != old_g.out_height && g3d.out_height >= 720) {   // the output resolution: what the game is told its TV is
-        char res[32];
-        std::snprintf(res, sizeof res, "%dx%d", g3d.out_height * 16 / 9, g3d.out_height);
+    const bool out_changed = (g3d.out_res != old_g.out_res);
+    const bool rq_changed = (g3d.res_preset != old_g.res_preset);
+    const bool uw_changed = (g3d.ultrawide != old_g.ultrawide);
+    const int rq_idx = std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1);
+    const RenderQuality& rq = kRenderQuality[rq_idx];
+    bool applied_out_live = false;
+    bool applied_uw_live = false;
+    bool applied_rq_live = false;
+    LiveResolutionCallback live_cb;
+    {
+        G& st = g();
+        std::lock_guard<std::mutex> lk(st.live_res_mu);
+        live_cb = st.live_res_cb;
+    }
+    if (live_cb) {
+        if ((out_changed || rq_changed || uw_changed) && rq.share > 0.0) {
+            int ow = 0, oh = 0;
+            if (resolve_target_output_dims(g3d.out_res, &ow, &oh) && live_cb(ow, oh, rq.key, g3d.ultrawide != "off")) {
+                applied_out_live = out_changed;
+                applied_uw_live = uw_changed;
+                applied_rq_live = rq_changed;
+            }
+        }
+    } else {
+        int live_out_h = 0;
+        const bool out_live_ok = out_changed && rq.share > 0.0 && resolve_live_output_height(g3d.out_res, &live_out_h);
+        const bool rq_live_ok = rq_changed && rq.share > 0.0 && nvn::render_quality_live_supported();
+        if (out_live_ok) {
+            applied_out_live = nvn::set_render_quality_live(live_out_h, rq.key);
+            applied_rq_live = applied_out_live && rq_changed;
+        } else if (rq_live_ok) {
+            // Apply render quality live at the currently active output height even if the newly saved out_res is non-16:9 (restart).
+            applied_rq_live = nvn::set_render_quality_live(0, rq.key);
+        }
+    }
+    if (out_changed) {   // the output resolution: what the game is told its TV is (and initial window size)
         std::string err;
-        if (!config_write("am", "resolution", res, &err)) NXLOG_W(kTag, "cannot persist [am] resolution to nxrt.ini: %s", err.c_str());
-        else NXLOG_I(kTag, "output resolution -> %s saved to nxrt.ini (takes effect on restart)", res);
+        const bool ok_am = config_write("am", "resolution", g3d.out_res, &err);
+        int ow = 0, oh = 0;
+        if (std::sscanf(g3d.out_res.c_str(), "%dx%d", &ow, &oh) == 2 && ow >= 320 && oh >= 240) {
+            config_write("gfx", "window_width", std::to_string(ow), &err);
+            config_write("gfx", "window_height", std::to_string(oh), &err);
+        } else if (g3d.out_res.empty()) {
+            config_write("gfx", "window_width", "0", &err);
+            config_write("gfx", "window_height", "0", &err);
+        }
+        if (!ok_am) NXLOG_W(kTag, "cannot persist [am] resolution to nxrt.ini: %s", err.c_str());
+        else NXLOG_I(kTag, "output resolution -> %s saved to nxrt.ini (%s)",
+                     g3d.out_res.empty() ? "auto" : g3d.out_res.c_str(),
+                     applied_out_live ? "applied live" : "takes effect on restart");
+    }
+    if (uw_changed) {
+        std::string err;
+        if (!config_write("xc2", "ultrawide", g3d.ultrawide, &err)) NXLOG_W(kTag, "cannot persist [xc2] ultrawide to nxrt.ini: %s", err.c_str());
+        else NXLOG_I(kTag, "ultrawide -> %s saved to nxrt.ini (%s)", g3d.ultrawide.c_str(),
+                     applied_uw_live ? "applied live" : "takes effect on restart");
     }
     // The mode is stored as intent: the runtime derives the scales and the lock from it and [am] resolution at start-up
     // (nxrt/render_quality.h), so changing the output resolution here or in the launcher cannot leave the scales of another output.
-    if (g3d.res_preset != old_g.res_preset) {
-        const int idx = std::clamp(g3d.res_preset, 0, kRenderQualityCount - 1);
-        const RenderQuality& rq = kRenderQuality[idx];
+    if (rq_changed) {
         std::string err;
-        // native_res off: its hooks and these scales would multiply (a 3840x2160 scene scaled again)
-        const bool ok = config_write("upscale", "render_quality", rq.key, &err) && config_write("xc2", "native_res", "0", &err) &&
-                        config_write("xc2", "res_class", "0", &err);
+        // Preserve an explicit [xc2] native_res > 0 for fixed render quality presets: xc2_boot scales native_res=2
+        // from [upscale] render_quality and disables NVN attachment scaling via game_handles_render_quality, so the
+        // two never multiply (issue #94). Only "console" (share <= 0, dynamic resolution) requires native_res = 0.
+        bool ok = config_write("upscale", "render_quality", rq.key, &err);
+        if (ok && rq.share <= 0.0 && config_get_int("xc2", "native_res", 0) > 0) {
+            ok = config_write("xc2", "native_res", "0", &err) && config_write("xc2", "res_class", "0", &err);
+        }
         if (!ok) NXLOG_W(kTag, "cannot persist the 3D render quality to nxrt.ini: %s", err.c_str());
-        else NXLOG_I(kTag, "3D render quality -> %s saved to nxrt.ini (takes effect on restart)", rq.key);
+        else NXLOG_I(kTag, "3D render quality -> %s saved to nxrt.ini (%s)", rq.key,
+                     applied_rq_live ? "applied live" : "takes effect on restart");
     }
+}
+
+// Auto output resolution follows the window: a window resize (the F1 "Window size" card or dragging the frame) must
+// re-run the game module's live-resolution callback, which otherwise only runs when an F1 setting is applied. Resizes
+// arrive in bursts while dragging, so the first quiet moment wins (checked in pre_frame).
+struct PendingAutoResize {
+    bool pending = false;
+    int w = 0, h = 0;
+    int last_w = 0, last_h = 0;
+    std::chrono::steady_clock::time_point due{};
+};
+PendingAutoResize g_pending_auto_resize;
+
+void request_auto_live_resolution(int w, int h) {
+    G& st = g();
+    if (!st.settings.game3d.out_res.empty() || w <= 0 || h <= 0) return;   // a fixed output is decoupled: the window only scales it
+    LiveResolutionCallback cb;
+    {
+        std::lock_guard<std::mutex> lk(st.live_res_mu);
+        cb = st.live_res_cb;
+    }
+    if (!cb) return;
+    const int idx = std::clamp(st.settings.game3d.res_preset, 0, kRenderQualityCount - 1);
+    const RenderQuality& rq = kRenderQuality[idx];
+    if (rq.share <= 0.0) return;                                            // Console: the game owns the size, restart
+    if (cb(w, h, rq.key, st.settings.game3d.ultrawide != "off"))
+        NXLOG_I(kTag, "output resolution -> auto follows the window %dx%d (applied live)", w, h);
 }
 
 void apply_unfocused_mute() {
@@ -488,6 +691,15 @@ void apply_frame_cap(const Settings& s) {
 void pre_frame(void*) {
     // On the presenting thread, before the frame: the one place a present-mode change cannot collide with a frame in flight.
     G& st = g();
+    if (g_pending_auto_resize.pending && std::chrono::steady_clock::now() >= g_pending_auto_resize.due) {
+        g_pending_auto_resize.pending = false;
+        const int w = g_pending_auto_resize.w, h = g_pending_auto_resize.h;
+        if (w != g_pending_auto_resize.last_w || h != g_pending_auto_resize.last_h) {
+            g_pending_auto_resize.last_w = w;
+            g_pending_auto_resize.last_h = h;
+            request_auto_live_resolution(w, h);
+        }
+    }
     const int want = st.want_present.exchange(-1);
     if (st.renderer && want >= 0) st.renderer->set_present_mode(static_cast<gfx::PresentMode>(want));
     if (st.overlay) st.overlay->apply_present_pending();
@@ -813,6 +1025,15 @@ void handle_event(const input::Event& e, uint64_t now) {
         case EventType::WindowMinimized:
             st.limiter.reset_schedule();
             break;
+        case EventType::WindowResized:
+            // Auto output follows the window; debounce and let pre_frame re-resolve once the resize has settled.
+            if (e.u.window.w > 0 && e.u.window.h > 0) {
+                g_pending_auto_resize.pending = true;
+                g_pending_auto_resize.w = e.u.window.w;
+                g_pending_auto_resize.h = e.u.window.h;
+                g_pending_auto_resize.due = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+            }
+            break;
         case EventType::GamepadAdded:
             NXLOG_I(kTag, "controller %u connected", static_cast<unsigned>(e.u.gamepad.id));
             // a pad that replaces the one in use: the prompts follow its kind at once (without it they change at the first press)
@@ -921,6 +1142,9 @@ void apply_pending_settings(uint64_t now) {
     st.party_bust_pct.store(std::clamp(s.fastboot.party_bust, 60, 160), std::memory_order_relaxed);
     st.avatar_glutes_pct.store(std::clamp(s.fastboot.avatar_glutes, 75, 150), std::memory_order_relaxed);
     st.party_glutes_pct.store(std::clamp(s.fastboot.party_glutes, 75, 150), std::memory_order_relaxed);
+    st.pad_cfg_prompt_style.store(static_cast<int>(s.prompts.style), std::memory_order_relaxed);
+    st.pad_cfg_prompt_confirm.store(static_cast<int>(s.prompts.confirm), std::memory_order_relaxed);
+    publish_live_mouse_config(s.mouse);
     apply_frame_cap(s);
     display_tuning(s.display);
     nvn::set_keep_aspect(s.display.keep_aspect);
@@ -1051,13 +1275,15 @@ int update_hook(::Ctx*, uint64_t, void*) {
     }
 
     const bool overlay_visible = st.overlay && st.overlay->blocks_game();
+    const bool cursor_wanted = st.overlay && st.overlay->wants_cursor();
     if (overlay_visible && !st.overlay_was_visible) st.engine->release_all(now);
     st.overlay_was_visible = overlay_visible;
 
     if (st.window) {
-        platform::set_text_input(st.overlay && st.overlay->keyboard_open());   // typed text for the on-screen keyboard only
-        const bool want = st.capture_mouse && platform::focused() && !platform::minimized() && !overlay_visible && playing &&
-                          st.capture_state.load() == 0 && !hid::jc2_mouse_wants_pointer();
+        platform::set_text_input(st.overlay && st.overlay->wants_text_input());
+        const bool want = st.capture_mouse && platform::focused() && !platform::minimized() && !cursor_wanted && playing &&
+                          st.capture_state.load() == 0 && !hid::jc2_mouse_wants_pointer() &&
+                          !g_external_mouse.load(std::memory_order_relaxed);
         if (want != platform::relative_mouse()) {
             platform::set_relative_mouse(want);
             if (want) input::mouse_delta_take();      // nothing that piled up before the capture
@@ -1108,15 +1334,15 @@ int update_hook(::Ctx*, uint64_t, void*) {
         if (const Act a = gp && gp->menu_frame ? gp->menu_frame(menu_up, geo) : Act::None; a != Act::None) st.engine->pulse(a, now);
         if (st.overlay && st.pointer_draw) st.overlay->set_pointer(menu_up && ptr.enabled() && ptr.cursor_visible(menu_up), ptr.x(), ptr.y(), true);
         // In play with the Joy-Con 2 mouse on its surface the game draws its own cursor: the OS cursor is hidden (unless the overlay is up).
-        const bool game_cursor = playing && !overlay_visible && hid::jc2_mouse_active();
-        const bool auto_hide = should_autohide_fullscreen_cursor(now, overlay_visible);
+        const bool game_cursor = playing && !cursor_wanted && hid::jc2_mouse_active();
+        const bool auto_hide = should_autohide_fullscreen_cursor(now, cursor_wanted);
         if (st.window && !platform::relative_mouse())
-            platform::set_cursor_visible(!auto_hide && !game_cursor && (overlay_visible || !(ptr.enabled() && menu_up) || ptr.cursor_visible(menu_up)));
+            platform::set_cursor_visible(!auto_hide && !game_cursor && (cursor_wanted || !(ptr.enabled() && menu_up) || ptr.cursor_visible(menu_up)));
         if (st.window) {   // the Joy-Con 2 mouse (hid): the pointer on the picture, the buttons and the wheel
             hid::HostMouse hm;
             bool inside = false;
             mm::window_to_picture(geo, st.mouse_x, st.mouse_y, &hm.u, &hm.v, &inside);
-            hm.buttons = overlay_visible ? 0u : st.jc2_buttons;
+            hm.buttons = (overlay_visible || (st.overlay && st.overlay->wants_mouse())) ? 0u : st.jc2_buttons;
             hm.wheel_x = st.jc2_wheel_x;
             hm.wheel_y = st.jc2_wheel_y;
             hm.focused = (platform::focused() || tt::enabled()) && !platform::minimized() && !overlay_visible;
@@ -1164,13 +1390,15 @@ void keyboard_service() {
     apply_pending_settings(now);
     apply_unfocused_mute();
     if (st.window) {
-        if (swkbd) {
+        // The navigator picker types as well; it is not the software keyboard, so it used to be switched off here
+        // one pump after Overlay::toggle_picker had switched it on (issue #211).
+        if (swkbd || (st.overlay && st.overlay->picker_open())) {
             platform::set_text_input(true);
             if (platform::relative_mouse()) platform::set_relative_mouse(false);
             platform::set_cursor_visible(true);
         } else if (st.overlay) {
-            platform::set_text_input(false);
-            if (st.overlay->blocks_game()) {
+            platform::set_text_input(st.overlay->wants_text_input());
+            if (st.overlay->wants_cursor()) {
                 if (platform::relative_mouse()) platform::set_relative_mouse(false);
                 platform::set_cursor_visible(true);
             }
@@ -1183,7 +1411,7 @@ void keyboard_service() {
         for (size_t i = 0; i < got; ++i) handle_event(buf[i], now);
     }
     if (st.window && !platform::relative_mouse()) {
-        const bool overlay_blocks = swkbd || (st.overlay && st.overlay->blocks_game());
+        const bool overlay_blocks = swkbd || (st.overlay && st.overlay->wants_cursor());
         platform::set_cursor_visible(!should_autohide_fullscreen_cursor(now, overlay_blocks));
     }
     if (swkbd) {
@@ -1408,6 +1636,7 @@ extras::Settings merge_env(const extras::Settings& from_file) {
     if (config_has("hdr", "highlight_boost")) r.hdr.highlight_boost = env.hdr.highlight_boost;
     if (config_has("hdr", "ui_white_nits")) r.hdr.ui_white_nits = env.hdr.ui_white_nits;
     if (config_has("hdr", "deband")) r.hdr.deband = env.hdr.deband;
+    if (config_has("hdr", "style")) r.hdr.style = env.hdr.style;
     if (config_has("upscale", "mode")) r.upscale.mode = env.upscale.mode;
     if (config_has("upscale", "sharpness")) r.upscale.sharpness = env.upscale.sharpness;
     if (config_has("upscale", "quality")) r.upscale.quality = env.upscale.quality;
@@ -1464,6 +1693,9 @@ bool load() {
     st.party_bust_pct.store(std::clamp(st.settings.fastboot.party_bust, 60, 160), std::memory_order_relaxed);
     st.avatar_glutes_pct.store(std::clamp(st.settings.fastboot.avatar_glutes, 75, 150), std::memory_order_relaxed);
     st.party_glutes_pct.store(std::clamp(st.settings.fastboot.party_glutes, 75, 150), std::memory_order_relaxed);
+    st.pad_cfg_prompt_style.store(static_cast<int>(st.settings.prompts.style), std::memory_order_relaxed);
+    st.pad_cfg_prompt_confirm.store(static_cast<int>(st.settings.prompts.confirm), std::memory_order_relaxed);
+    publish_live_mouse_config(st.settings.mouse);
     extras::set_settings(st.settings.extras);
     // S38 GPU paths: the file's choice becomes [nvn] pool_mirror / pass_barriers unless mpr.ini or the environment set them. The replay
     // reads both once, at its first pool and its first submission, after this.
@@ -1597,7 +1829,13 @@ bool start(const StartOptions& opt) {
     }
     // the frame boundary, then the game's input, camera, lock-on and menu hooks (hooks of one address run in registration order)
     if (gp && gp->frame_update) st.hook_update = hook_add_entry(st.base + gp->frame_update, &update_hook);
-    else NXLOG_W(kTag, "the game (%s) names no frame update: play mode is not pumped", game::info().id);
+    else if (!opt.external_frame_boundary) NXLOG_W(kTag, "the game (%s) names no frame update: play mode is not pumped", game::info().id);
+    // The effective pacing, now that it is known: the limiter only reaches the frame boundary through that hook, so a game without one
+    // is paced inside the present call no matter what the latency settings ask for (#129/#125).
+    NXLOG_I(kTag, "frame pacing: %s",
+            st.hook_update ? "limiter at the frame boundary"
+                           : (opt.external_frame_boundary ? "limiter at the frame boundary (external hook)"
+                                                          : "limiter in the present call (no frame update to hook)"));
     if (gp && gp->install) gp->install(st.base, &g_game_host, st.settings);
     nxrt::cheats::init_from_config(st.base);
     st.started = true;
@@ -1612,6 +1850,10 @@ bool start(const StartOptions& opt) {
 void stop() {
     G& st = g();
     if (!st.started) return;
+    if (st.overlay) {
+        st.overlay->set_hud_callback({});
+        st.overlay->set_picker({});
+    }
     nxrt::cheats::clear();
     vpad_shutdown();      // a virtual pad from a test script does not outlive play mode
     if (const GamePlay* gp = game_play(); gp && gp->remove) gp->remove();
@@ -1626,6 +1868,11 @@ void stop() {
         save_settings(st.path, st.settings, &err);
         st.dirty = false;
     }
+    {
+        std::lock_guard<std::mutex> lk(st.live_res_mu);
+        st.live_res_cb = {};
+        st.live_res_query = {};
+    }
     st.limiter.set_pre_frame_hook(nullptr, nullptr);
     st.started = false;
 }
@@ -1635,13 +1882,163 @@ bool overlay_blocks_game() {
     return st.started && st.overlay && st.overlay->blocks_game();
 }
 
+bool overlay_wants_cursor() {
+    const G& st = g();
+    return st.started && st.overlay && st.overlay->wants_cursor();
+}
+
+void set_hud_callback(std::function<void(const gfx::HudCanvas&)> fn) {
+    G& st = g();
+    if (st.overlay) st.overlay->set_hud_callback(std::move(fn));
+}
+
+void set_picker(gfx::PickerCallbacks cb) {
+    G& st = g();
+    if (st.overlay) st.overlay->set_picker(std::move(cb));
+}
+
+void toggle_picker() {
+    G& st = g();
+    if (st.overlay) st.overlay->toggle_picker();
+}
+
+uint64_t create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3_linear, size_t bytes) {
+    G& st = g();
+    return st.overlay ? st.overlay->create_hud_texture_bc3(w, h, bc3_linear, bytes) : 0;
+}
+
+uint64_t create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, size_t bytes) {
+    G& st = g();
+    return st.overlay ? st.overlay->create_hud_texture_bc7(w, h, bc7_linear, bytes) : 0;
+}
+
+void set_external_mouse_capture(bool on) {
+    const bool was = g_external_mouse.exchange(on, std::memory_order_relaxed);
+    // Hand the pointer back cleanly on the way out: the caller captures it again on its own terms.
+    if (was && !on && platform::relative_mouse()) platform::set_relative_mouse(false);
+}
+
+void publish_raw_right_stick(float x, float y) {
+    G& st = g();
+    st.pad_raw_rs_x.store(x, std::memory_order_relaxed);
+    st.pad_raw_rs_y.store(y, std::memory_order_relaxed);
+}
+
+void publish_raw_left_stick(float x, float y) {
+    G& st = g();
+    st.pad_raw_ls_x.store(x, std::memory_order_relaxed);
+    st.pad_raw_ls_y.store(y, std::memory_order_relaxed);
+}
+
+bool binding_output(uint64_t now_ns, uint64_t* buttons, float* lx, float* ly, float* rx, float* ry) {
+    const G& st = g();
+    if (!st.started || !st.engine) return false;
+    const EngineOut o = st.engine->output(now_ns);
+    if (buttons) *buttons = o.buttons;
+    if (lx) *lx = o.lx;
+    if (ly) *ly = o.ly;
+    if (rx) *rx = o.rx;
+    if (ry) *ry = o.ry;
+    return true;
+}
+
+uint64_t act_activations(int act) {
+    const G& st = g();
+    if (!st.started || !st.engine || act <= 0 || act >= kActCount) return 0;
+    return st.engine->activations(static_cast<Act>(act));
+}
+
+PromptKeyLabels live_prompt_key_labels() {
+    G& st = g();
+    PromptKeyLabels out;
+    std::lock_guard<std::mutex> lk(st.mu);
+    out.epoch = st.settings_epoch;
+    if (st.key_labels_epoch != st.settings_epoch) {
+        st.key_labels_epoch = st.settings_epoch;
+        // The order the game's prompt atlases are patched in: A, B, X, Y, Minus, Plus, L, R, ZL, ZR, then the two ZL/ZR copies.
+        static const Btn kOrder[12] = {Btn::A, Btn::B, Btn::X, Btn::Y, Btn::Minus, Btn::Plus,
+                                       Btn::L, Btn::R, Btn::ZL, Btn::ZR, Btn::ZL, Btn::ZR};
+        for (int i = 0; i < 12; ++i) {
+            st.key_labels[i][0] = 0;
+            InputId id;
+            // Confirm and cancel name the mouse buttons a PC player looks for; the rest name the key that is bound.
+            const LabelPrefer pref = (i < 2) ? kLabelMouseFirst : kLabelKeyFirst;
+            if (!input_for_button(st.settings, Ctx::Menu, kOrder[i], &id, pref)) continue;
+            const std::string s = kbm_short_label(id);
+            std::snprintf(st.key_labels[i], sizeof st.key_labels[i], "%s", s.c_str());
+        }
+        // The axis prompts: a stick or a d-pad is not a button, so these name the key on each side of the axis. One character per
+        // side keeps the label inside a small badge ("AD", "JL", "ZC"); a side nothing is bound to contributes nothing.
+        static const Act kAxis[4][2] = {
+            {Act::MoveLeft, Act::MoveRight},   // 12: left stick, horizontal
+            {Act::LookLeft, Act::LookRight},   // 13: right stick, horizontal
+            {Act::DpadLeft, Act::DpadRight},   // 14: d-pad, horizontal
+            {Act::DpadUp, Act::DpadDown},      // 15: d-pad, vertical
+        };
+        for (int a = 0; a < 4; ++a) {
+            // The sticks are used in play, the d-pad in menus, and a config can bind them differently per context (that is the point of
+            // [bindings.menu]): ask where the prompt actually appears.
+            const Ctx where = (a < 2) ? Ctx::Play : Ctx::Menu;
+            char side[2] = {0, 0};
+            // The wheel has to be asked for separately: input_for_act() prefers a key, so it would answer A/D and never the wheel.
+            const bool wheel = act_has_wheel_binding(st.settings, where, kAxis[a][0]) ||
+                               act_has_wheel_binding(st.settings, where, kAxis[a][1]);
+            for (int k = 0; k < 2; ++k) {
+                InputId id;
+                if (!input_for_act(st.settings, where, kAxis[a][k], &id)) continue;
+                const std::string s = kbm_short_label(id);
+                side[k] = s.empty() ? 0 : s[0];
+            }
+            // The wheel drives an axis as one control, not as two keys: name it once so the prompt can draw a mouse wheel instead of "WU".
+            std::snprintf(st.key_labels[12 + a], sizeof st.key_labels[12 + a], "%s", wheel ? "WHEEL" : "");
+            if (!wheel) {
+                st.key_labels[12 + a][0] = side[0];
+                st.key_labels[12 + a][1] = side[1];
+                st.key_labels[12 + a][2] = 0;
+            }
+        }
+    }
+    static_assert(sizeof st.key_labels == sizeof out.label, "key_labels must have the same rows and width as PromptKeyLabels::label");
+    std::memcpy(out.label, st.key_labels, sizeof out.label);
+    st.key_labels_pub.store(out.epoch, std::memory_order_release);
+    return out;
+}
+
+uint64_t live_prompt_key_epoch() { return g().key_labels_pub.load(std::memory_order_acquire); }
+
+void set_external_context(int ctx) {
+    if (ctx <= static_cast<int>(Ctx::All) || ctx >= static_cast<int>(Ctx::kCount)) return;
+    G& st = g();
+    if (!st.engine) return;
+    st.engine->set_context(static_cast<Ctx>(ctx), now_ns());
+}
+
+int external_context() {
+    G& st = g();
+    return st.engine ? static_cast<int>(st.engine->context()) : static_cast<int>(Ctx::Menu);
+}
+
 LivePadConfig live_pad_config() {
     const G& st = g();
     LivePadConfig c;
     c.label_abxy = st.pad_cfg_label_abxy.load(std::memory_order_relaxed);
+    c.prompt_style = st.pad_cfg_prompt_style.load(std::memory_order_relaxed);
+    c.prompt_confirm = st.pad_cfg_prompt_confirm.load(std::memory_order_relaxed);
+    c.last_device = static_cast<int>(st.last_dev);
     c.stick_deadzone = st.pad_cfg_ls_dz.load(std::memory_order_relaxed);
     c.right_deadzone = st.pad_cfg_rs_dz.load(std::memory_order_relaxed);
+    c.stick_max = st.pad_cfg_stick_max.load(std::memory_order_relaxed);
     c.look_sens = st.pad_cfg_look_sens.load(std::memory_order_relaxed);
+    c.mouse_stick_scale = st.mouse_cfg_stick_scale.load(std::memory_order_relaxed);
+    c.mouse_camera_capture = st.mouse_cfg_camera_capture.load(std::memory_order_relaxed);
+    c.ls_center_x = st.pad_cfg_ls_cx.load(std::memory_order_relaxed);
+    c.ls_center_y = st.pad_cfg_ls_cy.load(std::memory_order_relaxed);
+    c.raw_ls_x = st.pad_raw_ls_x.load(std::memory_order_relaxed);
+    c.raw_ls_y = st.pad_raw_ls_y.load(std::memory_order_relaxed);
+    c.rs_center_x = st.pad_cfg_rs_cx.load(std::memory_order_relaxed);
+    c.rs_center_y = st.pad_cfg_rs_cy.load(std::memory_order_relaxed);
+    c.raw_rs_x = st.pad_raw_rs_x.load(std::memory_order_relaxed);
+    c.raw_rs_y = st.pad_raw_rs_y.load(std::memory_order_relaxed);
     c.invert_y = st.pad_cfg_invert_y.load(std::memory_order_relaxed);
     c.rumble = st.pad_cfg_rumble.load(std::memory_order_relaxed);
     c.rumble_scale = st.pad_cfg_rumble_scale.load(std::memory_order_relaxed);
@@ -1669,6 +2066,51 @@ int party_glutes_pct() { return g().party_glutes_pct.load(std::memory_order_rela
 void set_party_glutes_pct(int pct) { g().party_glutes_pct.store(std::clamp(pct, 75, 150), std::memory_order_relaxed); }
 void note_avatar_gender(int gender) { g().avatar_gender.store(gender, std::memory_order_relaxed); }
 int avatar_gender() { return g().avatar_gender.load(std::memory_order_relaxed); }
+void set_live_resolution_callback(LiveResolutionCallback cb) {
+    G& st = g();
+    std::lock_guard<std::mutex> lk(st.live_res_mu);
+    st.live_res_cb = std::move(cb);
+}
+
+bool has_live_resolution_callback() {
+    G& st = g();
+    std::lock_guard<std::mutex> lk(st.live_res_mu);
+    return static_cast<bool>(st.live_res_cb);
+}
+
+void set_live_resolution_query(LiveResolutionQuery q) {
+    G& st = g();
+    std::lock_guard<std::mutex> lk(st.live_res_mu);
+    st.live_res_query = std::move(q);
+}
+
+void frame_boundary_tick() {
+    G& st = g();
+    if (!st.started) return;
+    if (!extras::pace_boundary_due()) return;
+    // One tick per presented frame: pace_boundary_due is true only after a present the last boundary has not seen, which is
+    // what makes the count below a frame count and not a count of calls into this function.
+    st.boundary_frames.fetch_add(1, std::memory_order_relaxed);
+    st.boundary_ns.store(now_ns(), std::memory_order_relaxed);
+    extras::LowLatency* ll = extras::lowlat();
+    if (extras::pace_in_main()) {
+        if (ll) ll->wait_in_flight();
+        if (!(ll && ll->paces_frames())) { NXFT("limiter.main"); st.limiter.begin_frame_nohook(); }
+        extras::pace_boundary_done();
+    }
+    if (ll) {
+        ll->sim_begin();
+        ll->input_sample();
+    }
+}
+
+FrameClock frame_clock() {
+    G& st = g();
+    FrameClock c;
+    c.frames = st.boundary_frames.load(std::memory_order_relaxed);
+    c.ns = st.boundary_ns.load(std::memory_order_relaxed);
+    return c;
+}
 
 Stats stats() {
     G& st = g();

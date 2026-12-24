@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Settings and runtime state of the display extras (include/nxrt/extras.h).
 #include "nxrt/extras.h"
+#include "live_snapshot.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <utility>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
@@ -30,9 +42,8 @@ std::atomic<int> g_upscale_quality{static_cast<int>(UpscaleQuality::Quality)};
 std::atomic<float> g_pic_contrast{1.0f}, g_pic_saturation{1.0f}, g_pic_black{0.0f}, g_pic_gamma{1.0f};
 std::atomic<bool> g_pic_active{false};
 
-// The state is a handful of floats read by the render thread, the guest threads (hooks) and the UI. A seqlock keeps readers lock-free
-// and consistent without a mutex on the hot path.
-std::atomic<uint32_t> g_seq{0};
+std::mutex g_hdr_mu;
+std::atomic<uint64_t> g_seq{0};
 HdrState g_state;
 
 }  // namespace
@@ -63,6 +74,7 @@ const std::string hm = lower(config_get_str("hdr", "mode", "off"));
     s.hdr.ui_white_nits = std::clamp(config_get_double("hdr", "ui_white_nits", 0.0), 0.0, 500.0);
     if (s.hdr.ui_white_nits != 0 && s.hdr.ui_white_nits < 80) s.hdr.ui_white_nits = 80;
     s.hdr.deband = config_get_bool("hdr", "deband", true);
+    s.hdr.style = lower(config_get_str("hdr", "style", "accurate")) == "vivid" ? HdrStyle::Vivid : HdrStyle::Accurate;
 
     const std::string um = lower(config_get_str("upscale", "mode", "off"));
     s.upscale.mode = um == "fsr1" || um == "spatial" ? UpscaleMode::Fsr1 : um == "fsr3" ? UpscaleMode::Fsr3 : (um == "dlss" || um == "auto") ? UpscaleMode::Dlss : um == "xess" ? UpscaleMode::Xess : um == "nis" ? UpscaleMode::Nis : um == "dlaa" ? UpscaleMode::Dlaa : UpscaleMode::Off;
@@ -191,22 +203,13 @@ int quality_percent(UpscaleQuality q) {
 }
 
 HdrState hdr_state() {
-    for (;;) {
-        const uint32_t a = g_seq.load(std::memory_order_acquire);
-        if (a & 1u) continue;
-        const HdrState copy = g_state;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (g_seq.load(std::memory_order_relaxed) == a) return copy;
-    }
+    return live_snapshot<g_state, g_hdr_mu, g_seq>();
 }
 
 void hdr_set_state(const HdrState& s) {
-    std::lock_guard<std::mutex> lk(g_mu);   // one writer at a time
-    const uint32_t a = g_seq.load(std::memory_order_relaxed);
-    g_seq.store(a + 1, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
+    std::lock_guard lock(g_hdr_mu);
     g_state = s;
-    g_seq.store(a + 2, std::memory_order_release);
+    g_seq.fetch_add(1, std::memory_order_release);
 }
 
 void hdr_refresh_levels() {
@@ -291,6 +294,261 @@ void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_pe
     pk = std::max(pk, pw);
     if (paper) *paper = pw;
     if (peak) *peak = pk;
+}
+
+namespace {
+std::mutex g_world_env_dbg_mu;
+WorldEnvDebugSnapshot g_world_env_dbg_snap{};
+}  // namespace
+
+void world_env_debug_set_snapshot(const WorldEnvDebugSnapshot& snap) {
+    std::lock_guard lock(g_world_env_dbg_mu);
+    g_world_env_dbg_snap = snap;
+}
+
+WorldEnvDebugSnapshot world_env_debug_snapshot() {
+    std::lock_guard lock(g_world_env_dbg_mu);
+    return g_world_env_dbg_snap;
+}
+
+namespace {
+std::mutex g_dpick_mu;
+std::atomic<bool> g_dpick_has_req{false};
+uint32_t g_dpick_next_id = 1;
+uint32_t g_dpick_req_id = 0;
+float g_dpick_req_qx = 0.0f;
+float g_dpick_req_qy = 0.0f;
+DeepPickResult g_dpick_res{};
+}  // namespace
+
+uint32_t deep_pick_request(float qx, float qy) {
+    std::lock_guard lock(g_dpick_mu);
+    const uint32_t id = g_dpick_next_id++;
+    g_dpick_req_id = id;
+    g_dpick_req_qx = std::clamp(qx, 0.0f, 0.99999f);
+    g_dpick_req_qy = std::clamp(qy, 0.0f, 0.99999f);
+    g_dpick_res.pending = true;
+    g_dpick_res.request_id = id;
+    g_dpick_res.qx = g_dpick_req_qx;
+    g_dpick_res.qy = g_dpick_req_qy;
+    std::snprintf(g_dpick_res.status, sizeof g_dpick_res.status, "queued");
+    g_dpick_has_req.store(true, std::memory_order_release);
+    return id;
+}
+
+void deep_pick_clear() {
+    std::lock_guard lock(g_dpick_mu);
+    g_dpick_has_req.store(false, std::memory_order_release);
+    g_dpick_res = {};
+}
+
+DeepPickResult deep_pick_result() {
+    std::lock_guard lock(g_dpick_mu);
+    return g_dpick_res;
+}
+
+bool deep_pick_consume(uint32_t* req_id, float* qx, float* qy) {
+    if (!g_dpick_has_req.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(g_dpick_mu);
+    if (!g_dpick_has_req.load(std::memory_order_relaxed)) return false;
+    g_dpick_has_req.store(false, std::memory_order_release);
+    if (req_id) *req_id = g_dpick_req_id;
+    if (qx) *qx = g_dpick_req_qx;
+    if (qy) *qy = g_dpick_req_qy;
+    return true;
+}
+
+void deep_pick_publish(const DeepPickResult& res) {
+    std::lock_guard lock(g_dpick_mu);
+    if (g_dpick_res.request_id != 0 && res.request_id != g_dpick_res.request_id) return;
+    g_dpick_res = res;
+    g_dpick_res.pending = false;
+}
+
+namespace {
+std::mutex g_tex_exp_mu;
+std::atomic<bool> g_tex_exp_has_req{false};
+std::deque<std::pair<uint32_t, uint64_t>> g_tex_exp_queue;
+TexExportStatus g_tex_exp_status{};
+
+std::mutex g_tex_ovr_mu;
+std::atomic<bool> g_tex_ovr_en{true};
+std::atomic<uint32_t> g_tex_ovr_reload_seq{1};
+TexOverrideStats g_tex_ovr_stats{};
+
+std::mutex g_sscan_mu;
+std::atomic<bool> g_sscan_req{false};
+SceneScanResult g_sscan_res{};
+std::mutex g_tex_hl_mu;
+std::atomic<uint32_t> g_tex_hl_seq{0};
+TexHighlightState g_tex_hl_state{};
+std::atomic<uint64_t> g_tex_hl_hash{0};
+}  // namespace
+
+void request_tex_export(uint32_t tex_id, uint64_t content_hash) {
+    std::lock_guard lock(g_tex_exp_mu);
+    bool dup = false;
+    for (const auto& kv : g_tex_exp_queue) {
+        if (kv.first == tex_id) { dup = true; break; }
+    }
+    if (!dup && g_tex_exp_queue.size() < 64) {
+        g_tex_exp_queue.emplace_back(tex_id, content_hash);
+    }
+    if (!g_tex_exp_status.pending) {
+        g_tex_exp_status = {};
+        g_tex_exp_status.pending = true;
+        g_tex_exp_status.tex_id = tex_id;
+        g_tex_exp_status.content_hash = content_hash;
+        std::snprintf(g_tex_exp_status.message, sizeof g_tex_exp_status.message, "export queued...");
+    }
+    g_tex_exp_status.queued_remaining = static_cast<uint32_t>(g_tex_exp_queue.size());
+    g_tex_exp_has_req.store(!g_tex_exp_queue.empty(), std::memory_order_release);
+}
+
+bool take_tex_export_request(uint32_t* tex_id, uint64_t* content_hash) {
+    if (!g_tex_exp_has_req.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(g_tex_exp_mu);
+    if (g_tex_exp_queue.empty()) {
+        g_tex_exp_has_req.store(false, std::memory_order_release);
+        return false;
+    }
+    const auto item = g_tex_exp_queue.front();
+    g_tex_exp_queue.pop_front();
+    g_tex_exp_has_req.store(!g_tex_exp_queue.empty(), std::memory_order_release);
+    g_tex_exp_status.queued_remaining = static_cast<uint32_t>(g_tex_exp_queue.size());
+    if (tex_id) *tex_id = item.first;
+    if (content_hash) *content_hash = item.second;
+    return true;
+}
+
+void publish_tex_export_status(const TexExportStatus& st) {
+    std::lock_guard lock(g_tex_exp_mu);
+    g_tex_exp_status = st;
+    g_tex_exp_status.queued_remaining = static_cast<uint32_t>(g_tex_exp_queue.size());
+    if (!g_tex_exp_queue.empty()) {
+        g_tex_exp_status.pending = true;
+    }
+}
+
+TexExportStatus tex_export_status() {
+    std::lock_guard lock(g_tex_exp_mu);
+    return g_tex_exp_status;
+}
+
+void tex_override_set_enabled(bool en) {
+    g_tex_ovr_en.store(en, std::memory_order_release);
+}
+
+bool tex_override_enabled() {
+    return g_tex_ovr_en.load(std::memory_order_acquire);
+}
+
+void tex_override_request_reload() {
+    g_tex_ovr_reload_seq.fetch_add(1, std::memory_order_release);
+}
+
+uint32_t tex_override_reload_seq() {
+    return g_tex_ovr_reload_seq.load(std::memory_order_acquire);
+}
+
+void publish_tex_override_stats(const TexOverrideStats& st) {
+    std::lock_guard lock(g_tex_ovr_mu);
+    g_tex_ovr_stats = st;
+}
+
+TexOverrideStats tex_override_stats() {
+    std::lock_guard lock(g_tex_ovr_mu);
+    return g_tex_ovr_stats;
+}
+
+void scene_scan_request() {
+    std::lock_guard lock(g_sscan_mu);
+    g_sscan_res.pending = true;
+    std::snprintf(g_sscan_res.status, sizeof g_sscan_res.status, "scanning next frame...");
+    g_sscan_req.store(true, std::memory_order_release);
+}
+
+bool scene_scan_consume() {
+    return g_sscan_req.exchange(false, std::memory_order_acq_rel);
+}
+
+void scene_scan_publish(const SceneScanResult& res) {
+    std::lock_guard lock(g_sscan_mu);
+    g_sscan_res = res;
+}
+
+SceneScanResult scene_scan_result() {
+    std::lock_guard lock(g_sscan_mu);
+    return g_sscan_res;
+}
+
+void tex_highlight_set(uint64_t content_hash) {
+    std::lock_guard lock(g_tex_hl_mu);
+    g_tex_hl_state = {};
+    if (content_hash != 0) {
+        g_tex_hl_state.active = true;
+        g_tex_hl_state.count = 1;
+        g_tex_hl_state.hashes[0] = content_hash;
+    }
+    g_tex_hl_hash.store(content_hash, std::memory_order_release);
+    g_tex_hl_seq.fetch_add(1, std::memory_order_release);
+}
+
+void tex_highlight_set_group(const char* fs_hash, const uint64_t* hashes, uint32_t count) {
+    std::lock_guard lock(g_tex_hl_mu);
+    g_tex_hl_state = {};
+    const uint32_t n = std::min<uint32_t>(count, DeepPickDraw::kMaxTex);
+    uint32_t out_n = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (hashes && hashes[i] != 0) {
+            bool dup = false;
+            for (uint32_t j = 0; j < out_n; ++j) {
+                if (g_tex_hl_state.hashes[j] == hashes[i]) { dup = true; break; }
+            }
+            if (!dup) g_tex_hl_state.hashes[out_n++] = hashes[i];
+        }
+    }
+    if (out_n > 0) {
+        g_tex_hl_state.active = true;
+        g_tex_hl_state.count = out_n;
+        if (fs_hash && fs_hash[0]) {
+            std::snprintf(g_tex_hl_state.fs_hash, sizeof g_tex_hl_state.fs_hash, "%s", fs_hash);
+        }
+    }
+    g_tex_hl_hash.store(0ull, std::memory_order_release);
+    g_tex_hl_seq.fetch_add(1, std::memory_order_release);
+}
+
+void tex_highlight_clear() {
+    std::lock_guard lock(g_tex_hl_mu);
+    g_tex_hl_state = {};
+    g_tex_hl_hash.store(0ull, std::memory_order_release);
+    g_tex_hl_seq.fetch_add(1, std::memory_order_release);
+}
+
+uint32_t tex_highlight_seq() {
+    return g_tex_hl_seq.load(std::memory_order_acquire);
+}
+
+TexHighlightState tex_highlight_state() {
+    std::lock_guard lock(g_tex_hl_mu);
+    return g_tex_hl_state;
+}
+
+uint64_t tex_highlight_hash() {
+    return g_tex_hl_hash.load(std::memory_order_acquire);
+}
+
+namespace {
+std::atomic<bool> g_hide_hud{false};
+}  // namespace
+
+void set_hide_hud(bool on) {
+    g_hide_hud.store(on, std::memory_order_release);
+}
+
+bool hide_hud_enabled() {
+    return g_hide_hud.load(std::memory_order_acquire);
 }
 
 }  // namespace nxrt::extras
