@@ -2,9 +2,8 @@
 // AMD FSR (temporal.h), two backends:
 //   - The FidelityFX API (AMD's FSR SDK Vulkan DLLs, FSR 3.1 / FSR 4): on Windows loaded with LoadLibrary; on Linux through
 //     ffx-vk-linux (libffx_vk_linux.so, dlopen'ed at run time), which runs AMD's Windows DLLs in this native process.
-//   - Linux only: a native Vulkan 1.2 compute FSR 3.1 using embedded FidelityFX FSR 3.1 SPIR-V shaders (no external DLLs/SOs),
-//     used when ffx-vk-linux or AMD's DLLs are not there (or the build has no FidelityFX API headers).
-#ifndef _WIN32
+//   - A native Vulkan 1.2 compute FSR 3.1 using embedded FidelityFX FSR 3.1 SPIR-V shaders (no external DLLs/SOs), used when
+//     AMD's DLLs are not there (on Linux also when ffx-vk-linux is missing, or the build has no FidelityFX API headers).
 
 #include <volk.h>
 
@@ -804,8 +803,8 @@ private:
     std::vector<gfx::Image*> all_images_;
 };
 
-// the native backend's entry points, called from the public ones at the end of this file (Linux tries the FidelityFX API
-// backend through ffx-vk-linux first; this one is the fallback)
+// the native backend's entry points, called from the public ones at the end of this file (the FidelityFX API backend is tried
+// first: on Windows through AMD's DLLs, on Linux through ffx-vk-linux; this one is the fallback)
 void set_version_live(const char* version) {
     // this implementation is FSR 3.1 whatever [upscale] fsr_version asks for: say so instead of labelling it "FSR 4.1"
     if (version && *version && version[0] != '3') NXLOG_I(kTag, "fsr_version %s asked for: the built-in FSR is 3.1 only", version);
@@ -824,8 +823,6 @@ TemporalBackend* create(gfx::Device& dev) {
 
 }  // namespace
 }  // namespace nxrt::extras
-
-#endif  // !_WIN32
 
 // ---- AMD FSR through the FidelityFX API -------------------------------------------------------------------------------------
 // AMD's FSR SDK Vulkan DLLs, loaded at run time: the FSR SDK v2.4.0 pair amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll
@@ -1791,7 +1788,21 @@ void radv_prepare_instance() {
 }  // namespace
 
 #ifdef _WIN32
+// AMD's FidelityFX API DLLs when they are there and load, else the native FSR 3.1 (no DLLs needed)
+namespace {
+std::mutex g_pick_mu;
+TemporalBackend* g_pick = nullptr;   // the backend temporal_ffx() returns
+bool g_pick_tried = false, g_pick_native = false;
+}  // namespace
+
 void set_ffx_version_live(const char* version) {
+    {
+        std::lock_guard<std::mutex> lk(g_pick_mu);
+        if (g_pick_native) {
+            native::set_version_live(version);
+            return;
+        }
+    }
     const std::string next = version ? version : "";
     if (effective_want_version() == next) return;
     {
@@ -1802,24 +1813,35 @@ void set_ffx_version_live(const char* version) {
 }
 
 std::string temporal_ffx_active_version() {
+    {
+        std::lock_guard<std::mutex> lk(g_pick_mu);
+        if (g_pick_native) return native::active_version();
+    }
     std::lock_guard<std::mutex> lk(g_ver_mu);
     return g_active_version;
 }
 
-bool temporal_ffx_available() { return ffx_api_present(); }
+bool temporal_ffx_available() { return true; }   // the native FSR 3.1 needs nothing
+
+bool temporal_ffx_api_available() { return ffx_api_present(); }
 
 void temporal_ffx_prepare_instance() {}
 
 TemporalBackend* temporal_ffx(void* gfx_device) {
-    static Ffx* inst = nullptr;
-    static bool tried = false;
-    if (!tried && gfx_device) {
-        tried = true;
+    std::lock_guard<std::mutex> lk(g_pick_mu);
+    if (g_pick_tried || !gfx_device) return g_pick;
+    g_pick_tried = true;
+    gfx::Device& dev = *static_cast<gfx::Device*>(gfx_device);
+    if (ffx_api_present()) {
         auto* f = new Ffx();
-        if (f->load(*static_cast<gfx::Device*>(gfx_device))) inst = f;
-        else delete f;
+        if (f->load(dev)) return g_pick = f;
+        delete f;
     }
-    return inst;
+    g_pick = native::create(dev);
+    g_pick_native = g_pick != nullptr;
+    NXLOG_I(kTag, "FidelityFX DLL not present or not loading: %s",
+            g_pick ? "using the built-in Vulkan 1.2 compute FSR 3.1" : "and the built-in FSR 3.1 could not start");
+    return g_pick;
 }
 #endif  // _WIN32
 
