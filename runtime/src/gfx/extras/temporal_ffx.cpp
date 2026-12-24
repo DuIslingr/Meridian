@@ -1134,7 +1134,8 @@ void* open_ffx_vk_linux() {
 }
 
 // AMD's DLLs take about 50 ms to load (36 MB, relocated and linked). Loading them with the first upscaled frame drops frames just as the
-// title appears, so a thread does it while the game starts. ffxvkLoad has a lock of its own and does nothing when they are loaded already:
+// title appears, so a thread does it while the game starts. ffxvkLoad only loads AMD's small loader, which loads the upscaler itself when it
+// is first asked something: asking which versions there are does that, and needs no device. Both do nothing when it is loaded already:
 // a first frame that comes sooner waits for the rest, and a load that fails is tried and reported again by load_entry_points().
 void preload_ffx_dlls() {
     static std::once_flag once;
@@ -1142,11 +1143,20 @@ void preload_ffx_dlls() {
         void* lib = open_ffx_vk_linux();
         if (!lib) return;
         const auto load = reinterpret_cast<PfnFfxvkLoad>(dlsym(lib, "ffxvkLoad"));
+        const auto query = reinterpret_cast<PfnFfxQuery>(dlsym(lib, "ffxQuery"));
         const std::string dir = find_dll_dir(g_ffxvk_lib_path);
         if (!load || dir.empty()) return;
-        std::thread([load, dir] {
+        std::thread([load, query, dir] {
             const auto t0 = std::chrono::steady_clock::now();
-            const int rc = load(dir.c_str());
+            int rc = load(dir.c_str());
+            if (rc == 0 && query) {
+                ffxQueryDescGetVersions v = {};
+                v.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+                v.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+                uint64_t count = 0;
+                v.outputCount = &count;
+                rc = query(nullptr, &v.header) == FFX_API_RETURN_OK ? 0 : -1;
+            }
             NXLOG_I(kTag, "AMD's DLLs loaded ahead of the first frame: %s, %.0f ms", rc == 0 ? "ok" : "failed (tried again when they are needed)",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }).detach();
