@@ -282,6 +282,7 @@ float tex_scale(Texture* t);                            // the image size over t
 VkExtent3D tex_image_extent(Texture* t, uint32_t level = 0);   // the image's own size (tex_extent times tex_scale)
 // The scale a render target should have: its own when it was brought back to 1 for good, else the render scale when it qualifies.
 float tex_scale_wanted(Texture* t);
+bool tex_scale_fixed(Texture* t);                       // tex_rescale cannot change it (kept at 1 for good, or a format that has no scale)
 // Remakes the image at scale `to`, content blitted over (a render target made unscaled, storage use, a pass mixing scales, or live
 // resolution changes). When `block_future` is true and `to == 1.0f`, going to 1 is for good (storage image / incompatible pass).
 // No render pass open.

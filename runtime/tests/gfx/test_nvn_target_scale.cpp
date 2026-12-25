@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Render targets of one pass whose images have different scales. A target that is kept at the game's size for good (a compute shader wrote
+// it) and a depth buffer that is drawn smaller than the game's size ([upscale] render_quality at a 1440p output: 3840x2160 at 2/3) once
+// left the pass drawing at 2/3 into the full-size image: Xenoblade 3's menus came out small, in the corner, beside their own glow.
+#include "nvn_app.h"
+
+#include <nxrt/config.h>
+
+#include "nvn_core.h"
+#include "nvn_gpu_internal.h"
+NXTEST_GROUP(gfx_nvn_target_scale)
+
+using namespace nvnapp;
+namespace gpu = nxrt::nvn::be::gpu;
+
+namespace {
+constexpr int kW = 120, kH = 90;
+
+nxrt::nvn::be::Texture* impl(Tex& t) { return nxrt::nvn::be::host_of<nxrt::nvn::be::Texture>(t.obj.get()); }
+
+void set_targets(App& app, NVNcommandBuffer* c, Tex& color, Tex* depth) {
+    NVNtexture* targets[] = {color.obj.get()};
+    app.api.nvnCommandBufferSetRenderTargets(c, 1, targets, nullptr, depth ? depth->obj.get() : nullptr, nullptr);
+    app.api.nvnCommandBufferSetViewport(c, 0, 0, kW, kH);
+    app.api.nvnCommandBufferSetScissor(c, 0, 0, kW, kH);
+}
+
+// The image's own pixels (kW x kH when it is not scaled), straight from the GPU.
+std::vector<uint8_t> pixels(App& app, Tex& t) {
+    const VkExtent3D e = gpu::tex_image_extent(impl(t));
+    std::vector<uint8_t> px(size_t{4} * e.width * e.height);
+    nxrt::gfx::Buffer rb;
+    gpu::finish();
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        if (app.dev->create_buffer(px.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::Readback, &rb, "test readback") != VK_SUCCESS) return;
+        gpu::tex_transition(impl(t), f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy c = {};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = e;
+        vkCmdCopyImageToBuffer(f.cb, gpu::tex_image(impl(t)), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &c);
+    });
+    if (rb.mapped) std::memcpy(px.data(), rb.mapped, px.size());
+    app.dev->destroy_buffer(rb);
+    return px;
+}
+}  // namespace
+
+NXTEST(a_target_kept_at_full_size_is_drawn_at_full_size) {
+    nxrt::config_set("gfx", "output_scale", "0.6667");
+    nxrt::config_set("gfx", "output_min_width", "100");
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    REQUIRE(app.init(o));
+    auto color = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH, NVN_TEXTURE_FLAGS_IMAGE);
+    auto depth = app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH);
+    REQUIRE(color && depth);
+    const float black[4] = {0, 0, 0, 1}, blue[4] = {0, 0, 1, 1};
+    auto cb = app.make_cmdbuf();
+    REQUIRE(cb != nullptr);
+    NVNcommandBuffer* c = cb->obj.get();
+
+    app.api.nvnCommandBufferBeginRecording(c);
+    set_targets(app, c, *color, depth.get());
+    app.api.nvnCommandBufferClearColor(c, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
+    app.end_and_submit(*cb);
+    app.finish();
+    std::printf("    first pass: colour at %.3f, depth at %.3f\n", gpu::tex_scale(impl(*color)), gpu::tex_scale(impl(*depth)));
+    CHECK(gpu::tex_scale(impl(*color)) < 0.7f);
+    CHECK(gpu::tex_scale(impl(*depth)) < 0.7f);
+
+    // what binding it as a storage image of a compute shader does
+    gpu::finish();
+    gpu::run_frame_sync([&](gpu::Frame& f) { gpu::tex_rescale(impl(*color), f, 1.0f, "bound as a storage image", true); });
+    CHECK(gpu::tex_scale(impl(*color)) == 1.0f);
+
+    for (int pass = 0; pass < 2; ++pass) {   // the second one: nothing is remade once it settled
+        app.api.nvnCommandBufferBeginRecording(c);
+        set_targets(app, c, *color, depth.get());
+        app.api.nvnCommandBufferClearColor(c, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
+        app.api.nvnCommandBufferSetScissor(c, kW / 2, kH / 2, kW / 2, kH / 2);   // one quarter of the picture
+        app.api.nvnCommandBufferClearColor(c, 0, blue, NVN_CLEAR_COLOR_MASK_RGBA);
+        app.end_and_submit(*cb);
+        app.finish();
+        REQUIRE(gpu::tex_scale(impl(*color)) == 1.0f);
+        const std::vector<uint8_t> px = pixels(app, *color);
+        int wrong = 0, blue_seen = 0;
+        for (int y = 0; y < kH; ++y)
+            for (int x = 0; x < kW; ++x) {
+                const uint8_t* p = px.data() + (y * kW + x) * 4;
+                const bool in = x >= kW / 2 && y >= kH / 2;
+                wrong += (p[2] > 127) != in;
+                blue_seen += p[2] > 127;
+            }
+        std::printf("    pass %d: colour at %.3f, depth at %.3f, %d of %d pixels wrong, %d blue\n", pass, gpu::tex_scale(impl(*color)), gpu::tex_scale(impl(*depth)), wrong, kW * kH, blue_seen);
+        CHECK_EQ(wrong, 0);
+        CHECK(gpu::tex_scale(impl(*depth)) == 1.0f);
+    }
+    const auto v = app.validation();
+    CHECK_EQ(v.errors, 0ull);
+}

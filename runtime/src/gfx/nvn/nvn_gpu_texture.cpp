@@ -1744,6 +1744,11 @@ float tex_scale_wanted(Texture* t) {
     return attachment_scale(*t);
 }
 
+bool tex_scale_fixed(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    return g && (g->scale_blocked || g->transcoded || is_block_format(g->format));
+}
+
 // Puts `ni` (shape s, format nf) in place of the texture's image, the content blitted over when the formats allow it. The old image and its
 // views are destroyed after the frames that use them.
 static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gfx::Image& ni, VkFormat nf) {

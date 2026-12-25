@@ -1068,13 +1068,15 @@ bool targets_match() {
 
 // The current render targets get their images (scaled when they qualify, tex_gpu_attachment). With `fix` (no pass open), as Ryujinx does
 // when it binds render targets: a target whose image was made unscaled (first used another way) is scaled now, and the targets of one
-// pass are brought to one scale (the lowest when one of them cannot be scaled). Returns the scale of the targets.
+// pass are brought to one scale: that of a target whose image cannot be changed, else the lowest. The fixed one is not always the lowest:
+// at an output below 4K the game's 3840x2160 targets are drawn smaller (2/3 at 1440p), and drawing at 2/3 into one that a compute shader
+// had brought back to 1 put XC3's menus into the corner of the picture. Returns the scale of the targets.
 float attach_targets(bool fix) {
     Texture* ts[9];
     uint32_t n = 0;
     for (uint32_t i = 0; i < S.ncolor && i < 8; ++i) if (S.color_tex[i]) ts[n++] = S.color_tex[i].get();
     if (S.depth_tex) ts[n++] = S.depth_tex.get();
-    float lo = 0.0f, hi = 0.0f;
+    float lo = 0.0f, hi = 0.0f, fixed = 0.0f;
     for (uint32_t i = 0; i < n; ++i) {
         if (!tex_gpu_attachment(ts[i])) continue;
         if (fix) {
@@ -1085,15 +1087,17 @@ float attach_targets(bool fix) {
         const float sc = tex_scale(ts[i]);
         lo = lo == 0.0f ? sc : std::min(lo, sc);
         hi = std::max(hi, sc);
+        if (tex_scale_fixed(ts[i])) fixed = sc;
     }
     if (lo == 0.0f) return 1.0f;
+    const float to = fixed != 0.0f ? fixed : lo;
     if (lo != hi && fix) {
         for (uint32_t i = 0; i < n; ++i)
-            if (tex_gpu(ts[i]) && tex_scale(ts[i]) != lo)
-                tex_rescale(ts[i], *F, lo, "a render target of the same pass cannot be scaled",
-                            lo == 1.0f && tex_scale_wanted(ts[i]) != 1.0f);
+            if (tex_gpu(ts[i]) && tex_scale(ts[i]) != to)
+                tex_rescale(ts[i], *F, to, "a render target of the same pass cannot be scaled",
+                            to == 1.0f && tex_scale_wanted(ts[i]) != 1.0f);
     }
-    return lo;
+    return to;
 }
 
 // The area the viewports cover, at most the device's framebuffer size.
@@ -6456,7 +6460,9 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
                                                  : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
         if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
         const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
-        if (se.width != est_w && src_sc < 1.99f) return false;
+        // An output drawn smaller than 4K takes a source of any size: running the shader would bring dst back to 1x for good, and every
+        // later pass into it with it (XC3's loading screens, whose 1920x1080 source is not scaled yet).
+        if (se.width != est_w && src_sc < 1.99f && dst_want_est > 0.99f) return false;
     }
     out_texture_read(src);
     end_pass(true);
