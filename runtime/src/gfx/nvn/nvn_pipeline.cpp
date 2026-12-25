@@ -1491,6 +1491,21 @@ void async_pipelines_log() {
             static_cast<unsigned long long>(g_compute_prewarm_taken.load()));
 }
 
+namespace {
+bool writes_buffer(const ShaderInfo* s) {
+    if (!s) return false;
+    for (const DescriptorBinding& b : s->refl.bindings)
+        if (b.used && b.written && b.type == DescriptorType::StorageBuffer) return true;
+    return false;
+}
+// Work whose result is not a picture that the next frame draws again is never skipped while its pipeline is built: stream-out draws, and
+// vertices a vertex shader writes into a storage buffer. XC3 blends a face's shapes with such draws and captures the eyes from the result
+// once, when the character is set up: with one of them skipped the eyes stayed broken until the character was made again.
+bool must_run(const GraphicsKey& key) {
+    return key.xfb || writes_buffer(key.stage[0]) || writes_buffer(key.stage[2]) || writes_buffer(key.tess[0]) || writes_buffer(key.tess[1]);
+}
+}  // namespace
+
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     const uint64_t h = key.hash();
     GfxFastSlot& fs = g_gfx_fast[h & (kGfxFastSlots - 1)];
@@ -1506,8 +1521,8 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     for (auto& e : bucket)
         if (e.first == key) {
             counters().pipeline_cache_hits.fetch_add(1, std::memory_order_relaxed);
-            if (e.up && !e.second && e.up->state.load(std::memory_order_acquire) == 0 && !gpl_frames_flowing()) {
-                // built in the background and the game is loading: build or wait for it here, like a build at the draw would
+            if (e.up && !e.second && e.up->state.load(std::memory_order_acquire) == 0 && (!gpl_frames_flowing() || must_run(key))) {
+                // built in the background, and the game is loading or the draw must run: build or wait for it here, like a build at the draw would
                 auto pj = g_gfx_pending.find(e.up.get());
                 if (pj != g_gfx_pending.end()) async_need(pj->second);
             }
@@ -1537,7 +1552,8 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     }
     std::shared_ptr<PipeUpgrade> up;
     bool pending = false;
-    pipe = gpl_link(key, layout, later ? nullptr : &up, &pending); // linked from shader parts compiled ahead (null: not eligible or a part failed)
+    const bool wait = must_run(key);
+    pipe = gpl_link(key, layout, later ? nullptr : &up, wait ? nullptr : &pending); // linked from shader parts compiled ahead (null: not eligible or a part failed)
     if (later) up = later;
     prewarm_record(key);                         // every key a draw asked for: the next run builds it from boot
     if (pending && !later) return VK_NULL_HANDLE;   // its parts are compiling in the background: the draw is skipped, the next one asks again
@@ -1556,9 +1572,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
         bucket.push_back({key, VK_NULL_HANDLE, VK_NULL_HANDLE, up});
         return VK_NULL_HANDLE;
     }
-    // A stream-out draw is never skipped: its output is not a picture that the next frame draws again. XC3 captures the vertices of a face once,
-    // when the character is set up, and a skipped capture left the eyes broken until the character was made again.
-    if (!up && !key.xfb && async_pipelines_on() && gpl_frames_flowing()) {
+    if (!up && !wait && async_pipelines_on() && gpl_frames_flowing()) {
         auto j = std::make_shared<AsyncJob>();
         j->up = std::make_shared<PipeUpgrade>();
         const GraphicsKey kc = key;
@@ -1585,6 +1599,12 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
 
 VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
     ensure_cache();
+    // a dispatch that writes buffers and no image is waited for (must_run): image passes are drawn again by the next frame
+    const auto skippable = [cs] {
+        bool image = false;
+        for (const DescriptorBinding& b : cs->refl.bindings) image |= b.used && b.type == DescriptorType::StorageImage;
+        return image || !writes_buffer(cs);
+    };
     const auto k = std::make_pair(cs, layout.layout);
     auto it = g_compute.find(k);
     if (it != g_compute.end()) {
@@ -1592,7 +1612,7 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
         auto pj = g_compute_pending.find(k);
         if (pj == g_compute_pending.end()) return VK_NULL_HANDLE;       // the build failed
         if (pj->second->state.load(std::memory_order_acquire) == 0) {
-            if (gpl_frames_flowing()) return VK_NULL_HANDLE;            // still building: the dispatch is skipped
+            if (gpl_frames_flowing() && skippable()) return VK_NULL_HANDLE;   // still building: the dispatch is skipped
             async_need(pj->second);
         }
         it->second = pj->second->pipe;
@@ -1608,7 +1628,7 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
         if (bj != g_cprew_jobs.end()) boot_job = bj->second;
     }
     if (boot_job && boot_job->state.load(std::memory_order_acquire) == 0) {
-        if (async_pipelines_on() && gpl_frames_flowing()) {
+        if (async_pipelines_on() && gpl_frames_flowing() && skippable()) {
             // the boot prewarm has it: not started yet, it moves to the draw queue (whoever claims it first builds it); the dispatch is skipped
             if (!boot_job->claimed.load() && !boot_job->promoted.exchange(true)) async_queue(boot_job, false);
             return VK_NULL_HANDLE;
@@ -1621,7 +1641,7 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
         g_compute[k] = p;
         return p;
     }
-    if (async_pipelines_on() && gpl_frames_flowing()) {
+    if (async_pipelines_on() && gpl_frames_flowing() && skippable()) {
         auto job = std::make_shared<AsyncJob>();
         const VkPipelineLayout pl = layout.layout;
         job->build = [cs, pl]() { return build_compute_pipeline(cs, pl); };

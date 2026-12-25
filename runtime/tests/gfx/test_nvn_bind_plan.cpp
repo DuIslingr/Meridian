@@ -6,6 +6,9 @@
 #include "nvn_bind_plan.h"
 #include "test_framework.h"
 
+#include <utility>
+#include <vector>
+
 NXTEST_GROUP(gfx_nvn_bind_plan)
 
 using namespace nxrt::nvn;
@@ -156,4 +159,15 @@ NXTEST(a_span_covers_whole_granules_and_stops_at_the_pool) {
     nxrt::nvn::bind_span_bounds(20 * M + 0x5d00, 40 * M + 0x5d00, 8 * M, 42 * M, &lo, &hi);
     CHECK_EQ(lo, 16 * M);
     CHECK_EQ(hi, 42 * M);
+}
+
+NXTEST(ranges_without_leaves_out_what_the_gpu_still_writes) {
+    using R = std::vector<std::pair<uint64_t, uint64_t>>;
+    R out;
+    CHECK_EQ(nxrt::nvn::ranges_without(100, 200, {}, out), 0ull);
+    CHECK(out == R({{100, 200}}));
+    CHECK_EQ(nxrt::nvn::ranges_without(100, 200, {{0, 100}, {120, 130}, {125, 140}, {126, 128}, {190, 300}, {400, 500}}, out), 30ull);
+    CHECK(out == R({{100, 120}, {140, 190}}));
+    CHECK_EQ(nxrt::nvn::ranges_without(100, 200, {{50, 250}, {150, 160}}, out), 100ull);
+    CHECK(out.empty());
 }

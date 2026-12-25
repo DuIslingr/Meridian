@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace nxrt::nvn {
 
@@ -57,6 +59,23 @@ inline void bind_chunk_bounds(size_t ci, uint64_t granule, uint64_t pool_bytes, 
 inline void bind_span_bounds(uint64_t a, uint64_t b, uint64_t granule, uint64_t pool_bytes, uint64_t* lo, uint64_t* hi) {
     *lo = a / granule * granule;
     *hi = std::min<uint64_t>(pool_bytes, (b + granule - 1) / granule * granule);
+}
+
+// The parts of [lo, hi) outside the ranges of `excl` (sorted by their start, may overlap), in `out`. Returns the bytes left out.
+inline uint64_t ranges_without(uint64_t lo, uint64_t hi, const std::vector<std::pair<uint64_t, uint64_t>>& excl,
+                               std::vector<std::pair<uint64_t, uint64_t>>& out) {
+    out.clear();
+    uint64_t at = lo, left_out = 0;
+    for (const auto& e : excl) {
+        if (at >= hi || e.first >= hi) break;
+        if (e.second <= at) continue;
+        if (e.first > at) out.emplace_back(at, e.first);
+        const uint64_t end = std::min(e.second, hi);
+        left_out += end - std::max(e.first, at);
+        at = end;
+    }
+    if (at < hi) out.emplace_back(at, hi);
+    return left_out;
 }
 
 // The whole decision, with the Vulkan calls left to the caller. `has_chunk(first_page)` reports

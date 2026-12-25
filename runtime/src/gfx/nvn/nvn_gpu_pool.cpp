@@ -1247,6 +1247,12 @@ void for_each_copy(const Mirror& m, uint64_t a, uint64_t b, Fn&& fn) {
         if (s.lo < b && a < s.hi) fn(s.buf.buffer, s.lo, s.hi);
 }
 
+bool mirror_has_any_copy_but(const Mirror& m, size_t ci) {
+    for (size_t i = 0; i < m.chunks.size(); ++i)
+        if (i != ci && m.chunks[i].buffer) return true;
+    return !m.spans.empty();
+}
+
 // The span that holds the pool range [a, b) whole (null: there is none).
 const CapSpan* mirror_span_of(const Mirror& m, uint64_t a, uint64_t b) {
     for (const CapSpan& s : m.spans)
@@ -1357,24 +1363,29 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
     }
     if (ci < m.chunk_host.size()) m.chunk_host[ci] = use_host ? 1 : 0;
     if (mirror_capture_on()) {
-        // Invalidate any pages in [c_lo, c_hi) that were already validated in a neighboring overlapping chunk so cap_ensure populates this chunk too.
-        // What a span holds comes from the span: the draws' results are there and not in the pool.
-        const VkCommandBuffer pc = g_cur_frame && !m.spans.empty() ? g_cur_frame->prologue() : VK_NULL_HANDLE;
+        // What a span or a neighbouring chunk holds comes from it: the draws' results are there, and not in the pool before their submission has
+        // run (vertex shader results never are). Read again from the pool, those pages lost them in every copy: XC3 builds a character's eyes
+        // once, while its copies are still being made. The other pages are read at their next use.
+        const VkCommandBuffer pc = g_cur_frame && mirror_has_any_copy_but(m, ci) ? g_cur_frame->prologue() : VK_NULL_HANDLE;
         uint64_t at = c_lo;
         const auto drop = [&](uint64_t a, uint64_t b) {
             const uint64_t p0 = a / kPageBytes, p1 = std::min<uint64_t>(b / kPageBytes, m.npages);
             if (p1 > p0) mem::ww::invalidate(m.ww, p0, p1 - p0);
         };
         while (at < c_hi) {
-            const CapSpan* s = nullptr;   // the next span from `at` on
-            for (const CapSpan& o : m.spans)
-                if (pc && o.hi > at && o.lo < c_hi && (!s || o.lo < s->lo)) s = &o;
-            if (!s) break;
-            const uint64_t a = std::max(at, s->lo), b = std::min(c_hi, s->hi);
+            VkBuffer from = VK_NULL_HANDLE;   // the copy that holds the most from `at` on, else the next one
+            uint64_t f_lo = 0, f_hi = 0;
+            if (pc) for_each_copy(m, at, c_hi, [&](VkBuffer b, uint64_t lo, uint64_t hi) {
+                if (b == c.buffer) return;
+                const bool here = lo <= at, best_here = from && f_lo <= at;
+                if (!from || (here && !best_here) || (here && best_here && hi > f_hi) || (!here && !best_here && lo < f_lo)) from = b, f_lo = lo, f_hi = hi;
+            });
+            if (!from) break;
+            const uint64_t a = std::max(at, f_lo), b = std::min(c_hi, f_hi);
             drop(at, a);
             memory_barrier(pc);
-            const VkBufferCopy cp{a - s->lo, a - c_lo, b - a};
-            vkCmdCopyBuffer(pc, s->buf.buffer, c.buffer, 1, &cp);
+            const VkBufferCopy cp{a - f_lo, a - c_lo, b - a};
+            vkCmdCopyBuffer(pc, from, c.buffer, 1, &cp);
             memory_barrier(pc);
             at = b;
         }
@@ -1487,6 +1498,15 @@ void cap_log() {
 // Render thread: pages [first, last] of m current in the copy. Pages not tracked yet are armed first (a CPU write from then on is seen by
 // the next poll), then read now and copied in the part's prologue, which runs before every command of the part.
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last);
+
+// The pool ranges of m in [lo, hi) that submissions after `done` write in the copies, sorted.
+void cap_excl_for(const Mirror* m, uint64_t done, uint64_t lo, uint64_t hi, std::vector<std::pair<uint64_t, uint64_t>>& excl) {
+    excl.clear();
+    for (const CapWrite& w : g_cap_wr)
+        if (w.m == m && w.serial > done && w.lo < hi && lo < w.hi) excl.emplace_back(w.lo, w.hi);
+    std::sort(excl.begin(), excl.end());
+}
+
 bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
     if (range_valid(m, first, last - first + 1)) {
         bit_set_range(m.touched, first, last);
@@ -1500,6 +1520,10 @@ bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
     if (!g_cur_frame) { g_cap_esc[kEscNoFrame]++; return false; }
     bool any_copied = false;
+    // GPU writes whose submission may still run: the pool does not have their bytes yet, the copies do
+    static std::vector<std::pair<uint64_t, uint64_t>> excl, parts;
+    excl.clear();
+    if (!g_cap_wr.empty()) cap_excl_for(&m, poll_completed(), first * kPageBytes, (last + 1) * kPageBytes, excl);
     for (uint64_t p = first; p <= last;) {
         if (page_valid(m, p)) { ++p; continue; }
         uint64_t q = p + 1;
@@ -1512,10 +1536,14 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         std::memcpy(u.ptr, m.pg->base + p * kPageBytes, static_cast<size_t>(len));
         if (pc != g_cap_pc) { memory_barrier(pc); g_cap_pc = pc; }   // earlier work on the copy (previous parts) first
         const uint64_t copy_lo = p * kPageBytes, copy_hi = q * kPageBytes;
+        g_cap_excl += static_cast<int64_t>(ranges_without(copy_lo, copy_hi, excl, parts));
         for_each_copy(m, copy_lo, copy_hi, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
-            const uint64_t sub_lo = std::max(copy_lo, c_lo), sub_hi = std::min(copy_hi, c_hi);
-            const VkBufferCopy c{u.offset + (sub_lo - copy_lo), sub_lo - c_lo, sub_hi - sub_lo};
-            vkCmdCopyBuffer(pc, u.buffer, dst, 1, &c);
+            for (const auto& part : parts) {
+                const uint64_t sub_lo = std::max(part.first, c_lo), sub_hi = std::min(part.second, c_hi);
+                if (sub_lo >= sub_hi) continue;
+                const VkBufferCopy c{u.offset + (sub_lo - copy_lo), sub_lo - c_lo, sub_hi - sub_lo};
+                vkCmdCopyBuffer(pc, u.buffer, dst, 1, &c);
+            }
         });
         any_copied = true;
         g_cap_first += static_cast<int64_t>(len);
@@ -1548,6 +1576,20 @@ bool cap_note_write(Mirror* m, uint64_t lo, uint64_t hi) {
     g_cap_wb.push_back({m, lo, hi, ser, src, src_lo, src_hi});
     g_cap_wr.push_back({m, lo, hi, ser});
     return true;
+}
+
+// A graphics stage's storage write that stays in the copies ([nvn] mirror_gfx_storage_writeback = 0) goes to the one copy it is bound from.
+// Chunks overlap: a vertex buffer that starts past the next chunk's first byte is bound from that one, and never saw it. The other copies get
+// it at the end of the submission. Large blocks do not (their readers are bound from the same span).
+constexpr uint64_t kMaxNoWbSpread = 1ull << 20;
+std::vector<CapWrite> g_cap_nowb;
+void cap_note_no_wb(Mirror* m, uint64_t lo, uint64_t hi, VkBuffer src, uint64_t src_lo, uint64_t src_hi) {
+    if (lo >= hi || hi - lo > kMaxNoWbSpread) return;
+    for (size_t i = g_cap_nowb.size(), k = 0; i-- > 0 && k < 32; ++k)
+        if (g_cap_nowb[i].m == m && g_cap_nowb[i].src == src && g_cap_nowb[i].lo <= lo && g_cap_nowb[i].hi >= hi) return;
+    bool other = false;
+    for_each_copy(*m, lo, hi, [&](VkBuffer b, uint64_t, uint64_t) { other |= b != src; });
+    if (other) g_cap_nowb.push_back({m, lo, hi, current_serial(), src, src_lo, src_hi});
 }
 
 // [nvn] mirror_gfx_subpage (default on): when [nvn] mirror_gfx_storage_writeback = 0 (XC2 NS2 default), graphics-stage
@@ -1756,6 +1798,7 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
     if (!cap_ensure(*m, plan.first_page, plan.last_page)) return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
     ++g_cap_binds;
     const uint64_t end_off = std::min<uint64_t>(poff + plan.size, m->npages * kPageBytes);
+    if (gfx_no_wb && !write) cap_note_no_wb(m, poff, end_off, cb, poff - plan.offset, poff + plan.avail);
     if (write) { ++g_cap_wbinds; cap_note_write(m, poff, end_off); }
     else if (gfx_no_wb && gfx_subpage_enabled()) { cap_note_gfx_vb_subpage(m, poff, end_off); }
     else if (is_vertex && gfx_subpage_enabled()) { cap_note_vb(m, poff, end_off); }
@@ -1907,16 +1950,7 @@ void cap_put(VkCommandBuffer cb, bool& barrier, Mirror& m, VkBuffer buf, uint64_
              const std::vector<std::pair<uint64_t, uint64_t>>& excl) {
     static std::vector<std::pair<uint64_t, uint64_t>> spans;
     static std::vector<VkBufferCopy> copies;
-    spans.clear();
-    uint64_t a = lo;
-    for (const auto& e : excl) {
-        if (e.second <= a || e.first >= hi) continue;
-        if (e.first > a) spans.emplace_back(a, e.first);
-        g_cap_excl += static_cast<int64_t>(std::min(e.second, hi) - std::max(e.first, a));
-        a = std::max(a, e.second);
-        if (a >= hi) break;
-    }
-    if (a < hi) spans.emplace_back(a, hi);
+    g_cap_excl += static_cast<int64_t>(ranges_without(lo, hi, excl, spans));
     if (spans.empty()) return;
     for_each_copy(m, lo, hi, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
         copies.clear();
@@ -1931,12 +1965,7 @@ void cap_put(VkCommandBuffer cb, bool& barrier, Mirror& m, VkBuffer buf, uint64_
     });
 }
 
-void excl_for(const Mirror* mp, uint64_t done, std::vector<std::pair<uint64_t, uint64_t>>& excl) {
-    excl.clear();
-    for (const CapWrite& w : g_cap_wr)
-        if (w.m == mp && w.serial > done) excl.emplace_back(w.lo, w.hi);
-    std::sort(excl.begin(), excl.end());
-}
+void excl_for(const Mirror* mp, uint64_t done, std::vector<std::pair<uint64_t, uint64_t>>& excl) { cap_excl_for(mp, done, 0, UINT64_MAX, excl); }
 }  // namespace
 
 // Start of a submission: the pages the CPU wrote (captured at its submit call, or polled now), copied into the copies before anything of it.
@@ -2034,7 +2063,7 @@ void mirror_capture_begin(Frame& f) {
 
 // End of a submission (no pass open): what its commands wrote into the copies goes back to the pools before its serial signals.
 void mirror_capture_end(VkCommandBuffer cb) {
-    if (g_cap_wb.empty()) return;
+    if (g_cap_wb.empty() && g_cap_nowb.empty()) return;
     std::sort(g_cap_wb.begin(), g_cap_wb.end(), [](const CapWrite& a, const CapWrite& b) { return a.m != b.m ? a.m < b.m : a.lo < b.lo; });
     memory_barrier(cb);
     static std::vector<VkBufferCopy> wb_batch;
@@ -2081,6 +2110,12 @@ void mirror_capture_end(VkCommandBuffer cb) {
         });
     }
     emit_batch();
+    for (const CapWrite& w : g_cap_nowb)
+        for_each_copy(*w.m, w.lo, w.hi, [&](VkBuffer dst, uint64_t d_lo, uint64_t d_hi) {
+            const uint64_t a = std::max({w.lo, d_lo, w.src_lo}), e = std::min({w.hi, d_hi, w.src_hi});
+            if (dst != w.src && a < e) spread.push_back({w.src, dst, VkBufferCopy{a - w.src_lo, a - d_lo, e - a}});
+        });
+    g_cap_nowb.clear();
     if (!spread.empty()) {
         memory_barrier(cb);
         for (const Spread& x : spread) vkCmdCopyBuffer(cb, x.src, x.dst, 1, &x.c);
@@ -2509,6 +2544,7 @@ void mirror_destroy(PoolGpu* p) {
     if (!m) return;
     p->mirror = nullptr;
     out_unregister(m);
+    std::erase_if(g_cap_nowb, [m](const CapWrite& w) { return w.m == m; });
     std::unique_lock<std::mutex> cap_lk(g_cap_mu);
     g_mirrors.erase(std::remove(g_mirrors.begin(), g_mirrors.end(), m), g_mirrors.end());
     if (m->ww) mem::ww::region_destroy(m->ww);

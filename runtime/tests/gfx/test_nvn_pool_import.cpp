@@ -516,6 +516,28 @@ NXTEST(large_block_keeps_the_bytes_of_its_submission) {
     CHECK(part(40 * MiB, 0x66));
     CHECK(part(71 * MiB, 0x88));
     CHECK(part(50 * MiB, 0x77));
+    // A draw writes (not written back) across the start of the next chunk, and later draws read from there on, out of that chunk: made after
+    // the write the first time, there already the second time.
+    for (const uint32_t v : {0xccccccccu, 0xddddddddu}) {
+        gpu::BufRef w, e;
+        frame([] {}, [&](gpu::Frame& f) {
+            w = gpu::mirror_capture_bind(p->gpu_base + 88 * MiB - 4096, 8192, false, true);
+            if (w.ok && w.snapped) vkCmdFillBuffer(f.cb, w.buffer, w.offset, 8192, v);
+        });
+        nxrt::gfx::Buffer seen;
+        CHECK(r.dev->create_buffer(8192, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::Readback, &seen, "vertices") == VK_SUCCESS);
+        frame([] {}, [&](gpu::Frame& f) {
+            e = gpu::resolve_read(p->gpu_base + 88 * MiB, 8192, gpu::kReadVertex);
+            const VkBufferCopy c{e.offset, 0, 8192};
+            gpu::memory_barrier(f.cb);
+            if (e.ok && e.snapped && seen.buffer) vkCmdCopyBuffer(f.cb, e.buffer, seen.buffer, 1, &c);
+        });
+        CHECK(w.ok && w.snapped && e.ok && e.snapped && w.buffer != e.buffer);
+        const auto* o = static_cast<const uint8_t*>(seen.mapped);
+        CHECK(o && o[0] == (v & 0xff) && o[4095] == (v & 0xff) && o[4096] == 0x11 && o[8191] == 0x11);
+        CHECK(mem[88 * MiB] == 0x11);
+        r.dev->destroy_buffer(seen);
+    }
     r.dev->destroy_buffer(out);
     pool_unregister(p.get());
     p->dead.store(true);
