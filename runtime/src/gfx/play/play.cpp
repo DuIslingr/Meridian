@@ -245,6 +245,7 @@ struct G {
 
     std::thread::id pump_thread;
     uint64_t base = 0;                   // set by load: [play] game_base, default the game's Info::main_base
+    bool dynres_pinned = false;          // [play] dynamic_resolution came from the ini or the environment
     uint32_t hook_update = 0;            // the frame boundary (the game's GamePlay::frame_update)
     bool capture_mouse = true, quit_on_close = true, log_status = false;
     bool pointer_draw = false;         // [play] pointer_draw: the menu pointer is also drawn into the frame (screenshots show it); a test aid
@@ -667,6 +668,12 @@ void request_auto_live_resolution(int w, int h) {
 void apply_unfocused_mute() {
     G& st = g();
     audio::set_muted(st.window && st.settings.audio.mute_unfocused && !platform::focused());
+}
+
+// The game's own dynamic resolution: the file's choice becomes [play] dynamic_resolution, which the game module's hook reads, unless the ini
+// or the environment set that key.
+void publish_dynamic_resolution(const DisplaySettings& d) {
+    if (!g().dynres_pinned) config_set("play", "dynamic_resolution", d.dynamic_resolution ? "true" : "false");
 }
 
 void apply_frame_cap(const Settings& s) {
@@ -1151,6 +1158,7 @@ void apply_pending_settings(uint64_t now) {
     st.pad_cfg_prompt_confirm.store(static_cast<int>(s.prompts.confirm), std::memory_order_relaxed);
     publish_live_mouse_config(s.mouse);
     apply_frame_cap(s);
+    publish_dynamic_resolution(s.display);
     display_tuning(s.display);
     nvn::set_keep_aspect(s.display.keep_aspect);
     apply_game3d_settings(old_g3d, s.game3d);
@@ -1702,6 +1710,8 @@ bool load() {
     }
     // Display extras: a value set in mpr.ini or in the environment (NXRT_HDR_MODE ...) overrides the file; the file overrides the built-in defaults.
     st.settings.extras = merge_env(st.settings.extras);
+    st.dynres_pinned = config_has("play", "dynamic_resolution");
+    publish_dynamic_resolution(st.settings.display);
     st.settings.game3d = hydrate_game3d_from_config();
     publish_live_pad_config(st.settings.pad);
     st.avatar_bust_pct.store(std::clamp(st.settings.fastboot.avatar_bust, 60, 160), std::memory_order_relaxed);
