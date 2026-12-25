@@ -396,7 +396,7 @@ struct Screen {
         return m.poll(in, v);
     }
 };
-constexpr uint64_t kA = 1, kB = 2, kX = 4, kL = 64, kR = 128, kZL = 256, kPlus = 1024;
+constexpr uint64_t kA = 1, kB = 2, kX = 4, kL = 64, kR = 128, kZL = 256, kPlus = 1024, kMinus = 2048;
 Box at(float x, float w, float y = 0.95f, float h = 0.04f) { return {x, y, x + w, y + h}; }
 }  // namespace
 
@@ -413,6 +413,47 @@ NXTEST(a_click_on_a_prompt_or_its_text_is_that_button) {
     CHECK_EQ(s.click(0.85f, 0.97f).buttons, kPlus);   // the empty end of the text before it does not count
     CHECK_EQ(s.click(0.90f, 0.97f).buttons, kPlus);
     CHECK_EQ(s.click(0.69f, 0.80f).buttons, uint64_t{0});
+}
+
+// The title of the game, positions from a run: the way to the expansion at the lower left, its text before the button and all of it on a panel, and
+// INFORMATION at the lower right.
+NXTEST(the_prompts_of_the_title_are_buttons_with_all_that_belongs_to_them) {
+    Screen s;
+    s.add(1, 0);
+    s.add(2, 1);
+    for (uint64_t i = 0; i < 2; ++i) {
+        Part& row = s.add(20 + i, 2); row.selectable = true; row.selected = i == 1;
+        const float y = 0.55f + 0.066f * static_cast<float>(i);
+        s.add(30 + i, 20 + i, {0.247f, y, 0.753f, y + 0.067f});
+    }
+    s.add(40, 1); s.add(41, 40, {0.019f, 0.726f, 0.331f, 0.993f});
+    s.add(50, 40); s.add(51, 50, {0.019f, 0.726f, 0.331f, 0.993f}); s.add(52, 50, {0.270f, 0.882f, 0.295f, 0.926f}, kPlus);
+    s.add(53, 50, {0.270f, 0.882f, 0.295f, 0.926f}, kPlus); s.add(54, 50, {0.112f, 0.838f, 0.237f, 0.859f});
+    s.add(60, 1); s.add(61, 60, {0.848f, 0.893f, 0.989f, 0.940f}); s.add(62, 60, {0.770f, 0.906f, 0.982f, 0.927f});
+    s.add(63, 60, {0.848f, 0.897f, 0.870f, 0.936f}, kMinus);
+    for (const auto& [x, y] : {std::pair{0.275f, 0.894f}, {0.207f, 0.850f}, {0.150f, 0.825f}, {0.155f, 0.856f}}) CHECK_EQ(s.click(x, y).buttons, kPlus);
+    for (const auto& [x, y] : {std::pair{0.879f, 0.921f}, {0.861f, 0.925f}, {0.970f, 0.915f}}) CHECK_EQ(s.click(x, y).buttons, kMinus);
+    CHECK_EQ(s.click(0.5f, 0.65f).buttons, uint64_t{0});
+    CHECK_EQ(s.click(0.6f, 0.9f).buttons, uint64_t{0});
+}
+
+NXTEST(a_window_with_entries_and_a_button_is_no_button) {
+    Screen s;
+    s.add(1, 0); s.add(10, 1);
+    s.add(11, 10, {0.35f, 0.40f, 0.65f, 0.60f}); s.add(12, 10, {0.62f, 0.55f, 0.642f, 0.59f}, kB);
+    s.add(2, 10);
+    for (uint64_t i = 0; i < 2; ++i) {
+        Part& row = s.add(20 + i, 2); row.selectable = true; row.selected = i == 0;
+        const float y = 0.42f + 0.06f * static_cast<float>(i);
+        s.add(30 + i, 20 + i, {0.37f, y, 0.60f, y + 0.05f});
+    }
+    CHECK_EQ(s.click(0.63f, 0.57f).buttons, kB);
+    CHECK_EQ(s.click(0.45f, 0.505f).buttons, uint64_t{0});
+    // And a text between two buttons belongs to the one before it.
+    Screen t;
+    t.add(1, 0); t.add(11, 1, at(0.60f, 0.022f), kA); t.add(12, 1, at(0.625f, 0.08f)); t.add(13, 1, at(0.71f, 0.022f), kB);
+    CHECK_EQ(t.click(0.66f, 0.97f).buttons, kA);
+    CHECK_EQ(t.click(0.72f, 0.97f).buttons, kB);
 }
 
 NXTEST(two_buttons_with_a_plus_go_together_and_tabs_do_not) {
@@ -555,9 +596,9 @@ struct TwoPanes {
         s.add(1, 0); s.add(100, 1); s.add(200, 1);
         for (int i = 0; i < 4; ++i) {
             const float y = 0.2f + 0.06f * static_cast<float>(i);
-            Part& l = s.add(101 + static_cast<uint64_t>(i), 100); l.selectable = true; l.selected = right < 0 && i == left;
+            Part& l = s.add(101 + static_cast<uint64_t>(i), 100); l.selectable = true; l.kind = 1; l.selected = right < 0 && i == left;
             s.add(111 + static_cast<uint64_t>(i), 101 + static_cast<uint64_t>(i), {0.02f, y, 0.21f, y + 0.055f});
-            Part& r = s.add(201 + static_cast<uint64_t>(i), 200); r.selectable = true; r.selected = i == right;
+            Part& r = s.add(201 + static_cast<uint64_t>(i), 200); r.selectable = true; r.kind = 2; r.selected = i == right;
             s.add(211 + static_cast<uint64_t>(i), 201 + static_cast<uint64_t>(i), {0.34f, y, 0.9f, y + 0.055f});
         }
     }
@@ -600,4 +641,53 @@ NXTEST(passing_over_the_pane_or_one_never_used_presses_nothing) {
     u.right = 0; u.build();
     for (int i = 0; i < 60; ++i) u.step(0.1f, 0.405f);
     CHECK_EQ(u.backs, 0);
+}
+
+namespace {
+// The category under the pointer is clicked and the game goes into it.
+TwoPanes entered() {
+    TwoPanes t;
+    t.step(0.1f, 0.28f); t.step(0.1f, 0.29f);
+    CHECK(t.step(0.1f, 0.29f, true).event == MenuPointer::Event::ClickSelected);
+    t.step(0.1f, 0.29f);
+    t.right = 0; t.build();
+    return t;
+}
+}  // namespace
+
+NXTEST(on_the_way_from_a_clicked_category_to_its_settings_nothing_is_changed) {
+    TwoPanes t = entered();
+    for (int i = 0; i < 90; ++i) t.step(0.1f + 0.0005f * static_cast<float>(i), 0.29f);     // slowly, still on the one that was clicked
+    CHECK_EQ(t.backs, 0);
+    for (int i = 0; i < 40; ++i) t.step(0.145f + 0.0017f * static_cast<float>(i), 0.29f + 0.003f * static_cast<float>(i));   // over the two below
+    CHECK_EQ(t.backs, 0);
+    for (int i = 0; i < 30; ++i) t.step(0.4f, 0.405f);
+    CHECK_EQ(t.backs, 0);
+    CHECK_EQ(t.left, 1);
+    CHECK(t.right >= 0);
+}
+
+NXTEST(resting_on_another_category_or_coming_back_to_the_pane_still_selects_there) {
+    TwoPanes t = entered();
+    for (int i = 0; i < 20; ++i) t.step(0.1f, 0.405f);
+    CHECK_EQ(t.backs, 0);
+    for (int i = 0; i < 60; ++i) t.step(0.1f, 0.405f);
+    CHECK_EQ(t.backs, 1);
+    CHECK_EQ(t.left, 3);
+    TwoPanes u = entered();
+    for (int i = 0; i < 10; ++i) u.step(0.5f, 0.29f);
+    for (int i = 0; i < 20; ++i) u.step(0.1f, 0.29f);   // even to the one that was clicked, once the pointer has been away
+    CHECK_EQ(u.backs, 1);
+}
+
+NXTEST(right_after_a_click_the_selection_does_not_follow_the_pointer) {
+    TwoPanes t;
+    t.step(0.1f, 0.28f); t.step(0.1f, 0.29f); t.step(0.1f, 0.29f, true); t.step(0.1f, 0.29f);   // the game takes its time to go into it
+    for (int i = 0; i < 15; ++i) t.step(0.1f, 0.35f + 0.002f * static_cast<float>(i % 2));
+    CHECK_EQ(t.left, 1);
+    for (int i = 0; i < 40; ++i) t.step(0.1f, 0.35f + 0.002f * static_cast<float>(i % 2));   // it did not go anywhere: the pointer counts again
+    CHECK_EQ(t.left, 2);
+    TwoPanes u;
+    u.step(0.1f, 0.28f); u.step(0.1f, 0.29f); u.step(0.1f, 0.29f, true); u.step(0.1f, 0.29f);
+    CHECK(u.step(0.1f, 0.35f, true).event == MenuPointer::Event::ClickElsewhere);   // a click always counts
 }

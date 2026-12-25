@@ -185,6 +185,7 @@ public:
                     r.box.add(b);
                 }
             }
+            if (!labelled && !in_entry) beside(icon, i, r.box);
             r.box.x1 = std::min(r.box.x1, me.x1 + 0.35f);
             for (const int k : icon) {
                 if (k == i || !line(me, p_[k].box)) continue;
@@ -201,7 +202,7 @@ public:
         Prompt best;
         for (const Prompt& r : prompts()) {
             Box b = r.box;
-            const float my = b.h() * 0.1f;
+            const float my = std::min(b.h() * 0.1f, 0.005f);
             b.y0 -= my; b.y1 += my;
             if (b.holds(x, y) && (!best.found() || r.box.w() * r.box.h() < best.box.w() * best.box.h())) best = r;
         }
@@ -229,12 +230,20 @@ public:
         if (best.found()) best = all[best.group].first;
         return best;
     }
-    // A list without a selection that has an entry under the pointer (another pane of the menu).
+    // A list without a selection that has an entry under the pointer (another pane of the menu). Rows can overlap a little: the nearer one.
     List idle_at(float x, float y) const {
         List best;
+        float best_d = 0;
         for (size_t k = 0; k < idle_.size(); ++k)
-            for (const int i : idle_rows_[k])
-                if (box_[i].holds(x, y) && (!best.found() || idle_[k].order > best.order)) { best = idle_[k]; best.row = p_[i].id; }
+            for (const int i : idle_rows_[k]) {
+                const Box& b = box_[i];
+                if (!b.holds(x, y)) continue;
+                const float dx = (x - b.cx()) / b.w(), dy = (y - b.cy()) / b.h(), d = dx * dx + dy * dy;
+                if (best.found() && (best.group == idle_[k].group ? d >= best_d : idle_[k].order <= best.order)) continue;
+                best = idle_[k];
+                best.row = p_[i].id;
+                best_d = d;
+            }
         return best;
     }
     // A message across the middle of the picture lies under the pointer: something to confirm, whatever is selected behind it.
@@ -281,6 +290,22 @@ private:
     bool below(int i, int holder) const {
         for (int n = 0; i >= 0 && n < 5; ++n, i = up_[i]) if (i == holder) return true;
         return false;
+    }
+    // A button without a text after it: the text before it, unless that is another button's, and the panel both are on, which can be a good deal
+    // higher than the button (the title's way to the expansion). No panel with entries or other buttons on it: that is a window.
+    void beside(const std::vector<int>& icon, int i, Box& out) const {
+        const Box& me = p_[i].box;
+        for (size_t j = 0; j < p_.size(); ++j) {
+            const Box& b = p_[j].box;
+            if (p_[j].buttons || !seen_[j] || !b.valid() || up_[i] < 0 || !below(static_cast<int>(j), up_[i])) continue;
+            if (b.x1 >= me.x0 - 1.5f * me.w() && b.x1 <= me.cx() && b.h() <= 3 * me.h() && line(me, b)) {
+                if (std::none_of(icon.begin(), icon.end(), [&](int k) { return k != i && line(me, p_[k].box) && p_[k].box.cx() < me.x0 && p_[k].box.x1 >= b.x0 - 1.5f * me.w(); })) out.add(b);
+            } else if (up_[j] == up_[i] && b.x0 <= me.x0 && b.x1 >= me.x1 && b.y0 <= me.y0 && b.y1 >= me.y1 && b.w() < 0.35f && b.h() <= 7 * me.h()) {
+                bool other = std::any_of(icon.begin(), icon.end(), [&](int k) { return k != i && b.holds(p_[k].box.cx(), p_[k].box.cy()); });
+                for (size_t k = 0; k < p_.size() && !other; ++k) other = p_[k].selectable && seen_[k] && box_[k].valid() && b.holds(box_[k].cx(), box_[k].cy());
+                if (!other) out.add(b);
+            }
+        }
     }
     // Two buttons with only something small between them (a plus).
     bool joined(const Box& a, const Box& b) const {
@@ -366,7 +391,8 @@ inline Entry find_row(const PartTree& tree, uint64_t group, uint64_t row) {
 
 class MenuPointer {
 public:
-    static constexpr uint64_t kPressMs = 100, kRestMs = 40, kNoReplyMs = 320, kTapMs = 66, kIgnoreMs = 4000, kClickMs = 4000, kArmedMs = 300, kCrossMs = 1500, kDwellMs = 120;
+    static constexpr uint64_t kPressMs = 100, kRestMs = 40, kNoReplyMs = 320, kTapMs = 66, kIgnoreMs = 4000, kClickMs = 4000, kArmedMs = 300, kCrossMs = 1500, kDwellMs = 120,
+                              kSettleMs = 400;
     static constexpr int kMaxTurns = 4;
 
     struct In {
@@ -392,7 +418,9 @@ public:
     Out poll(const In& in, const std::vector<Part>& parts) {
         Out out;
         if (!in.ours) { reset(); x_ = in.x; y_ = in.y; return out; }
-        if (moved(in)) { armed_ = true; moved_ms_ = in.ms; x_ = in.x; y_ = in.y; }
+        just_moved_ = moved(in);
+        if (just_moved_) { armed_ = true; moved_ms_ = in.ms; x_ = in.x; y_ = in.y; }
+        if (stay_group_ && !(in.inside && stay_box_.holds(in.x, in.y))) stay_group_ = 0;
         const bool pressed = in.left && !left_, right_pressed = in.right && !right_;
         left_ = in.left;
         right_ = in.right;
@@ -417,7 +445,7 @@ public:
             if (pressed && in.inside && (press_arrow(tree, in, out) || press_prompt(tree, in, out))) return out;
             if (pressed) {
                 out.entry = under;
-                if (under.selected()) { out.event = Event::ClickSelected; confirm(in.ms); }
+                if (under.selected()) { out.event = Event::ClickSelected; confirm(in.ms); settle(under, active, in.ms); }
                 else if (under.found()) {
                     out.event = Event::ClickElsewhere;
                     pending_ = true; want_group_ = under.group; want_row_ = under.row; click_ms_ = in.ms; turns_ = 0; tries_ = 0;
@@ -442,7 +470,7 @@ public:
                     if (!cross_click_) for (auto& g : was_active_) if (g == want_group_) g = 0;   // back does not lead there: not tried again
                     out.event = Event::GaveUp;
                 }
-            } else if (!back_to(tree, active, under, in, out)) steer(in, tree, under, out);
+            } else if (!back_to(tree, active, under, in, out)) steer(in, tree, active, under, out);
         }
         if (held_a_ || in.ms < a_until_) out.a = true;
         return out;
@@ -521,9 +549,14 @@ private:
             over_ = 0;
             return false;
         }
-        if (over_ != to.group) { over_ = to.group; over_ms_ = in.ms; }
-        if (in.ms - over_ms_ < kDwellMs) { moved_ms_ = in.ms; return true; }
+        // An entry was clicked there and the pointer has not left the pane since: it is on its way to what the click opened, over other entries
+        // maybe. The clicked one means nothing more, and another one only counts once the pointer rests on it.
+        const bool on_its_way = stay_group_ == to.group;
+        if (on_its_way && to.row == stay_row_) { over_ = 0; return false; }
+        if (over_ != to.group || (on_its_way && (over_row_ != to.row || just_moved_))) { over_ = to.group; over_row_ = to.row; over_ms_ = in.ms; }
+        if (in.ms - over_ms_ < (on_its_way ? kSettleMs : kDwellMs)) { moved_ms_ = in.ms; return true; }
         over_ = 0;
+        stay_group_ = 0;
         cross_ = true;
         cross_click_ = false;
         want_group_ = to.group;
@@ -538,16 +571,24 @@ private:
         out.entry.box = to.box;
         return true;
     }
-    void reset() { armed_ = pending_ = cross_ = held_a_ = false; hold_dx_ = 0; hold_buttons_ = 0; b_until_ = 0; left_ = right_ = true; a_until_ = 0; state_ = Rest::Idle; live_group_ = 0; }
+    void reset() { armed_ = pending_ = cross_ = held_a_ = false; hold_dx_ = 0; hold_buttons_ = 0; b_until_ = 0; stay_group_ = 0; left_ = right_ = true; a_until_ = 0; state_ = Rest::Idle; live_group_ = 0; }
     // What a confirm opens is not steered by a mouse that rests: armed again with its next move.
     void confirm(uint64_t ms) { held_a_ = left_; a_until_ = ms + kTapMs; live_group_ = 0; armed_ = false; }
+    // An entry was clicked: for a moment pointing at the others of its list does nothing, the click may be opening something.
+    void settle(const Entry& e, const List& list, uint64_t ms) {
+        stay_group_ = e.group;
+        stay_row_ = e.row;
+        stay_box_ = e.box;
+        if (list.group == e.group) stay_box_.add(list.box);
+        stay_ms_ = ms;
+    }
     bool ignored(uint64_t g, uint64_t ms) const {
         for (const auto& i : ignored_) if (i.group == g && ms < i.until) return true;
         return false;
     }
     void ignore(uint64_t g, uint64_t ms) { ignored_[next_++ % ignored_.size()] = {g, ms + kIgnoreMs}; }
 
-    void steer(const In& in, const PartTree& tree, const Entry& under, Out& out) {
+    void steer(const In& in, const PartTree& tree, const List& active, const Entry& under, Out& out) {
         const Entry e = pending_ ? find_row(tree, want_group_, want_row_) : armed_ ? under : Entry{};
         if (pending_ && in.ms - click_ms_ > kClickMs) { pending_ = false; out.event = Event::GaveUp; out.entry = e; }
         if (state_ == Rest::Press || state_ == Rest::Release) {
@@ -571,13 +612,14 @@ private:
             }
             state_ = Rest::Idle;
         }
+        if (!pending_ && e.found() && e.group == stay_group_ && in.ms - stay_ms_ < kSettleMs) { moved_ms_ = in.ms; return; }
         if (!e.found()) {
             if (armed_ && in.ms - moved_ms_ > kArmedMs) armed_ = false;   // the mouse came to rest beside every entry
             return;
         }
         if (e.selected()) {
             armed_ = false;   // there; the keys and the game may move on from here
-            if (pending_) { pending_ = false; out.event = Event::Reached; out.entry = e; confirm(in.ms); held_a_ = false; }
+            if (pending_) { pending_ = false; out.event = Event::Reached; out.entry = e; confirm(in.ms); held_a_ = false; settle(e, active, in.ms); }
             turns_ = 0;
             return;
         }
@@ -612,7 +654,10 @@ private:
     size_t next_ = 0, next_active_ = 0, next_covered_ = 0;
     std::array<uint64_t, 8> was_active_{}, answers_covered_{};
     bool cross_click_ = true;       // the other pane was clicked, not only pointed at
-    uint64_t over_ = 0, over_ms_ = 0;
+    uint64_t over_ = 0, over_row_ = 0, over_ms_ = 0;
+    uint64_t stay_group_ = 0, stay_row_ = 0, stay_ms_ = 0;   // the entry clicked last, until the pointer leaves its list
+    Box stay_box_;
+    bool just_moved_ = false;
     float x_ = -1, y_ = -1;
     bool armed_ = false, pending_ = false, held_a_ = false, left_ = true, right_ = true, answered_ = false;
     bool cross_ = false;
