@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pool import / destruction policy and live Vulkan external-host-memory re-import tests (issues #162, #163).
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -313,6 +314,69 @@ NXTEST(memory_given_back_under_a_live_import_does_not_lose_the_device) {
         if (r.dev->device_lost()) break;
     }
     teardown(r);
+}
+#endif
+
+#ifndef _WIN32
+// A block larger than an import chunk, in a pool whose chunks are in use already: bound where it is, not copied together for every draw.
+NXTEST(block_across_imported_chunks_is_bound_in_place) {
+    setenv("NXRT_NVN_MIRROR_CAPTURE", "1", 1);
+    setenv("NXRT_NVN_POOL_IMPORT_GRANULE_MB", "8", 1);
+    setenv("NXRT_NVN_POOL_IMPORT_CHUNK_MB", "8", 1);
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    constexpr size_t kBytes = 320 * MiB, kBlock = 100 * MiB;
+    auto* mem = static_cast<uint8_t*>(r.dev->features().external_memory_host ? alloc_page_aligned(kBytes) : nullptr);
+    if (!mem) {
+        teardown(r);
+        nxtest::skip("no host imports on this GPU");
+        return;
+    }
+    const auto fill = [&](uint32_t seed) { for (size_t i = 0; i < kBytes; i += 4096) std::memcpy(mem + i + 0x3d0, &(seed += 7), 4); };
+    fill(1);
+    Ref<MemoryPool> p(new MemoryPool());
+    p->base = mem;
+    p->gpu_base = reinterpret_cast<uint64_t>(mem);
+    p->size = kBytes;
+    p->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    pool_register(p.get());
+    bool chunked = false;
+    gpu::run_on_render_thread([&] {
+        for (const uint64_t at : {0 * MiB, 16 * MiB, 104 * MiB}) chunked = gpu::resolve_buffer(p->gpu_base + at, 4096).avail < kBlock;
+    });
+    if (chunked) {
+        nxrt::gfx::Buffer out;
+        CHECK(r.dev->create_buffer(kBlock, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::Readback, &out, "block") == VK_SUCCESS);
+        for (const uint64_t at : {0 * MiB + 0x3d0, 0 * MiB + 0x420, 20 * MiB + 0x5d00, 200 * MiB + 0x3d0}) {
+            fill(static_cast<uint32_t>(at));          // what the CPU writes after the import is there too
+            bool ok = false;
+            double ms = 0;
+            gpu::run_on_render_thread([&] {
+                const auto t0 = std::chrono::steady_clock::now();
+                const gpu::BufRef b = gpu::resolve_buffer(p->gpu_base + at, kBlock);
+                ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                CHECK(b.ok);
+                if (!b.ok) return;
+                ok = r.dev->submit_once([&](VkCommandBuffer cb) {
+                    const VkBufferCopy c{b.offset, 0, kBlock};
+                    vkCmdCopyBuffer(cb, b.buffer, out.buffer, 1, &c);
+                });
+            });
+            std::printf("    block at 0x%llx: %.2f ms to bind\n", static_cast<unsigned long long>(at), ms);
+            CHECK(ok);
+            CHECK(ok && out.mapped && std::memcmp(out.mapped, mem + at, kBlock) == 0);
+        }
+        r.dev->destroy_buffer(out);
+    }
+    pool_unregister(p.get());
+    p->dead.store(true);
+    p = Ref<MemoryPool>();
+    teardown(r);
+    free_page_aligned(mem);
+    if (!chunked) nxtest::skip("this process imports pools whole");
 }
 #endif
 

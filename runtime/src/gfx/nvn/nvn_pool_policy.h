@@ -19,6 +19,14 @@ inline bool pool_chunk_unviewed_auto(uint32_t vendor_id, bool mirror_capture) {
     return vendor_id == kVendorNvidia || mirror_capture;
 }
 
+// Whether the same host pages can be in more than one import. AMD's Windows driver refuses that (VK_ERROR_INVALID_EXTERNAL_HANDLE); on Linux
+// an import only refers to the process' pages, and any number of them can.
+#ifdef _WIN32
+inline constexpr bool kHostPagesImportOnce = true;
+#else
+inline constexpr bool kHostPagesImportOnce = false;
+#endif
+
 // True when a non-NVIDIA disjoint unviewed span [s0, s1) would overlap at least one already-imported chunk.
 template <class ChunkImportedFn>
 inline bool pool_span_overlaps_disjoint_chunk(bool viewed, uint64_t clen, uint64_t stride, uint32_t vendor_id,

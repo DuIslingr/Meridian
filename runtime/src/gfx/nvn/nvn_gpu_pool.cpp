@@ -391,7 +391,8 @@ PoolChunk* pool_span(PoolGpu* g, uint64_t off, uint64_t size) {
     const uint64_t maxb = device().limits_ext().max_buffer_size;
     if (s1 <= s0 || (maxb && s1 - s0 > maxb)) return nullptr;
     // Disjoint unviewed chunks on non-NVIDIA GPUs must not overlap an already-imported chunk or span in host VA space (AMD returns -1000072003).
-    if (pool_span_overlaps_disjoint_chunk(g->viewed, g->clen, g->stride, device().properties().vendorID, s0, s1,
+    // Without a span every read of the range is a copy of all of it: XC3 binds 100 MiB blocks a dozen times a frame, ~1 GiB over PCIe.
+    if (kHostPagesImportOnce && pool_span_overlaps_disjoint_chunk(g->viewed, g->clen, g->stride, device().properties().vendorID, s0, s1,
                                           g->chunks.size(), [g](size_t k) {
                                               if (g->chunks[k].mem != VK_NULL_HANDLE) return true;
                                               const uint64_t k0 = static_cast<uint64_t>(k) * g->stride;
