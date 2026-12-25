@@ -4921,6 +4921,7 @@ bool is_shape_vs(const ShaderInfo* s) {
             if (e > i) l.insert(v.substr(i, e - i));
             i = e + 1;
         }
+        NXLOG_I("nvn.gpu", "shape_vs: %zu vertex shaders blend shapes in place", l.size());
         return l;
     }();
     return s && !list.empty() && list.count(s->hash) != 0;
