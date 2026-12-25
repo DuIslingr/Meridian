@@ -378,3 +378,106 @@ NXTEST(an_entry_covers_what_the_parts_inside_it_draw) {
     CHECK(!find_entry(t, 0.5f, 0.22f, none).found());
     CHECK(find_entry(t, 0.15f, 0.12f, none).selected());
 }
+
+// Prompts and the title menu.
+namespace {
+struct Screen {
+    std::vector<Part> v;
+    Part& add(uint64_t id, uint64_t parent, Box b = {}, uint64_t buttons = 0) {
+        Part p; p.id = id; p.parent = parent; p.box = b; p.buttons = buttons; p.order = static_cast<uint32_t>(v.size() + 1); v.push_back(p); return v.back();
+    }
+    // One frame with the mouse button up, then a press at x, y.
+    MenuPointer::Out click(float x, float y) const {
+        MenuPointer m;
+        MenuPointer::In in;
+        in.ours = in.inside = true; in.ms = 1000; in.x = x; in.y = y;
+        m.poll(in, v);
+        in.ms += 16; in.left = true;
+        return m.poll(in, v);
+    }
+};
+constexpr uint64_t kA = 1, kB = 2, kX = 4, kL = 64, kR = 128, kZL = 256, kPlus = 1024;
+Box at(float x, float w, float y = 0.95f, float h = 0.04f) { return {x, y, x + w, y + h}; }
+}  // namespace
+
+NXTEST(a_click_on_a_prompt_or_its_text_is_that_button) {
+    Screen s;
+    s.add(1, 0);
+    s.add(10, 1); s.add(11, 10, at(0.60f, 0.022f), kA); s.add(12, 10); s.add(13, 12, at(0.625f, 0.08f));   // the text one level down
+    s.add(20, 1); s.add(21, 20, at(0.72f, 0.022f), kB); s.add(22, 20, at(0.745f, 0.20f));
+    s.add(30, 1); s.add(31, 30, at(0.84f, 0.022f), kPlus); s.add(32, 30, at(0.865f, 0.06f));
+    CHECK_EQ(s.click(0.61f, 0.97f).buttons, kA);
+    CHECK_EQ(s.click(0.69f, 0.97f).buttons, kA);
+    CHECK_EQ(s.click(0.73f, 0.97f).buttons, kB);
+    CHECK_EQ(s.click(0.80f, 0.97f).buttons, kB);
+    CHECK_EQ(s.click(0.85f, 0.97f).buttons, kPlus);   // the empty end of the text before it does not count
+    CHECK_EQ(s.click(0.90f, 0.97f).buttons, kPlus);
+    CHECK_EQ(s.click(0.69f, 0.80f).buttons, uint64_t{0});
+}
+
+NXTEST(two_buttons_with_a_plus_go_together_and_tabs_do_not) {
+    Screen s;
+    s.add(1, 0);
+    s.add(10, 1);
+    s.add(11, 10, at(0.10f, 0.022f), kZL); s.add(12, 10, at(0.125f, 0.012f)); s.add(13, 10, at(0.14f, 0.022f), kX); s.add(14, 10, at(0.165f, 0.1f));
+    s.add(20, 1);
+    s.add(21, 20, at(0.40f, 0.022f, 0.1f), kL); s.add(22, 20, at(0.44f, 0.15f, 0.1f)); s.add(23, 20, at(0.62f, 0.022f, 0.1f), kR);
+    CHECK_EQ(s.click(0.11f, 0.97f).buttons, kZL | kX);
+    CHECK_EQ(s.click(0.20f, 0.97f).buttons, kZL | kX);
+    CHECK_EQ(s.click(0.41f, 0.12f).buttons, kL);
+    CHECK_EQ(s.click(0.63f, 0.12f).buttons, kR);
+}
+
+NXTEST(a_prompt_stays_pressed_with_the_mouse_button_and_a_tap_is_long_enough) {
+    Screen s;
+    s.add(1, 0); s.add(11, 1, at(0.6f, 0.022f), kA); s.add(12, 1, at(0.625f, 0.1f));
+    MenuPointer m;
+    MenuPointer::In in;
+    in.ours = in.inside = true; in.x = 0.61f; in.y = 0.97f;
+    const auto step = [&](uint64_t ms, bool left) { in.ms = ms; in.left = left; return m.poll(in, s.v).buttons; };
+    step(1000, false);
+    CHECK_EQ(step(1016, true), kA);
+    CHECK_EQ(step(2500, true), kA);
+    CHECK_EQ(step(2516, false), uint64_t{0});
+    CHECK_EQ(step(3000, true), kA);
+    CHECK_EQ(step(3008, false), kA);
+    CHECK_EQ(step(3120, false), uint64_t{0});
+}
+
+NXTEST(a_hidden_prompt_and_the_row_around_one_are_no_button) {
+    Screen s;
+    s.add(1, 0);
+    s.add(10, 1).hidden = true; s.add(11, 10, at(0.6f, 0.022f), kB); s.add(12, 10, at(0.625f, 0.1f));
+    for (uint64_t i = 0; i < 3; ++i) {
+        const float y = 0.2f + 0.08f * static_cast<float>(i);
+        Part& row = s.add(20 + i, 2); row.selectable = true; row.selected = i == 1;
+        s.add(40 + i, 20 + i, {0.1f, y, 0.4f, y + 0.07f});
+    }
+    s.add(2, 1);
+    s.add(50, 21); s.add(51, 50, {0.35f, 0.295f, 0.37f, 0.335f}, kX);
+    CHECK_EQ(s.click(0.61f, 0.97f).buttons, uint64_t{0});
+    CHECK_EQ(s.click(0.36f, 0.31f).buttons, kX);
+    const auto o = s.click(0.2f, 0.31f);
+    CHECK_EQ(o.buttons, uint64_t{0});
+    CHECK(o.event == MenuPointer::Event::ClickSelected);
+}
+
+// Sizes from the game: a row's text is 0.07 high and 0.066 from the next, its glow 0.43 high and hangs down from it.
+NXTEST(title_rows_are_where_their_text_is_not_their_glow) {
+    Screen s;
+    s.add(1, 0); s.add(2, 1);
+    for (uint64_t i = 0; i < 2; ++i) {
+        const float d = 0.066f * static_cast<float>(i);
+        Part& row = s.add(10 + i, 2); row.selectable = true; row.selected = i == 0;
+        s.add(20 + 4 * i, 10 + i, {0.379f, 0.549f + d, 0.621f, 0.620f + d});
+        s.add(21 + 4 * i, 10 + i, {0.219f, 0.568f + d, 0.781f, 0.599f + d});
+        s.add(22 + 4 * i, 10 + i, {0.431f, 0.528f + d, 0.675f, 0.961f + d});
+        s.add(23 + 4 * i, 10 + i, {0.416f, 0.543f + d, 0.600f, 0.863f + d});
+    }
+    const auto first = s.click(0.5f, 0.584f), second = s.click(0.591f, 0.666f);
+    CHECK(first.event == MenuPointer::Event::ClickSelected);
+    CHECK_EQ(first.entry.row, uint64_t{10});
+    CHECK(second.event == MenuPointer::Event::ClickElsewhere);
+    CHECK_EQ(second.entry.row, uint64_t{11});
+    CHECK(s.click(0.5f, 0.85f).event == MenuPointer::Event::ClickNowhere);
+}

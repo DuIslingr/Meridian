@@ -37,6 +37,7 @@ struct Part {
     bool selectable = false;    // it has a "selected" look
     bool selected = false;      // and shows it now
     bool disabled = false;      // it shows that it cannot be used now
+    uint64_t buttons = 0;       // it is the picture of a pad button: that button
     float alpha = 1;            // its own; what is seen is the product up to the root
     uint32_t order = 0;         // drawing order: higher is in front
 };
@@ -64,6 +65,13 @@ struct List {
     Box box;                       // all entries
     uint32_t order = 0;
     bool found() const { return group != 0; }
+};
+
+// A button shown on screen with what it does: "(B) Back". A click on it is that button.
+struct Prompt {
+    uint64_t id = 0, buttons = 0;
+    Box box;                    // the picture and its text
+    bool found() const { return buttons != 0; }
 };
 
 inline bool apart(const Box& a, const Box& b) {   // two entries, not two looks of one
@@ -100,6 +108,7 @@ public:
         std::unordered_map<int, std::vector<int>> in;
         for (size_t i = 0; i < p_.size(); ++i)
             if (p_[i].selectable && up_[i] >= 0 && usable(static_cast<int>(i))) in[up_[i]].push_back(static_cast<int>(i));
+        for (const auto& [g, v] : in) trim(v);
         for (const auto& [g, v] : in) {
             if (v.size() == 2 && arrows_from(g, v[0], v[1])) continue;
             List l;
@@ -118,6 +127,59 @@ public:
     }
 
     const Box& box(size_t i) const { return box_[i]; }
+
+    // The buttons shown on screen, each with the text beside it.
+    std::vector<Prompt> prompts() const {
+        std::vector<Prompt> out;
+        std::vector<int> icon;
+        for (size_t i = 0; i < p_.size(); ++i) {
+            if (!p_[i].buttons || !seen_[i] || !p_[i].box.valid()) continue;
+            const bool shadow = std::any_of(icon.begin(), icon.end(), [&](int k) { return p_[k].buttons == p_[i].buttons && !apart(p_[k].box, p_[i].box); });
+            if (!shadow) icon.push_back(static_cast<int>(i));
+        }
+        for (const int i : icon) {
+            const Box& me = p_[i].box;
+            Prompt r{p_[i].id, p_[i].buttons, me};
+            bool in_entry = false;
+            int n = 0;
+            for (int k = i; k >= 0 && ++n < 64; k = up_[k]) in_entry |= p_[k].selectable;
+            bool labelled = false;
+            for (int holder = up_[i], level = 0; holder >= 0 && level < 2 && !labelled; holder = up_[holder], ++level) {
+                for (size_t j = 0; j < p_.size(); ++j) {
+                    const Box& b = p_[j].box;
+                    if (p_[j].buttons || !seen_[j] || !b.valid() || b.h() > 3 * me.h() || !line(me, b) || !below(static_cast<int>(j), holder)) continue;
+                    if (b.x0 >= me.cx() && b.x0 <= me.x1 + 1.5f * me.w()) {
+                        labelled = true;
+                    } else {   // a plate behind the button and its text, and no other button
+                        const bool plate = level == 0 && !in_entry && b.x0 <= me.x0 + 0.5f * me.w() && b.x1 >= me.x1 && b.w() < 0.35f &&
+                                           std::none_of(icon.begin(), icon.end(), [&](int k) { return k != i && b.holds(p_[k].box.cx(), p_[k].box.cy()); });
+                        if (!plate) continue;
+                    }
+                    r.box.add(b);
+                }
+            }
+            r.box.x1 = std::min(r.box.x1, me.x1 + 0.35f);
+            for (const int k : icon) {
+                if (k == i || !line(me, p_[k].box)) continue;
+                const Box& o = p_[k].box;
+                if (up_[k] == up_[i] && joined(me, o)) { r.buttons |= p_[k].buttons; continue; }   // "ZL + X": both at once
+                if (o.cx() > me.cx()) r.box.x1 = std::min(r.box.x1, std::max(o.x0, me.x1));
+                else r.box.x0 = std::max(r.box.x0, std::min(o.x1, me.x0));
+            }
+            out.push_back(r);
+        }
+        return out;
+    }
+    Prompt prompt_at(float x, float y) const {
+        Prompt best;
+        for (const Prompt& r : prompts()) {
+            Box b = r.box;
+            const float my = b.h() * 0.1f;
+            b.y0 -= my; b.y1 += my;
+            if (b.holds(x, y) && (!best.found() || r.box.w() * r.box.h() < best.box.w() * best.box.h())) best = r;
+        }
+        return best;
+    }
     const std::vector<Arrows>& arrows() const { return arrows_; }
     bool is_arrows(uint64_t group) const {
         return std::any_of(arrows_.begin(), arrows_.end(), [&](const Arrows& a) { return a.group == group; });
@@ -186,6 +248,41 @@ public:
     }
 
 private:
+    static constexpr float kFlat = 0.12f;
+    static bool line(const Box& a, const Box& b) { return (a.cy() >= b.y0 && a.cy() < b.y1) || (b.cy() >= a.y0 && b.cy() < a.y1); }
+    bool below(int i, int holder) const {
+        for (int n = 0; i >= 0 && n < 5; ++n, i = up_[i]) if (i == holder) return true;
+        return false;
+    }
+    // Two buttons with only something small between them (a plus).
+    bool joined(const Box& a, const Box& b) const {
+        const Box &l = a.x0 < b.x0 ? a : b, &r = a.x0 < b.x0 ? b : a;
+        const float gap = r.x0 - l.x1;
+        if (gap <= 0 || gap > 2 * l.w()) return false;
+        for (size_t j = 0; j < p_.size(); ++j) {
+            const Box& m = p_[j].box;
+            if (seen_[j] && !p_[j].buttons && m.valid() && line(l, m) && m.w() <= 1.2f * l.w() && m.cx() > l.x1 && m.cx() < r.x0) return true;
+        }
+        return false;
+    }
+    // Rows whose glow reaches far over the next ones: then only the flat pieces of a row, its text and its bar, say where it is.
+    void trim(const std::vector<int>& v) {
+        if (v.size() < 2) return;
+        std::vector<Box> flat(v.size());
+        for (size_t i = 0; i < p_.size(); ++i) {
+            if (!seen_[i] || !p_[i].box.valid() || p_[i].box.h() > kFlat) continue;
+            for (size_t k = 0; k < v.size(); ++k) if (below(static_cast<int>(i), v[k])) flat[k].add(p_[i].box);
+        }
+        bool over = false;
+        for (size_t a = 0; a < v.size(); ++a) {
+            if (!flat[a].valid()) return;
+            for (size_t b = 0; b < a; ++b) {
+                if (!apart(flat[a], flat[b])) return;   // looks of one entry
+                over |= !apart(box_[v[a]], box_[v[b]]);
+            }
+        }
+        if (over) for (size_t k = 0; k < v.size(); ++k) box_[v[k]] = flat[k];
+    }
     bool arrows_from(int g, int a, int b) {
         const Part &p = p_[a], &q = p_[b];
         if (p.kind != q.kind || !(p.selected || p.disabled) || !(q.selected || q.disabled) || (!p.selected && !q.selected)) return false;
@@ -251,10 +348,11 @@ public:
         bool left = false, right = false;
         bool other_input = false;   // a key, the wheel or a pad is in use
     };
-    enum class Event { None, ClickSelected, ClickElsewhere, ClickNowhere, ClickPlain, Reached, GaveUp, Arrow, ArrowEnd, OtherPane };
+    enum class Event { None, ClickSelected, ClickElsewhere, ClickNowhere, ClickPlain, Reached, GaveUp, Arrow, ArrowEnd, OtherPane, Button };
     struct Out {
         int dx = 0, dy = 0;         // one step of the stick: right and up are positive
         bool a = false, b = false;
+        uint64_t buttons = 0;       // the button of a prompt that was clicked
         Event event = Event::None;
         Entry entry;
     };
@@ -274,13 +372,15 @@ public:
         out.b = in.right || in.ms < b_until_;
         if (!in.left) held_a_ = false;
         if (hold_dx_ && !in.left && in.ms - arrow_ms_ >= kPressMs) hold_dx_ = 0;
+        if (hold_buttons_ && !in.left && in.ms - arrow_ms_ >= kPressMs) hold_buttons_ = 0;
+        if (hold_buttons_) { out.buttons = hold_buttons_; return out; }
         if (hold_dx_) { out.dx = hold_dx_; return out; }   // the arrow stays pressed as long as the button
 
         if (pressed || pending_ || cross_ || armed_ || state_ != Rest::Idle) {
             const PartTree tree(parts);
             const Entry under = in.inside ? find_entry(tree, in.x, in.y, [&](uint64_t g) { return ignored(g, in.ms); }) : Entry{};
             if (pressed) cross_ = false;
-            if (pressed && in.inside && press_arrow(tree, in, out)) return out;
+            if (pressed && in.inside && (press_arrow(tree, in, out) || press_prompt(tree, in, out))) return out;
             if (pressed) {
                 out.entry = under;
                 if (under.selected()) { out.event = Event::ClickSelected; confirm(in.ms); }
@@ -332,6 +432,20 @@ private:
             }
         return false;
     }
+    // A button shown on screen: that button, for as long as the mouse button is down (some ask to be held).
+    bool press_prompt(const PartTree& tree, const In& in, Out& out) {
+        const Prompt r = tree.prompt_at(in.x, in.y);
+        if (!r.found()) return false;
+        armed_ = pending_ = false;
+        state_ = Rest::Idle;
+        live_group_ = 0;
+        out.event = Event::Button;
+        out.entry.row = r.id;
+        out.entry.box = r.box;
+        out.buttons = hold_buttons_ = r.buttons;
+        arrow_ms_ = in.ms;
+        return true;
+    }
     // An entry in a pane beside the one in use: confirm goes into the pane to the right, back returns to the one to the left.
     bool cross_to(const PartTree& tree, const In& in, Out& out) {
         const List to = in.inside ? tree.idle_at(in.x, in.y) : List{};
@@ -356,7 +470,7 @@ private:
         out.entry.box = to.box;
         return true;
     }
-    void reset() { armed_ = pending_ = cross_ = held_a_ = false; hold_dx_ = 0; b_until_ = 0; left_ = right_ = true; a_until_ = 0; state_ = Rest::Idle; live_group_ = 0; }
+    void reset() { armed_ = pending_ = cross_ = held_a_ = false; hold_dx_ = 0; hold_buttons_ = 0; b_until_ = 0; left_ = right_ = true; a_until_ = 0; state_ = Rest::Idle; live_group_ = 0; }
     // What a confirm opens is not steered by a mouse that rests: armed again with its next move.
     void confirm(uint64_t ms) { held_a_ = left_; a_until_ = ms + kTapMs; live_group_ = 0; armed_ = false; }
     bool ignored(uint64_t g, uint64_t ms) const {
@@ -430,6 +544,7 @@ private:
     bool cross_ = false;
     float cross_x_ = 0, cross_y_ = 0;
     int hold_dx_ = 0;
+    uint64_t hold_buttons_ = 0;
     uint64_t want_group_ = 0, want_row_ = 0, click_ms_ = 0, a_until_ = 0, b_until_ = 0, arrow_ms_ = 0, live_group_ = 0;
     Rest state_ = Rest::Idle;
     uint64_t moved_ms_ = 0, since_ = 0, released_ = 0, step_group_ = 0, step_row_ = 0, step_from_ = 0;
