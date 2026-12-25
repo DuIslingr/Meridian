@@ -8428,9 +8428,13 @@ void replay_begin_submit(Frame& f) {
         g_trigger_read = true;
         g_trigger_fs = nxrt::config_get_str("nvn", "trace_after_fs", "");
     }
-    if (!g_trigger_fs.empty() && g_trigger_seen && !g_trigger_done && static_cast<int64_t>(counters().presents.load()) > g_trigger_present) {
+    static const int64_t trace_after_frames = std::max<int64_t>(0, nxrt::config_get_int("nvn", "trace_after_frames", 0));   // [nvn] trace_after_frames
+    static const int64_t trace_after_count = std::clamp<int64_t>(nxrt::config_get_int("nvn", "trace_after_count", 1), 1, 60);
+    if (const int64_t now = static_cast<int64_t>(counters().presents.load());
+        !g_trigger_fs.empty() && g_trigger_seen && !g_trigger_done && now > g_trigger_present + trace_after_frames) {
         g_trigger_done = true;
-        g_trace_frame = static_cast<int64_t>(counters().presents.load());
+        g_trace_frame = now;
+        for (int64_t i = 1; i < trace_after_count; ++i) g_trace_extra.push_back(now + i);
     }
     {   // [nvn] trace_sec = N (NXRT_NVN_TRACE_SEC): trace the first frame presented N seconds after the first draw (frame numbers differ between runs)
         static const double trace_sec = static_cast<double>(nxrt::config_get_int("nvn", "trace_sec", 0));
