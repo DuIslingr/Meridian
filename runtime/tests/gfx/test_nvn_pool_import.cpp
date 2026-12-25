@@ -458,6 +458,42 @@ NXTEST(large_block_keeps_the_bytes_of_its_submission) {
     CHECK(all(8 * MiB - 65536, 8 * MiB, 0x44));
     CHECK(all(8 * MiB, 8 * MiB + 65536, 0x55));
     CHECK(all(8 * MiB + 65536, 9 * MiB, 0x11));
+    // A draw writes the block (not written back), and the next one reads a part of it as vertices: the draw's bytes, not the pool's older
+    // ones. They stay for the next submissions, next to what the CPU writes elsewhere in the block.
+    const auto part = [&](uint64_t at, uint8_t v) {
+        bool ok = false;
+        frame([] {}, [&](gpu::Frame& f) {
+            const gpu::BufRef b = gpu::resolve_read(p->gpu_base + at, 65536, gpu::kReadVertex);
+            const gpu::BufRef w = gpu::mirror_capture_bind(p->gpu_base + kAt, kBlock, false, true);
+            ok = b.ok && b.snapped && w.ok && w.snapped && b.buffer == w.buffer && b.offset - w.offset == at - kAt;
+        });
+        return ok && all(at, at + 65536, v);
+    };
+    frame([] {}, [&](gpu::Frame& f) {
+        const gpu::BufRef before = gpu::resolve_read(p->gpu_base + 40 * MiB, 65536, gpu::kReadVertex);
+        const gpu::BufRef w = gpu::mirror_capture_bind(p->gpu_base + kAt, kBlock, false, true);
+        CHECK(w.ok && w.snapped && before.buffer == w.buffer);
+        if (w.ok && w.snapped) vkCmdFillBuffer(f.cb, w.buffer, w.offset + 40 * MiB - kAt, 65536, 0x66666666u);
+    });
+    CHECK(all(40 * MiB, 40 * MiB + 65536, 0x66));
+    CHECK(mem[40 * MiB] == 0x11);
+    std::memset(mem + 50 * MiB, 0x77, 65536);
+    const auto t1 = std::chrono::steady_clock::now();
+    CHECK(part(40 * MiB, 0x66));
+    std::printf("    a frame whose draws write the block: %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
+    CHECK(part(50 * MiB, 0x77));
+    // The same through a chunk made later, for a range that starts in the block's copy and ends past it, and through a larger block.
+    frame([] {}, [&](gpu::Frame& f) {
+        const gpu::BufRef w = gpu::mirror_capture_bind(p->gpu_base + kAt, kBlock, false, true);
+        if (w.ok) vkCmdFillBuffer(f.cb, w.buffer, w.offset + 79 * MiB - kAt - 8 * MiB, 65536, 0x88888888u);
+    });
+    CHECK(part(71 * MiB, 0x88));
+    gpu::BufRef bigger;
+    frame([] {}, [&](gpu::Frame&) { bigger = gpu::mirror_capture_bind(p->gpu_base + 4 * MiB, 80 * MiB, false); });
+    CHECK(bigger.ok && bigger.snapped && bigger.avail >= 80 * MiB);
+    CHECK(part(40 * MiB, 0x66));
+    CHECK(part(71 * MiB, 0x88));
+    CHECK(part(50 * MiB, 0x77));
     r.dev->destroy_buffer(out);
     pool_unregister(p.get());
     p->dead.store(true);
