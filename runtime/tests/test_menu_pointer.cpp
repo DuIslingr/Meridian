@@ -81,7 +81,152 @@ struct Rig {
     void to(const Menu& m, int i) { in.x = m.cell(i).cx(); in.y = m.cell(i).cy(); }
     void click(uint64_t hold = 80) { in.left = true; run(hold); in.left = false; }
 };
+
+// The options screen: categories on the left, their options on the right. One pane has the selection at a time; the selected option shows
+// an arrow on each side of its value.
+struct Panes {
+    int cat = 0, row = 0, focus = 0, value[7] = {5, 5, 5, 5, 5, 5, 5}, a_on = -1, moves = 0;
+    bool pa = false, pb = false;
+    int pdx = 0, pdy = 0;
+    static Box cat_box(int i) { return {0.0f, 0.17f + 0.058f * static_cast<float>(i), 0.212f, 0.225f + 0.058f * static_cast<float>(i)}; }
+    static Box row_box(int i) { return {0.342f, 0.224f + 0.075f * static_cast<float>(i), 0.916f, 0.299f + 0.075f * static_cast<float>(i)}; }
+    static Box arrow(int i, bool right) { const float x = right ? 0.87f : 0.692f; return {x, row_box(i).y0, x + 0.045f, row_box(i).y1}; }
+    void tick(const MenuPointer::Out& o) {
+        const int dy = o.dy && !pdy ? -o.dy : 0, dx = o.dx && !pdx ? o.dx : 0;
+        moves += (dx != 0) + (dy != 0);
+        if (focus) { row = std::clamp(row + dy, 0, 6); value[row] = std::clamp(value[row] + dx, 0, 10); }
+        else cat = std::clamp(cat + dy, 0, 4);
+        if (o.a && !pa) { if (focus) a_on = row; else { focus = 1; row = 0; } }
+        if (o.b && !pb) focus = 0;
+        pa = o.a; pb = o.b; pdx = o.dx; pdy = o.dy;
+    }
+    void parts(std::vector<Part>& v) const {
+        auto add = [&](uint64_t id, uint64_t parent, uint64_t kind, Box b) -> Part& {
+            Part p; p.id = id; p.parent = parent; p.kind = kind; p.box = b; p.order = static_cast<uint32_t>(v.size() + 1); v.push_back(p); return v.back();
+        };
+        add(1, 0, 0, {0, 0, 1, 1});
+        add(2, 1, 0, {}); add(3, 1, 0, {});
+        for (int i = 0; i < 5; ++i) { Part& p = add(10 + static_cast<uint64_t>(i), 2, 100 + static_cast<uint64_t>(i), cat_box(i)); p.selectable = true; p.selected = !focus && i == cat; }
+        for (int i = 0; i < 7; ++i) {
+            const uint64_t id = 20 + static_cast<uint64_t>(i);
+            { Part& p = add(id, 3, 200 + static_cast<uint64_t>(i), row_box(i)); p.selectable = true; p.selected = focus && i == row; }
+            if (!focus || i != row) continue;
+            add(40, id, 0, {});
+            for (const bool r : {false, true}) {
+                Part& p = add(r ? 42 : 41, 40, 300, arrow(i, r));
+                p.selectable = true;
+                p.selected = r ? value[i] < 10 : value[i] > 0;
+                p.disabled = !p.selected;
+            }
+        }
+    }
+};
+struct PaneRig {
+    Panes p;
+    MenuPointer ptr;
+    MenuPointer::In in;
+    uint64_t t = 1000;
+    MenuPointer::Event last = MenuPointer::Event::None;
+    PaneRig() { in.ours = in.inside = true; in.x = 0.95f; in.y = 0.95f; run(100); }
+    void run(uint64_t ms) {
+        for (const uint64_t end = t + ms; t < end; t += 16) {
+            in.ms = t;
+            std::vector<Part> v;
+            p.parts(v);
+            const auto o = ptr.poll(in, v);
+            if (o.event != MenuPointer::Event::None) last = o.event;
+            p.tick(o);
+        }
+    }
+    void click(const Box& b, uint64_t after = 1500) { in.x = b.cx(); in.y = b.cy(); in.left = true; run(80); in.left = false; run(after); }
+};
 }  // namespace
+
+NXTEST(an_arrow_changes_the_value_by_one_step_each_click) {
+    PaneRig r;
+    r.p.focus = 1; r.p.row = 2;
+    r.click(Panes::arrow(2, true), 200);
+    CHECK_EQ(r.p.value[2], 6);
+    CHECK(r.last == MenuPointer::Event::Arrow);
+    r.click(Panes::arrow(2, false), 200);
+    r.click(Panes::arrow(2, false), 200);
+    CHECK_EQ(r.p.value[2], 4);
+    CHECK_EQ(r.p.a_on, -1);
+    CHECK_EQ(r.p.row, 2);
+}
+
+NXTEST(an_arrow_stays_pressed_with_the_button) {
+    PaneRig r;
+    r.p.focus = 1;
+    const Box b = Panes::arrow(0, true);
+    r.in.x = b.cx(); r.in.y = b.cy(); r.in.left = true;
+    r.run(800);
+    CHECK_EQ(r.p.pdx, 1);
+    r.in.left = false;
+    r.run(50);
+    CHECK_EQ(r.p.pdx, 0);
+}
+
+NXTEST(an_arrow_at_the_end_of_the_range_does_nothing) {
+    PaneRig r;
+    r.p.focus = 1; r.p.value[0] = 10;
+    r.run(50);
+    r.click(Panes::arrow(0, true), 1500);
+    CHECK(r.last == MenuPointer::Event::ArrowEnd);
+    CHECK_EQ(r.p.value[0], 10);
+    CHECK_EQ(r.p.a_on, -1);
+    r.click(Panes::arrow(0, false), 200);
+    CHECK_EQ(r.p.value[0], 9);
+}
+
+NXTEST(hovering_an_arrow_does_not_move_anything) {
+    PaneRig r;
+    r.p.focus = 1; r.p.row = 3;
+    for (const bool right : {false, true}) { const Box b = Panes::arrow(3, right); r.in.x = b.cx(); r.in.y = b.cy(); r.run(1000); }
+    CHECK_EQ(r.p.moves, 0);
+    CHECK_EQ(r.p.value[3], 5);
+}
+
+NXTEST(a_click_in_the_right_pane_goes_in_and_to_the_entry) {
+    PaneRig r;
+    r.p.cat = 1;
+    r.click(Panes::row_box(4), 2500);
+    CHECK_EQ(r.p.focus, 1);
+    CHECK_EQ(r.p.row, 4);
+    CHECK_EQ(r.p.cat, 1);
+}
+
+NXTEST(a_click_in_the_left_pane_goes_back_and_to_the_entry) {
+    PaneRig r;
+    r.p.focus = 1; r.p.row = 3; r.p.cat = 0;
+    r.click(Panes::cat_box(3), 2500);
+    CHECK_EQ(r.p.cat, 3);
+    CHECK_EQ(r.p.a_on, -1);
+    CHECK_EQ(r.p.focus, 1);   // and into it, as a click on a category does
+}
+
+NXTEST(beside_a_list_a_click_does_nothing) {
+    PaneRig r;
+    r.p.focus = 1;
+    r.click({0.96f, 0.3f, 0.99f, 0.4f});
+    r.click({0.5f, 0.05f, 0.6f, 0.1f});
+    CHECK(r.last == MenuPointer::Event::ClickNowhere);
+    CHECK_EQ(r.p.a_on, -1);
+    CHECK_EQ(r.p.focus, 1);
+}
+
+NXTEST(a_message_across_the_menu_is_confirmed) {
+    std::vector<Part> v;
+    Panes p;
+    p.parts(v);
+    const auto put = [&](uint64_t id, uint64_t parent, Box b) { Part q; q.id = id; q.parent = parent; q.box = b; v.push_back(q); };
+    put(90, 1, {});
+    put(91, 90, {0.205f, 0.42f, 0.795f, 0.58f});
+    const PartTree t(v);
+    CHECK(t.active().found());
+    CHECK(t.message_at(0.5f, 0.52f));
+    CHECK(!t.message_at(0.5f, 0.7f));
+}
 
 NXTEST(hover_moves_the_selection_to_the_entry) {
     Menu m;

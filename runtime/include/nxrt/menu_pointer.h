@@ -36,6 +36,7 @@ struct Part {
     bool hidden = false;
     bool selectable = false;    // it has a "selected" look
     bool selected = false;      // and shows it now
+    bool disabled = false;      // it shows that it cannot be used now
     float alpha = 1;            // its own; what is seen is the product up to the root
     uint32_t order = 0;         // drawing order: higher is in front
 };
@@ -49,6 +50,25 @@ struct Entry {
     bool found() const { return row != 0; }
     bool selected() const { return row && row == selected_row; }
 };
+
+// A pair of arrows left and right of a value: both light up at once, or one is off at the end of the range.
+struct Arrows {
+    uint64_t group = 0;
+    Box left, right;
+    bool left_on = false, right_on = false;
+};
+
+// Entries beside each other that could be selected, whether one is now or not.
+struct List {
+    uint64_t group = 0, row = 0;   // row: the entry under the pointer
+    Box box;                       // all entries
+    uint32_t order = 0;
+    bool found() const { return group != 0; }
+};
+
+inline bool apart(const Box& a, const Box& b) {   // two entries, not two looks of one
+    return std::fabs(a.cx() - b.cx()) > 0.5f * std::min(a.w(), b.w()) || std::fabs(a.cy() - b.cy()) > 0.5f * std::min(a.h(), b.h());
+}
 
 class PartTree {
 public:
@@ -77,6 +97,69 @@ public:
             int n = 0;
             for (int k = static_cast<int>(i); k >= 0 && ++n < 64; k = up_[k]) box_[k].add(p_[i].box);
         }
+        std::unordered_map<int, std::vector<int>> in;
+        for (size_t i = 0; i < p_.size(); ++i)
+            if (p_[i].selectable && up_[i] >= 0 && usable(static_cast<int>(i))) in[up_[i]].push_back(static_cast<int>(i));
+        for (const auto& [g, v] : in) {
+            if (v.size() == 2 && arrows_from(g, v[0], v[1])) continue;
+            List l;
+            bool two = false, sel = false;
+            for (const int i : v) {
+                two |= apart(box_[v[0]], box_[i]);
+                sel |= p_[i].selected;
+                l.box.add(box_[i]);
+                l.order = std::max(l.order, p_[i].order);
+            }
+            if (!two || sel) continue;
+            l.group = p_[g].id;
+            idle_.push_back(l);
+            idle_rows_.push_back(v);
+        }
+    }
+
+    const Box& box(size_t i) const { return box_[i]; }
+    const std::vector<Arrows>& arrows() const { return arrows_; }
+    bool is_arrows(uint64_t group) const {
+        return std::any_of(arrows_.begin(), arrows_.end(), [&](const Arrows& a) { return a.group == group; });
+    }
+
+    // The list the stick moves in now: the one in front that has a selection.
+    List active() const {
+        std::unordered_map<uint64_t, std::pair<List, Box>> all;
+        List best;
+        each_entry([&](const Entry& e) {
+            if (is_arrows(e.group)) return;
+            auto& [l, first] = all[e.group];
+            if (!l.found()) first = e.box;
+            l.group = e.group;
+            l.box.add(e.box);
+            l.order = std::max(l.order, e.order);
+            if (apart(first, e.box) && (!best.found() || l.order >= best.order || l.group == best.group)) best = l;
+        });
+        if (best.found()) best = all[best.group].first;
+        return best;
+    }
+    // A list without a selection that has an entry under the pointer (another pane of the menu).
+    List idle_at(float x, float y) const {
+        List best;
+        for (size_t k = 0; k < idle_.size(); ++k)
+            for (const int i : idle_rows_[k])
+                if (box_[i].holds(x, y) && (!best.found() || idle_[k].order > best.order)) { best = idle_[k]; best.row = p_[i].id; }
+        return best;
+    }
+    // A message across the middle of the picture lies under the pointer: something to confirm, whatever is selected behind it.
+    bool message_at(float x, float y) const {
+        std::unordered_map<int, Box> own;
+        for (size_t i = 0; i < p_.size(); ++i) {
+            if (!seen_[i] || !p_[i].box.valid() || p_[i].box.w() * p_[i].box.h() >= 0.6f) continue;
+            bool entry = false;
+            int n = 0;
+            for (int k = static_cast<int>(i); k >= 0 && ++n < 64; k = up_[k]) entry |= p_[k].selectable;
+            if (!entry) own[up_[i]].add(p_[i].box);
+        }
+        for (const auto& [k, b] : own)
+            if (k >= 0 && b.holds(x, y) && b.holds(0.5f, 0.5f) && b.w() > 0.25f && b.w() * b.h() < 0.6f) return true;
+        return false;
     }
 
     // Every entry of every group that has a selection now. fn(Entry) for each.
@@ -103,6 +186,16 @@ public:
     }
 
 private:
+    bool arrows_from(int g, int a, int b) {
+        const Part &p = p_[a], &q = p_[b];
+        if (p.kind != q.kind || !(p.selected || p.disabled) || !(q.selected || q.disabled) || (!p.selected && !q.selected)) return false;
+        const Box &ba = box_[a], &bb = box_[b];
+        if (ba.w() > 0.1f || bb.w() > 0.1f || std::fabs(ba.cy() - bb.cy()) > 0.5f * std::min(ba.h(), bb.h())) return false;
+        if (std::fabs(ba.cx() - bb.cx()) < std::max(ba.w(), bb.w())) return false;
+        const bool ab = ba.cx() < bb.cx();
+        arrows_.push_back({p_[g].id, ab ? ba : bb, ab ? bb : ba, ab ? p.selected : q.selected, ab ? q.selected : p.selected});
+        return true;
+    }
     bool usable(int i) const { return seen_[i] && box_[i].valid() && box_[i].w() * box_[i].h() < 0.6f; }
     Entry make(int g, int row, int sel) const {
         Entry e;
@@ -114,6 +207,9 @@ private:
     std::vector<int> up_;
     std::vector<char> seen_;
     std::vector<Box> box_;
+    std::vector<Arrows> arrows_;
+    std::vector<List> idle_;
+    std::vector<std::vector<int>> idle_rows_;
 };
 
 inline float travel(const Entry& e) { return std::fabs(e.box.cx() - e.selected_box.cx()) + std::fabs(e.box.cy() - e.selected_box.cy()); }
@@ -124,7 +220,7 @@ template <class Skip> Entry find_entry(const PartTree& tree, float x, float y, S
     Entry best;
     float best_d = 0;
     tree.each_entry([&](const Entry& e) {
-        if (!e.box.holds(x, y) || skip(e.group)) return;
+        if (!e.box.holds(x, y) || tree.is_arrows(e.group) || skip(e.group)) return;
         const float dx = (x - e.box.cx()) / e.box.w(), dy = (y - e.box.cy()) / e.box.h();
         const float d = dx * dx + dy * dy;
         const bool same = best.found() && best.group == e.group;
@@ -144,7 +240,7 @@ inline Entry find_row(const PartTree& tree, uint64_t group, uint64_t row) {
 
 class MenuPointer {
 public:
-    static constexpr uint64_t kPressMs = 100, kRestMs = 40, kNoReplyMs = 320, kTapMs = 66, kIgnoreMs = 4000, kClickMs = 4000, kArmedMs = 300;
+    static constexpr uint64_t kPressMs = 100, kRestMs = 40, kNoReplyMs = 320, kTapMs = 66, kIgnoreMs = 4000, kClickMs = 4000, kArmedMs = 300, kCrossMs = 1500;
     static constexpr int kMaxTurns = 4;
 
     struct In {
@@ -155,7 +251,7 @@ public:
         bool left = false, right = false;
         bool other_input = false;   // a key, the wheel or a pad is in use
     };
-    enum class Event { None, ClickSelected, ClickElsewhere, ClickNowhere, ClickPlain, Reached, GaveUp };
+    enum class Event { None, ClickSelected, ClickElsewhere, ClickNowhere, ClickPlain, Reached, GaveUp, Arrow, ArrowEnd, OtherPane };
     struct Out {
         int dx = 0, dy = 0;         // one step of the stick: right and up are positive
         bool a = false, b = false;
@@ -164,7 +260,7 @@ public:
     };
 
     // Whether the parts are needed: nothing is worked out while the mouse rests.
-    bool wants_parts(const In& in) const { return in.ours && (pending_ || armed_ || in.left || state_ != Rest::Idle || moved(in)); }
+    bool wants_parts(const In& in) const { return in.ours && (pending_ || cross_ || armed_ || in.left || state_ != Rest::Idle || moved(in)); }
 
     Out poll(const In& in, const std::vector<Part>& parts) {
         Out out;
@@ -173,14 +269,18 @@ public:
         const bool pressed = in.left && !left_, right_pressed = in.right && !right_;
         left_ = in.left;
         right_ = in.right;
-        if (in.other_input) { armed_ = false; pending_ = false; state_ = Rest::Idle; }
-        if (right_pressed) { pending_ = false; live_group_ = 0; }
-        out.b = in.right;
+        if (in.other_input) { armed_ = pending_ = cross_ = false; hold_dx_ = 0; state_ = Rest::Idle; }
+        if (right_pressed) { pending_ = cross_ = false; live_group_ = 0; }
+        out.b = in.right || in.ms < b_until_;
         if (!in.left) held_a_ = false;
+        if (hold_dx_ && !in.left && in.ms - arrow_ms_ >= kPressMs) hold_dx_ = 0;
+        if (hold_dx_) { out.dx = hold_dx_; return out; }   // the arrow stays pressed as long as the button
 
-        if (pressed || pending_ || armed_ || state_ != Rest::Idle) {
+        if (pressed || pending_ || cross_ || armed_ || state_ != Rest::Idle) {
             const PartTree tree(parts);
             const Entry under = in.inside ? find_entry(tree, in.x, in.y, [&](uint64_t g) { return ignored(g, in.ms); }) : Entry{};
+            if (pressed) cross_ = false;
+            if (pressed && in.inside && press_arrow(tree, in, out)) return out;
             if (pressed) {
                 out.entry = under;
                 if (under.selected()) { out.event = Event::ClickSelected; confirm(in.ms); }
@@ -188,10 +288,22 @@ public:
                     out.event = Event::ClickElsewhere;
                     pending_ = true; want_group_ = under.group; want_row_ = under.row; click_ms_ = in.ms; turns_ = 0; tries_ = 0;
                 }
-                else if (live_group_ && group_there(tree, live_group_)) out.event = Event::ClickNowhere;   // beside the entries of a menu that is in use
+                else if (cross_to(tree, in, out)) return out;
+                else if (tree.active().found() && !tree.message_at(in.x, in.y)) out.event = Event::ClickNowhere;   // beside the entries of a menu that is in use
                 else { out.event = Event::ClickPlain; confirm(in.ms); }
             }
-            steer(in, tree, under, out);
+            if (cross_) {   // the other pane was asked for: once it has the selection the click goes on there
+                bool there = false;
+                tree.each_entry([&](const Entry& e) { there |= e.group == want_group_; });
+                if (there) {
+                    cross_ = false;
+                    const Entry e = find_entry(tree, cross_x_, cross_y_, [&](uint64_t g) { return g != want_group_; });
+                    if (e.found()) { pending_ = true; want_row_ = e.row; click_ms_ = in.ms; turns_ = tries_ = 0; }
+                } else if (in.ms - click_ms_ > kCrossMs) {
+                    cross_ = false;
+                    out.event = Event::GaveUp;
+                }
+            } else steer(in, tree, under, out);
         }
         if (held_a_ || in.ms < a_until_) out.a = true;
         return out;
@@ -200,14 +312,53 @@ public:
 private:
     enum class Rest { Idle, Press, Release };
     bool moved(const In& in) const { return std::fabs(in.x - x_) > 0.0015f || std::fabs(in.y - y_) > 0.0015f; }
-    void reset() { armed_ = pending_ = held_a_ = false; left_ = right_ = true; a_until_ = 0; state_ = Rest::Idle; live_group_ = 0; }
+    // An arrow beside a value: the stick to that side, for as long as the button is down.
+    bool press_arrow(const PartTree& tree, const In& in, Out& out) {
+        for (const Arrows& a : tree.arrows())
+            for (const bool right : {false, true}) {
+                Box b = right ? a.right : a.left;
+                const float mx = b.w() * 0.25f, my = b.h() * 0.1f;
+                b.x0 -= mx; b.x1 += mx; b.y0 -= my; b.y1 += my;
+                if (!b.holds(in.x, in.y)) continue;
+                out.entry.group = a.group;
+                out.entry.box = b;
+                armed_ = pending_ = false;
+                state_ = Rest::Idle;
+                if (!(right ? a.right_on : a.left_on)) { out.event = Event::ArrowEnd; return true; }
+                out.event = Event::Arrow;
+                out.dx = hold_dx_ = right ? 1 : -1;
+                arrow_ms_ = in.ms;
+                return true;
+            }
+        return false;
+    }
+    // An entry in a pane beside the one in use: confirm goes into the pane to the right, back returns to the one to the left.
+    bool cross_to(const PartTree& tree, const In& in, Out& out) {
+        const List to = in.inside ? tree.idle_at(in.x, in.y) : List{};
+        if (!to.found()) return false;
+        const List from = tree.active();
+        if (!from.found() || to.box.y0 >= from.box.y1 || from.box.y0 >= to.box.y1) return false;
+        const bool right = to.box.x0 >= from.box.x1 - 0.02f, left = to.box.x1 <= from.box.x0 + 0.02f;
+        if (!right && !left) return false;
+        cross_ = true;
+        want_group_ = to.group;
+        cross_x_ = in.x;
+        cross_y_ = in.y;
+        click_ms_ = in.ms;
+        armed_ = pending_ = false;
+        state_ = Rest::Idle;
+        live_group_ = 0;
+        if (right) { a_until_ = in.ms + kTapMs; out.a = true; }
+        else { b_until_ = in.ms + kTapMs; out.b = true; }
+        out.event = Event::OtherPane;
+        out.entry.group = to.group;
+        out.entry.row = to.row;
+        out.entry.box = to.box;
+        return true;
+    }
+    void reset() { armed_ = pending_ = cross_ = held_a_ = false; hold_dx_ = 0; b_until_ = 0; left_ = right_ = true; a_until_ = 0; state_ = Rest::Idle; live_group_ = 0; }
     // What a confirm opens is not steered by a mouse that rests: armed again with its next move.
     void confirm(uint64_t ms) { held_a_ = left_; a_until_ = ms + kTapMs; live_group_ = 0; armed_ = false; }
-    static bool group_there(const PartTree& tree, uint64_t g) {
-        bool there = false;
-        tree.each_entry([&](const Entry& e) { there |= e.group == g; });
-        return there;
-    }
     bool ignored(uint64_t g, uint64_t ms) const {
         for (const auto& i : ignored_) if (i.group == g && ms < i.until) return true;
         return false;
@@ -276,7 +427,10 @@ private:
     size_t next_ = 0;
     float x_ = -1, y_ = -1;
     bool armed_ = false, pending_ = false, held_a_ = false, left_ = true, right_ = true, answered_ = false;
-    uint64_t want_group_ = 0, want_row_ = 0, click_ms_ = 0, a_until_ = 0, live_group_ = 0;
+    bool cross_ = false;
+    float cross_x_ = 0, cross_y_ = 0;
+    int hold_dx_ = 0;
+    uint64_t want_group_ = 0, want_row_ = 0, click_ms_ = 0, a_until_ = 0, b_until_ = 0, arrow_ms_ = 0, live_group_ = 0;
     Rest state_ = Rest::Idle;
     uint64_t moved_ms_ = 0, since_ = 0, released_ = 0, step_group_ = 0, step_row_ = 0, step_from_ = 0;
     int dx_ = 0, dy_ = 0, tries_ = 0, turns_ = 0;
