@@ -447,6 +447,7 @@ Rules:
 | `xc2` | `shadow_res_mode` | `2` | `NXRT_XC2_SHADOW_RES_MODE` | `xc2/src/xc2_gfx_enhance.cpp` | Environment CSM resolution preset when `[xc2] shadow_enhance` was enabled at boot: `0` vanilla, `1` 2048/2048/2048, `2` 4096/2048/2048, `3` 4096/4096/4096. |
 | `xc2` | `char_shadow_mode` | `2` | `NXRT_XC2_CHAR_SHADOW_MODE` | `xc2/src/xc2_gfx_enhance.cpp` | Dedicated character shadow map (`CharShadowMgr`) resolution preset (`0` vanilla, `1` all-2048, `2` player 4096 / others 2048, `3` all-4096); rebuilds live without restart. |
 | `xc2` | `shadow_full_res` | `true` | `NXRT_XC2_SHADOW_FULL_RES` | `xc2/src/xc2_gfx_enhance.cpp` | Clear the half-resolution screen-space shadow flag (`[env+0x60c] = 0`) when `[xc2] shadow_enhance` is active. |
+| `xc3` | `texture_stream_mb` | `16` | `NXRT_XC3_TEXTURE_STREAM_MB` | `src/xc3_texture_stream.h` | Xenoblade Chronicles 3: how much texture data its streamer may bring in per frame, with up to 20 file reads at a time. The game's own limit (1-2 MiB, 12 reads) shows characters blurred for a second or more. `0`: the game's limit; at most 256. |
 
 ### Audio notes
 
