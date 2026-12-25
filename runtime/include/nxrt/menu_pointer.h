@@ -392,7 +392,7 @@ inline Entry find_row(const PartTree& tree, uint64_t group, uint64_t row) {
 class MenuPointer {
 public:
     static constexpr uint64_t kPressMs = 100, kRestMs = 40, kNoReplyMs = 320, kTapMs = 66, kIgnoreMs = 4000, kClickMs = 4000, kArmedMs = 300, kCrossMs = 1500, kDwellMs = 120,
-                              kSettleMs = 400;
+                              kSettleMs = 400, kOtherMs = 2000;
     static constexpr int kMaxTurns = 4;
 
     struct In {
@@ -418,8 +418,7 @@ public:
     Out poll(const In& in, const std::vector<Part>& parts) {
         Out out;
         if (!in.ours) { reset(); x_ = in.x; y_ = in.y; return out; }
-        just_moved_ = moved(in);
-        if (just_moved_) { armed_ = true; moved_ms_ = in.ms; x_ = in.x; y_ = in.y; }
+        if (moved(in)) { armed_ = true; moved_ms_ = in.ms; x_ = in.x; y_ = in.y; }
         if (stay_group_ && !(in.inside && stay_box_.holds(in.x, in.y))) stay_group_ = 0;
         const bool pressed = in.left && !left_, right_pressed = in.right && !right_;
         left_ = in.left;
@@ -550,11 +549,11 @@ private:
             return false;
         }
         // An entry was clicked there and the pointer has not left the pane since: it is on its way to what the click opened, over other entries
-        // maybe. The clicked one means nothing more, and another one only counts once the pointer rests on it.
+        // maybe. The clicked one means nothing more, and another one only counts once the pointer stays on it.
         const bool on_its_way = stay_group_ == to.group;
         if (on_its_way && to.row == stay_row_) { over_ = 0; return false; }
-        if (over_ != to.group || (on_its_way && (over_row_ != to.row || just_moved_))) { over_ = to.group; over_row_ = to.row; over_ms_ = in.ms; }
-        if (in.ms - over_ms_ < (on_its_way ? kSettleMs : kDwellMs)) { moved_ms_ = in.ms; return true; }
+        if (over_ != to.group || (on_its_way && over_row_ != to.row)) { over_ = to.group; over_row_ = to.row; over_ms_ = in.ms; }
+        if (in.ms - over_ms_ < (on_its_way ? kOtherMs : kDwellMs)) { moved_ms_ = in.ms; return true; }
         over_ = 0;
         stay_group_ = 0;
         cross_ = true;
@@ -657,7 +656,6 @@ private:
     uint64_t over_ = 0, over_row_ = 0, over_ms_ = 0;
     uint64_t stay_group_ = 0, stay_row_ = 0, stay_ms_ = 0;   // the entry clicked last, until the pointer leaves its list
     Box stay_box_;
-    bool just_moved_ = false;
     float x_ = -1, y_ = -1;
     bool armed_ = false, pending_ = false, held_a_ = false, left_ = true, right_ = true, answered_ = false;
     bool cross_ = false;

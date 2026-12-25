@@ -667,11 +667,12 @@ NXTEST(on_the_way_from_a_clicked_category_to_its_settings_nothing_is_changed) {
     CHECK(t.right >= 0);
 }
 
-NXTEST(resting_on_another_category_or_coming_back_to_the_pane_still_selects_there) {
+NXTEST(staying_on_another_category_or_coming_back_to_the_pane_still_selects_there) {
     TwoPanes t = entered();
-    for (int i = 0; i < 20; ++i) t.step(0.1f, 0.405f);
+    for (int i = 0; i < 100; ++i) t.step(0.1f, 0.345f);    // 1.6 s on one and 1.6 s on the next
+    for (int i = 0; i < 100; ++i) t.step(0.1f, 0.405f);
     CHECK_EQ(t.backs, 0);
-    for (int i = 0; i < 60; ++i) t.step(0.1f, 0.405f);
+    for (int i = 0; i < 100; ++i) t.step(0.1f + 0.002f * static_cast<float>(i % 3), 0.405f);   // a hand that is not quite still
     CHECK_EQ(t.backs, 1);
     CHECK_EQ(t.left, 3);
     TwoPanes u = entered();
