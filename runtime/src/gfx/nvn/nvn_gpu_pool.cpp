@@ -1461,6 +1461,23 @@ std::atomic<int64_t> g_cap_take_ns{0}, g_cap_take_poll_ns{0}, g_cap_take_copy_ns
 int64_t g_cap_apply_ns = 0, g_cap_ensure_ns = 0;                                // render thread                 // render thread: first-use bytes of pages that had been in the copy before          // render thread: GPU writes into a mirrored pool that did not go through the copy
 int64_t g_cap_binds = 0, g_cap_wbinds = 0, g_cap_first = 0, g_cap_poll = 0, g_cap_excl = 0, g_cap_wbb = 0, g_cap_wbn = 0, g_cap_vb_subpage_wb = 0;
 
+// Blended shapes (mirror_note_shape) and how often the CPU wrote to their pages afterwards, with the first few in the log.
+struct ShapeRange { const Mirror* m; uint64_t lo, hi, ser; };
+std::vector<ShapeRange> g_shapes;
+int64_t g_shape_notes = 0, g_shape_hits = 0;   // per log period
+void shape_check(const Mirror& m, uint64_t lo, uint64_t hi) {
+    for (const ShapeRange& s : g_shapes) {
+        if (s.m != &m || s.lo >= hi || lo >= s.hi) continue;
+        ++g_shape_hits;
+        static int told = 0;
+        if (told < 40 && s.ser != current_serial()) {
+            ++told;
+            NXLOG_I(kTag, "shape_vs: the CPU wrote to a page of the blended mesh at pool offset 0x%llx/%llu, %llu submissions after its last blend",
+                    (unsigned long long)s.lo, (unsigned long long)(s.hi - s.lo), (unsigned long long)(current_serial() - s.ser));
+        }
+    }
+}
+
 void cap_log() {
     static auto last = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
@@ -1471,6 +1488,10 @@ void cap_log() {
             (long long)g_cap_binds, (long long)g_cap_wbinds, (long long)(g_cap_first >> 10), (long long)(g_cap_poll >> 10), (long long)(g_cap_excl >> 10),
             (long long)(g_cap_wbb >> 10), (long long)g_cap_wbn, (long long)(g_cap_vb_subpage_wb >> 10), (long long)g_cap_pool_writes, (long long)g_cap_esc[0], (long long)g_cap_esc[1], (long long)g_cap_esc[2], (long long)g_cap_esc[3],
             (long long)g_cap_esc[4], (long long)g_cap_esc[5], (long long)g_cap_esc[6]);
+    if (g_shape_notes || g_shape_hits)
+        NXLOG_I(kTag, "mirror_capture shapes ([nvn] shape_vs): %lld blends written back, %zu meshes; the CPU wrote to their pages %lld times", (long long)g_shape_notes,
+                g_shapes.size(), (long long)g_shape_hits);
+    g_shape_notes = g_shape_hits = 0;
     uint64_t forgot = 0, pollfail = 0;
     mem::ww::capture_stats(&forgot, &pollfail);
     NXLOG_I(kTag, "mirror_capture diag: first-use pages copied again %lld KiB (new %lld KiB); tracked pages dropped by Map/UnmapPhysicalMemory %llu KiB; "
@@ -1826,6 +1847,19 @@ void mirror_capture_update(VkCommandBuffer cb, uint64_t gpu_address, const void*
     });
 }
 
+void mirror_note_shape(uint64_t gpu_address, uint64_t size) {
+    MemoryPool* mp = nullptr;
+    PoolGpu* pg = nullptr;
+    uint64_t poff = 0;
+    const BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff, /*need_import=*/false);
+    if (!out.ok || !pg || !pg->mirror) return;
+    ++g_shape_notes;
+    for (ShapeRange& s : g_shapes)
+        if (s.m == pg->mirror && s.lo == poff && s.hi == poff + size) { s.ser = current_serial(); return; }
+    if (g_shapes.size() >= 256) g_shapes.erase(g_shapes.begin());
+    g_shapes.push_back({pg->mirror, poff, poff + size, current_serial()});
+}
+
 uint64_t mirror_capture_no_chunk_escapes() { return static_cast<uint64_t>(g_cap_esc[kEscNoChunk]); }
 
 // ---- the capture itself ------------------------------------------------------------------------------------------------------------
@@ -1950,6 +1984,7 @@ void cap_put(VkCommandBuffer cb, bool& barrier, Mirror& m, VkBuffer buf, uint64_
              const std::vector<std::pair<uint64_t, uint64_t>>& excl) {
     static std::vector<std::pair<uint64_t, uint64_t>> spans;
     static std::vector<VkBufferCopy> copies;
+    if (!g_shapes.empty()) shape_check(m, lo, hi);
     g_cap_excl += static_cast<int64_t>(ranges_without(lo, hi, excl, spans));
     if (spans.empty()) return;
     for_each_copy(m, lo, hi, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
@@ -2545,6 +2580,7 @@ void mirror_destroy(PoolGpu* p) {
     p->mirror = nullptr;
     out_unregister(m);
     std::erase_if(g_cap_nowb, [m](const CapWrite& w) { return w.m == m; });
+    std::erase_if(g_shapes, [m](const ShapeRange& s) { return s.m == m; });
     std::unique_lock<std::mutex> cap_lk(g_cap_mu);
     g_mirrors.erase(std::remove(g_mirrors.begin(), g_mirrors.end(), m), g_mirrors.end());
     if (m->ww) mem::ww::region_destroy(m->ww);

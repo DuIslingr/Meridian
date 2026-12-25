@@ -538,6 +538,32 @@ NXTEST(large_block_keeps_the_bytes_of_its_submission) {
         CHECK(mem[88 * MiB] == 0x11);
         r.dev->destroy_buffer(seen);
     }
+    // A result made once ([nvn] shape_vs) in part of a page, and later a CPU write to the rest of that page: the capture takes the whole page
+    // from the pool, so the result lasts only if it was written back there.
+    for (const bool back : {false, true}) {
+        const uint64_t at = (back ? 60 : 58) * MiB + 256;
+        gpu::BufRef w, e;
+        frame([] {}, [&](gpu::Frame& f) {
+            w = gpu::mirror_capture_bind(p->gpu_base + at, 1536, back, !back);
+            if (w.ok && w.snapped) vkCmdFillBuffer(f.cb, w.buffer, w.offset, 1536, 0xeeeeeeeeu);
+        });
+        gpu::finish();
+        mem[at + 2048] = 0x22;
+        frame([] {});
+        nxrt::gfx::Buffer seen;
+        CHECK(r.dev->create_buffer(4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::Readback, &seen, "shape") == VK_SUCCESS);
+        frame([] {}, [&](gpu::Frame& f) {
+            e = gpu::resolve_read(p->gpu_base + at, 2304, gpu::kReadVertex);
+            const VkBufferCopy c{e.offset, 0, 2304};
+            gpu::memory_barrier(f.cb);
+            if (e.ok && e.snapped && seen.buffer) vkCmdCopyBuffer(f.cb, e.buffer, seen.buffer, 1, &c);
+        });
+        const auto* o = static_cast<const uint8_t*>(seen.mapped);
+        const uint8_t want = back ? 0xee : 0x11;
+        CHECK(w.ok && w.snapped && e.ok && e.snapped && o && o[0] == want && o[1535] == want && o[1536] == 0x11 && o[2048] == 0x22);
+        if (o) std::printf("    one-time result, written back %d: %02x %02x %02x %02x\n", back, o[0], o[1535], o[1536], o[2048]);
+        r.dev->destroy_buffer(seen);
+    }
     r.dev->destroy_buffer(out);
     pool_unregister(p.get());
     p->dead.store(true);

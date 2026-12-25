@@ -2638,6 +2638,7 @@ VkFormat image_format_vk(uint32_t f) {
     }
 }
 
+bool is_shape_vs(const ShaderInfo* s);   // [nvn] shape_vs, defined before begin_draw
 int storage_slot_for(int nvn_stage, int c0_offset) {
     // c[0] storage buffer descriptors (byte offsets, as the translator reports them): 0x110 + 0x100 * hardware stage + 0x10 * binding
     // with hardware stage 0 vertex, 3 geometry, 4 fragment; compute: 0x310 + 0x10 * binding. Checked against the translated shaders of the
@@ -3272,7 +3273,12 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             // where the GPU runs long enough to overlap). The write-back went from ~65 to ~1 MB per second.
                             static const bool gfx_wb = nxrt::config_get_bool("nvn", "mirror_gfx_storage_writeback", true);
                             const bool gpu_written = !(ro_cap && d.nvn_stage != kCompute && !b.written);
-                            const bool wr = gpu_written && (gfx_wb || d.nvn_stage == kCompute);
+                            // A blended shape ([nvn] shape_vs) does go back. XC3 blends a face while it changes and then never again, and
+                            // often before the first draw of it: its pages also hold other meshes, and when the CPU wrote one of those
+                            // the capture put the pool's bytes, the neutral face, back over parts of the eyes until the model was made again.
+                            const bool shape = gpu_written && !gfx_wb && d.nvn_stage == kVertex && is_shape_vs(d.shader);
+                            if (shape) mirror_note_shape(bind.addr, bind.size);
+                            const bool wr = gpu_written && (gfx_wb || d.nvn_stage == kCompute || shape);
                             const bool gfx_no_wb = gpu_written && !wr;
                             br = mirror_capture_bind(bind.addr, bind.size, wr, gfx_no_wb);
                             if (br.ok && br.snapped) {
@@ -4904,7 +4910,22 @@ const ShaderInfo* passthrough_tcs_for(const ShaderInfo* vs, const ShaderInfo* te
 }
 const ShaderInfo* tcs_now() { return S.stage[kTessCtl] ? S.stage[kTessCtl] : g_gen_tcs; }
 
-// [nvn] vertex_store_barrier (default 1): draws whose vertex shader writes a storage buffer run one after the other where they share it.
+// [nvn] shape_vs: vertex shaders (hashes, comma separated) that blend a mesh's shape in place, in a storage buffer that later draws read as
+// their vertices. Such a draw reads what the one before it wrote, and runs only while the shape changes: its result has to last.
+bool is_shape_vs(const ShaderInfo* s) {
+    static const std::unordered_set<std::string> list = [] {
+        std::unordered_set<std::string> l;
+        const std::string v = nxrt::config_get_str("nvn", "shape_vs", "");
+        for (size_t i = 0; i < v.size();) {
+            const size_t e = std::min(v.find_first_of(", ", i), v.size());
+            if (e > i) l.insert(v.substr(i, e - i));
+            i = e + 1;
+        }
+        return l;
+    }();
+    return s && !list.empty() && list.count(s->hash) != 0;
+}
+// [nvn] vertex_store_barrier (default 1): a draw that reads a storage buffer an earlier vertex shader of the pass wrote waits for it.
 // XC3 blends a face like that: a draw writes the base shape, and one draw per expression reads it back, adds its offset and writes it, with no
 // NVN barrier between them. The console's GPU runs them in order; here they overlap, and an expression whose write is overwritten by another's
 // is missing for a frame: eyelids that flicker or can be seen through while they close. The draw that reads the shape as its vertices, or
@@ -4931,7 +4952,10 @@ void vs_writes_wait(const ProgLayout& pl) {
             return false;
         };
         bool wait = false;
-        for (const BindingDesc& d : pl.bindings) if (!wait && storage_range_of(d, &lo, &hi)) wait = wrote(lo, hi);
+        // Two draws that only write (skinning: each its own vertices of one buffer) need no order; a pass that ends for each costs its targets.
+        const bool shape = is_shape_vs(S.stage[kVertex]);
+        for (const BindingDesc& d : pl.bindings)
+            if (!wait && (shape || !d.shader->refl.bindings[d.index].written) && storage_range_of(d, &lo, &hi)) wait = wrote(lo, hi);
         for (int i = 0; i < 16 && !wait; ++i) if (S.vtx[i].addr && S.vtx[i].size) wait = wrote(S.vtx[i].addr, S.vtx[i].addr + S.vtx[i].size);
         if (wait) {
             static bool told = false;
