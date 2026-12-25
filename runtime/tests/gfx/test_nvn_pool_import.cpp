@@ -482,6 +482,28 @@ NXTEST(large_block_keeps_the_bytes_of_its_submission) {
     CHECK(part(40 * MiB, 0x66));
     std::printf("    a frame whose draws write the block: %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
     CHECK(part(50 * MiB, 0x77));
+    // Transform feedback (XC3's faces): two captures in one page, each read as vertices by a draw of the same submission before and after the
+    // other one. Both see the captured bytes, and the pool has them after the submission. In the block's copy and in a chunk's.
+    for (const uint64_t at : {uint64_t{20 * MiB + 0x370}, uint64_t{85 * MiB + 0x370}}) {
+        std::memset(mem + at, 0x99, 1024);   // the shape of an earlier frame
+        bool ok = false;
+        frame([] {}, [&](gpu::Frame& f) {
+            const gpu::BufRef a = gpu::mirror_capture_bind(p->gpu_base + at, 512, true);
+            const gpu::BufRef r1 = gpu::resolve_read(p->gpu_base + at, 512, gpu::kReadVertex);
+            const gpu::BufRef b = gpu::mirror_capture_bind(p->gpu_base + at + 512, 512, true);
+            const gpu::BufRef r2 = gpu::resolve_read(p->gpu_base + at, 512, gpu::kReadVertex);
+            ok = a.ok && a.snapped && b.ok && b.snapped && r1.buffer == a.buffer && r1.offset == a.offset && r2.buffer == a.buffer && r2.offset == a.offset;
+            if (!ok) return;
+            if (r.dev->features().transform_feedback) {   // validation: the copy may be bound for it
+                const VkDeviceSize size = 512;
+                vkCmdBindTransformFeedbackBuffersEXT(f.cb, 0, 1, &a.buffer, &a.offset, &size);
+            }
+            vkCmdFillBuffer(f.cb, a.buffer, a.offset, 512, 0xaaaaaaaau);
+            vkCmdFillBuffer(f.cb, b.buffer, b.offset, 512, 0xbbbbbbbbu);
+        });
+        CHECK(ok);
+        CHECK(mem[at - 1] == 0x11 && mem[at] == 0xaa && mem[at + 511] == 0xaa && mem[at + 512] == 0xbb && mem[at + 1023] == 0xbb && mem[at + 1024] == 0x11);
+    }
     // The same through a chunk made later, for a range that starts in the block's copy and ends past it, and through a larger block.
     frame([] {}, [&](gpu::Frame& f) {
         const gpu::BufRef w = gpu::mirror_capture_bind(p->gpu_base + kAt, kBlock, false, true);

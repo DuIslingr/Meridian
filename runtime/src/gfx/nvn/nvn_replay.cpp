@@ -5328,9 +5328,16 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         g_bound_pipeline = g_pipe;
     }
     if (g_xfb_active && g_pipe_xfb && !g_xfb_began && device().features().transform_feedback && S.xfb[0].addr) {
-        BufRef xb = resolve_buffer(S.xfb[0].addr, S.xfb[0].size);
+        // [nvn] mirror_capture: the captured vertices go to the pool's copy, where the draws read them, and back to the pool after the
+        // submission. Written to the pool alone they marked the copy's pages stale, and the next draw filled those again from the CPU, before
+        // the GPU had run the capture: XC3's faces (blend shapes, two buffers in turn) were drawn with an earlier frame's vertices, and
+        // layers drawn on either side of another capture in the same page with different ones (eyes under the skin, flickering).
+        BufRef xb;
+        if (mirror_capture_on()) xb = mirror_capture_bind(S.xfb[0].addr, S.xfb[0].size, true);
+        const bool xb_copy = xb.ok && xb.snapped;
+        if (!xb_copy) xb = resolve_buffer(S.xfb[0].addr, S.xfb[0].size);
         if (xb.ok) {
-            gpu_wrote(S.xfb[0].addr, S.xfb[0].size ? S.xfb[0].size : xb.avail, kWriteXfb);
+            if (!xb_copy) gpu_wrote(S.xfb[0].addr, S.xfb[0].size ? S.xfb[0].size : xb.avail, kWriteXfb);
             if (!g_xfb_counter) {
                 if (device().create_buffer(kXfbSlots * kXfbSlotBytes, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Upload,
                                            &g_xfb_counter, "nvn xfb counter") != VK_SUCCESS)
