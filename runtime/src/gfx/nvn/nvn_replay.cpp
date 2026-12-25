@@ -54,6 +54,7 @@
 #include "nvn_shaders.h"
 #include "nvn_texprep.h"
 
+#include "nxrt/video_codec.h"
 namespace nxrt::media { bool media_film_active(); }
 
 namespace nxrt::nvn::be::gpu {
@@ -521,6 +522,7 @@ std::string g_trace_snap_fmt;          // [nvn] trace_snap_fmt = "RG32UI": snaps
 bool g_trace_snap_read = false;
 std::vector<std::string> g_trace_snap_fs;
 bool g_trace_snap_sampled = false;           // [nvn] trace_snap_sampled = 1: a snapshot draw also copies the textures that draw samples
+int g_trace_film_snaps = 0;                  // [nvn] trace_film: full-size colour snapshots left to take in the traced frame
 std::vector<Texture*> g_trace_sampled;       // textures sampled by the last traced draw
 std::vector<Ref<Texture>> g_trace_targets;   // the colour and depth targets drawn to in the traced frame, in order of first use
 int64_t g_trace_frame = -2;
@@ -5540,7 +5542,10 @@ void trace_snap_after_draw() {
     if (!hit && S.stage[kFragment] && !g_trace_snap_fs.empty()) {
         for (const std::string& pre : g_trace_snap_fs) hit |= S.stage[kFragment]->hash.compare(0, pre.size(), pre) == 0;
     }
-    if (!hit) return;
+    const bool film = !hit && g_trace_film_snaps > 0 && S.ncolor == 1 && S.color_tex[0].get() && S.color_tex[0]->b.width >= 1920 &&
+                      S.color_tex[0]->fmt && S.color_tex[0]->fmt->name && std::string_view(S.color_tex[0]->fmt->name) == "RGBA8";
+    if (film) --g_trace_film_snaps;
+    if (!hit && !film) return;
     end_pass();
     auto take = [&](Texture* t) {
         if (!t) return;
@@ -5557,6 +5562,8 @@ void trace_snap_after_draw() {
     take(S.depth_tex.get());
     if (g_trace_snap_sampled) {
         for (Texture* t : g_trace_sampled) take(t);
+    } else if (film) {
+        for (Texture* t : g_trace_sampled) if (t && t->b.width >= 1280) take(t);
     }
     {   // [nvn] trace_snap_tex = "51,52": copy these textures by id at the same draw. A storage image another pass writes (the
         // probe mask t51) is not sampled by the draw that consumes it, so it needs naming (HANDOVER 35).
@@ -8424,6 +8431,15 @@ void replay_begin_submit(Frame& f) {
         static bool trace_sec_done = false;
         if (trace_sec > 0 && !trace_sec_done && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >= trace_sec) {
             trace_sec_done = true;
+            g_trace_frame = static_cast<int64_t>(counters().presents.load());
+        }
+    }
+    {   // [nvn] trace_film = N (NXRT_NVN_TRACE_FILM): trace one frame once a film has shown N pictures, with its full-size colour targets
+        static const uint64_t trace_film = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::config_get_int("nvn", "trace_film", 0)));
+        static bool trace_film_done = false;
+        if (trace_film && !trace_film_done && nxrt::media::video_codec_stats().frames_read >= trace_film) {
+            trace_film_done = true;
+            g_trace_film_snaps = 12;
             g_trace_frame = static_cast<int64_t>(counters().presents.load());
         }
     }
