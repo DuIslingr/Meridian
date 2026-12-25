@@ -73,6 +73,9 @@ struct TexGpu {
     bool cube = false;                                  // created with CUBE_COMPATIBLE
     bool depth = false;                                 // depth and/or stencil aspect
     bool uploaded = false;                              // the image holds the storage's content (or the black fallback)
+    // Uploaded before any draw used it ([nvn] tex_preupload): the first draw compares the storage with what was uploaded (tex_confirm_early).
+    bool early = false, up_hashed = false;              // up_hashed: up_hash is the content hash of the storage the last upload read
+    uint64_t up_hash = 0;
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
     float scale = 1.0f;                                 // resolution scale: base is the NVN size times this ([gfx] render_scale, render targets only)
     bool scale_blocked = false;                         // was scaled, brought back to 1 (bound as a storage image, or paired with an unscaled target)
@@ -2052,8 +2055,35 @@ bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why) {
 }
 }  // namespace
 
+// The game does not say when it has finished writing a texture (nvn_texprep.h), so only the storage at a texture's first draw counts. An upload
+// before that is a guess: a loading screen's picture, registered with the title screen and filled later, was uploaded while it was still empty and
+// stayed blank, because its pool is CPU_CACHED (no write watch) and no flush was reported. tex_note_early marks such an upload; the first use
+// (a draw, or anything else that goes through tex_ensure_current) hashes the storage once and uploads it again when it changed.
+void tex_note_early(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    if (!g || !g->uploaded || g->gpu_written || g->sparse || t->overflow || t->cpu_dirty.load()) return;
+    if (tex_ww_wanted(*t, *g)) return;                  // watched: a later write is reported
+    g->early = true;
+}
+
+bool tex_confirm_early(Texture* t) {
+    TexGpu* g = t ? t->gpu : nullptr;
+    if (!g || !g->early) return false;
+    g->early = false;
+    if (g->gpu_written || t->cpu_dirty.load()) return false;   // the image is the newer one, or it is uploaded again anyway
+    uint64_t h = 0;
+    if (g->up_hashed && texprep::hash_storage(*t, h) && h == g->up_hash) return false;
+    static uint32_t n = 0;
+    if (++n <= 40 || (n & 255) == 0)
+        NXLOG_I(kTag, "texture %u (%s %ux%u): written after it was uploaded in advance: uploaded again at its first draw (%u so far)", t->id,
+                t->fmt ? t->fmt->name : "?", t->b.width, t->b.height, n);
+    mark_texture_cpu_dirty(t);
+    return true;
+}
+
 void tex_ensure_current(Texture* t, Frame& f) {
     NXFT_MIN("tex.ensure", 30000);
+    tex_confirm_early(t);
     TexGpu* g = tex_or_null(t);
     if (!g || g->depth) return;
     if (t->b.samples > 1 || target_is_multisample(t->b.target)) return;   // multisampled images are only ever rendered
@@ -2127,6 +2157,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
     if (!arm_later) tex_ww_arm(*t, *g);
     uint64_t content_hash = 0;
     bool have_hash = false;
+    g->up_hashed = false;
     if (g->gpu_written) {
         static int logged = 0;
         if (logged++ < 20) NXLOG_W(kTag, "texture %u: the GPU wrote it, the game flushed memory it overlaps: its storage replaces the image content", t->id);
@@ -2236,6 +2267,8 @@ void tex_ensure_current(Texture* t, Frame& f) {
         g->h_last_regions = static_cast<uint32_t>(regions.size());
     }
     if (arm_later) tex_ww_arm_later(t, *g, have_hash, content_hash);
+    g->up_hashed = have_hash;
+    g->up_hash = content_hash;
     g->uploaded = true;
     g->gpu_written = false;
     texprep::note_uploaded(t);

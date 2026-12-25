@@ -1289,6 +1289,32 @@ NXTEST(texprep_background_upload) {
         tp::wait_idle_for_test();
         upload_and_compare(big, "big texture, upload buffer filled by the job");
         CHECK_EQ(tp::stats().hits - s6.hits, 1ull);
+        // 7. uploaded in advance ([nvn] tex_preupload), before the game wrote the picture: the first use finds the new content without a report
+        auto in_advance = [&](Tex& x) {
+            gpu::texture_bound(x.t.get());
+            tp::wait_idle_for_test();
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(x.t.get(), f); gpu::tex_note_early(x.t.get()); });
+        };
+        Tex late;
+        CHECK(make_tex(late, b));
+        std::fill(late.lin.begin(), late.lin.end(), uint8_t(0));
+        tile_into_storage(late);
+        in_advance(late);
+        fill_random(late.lin, 17);
+        tile_into_storage(late);
+        CHECK(!late.t->cpu_dirty.load());
+        CHECK(gpu::tex_confirm_early(late.t.get()));
+        upload_and_compare(late, "uploaded in advance, written before the first draw");
+        CHECK(!gpu::tex_confirm_early(late.t.get()));
+        // 8. ... and one that was complete is not uploaded again
+        Tex early;
+        CHECK(make_tex(early, b));
+        fill_random(early.lin, 18);
+        tile_into_storage(early);
+        in_advance(early);
+        CHECK(!gpu::tex_confirm_early(early.t.get()));
+        CHECK(!early.t->cpu_dirty.load());
+        upload_and_compare(early, "uploaded in advance, complete");
     }
     teardown(r);
 }

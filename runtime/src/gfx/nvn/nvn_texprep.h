@@ -67,7 +67,8 @@ void reopen_staging();
 
 // Render thread: up to `max` textures whose background result is finished (Done) and not taken yet. A job starts when a texture is bound in
 // a command list or registered big, so these are about to be drawn: the replay uploads them at the start of a submission, outside every
-// pass ([nvn] tex_preupload), instead of breaking a render pass for each one at its first draw. take() still checks the result is current.
+// pass ([nvn] tex_preupload), instead of breaking a render pass for each one at its first draw. take() still checks the result is current; what the
+// game writes between that upload and the first draw is found by tex_confirm_early (nvn_gpu_internal.h).
 void ready_textures(std::vector<Ref<Texture>>& out, size_t max);
 
 // Counters for the log line and the tests.

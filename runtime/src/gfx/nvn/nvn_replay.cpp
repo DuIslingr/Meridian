@@ -2340,6 +2340,7 @@ void vol3d_prepare(const ProgLayout& pl) {
         }
         if (!tex_gpu_scaled(c.get(), tex_scale(r.tex))) continue;
         const uint64_t serial = F ? F->serial : 0;
+        tex_confirm_early(r.tex);
         if (e.copied != serial || r.tex->cpu_dirty.load()) {
             out_texture_read(r.tex);
             end_pass();
@@ -2486,6 +2487,7 @@ void prepare_textures(const ProgLayout& pl) {
         }
         // owned by the pass; a compute dispatch runs outside every pass, so the graphics attachments do not own what it samples
         if (depth_owned || fb_owned) continue;
+        tex_confirm_early(r.tex);          // uploaded in advance: does it still hold what the game's memory holds?
         if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != tex_sampled_layout(r.tex)) {
             need.push_back(r.tex);
             if (r.tex->cpu_dirty.load() && ft::on()) ft::mark(b.nvn.source == NvnSource::SamplerBinding ? "tx.dirty_bind" : "tx.dirty_uniform", r.tex->id);
@@ -8601,6 +8603,7 @@ void replay_begin_submit(Frame& f) {
                     if (n > 0 && bytes + t->storage_size > max_pre_bytes) break;
                     out_texture_read(t);
                     tex_ensure_current(t, f);
+                    tex_note_early(t);
                     tex_transition(t, f, tex_sampled_layout(t));
                     bytes += t->storage_size;
                     ++n;
