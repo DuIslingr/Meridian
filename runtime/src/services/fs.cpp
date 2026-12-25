@@ -530,7 +530,8 @@ void trace_read(const fs::RomfsImage* img, int64_t off, int64_t size) {
             NXLOG_I("fs", "film read off=%lld size=%lld%s%s", static_cast<long long>(off), static_cast<long long>(size),
                     name[0] ? " file=" : "", name);
     }
-    static const bool on = config_get_bool("fs", "trace_reads", false);
+    static const int64_t cap = [] { const int64_t v = config_get_int("fs", "trace_reads", 0); return v > 1 ? v : config_get_bool("fs", "trace_reads", false) ? 6000 : 0; }();   // 1: 6000 lines, more: that many
+    static const bool on = cap > 0;
     static const bool stack_on = !config_get_str("fs", "trace_stack_file", "").empty();
     static const bool tag_on = config_get_bool("fs", "tag_textures", false);
     if ((!on && !stack_on && !tag_on) || !img) return;
@@ -550,8 +551,8 @@ void trace_read(const fs::RomfsImage* img, int64_t off, int64_t size) {
         if (tag_logs.fetch_add(1) < 15) NXLOG_I("fs", "tag: %s", name);
     }
     if (!on) return;
-    static uint64_t n = 0;
-    if (n++ >= 6000) return;
+    static std::atomic<int64_t> n{0};
+    if (n.fetch_add(1, std::memory_order_relaxed) >= cap) return;
     NXLOG_I("fs", "read off=%lld size=%lld %s%s%s", static_cast<long long>(off), static_cast<long long>(size),
             name[0] ? "file=" : "", name, name[0] ? "" : "");
 }
