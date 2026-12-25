@@ -636,3 +636,60 @@ NXTEST(alias_guard_reserves_until_released_or_mapped) {
     CHECK_EQ(VirtualQuery(reinterpret_cast<const void*>(base2), &mbi, sizeof mbi), sizeof mbi);
     CHECK_EQ(mbi.State, static_cast<DWORD>(MEM_FREE));
 }
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "nxrt/win_compat.h"
+// Pages a GPU import holds stay writable for the kernel however they are given back, and are free again once the last import is gone.
+NXTEST(pages_held_by_an_import_outlive_their_release) {
+    constexpr size_t kG = 64 * 1024;
+    auto* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, 6 * kG, MEM_RESERVE, PAGE_READWRITE));
+    CHECK(p != nullptr);
+    p = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p) + kG - 1) & ~uintptr_t{kG - 1});
+    MEMORY_BASIC_INFORMATION mi{};
+    VirtualQuery(p, &mi, sizeof mi);
+    CHECK(VirtualFree(mi.AllocationBase, 0, MEM_RELEASE));
+    const auto take = [&](size_t g, size_t n) { return VirtualAlloc(p + g * kG, n * kG, MEM_RESERVE, PAGE_READWRITE) == p + g * kG; };
+    const auto commit = [&](size_t g, size_t n) { return VirtualAlloc(p + g * kG, n * kG, MEM_COMMIT, PAGE_READWRITE) != nullptr; };
+    const auto writable = [&](size_t g) {   // for the kernel, as the driver asks: a read() into the page
+        const int fd = open("/dev/zero", O_RDONLY);
+        const bool ok = read(fd, p + g * kG, 16) == 16;
+        close(fd);
+        return ok;
+    };
+    for (size_t g = 0; g < 4; ++g) CHECK(take(g, 1) && commit(g, 1));
+    nxrt_gpu_hold(p, 3 * kG);
+    nxrt_gpu_hold(p + 2 * kG, 2 * kG);        // two imports over granule 2
+    std::memset(p, 0x5a, 4 * kG);
+    for (size_t g = 0; g < 4; ++g) CHECK(VirtualFree(p + g * kG, 0, MEM_RELEASE));
+    for (size_t g = 0; g < 4; ++g) CHECK(writable(g));
+    CHECK(take(1, 4));                         // reserved again across held pages and one that was never held
+    for (size_t g = 1; g < 4; ++g) CHECK(writable(g));
+    CHECK(!writable(4));
+    CHECK(commit(1, 1));
+    CHECK_EQ(static_cast<int>(p[kG + 100]), 0);   // new memory reads as zero
+    p[kG] = 7;
+    nxrt_gpu_drop(p, 3 * kG);
+    CHECK(!writable(0));                       // free now
+    CHECK_EQ(static_cast<int>(p[kG]), 7);      // in use by its new owner
+    CHECK(writable(2) && writable(3));         // the other import still has them
+    nxrt_gpu_drop(p + 2 * kG, 2 * kG);
+    CHECK(!writable(2) && !writable(3));       // reserved, not committed
+    CHECK(VirtualFree(p + kG, 0, MEM_RELEASE));
+    void* q = mmap(p, 5 * kG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(q == p);
+    if (q != MAP_FAILED) munmap(q, 5 * kG);
+    // Something else in the way: refused, and what the import holds is still there.
+    CHECK(take(0, 1) && commit(0, 1));
+    nxrt_gpu_hold(p, kG);
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+    void* w = mmap(p + kG, kG, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    CHECK(!take(0, 2));
+    CHECK(writable(0));
+    munmap(w, kG);
+    nxrt_gpu_drop(p, kG);
+    CHECK(!writable(0));
+}
+#endif

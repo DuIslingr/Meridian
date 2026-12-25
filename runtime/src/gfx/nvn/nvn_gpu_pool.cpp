@@ -33,6 +33,9 @@
 #include "nvn_bind_plan.h"
 #include "nvn_mirror_cap.h"
 #include "nvn_pool_policy.h"
+#ifndef _WIN32
+#include "nxrt/win_compat.h"
+#endif
 
 namespace nxrt::nvn::be {
 
@@ -47,6 +50,8 @@ struct PoolChunk {
     VkDeviceSize size = 0;
     bool tried = false;               // import attempted
     bool failed = false;
+    bool held = false;                // the pages at held_at are kept for the driver (HostHold)
+    const void* held_at = nullptr;
 };
 
 // A pool is imported whole (one chunk; the background importer does it) or, when it is larger than one chunk ([nvn] pool_import_chunk_mb), in
@@ -156,6 +161,24 @@ uint64_t import_stride() {
 }
 uint64_t import_overlap() { return import_stride() / 4; }
 
+// Pages of an import stay mapped for the driver while it exists, whatever the game does with them (nxrt_gpu_hold). Windows pins them itself.
+void host_drop([[maybe_unused]] const void* at, [[maybe_unused]] uint64_t size) {
+#ifndef _WIN32
+    nxrt_gpu_drop(at, size);
+#endif
+}
+struct HostHold {   // for the import that is being made; dropped again unless it is kept
+    const void* at;
+    uint64_t size;
+    bool keep = false;
+    HostHold(const void* a, uint64_t n) : at(a), size(n) {
+#ifndef _WIN32
+        if (at) nxrt_gpu_hold(at, size);
+#endif
+    }
+    ~HostHold() { if (at && !keep) host_drop(at, size); }
+};
+
 // Imports pool bytes [off, off + size) of g into c. False (c.failed) when it cannot.
 bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const char* what, size_t index, size_t count) {
     c.tried = true;
@@ -178,6 +201,9 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
             import_ptr = static_cast<uint8_t*>(v) + delta;
         }
     }
+
+    // From before the import until it is freed: the game can give the memory back any time (a private view of the heap is ours alone).
+    HostHold hold(c.view ? nullptr : import_ptr, size);
 
     VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     VkResult r;
@@ -226,6 +252,8 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         c.failed = true;
         return false;
     }
+    hold.keep = c.held = hold.at != nullptr;
+    c.held_at = hold.at;
     vk_gauge_memory_allocs().add(1);
     vk_gauge_memory_bytes().add(static_cast<int64_t>(size));
     VkExternalMemoryBufferCreateInfo ebi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
@@ -271,6 +299,7 @@ void destroy_chunk(PoolChunk& c) {
         vk_gauge_memory_allocs().sub(1);
         vk_gauge_memory_bytes().sub(static_cast<int64_t>(c.size));   // the size the allocation was made with
     }
+    if (c.held) host_drop(c.held_at, c.size);
     if (c.view) mem::heap_private_view_unmap(c.view);
     c = PoolChunk{};
 }

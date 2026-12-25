@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -333,7 +334,106 @@ void merge_around_locked(RegionTable& t, uintptr_t addr) {
     }
 }
 
+// ---- pages a GPU import holds (nxrt_gpu_hold) ------------------------------------------------------------------------
+// Released pages that an import still holds are left mapped, out of the region table: "ghosts". They go with the last import over them, or
+// when the range is reserved again. All of it is under the region-table lock.
+struct GpuHeld {
+    std::multimap<uintptr_t, uintptr_t> held;   // start -> end
+    size_t longest = 0;                         // of all holds so far: how far before an address a hold over it can start
+    std::map<uintptr_t, uintptr_t> ghosts;      // start -> end, disjoint
+    bool holds(uintptr_t lo, uintptr_t hi) const {
+        if (held.empty()) return false;
+        for (auto it = held.lower_bound(lo > longest ? lo - longest : 0); it != held.end() && it->first < hi; ++it)
+            if (it->second > lo) return true;
+        return false;
+    }
+    // The parts of the ghosts inside [lo, hi), taken out of the list.
+    std::vector<std::pair<uintptr_t, uintptr_t>> take(uintptr_t lo, uintptr_t hi) {
+        std::vector<std::pair<uintptr_t, uintptr_t>> out;
+        auto it = ghosts.upper_bound(lo);
+        if (it != ghosts.begin()) --it;
+        while (it != ghosts.end() && it->first < hi) {
+            const auto [a, b] = *it;
+            if (b <= lo) { ++it; continue; }
+            it = ghosts.erase(it);
+            if (a < lo) ghosts[a] = lo;
+            if (b > hi) ghosts[hi] = b;
+            out.emplace_back(std::max(a, lo), std::min(b, hi));
+        }
+        return out;
+    }
+};
+GpuHeld& gpu_held() {
+    static GpuHeld& h = *new GpuHeld();   // the release thread can still be at work when the statics go
+    return h;
+}
+
+// mmap at exactly [want, want + size), which the region table has free: MAP_FIXED_NOREPLACE, except that ghosts give way. Their pages are
+// replaced in one step and stay writable while an import holds them.
+void* map_exact_locked(uintptr_t want, size_t size, int prot, int flags, int fd, off_t off) {
+    void* p = mmap((void*)want, size, prot, flags | MAP_FIXED_NOREPLACE, fd, off);
+    if (p != MAP_FAILED || errno != EEXIST) return p;
+    GpuHeld& h = gpu_held();
+    const auto old = h.take(want, want + size);
+    if (old.empty()) { errno = EEXIST; return MAP_FAILED; }
+    const auto at = [&](uintptr_t a) { return fd < 0 ? off_t(0) : off + (off_t)(a - want); };
+    std::vector<std::pair<uintptr_t, uintptr_t>> gaps;
+    uintptr_t next = want;
+    for (const auto& [a, b] : old) {
+        if (a > next) gaps.emplace_back(next, a);
+        next = b;
+    }
+    if (next < want + size) gaps.emplace_back(next, want + size);
+    for (size_t i = 0; i < gaps.size(); ++i) {
+        const auto [a, b] = gaps[i];
+        if (mmap((void*)a, b - a, prot, flags | MAP_FIXED_NOREPLACE, fd, at(a)) != MAP_FAILED) continue;
+        while (i-- > 0) munmap((void*)gaps[i].first, gaps[i].second - gaps[i].first);   // something else is there: as if nothing was tried
+        for (const auto& [ga, gb] : old) h.ghosts[ga] = gb;
+        errno = EEXIST;
+        return MAP_FAILED;
+    }
+    for (const auto& [a, b] : old)
+        if (mmap((void*)a, b - a, h.holds(a, b) ? PROT_READ | PROT_WRITE : prot, flags | MAP_FIXED, fd, at(a)) == MAP_FAILED) return MAP_FAILED;
+    return (void*)want;
+}
+
 }  // namespace
+
+void nxrt_gpu_hold(const void* base, SIZE_T size) {
+    const uintptr_t lo = align_down((uintptr_t)base, kPageSize), hi = align_up((uintptr_t)base + size, kPageSize);
+    if (lo >= hi) return;
+    std::lock_guard<std::mutex> lk(table().m);
+    GpuHeld& h = gpu_held();
+    h.held.emplace(lo, hi);
+    h.longest = std::max<size_t>(h.longest, hi - lo);
+}
+
+void nxrt_gpu_drop(const void* base, SIZE_T size) {
+    const uintptr_t lo = align_down((uintptr_t)base, kPageSize), hi = align_up((uintptr_t)base + size, kPageSize);
+    RegionTable& t = table();
+    std::lock_guard<std::mutex> lk(t.m);
+    GpuHeld& h = gpu_held();
+    auto [a, b] = h.held.equal_range(lo);
+    while (a != b && a->second != hi) ++a;
+    if (a == b) return;
+    h.held.erase(a);
+    for (const auto& [ga, gb] : h.take(lo, hi)) {
+        // Page by page only where another import still holds a part.
+        if (!h.holds(ga, gb)) { munmap((void*)ga, gb - ga); continue; }
+        for (uintptr_t p = ga; p < gb; p += kPageSize) {
+            if (!h.holds(p, p + kPageSize)) munmap((void*)p, kPageSize);
+            else if (auto it = h.ghosts.upper_bound(p); it != h.ghosts.begin() && (--it)->second == p) it->second = p + kPageSize;
+            else h.ghosts[p] = p + kPageSize;
+        }
+    }
+    // Pages that were decommitted meanwhile lose their access now.
+    size_t i = t.lower_bound(lo);
+    if (i > 0 && t.rows[i - 1].base + t.rows[i - 1].size > lo) --i;
+    for (; i < t.rows.size() && t.rows[i].base < hi; ++i) {
+        const Region& r = t.rows[i];
+        if (!(r.state & MEM_COMMIT) && !h.holds(r.base, r.base + r.size)) mprotect((void*)r.base, r.size, PROT_NONE);
+    }
+}
 
 // ============================================================================
 // VirtualAlloc / VirtualFree
@@ -365,7 +465,7 @@ void* VirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect) {
     if (alloc_type & MEM_RESERVE) {
         if (want && overlaps_any_locked(t, want, size)) { set_errno_win(ERROR_INVALID_ADDRESS); return nullptr; }
         int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
-        void* p = want ? mmap((void*)want, size, PROT_NONE, flags | MAP_FIXED_NOREPLACE, -1, 0)
+        void* p = want ? map_exact_locked(want, size, PROT_NONE, flags, -1, 0)
                        : mmap(nullptr, size, PROT_NONE, flags, -1, 0);
         if (p == MAP_FAILED) { set_errno_win(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         base = (uintptr_t)p;
@@ -466,7 +566,7 @@ BOOL VirtualFree(void* addr, SIZE_T size, DWORD free_type) {
                 } else {
                     madvise((void*)rr.base, rr.size, MADV_DONTNEED);
                 }
-                mprotect((void*)rr.base, rr.size, PROT_NONE);
+                if (!gpu_held().holds(rr.base, rr.base + rr.size)) mprotect((void*)rr.base, rr.size, PROT_NONE);   // else nxrt_gpu_drop does it
                 // No contents, no writes to report; the row stays armed for the next commit.
                 if (rr.ww) {
                     if (WWRecord* rec = ww_record_for(rr.alloc_base)) ww_dirty_range(*rec, rr.base, rr.base + rr.size, false);
@@ -489,7 +589,10 @@ BOOL VirtualFree(void* addr, SIZE_T size, DWORD free_type) {
         uintptr_t end = r->base;
         size_t i = t.lower_bound(want);
         while (i < t.rows.size() && t.rows[i].alloc_base == want) { end = t.rows[i].base + t.rows[i].size; ++i; }
-        if (munmap((void*)want, end - want) != 0) { set_errno_win(ERROR_INVALID_ADDRESS); return FALSE; }
+        if (GpuHeld& h = gpu_held(); h.holds(want, end)) {   // left to the import: see nxrt_gpu_hold
+            if (mprotect((void*)want, end - want, PROT_READ | PROT_WRITE) != 0) { set_errno_win(ERROR_INVALID_ADDRESS); return FALSE; }
+            h.ghosts[want] = end;
+        } else if (munmap((void*)want, end - want) != 0) { set_errno_win(ERROR_INVALID_ADDRESS); return FALSE; }
         t.rows.erase(t.rows.begin() + (long)t.lower_bound(want), t.rows.begin() + (long)i);
         ww_map().erase(want);   // the watch record belongs to the reservation
         return TRUE;
@@ -972,7 +1075,11 @@ void* map_view(HANDLE section, DWORD access, DWORD off_high, DWORD off_low, SIZE
     if (addr) {
         const uintptr_t want = (uintptr_t)addr;
         if (!is_aligned(want, kPageSize)) { set_errno_win(ERROR_INVALID_ADDRESS); return nullptr; }
-        void* p = mmap((void*)want, count, map_prot, flags | MAP_FIXED_NOREPLACE, s->fd, (off_t)off);
+        void* p;
+        {
+            std::lock_guard<std::mutex> lk(table().m);
+            p = map_exact_locked(want, count, map_prot, flags, s->fd, (off_t)off);
+        }
         if (p == MAP_FAILED) { set_errno_win(ERROR_INVALID_ADDRESS); return nullptr; }
         base = (uintptr_t)p;
     } else {

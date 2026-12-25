@@ -631,6 +631,13 @@ SIZE_T GetWriteWatch(ULONG reset_flag, void* base_addr, SIZE_T region_size, void
 SIZE_T ResetWriteWatch(void* base_addr, SIZE_T region_size);
 bool nxrt_ww_fast();   // write watch through the kernel (userfaultfd async WP + PAGEMAP_SCAN) instead of page faults
 
+// ---- memory a GPU import holds (gfx/nvn/nvn_gpu_pool.cpp) --------------------------------------------------------------
+// The driver takes no submission at all while an import (VK_EXT_external_memory_host) has pages it cannot reach: the device is lost. From
+// nxrt_gpu_hold until nxrt_gpu_drop the pages of [base, base + size) therefore stay mapped and writable for the kernel, also when they are
+// decommitted or released meanwhile; VirtualQuery and VirtualAlloc treat them as usual. Every hold needs its drop, after the import is freed.
+void nxrt_gpu_hold(const void* base, SIZE_T size);
+void nxrt_gpu_drop(const void* base, SIZE_T size);
+
 // ---- file mappings / sections (mem/memory.cpp heap + alias views) -----------------------------------------------------
 // A pagefile-backed section is a memfd of the requested size; a view is an MAP_SHARED mapping, optionally at a fixed
 // address (MapViewOfFileEx), and the region table records it as MEM_MAPPED so VirtualQuery reports it like Windows.

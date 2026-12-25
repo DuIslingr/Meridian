@@ -14,7 +14,10 @@
 #include <windows.h>
 #else
 #include <cstdlib>
+#include <sys/mman.h>
+#include "nxrt/win_compat.h"
 #endif
+#include <algorithm>
 
 #include "nvn_core.h"
 #include "nvn_enums.h"
@@ -22,6 +25,7 @@
 #include "nvn_gpu_internal.h"
 #include "nvn_pool_policy.h"
 #include "nxrt/gfx.h"
+#include "nxrt/memory.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(gfx_nvn_pool_import)
@@ -241,6 +245,76 @@ NXTEST(same_host_va_pool_reimport_succeeds_without_dummy_fallback) {
     teardown(r);
     free_page_aligned(mem);
 }
+
+#ifndef _WIN32
+// The game finalizes a pool, gives its memory back and draws on. The pool's import goes a few frames later, and the driver takes no submission
+// at all while an import it knows of has lost its pages ("The CS has been rejected (-14)", the device is lost): seen at New Game, black from then on.
+NXTEST(memory_given_back_under_a_live_import_does_not_lose_the_device) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().external_memory_host) {
+        teardown(r);
+        nxtest::skip("VK_EXT_external_memory_host is not available on this GPU");
+        return;
+    }
+    constexpr uint64_t kGranule = 64 * 1024, kBytes = 16 * kGranule;
+    auto* mem = reinterpret_cast<uint8_t*>(nxrt::mem::alias_base() + 0x40000000ull);
+    const auto map = [&] {   // as MapPhysicalMemory does it: a reservation per 64 KiB, then its pages
+        for (uint64_t o = 0; o < kBytes; o += kGranule) {
+            if (VirtualAlloc(mem + o, kGranule, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) != mem + o) return false;
+            if (!VirtualAlloc(mem + o, kGranule, MEM_COMMIT, PAGE_READWRITE)) return false;
+        }
+        return true;
+    };
+    const auto draws = [&] {
+        bool ok = false;
+        gpu::run_on_render_thread([&] { ok = r.dev->submit_once([](VkCommandBuffer) {}); });
+        return ok && !r.dev->device_lost();
+    };
+    for (const int how : {0, 1, 2}) {   // given back; given back and taken again; only its pages given back
+        CHECK(map());
+        std::memset(mem, 0x5a, kBytes);
+        Ref<MemoryPool> p(new MemoryPool());
+        p->base = mem;
+        p->gpu_base = reinterpret_cast<uint64_t>(mem);
+        p->size = kBytes;
+        p->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+        pool_register(p.get());
+        gpu::BufRef ref;
+        gpu::run_on_render_thread([&] { ref = gpu::resolve_buffer(p->gpu_base, 4096); });
+        CHECK(ref.ok);
+        CHECK(draws());
+        for (uint64_t o = 0; o < kBytes; o += kGranule) CHECK(how == 2 ? VirtualFree(mem + o, kGranule, MEM_DECOMMIT) : VirtualFree(mem + o, 0, MEM_RELEASE));
+        MEMORY_BASIC_INFORMATION mi{};
+        CHECK(VirtualQuery(mem, &mi, sizeof mi) == sizeof mi);
+        CHECK_EQ(mi.State, static_cast<DWORD>(how == 2 ? MEM_RESERVE : MEM_FREE));
+        CHECK(draws());
+        if (how == 1) {
+            CHECK(map());
+            CHECK(std::all_of(mem, mem + kBytes, [](uint8_t b) { return b == 0; }));
+            std::memset(mem, 0x33, kBytes);
+            CHECK(draws());
+        }
+        pool_unregister(p.get());
+        p->dead.store(true);
+        p = Ref<MemoryPool>();
+        gpu::finish();
+        gpu::run_on_render_thread([] { gpu::flush_deferred_destroys(); });
+        CHECK(draws());
+        if (how == 1) CHECK(std::all_of(mem, mem + kBytes, [](uint8_t b) { return b == 0x33; }));
+        if (how) for (uint64_t o = 0; o < kBytes; o += kGranule) CHECK(VirtualFree(mem + o, 0, MEM_RELEASE));
+        // Once the import is gone the memory is really free, to the kernel too.
+        void* q = mmap(mem, kBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        CHECK(q == mem);
+        if (q != MAP_FAILED) munmap(q, kBytes);
+        if (r.dev->device_lost()) break;
+    }
+    teardown(r);
+}
+#endif
 
 #ifdef _WIN32
 NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {
