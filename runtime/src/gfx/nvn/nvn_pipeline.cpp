@@ -1556,7 +1556,9 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
         bucket.push_back({key, VK_NULL_HANDLE, VK_NULL_HANDLE, up});
         return VK_NULL_HANDLE;
     }
-    if (!up && async_pipelines_on() && gpl_frames_flowing()) {
+    // A stream-out draw is never skipped: its output is not a picture that the next frame draws again. XC3 captures the vertices of a face once,
+    // when the character is set up, and a skipped capture left the eyes broken until the character was made again.
+    if (!up && !key.xfb && async_pipelines_on() && gpl_frames_flowing()) {
         auto j = std::make_shared<AsyncJob>();
         j->up = std::make_shared<PipeUpgrade>();
         const GraphicsKey kc = key;
