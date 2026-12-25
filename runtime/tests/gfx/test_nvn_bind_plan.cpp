@@ -146,3 +146,14 @@ NXTEST(four_k_nv12_ssbo_crossing_32mib_fits_with_12mib_overlap) {
     CHECK_EQ(fit.offset, off);
     CHECK_EQ(fit.size, sz);
 }
+
+NXTEST(a_span_covers_whole_granules_and_stops_at_the_pool) {
+    constexpr uint64_t M = 1ull << 20;
+    uint64_t lo = 1, hi = 1;
+    nxrt::nvn::bind_span_bounds(0x3d0, 0x3d0 + 100 * M, 8 * M, 320 * M, &lo, &hi);
+    CHECK_EQ(lo, 0ull);
+    CHECK_EQ(hi, 104 * M);
+    nxrt::nvn::bind_span_bounds(20 * M + 0x5d00, 40 * M + 0x5d00, 8 * M, 42 * M, &lo, &hi);
+    CHECK_EQ(lo, 16 * M);
+    CHECK_EQ(hi, 42 * M);
+}

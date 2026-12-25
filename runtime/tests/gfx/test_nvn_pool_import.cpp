@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -377,6 +378,94 @@ NXTEST(block_across_imported_chunks_is_bound_in_place) {
     teardown(r);
     free_page_aligned(mem);
     if (!chunked) nxtest::skip("this process imports pools whole");
+}
+#endif
+
+#ifndef _WIN32
+// [nvn] mirror_capture: a block no chunk of the copy can hold is read from a copy of its own, so a draw sees the bytes of its submit call and
+// not what the CPU writes for the next frame while the GPU still runs (the flicker of XC3's menus). Also with "Faster GPU memory" switched off.
+NXTEST(large_block_keeps_the_bytes_of_its_submission) {
+    setenv("NXRT_NVN_MIRROR_CAPTURE", "1", 1);
+    setenv("NXRT_NVN_POOL_MIRROR", "off", 1);
+    setenv("NXRT_NVN_POOL_IMPORT_GRANULE_MB", "8", 1);
+    setenv("NXRT_NVN_POOL_IMPORT_CHUNK_MB", "8", 1);
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    constexpr uint64_t kGranule = 64 * 1024, kBytes = 96 * MiB, kAt = 0x3d0, kBlock = 72 * MiB;
+    auto* mem = reinterpret_cast<uint8_t*>(nxrt::mem::alias_base() + 0x40000000ull);
+    bool mapped = r.dev->features().external_memory_host && gpu::mirror_capture_on() && gpu::mirror_enabled();
+    for (uint64_t o = 0; mapped && o < kBytes; o += kGranule)
+        mapped = VirtualAlloc(mem + o, kGranule, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == mem + o &&
+                 VirtualAlloc(mem + o, kGranule, MEM_COMMIT, PAGE_READWRITE);
+    if (!mapped) {
+        teardown(r);
+        nxtest::skip("needs host imports and mirror_capture from the start of the process");
+        return;
+    }
+    std::memset(mem, 0x11, kBytes);
+    Ref<MemoryPool> p(new MemoryPool());
+    p->base = mem;
+    p->gpu_base = reinterpret_cast<uint64_t>(mem);
+    p->size = kBytes;
+    p->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    pool_register(p.get());
+    nxrt::gfx::Buffer out;
+    CHECK(r.dev->create_buffer(kBlock, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::Readback, &out, "block") == VK_SUCCESS);
+    // One submission that reads the block. late: what the CPU does after the submit call, before the GPU runs.
+    const auto frame = [&](const std::function<void()>& late, const std::function<void(gpu::Frame&)>& draws = {}) {
+        const auto cap = gpu::mirror_capture_take();
+        late();
+        gpu::run_frame_sync([&](gpu::Frame& f) {
+            gpu::mirror_capture_set(cap);
+            gpu::mirror_begin_submit(f, true);
+            const gpu::BufRef b = gpu::mirror_capture_bind(p->gpu_base + kAt, kBlock, false);
+            CHECK(b.ok && b.snapped && b.avail >= kBlock);
+            if (draws) draws(f);
+            gpu::memory_barrier(f.cb);
+            const VkBufferCopy c{b.offset, 0, kBlock};
+            if (b.ok && b.avail >= kBlock) vkCmdCopyBuffer(f.cb, b.buffer, out.buffer, 1, &c);
+            gpu::mirror_capture_end(f.cb);
+            gpu::mirror_end_submit();
+        });
+    };
+    const auto all = [&](uint64_t from, uint64_t to, uint8_t v) {   // pool offsets
+        const auto* o = static_cast<const uint8_t*>(out.mapped);
+        return std::all_of(o + (from - kAt), o + (to - kAt), [v](uint8_t b) { return b == v; });
+    };
+    frame([] {});
+    CHECK(all(kAt, kAt + kBlock, 0x11));
+    std::memset(mem + 30 * MiB, 0x22, 3 * MiB);                                   // this frame's data ...
+    frame([&] { std::memset(mem + 30 * MiB, 0x33, 3 * MiB); });                   // ... and the next frame's, before the GPU got to it
+    CHECK(all(30 * MiB, 33 * MiB, 0x22));
+    CHECK(all(33 * MiB, 40 * MiB, 0x11));
+    const auto t0 = std::chrono::steady_clock::now();
+    frame([] {});
+    std::printf("    a frame with 3 MiB of new data: %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    CHECK(all(30 * MiB, 33 * MiB, 0x33));
+    // What the GPU writes through two neighbouring chunks reaches the pool and the block's copy, each from its own chunk.
+    frame([] {}, [&](gpu::Frame& f) {
+        for (const auto& [at, v] : {std::pair<uint64_t, uint32_t>{8 * MiB - 65536, 0x44444444u}, {8 * MiB, 0x55555555u}}) {
+            const gpu::BufRef w = gpu::mirror_capture_bind(p->gpu_base + at, 65536, true);
+            CHECK(w.ok && w.snapped);
+            if (w.ok) vkCmdFillBuffer(f.cb, w.buffer, w.offset, 65536, v);
+        }
+    });
+    CHECK(mem[8 * MiB - 1] == 0x44 && mem[8 * MiB] == 0x55 && mem[8 * MiB + 65535] == 0x55 && mem[8 * MiB + 65536] == 0x11);
+    frame([] {});
+    CHECK(all(8 * MiB - 65536, 8 * MiB, 0x44));
+    CHECK(all(8 * MiB, 8 * MiB + 65536, 0x55));
+    CHECK(all(8 * MiB + 65536, 9 * MiB, 0x11));
+    r.dev->destroy_buffer(out);
+    pool_unregister(p.get());
+    p->dead.store(true);
+    p = Ref<MemoryPool>();
+    gpu::finish();
+    gpu::run_on_render_thread([] { gpu::flush_deferred_destroys(); });
+    for (uint64_t o = 0; o < kBytes; o += kGranule) CHECK(VirtualFree(mem + o, 0, MEM_RELEASE));
+    teardown(r);
 }
 #endif
 

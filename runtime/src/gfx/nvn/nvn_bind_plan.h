@@ -53,6 +53,12 @@ inline void bind_chunk_bounds(size_t ci, uint64_t granule, uint64_t pool_bytes, 
     *hi = b > a ? b : a;
 }
 
+// The copy of a range no chunk can hold: whole granules around [a, b), cut at the end of the pool.
+inline void bind_span_bounds(uint64_t a, uint64_t b, uint64_t granule, uint64_t pool_bytes, uint64_t* lo, uint64_t* hi) {
+    *lo = a / granule * granule;
+    *hi = std::min<uint64_t>(pool_bytes, (b + granule - 1) / granule * granule);
+}
+
 // The whole decision, with the Vulkan calls left to the caller. `has_chunk(first_page)` reports
 // whether the chunk that page starts in has a buffer; it is a callable so this stays independent of
 // the pool type. The caller has already resolved the address, so a missing pool or an unknown owner
