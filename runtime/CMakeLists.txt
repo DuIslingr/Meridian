@@ -63,9 +63,16 @@ else()
     target_link_libraries(nxrt PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 # FFmpeg as the hardware movie decoder (src/media/video_ffmpeg.cpp): the emulators do it this way - libavcodec with
-# D3D11VA on NVIDIA and Vulkan elsewhere. Off unless a build of FFmpeg is pointed at.
+# D3D11VA on NVIDIA and Vulkan elsewhere. Off unless a build of FFmpeg is pointed at, or on Linux the system's is asked for.
 set(NXRT_FFMPEG_DIR "" CACHE PATH "FFmpeg shared build (include/, lib/avcodec.lib) for the hardware movie decoder")
-if(NXRT_FFMPEG_DIR AND EXISTS "${NXRT_FFMPEG_DIR}/include/libavcodec/avcodec.h")
+option(NXRT_FFMPEG_SYSTEM "Linux: the hardware movie decoder from the system's FFmpeg (pkg-config libavcodec, libavutil)" OFF)
+if(NXRT_FFMPEG_SYSTEM AND NOT WIN32)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(NXRT_FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil)
+    target_compile_definitions(nxrt PRIVATE NXRT_HAVE_FFMPEG=1)
+    target_link_libraries(nxrt PUBLIC PkgConfig::NXRT_FFMPEG)
+    message(STATUS "nxrt: hardware movie decoder from the system's FFmpeg ${NXRT_FFMPEG_libavcodec_VERSION}")
+elseif(NXRT_FFMPEG_DIR AND EXISTS "${NXRT_FFMPEG_DIR}/include/libavcodec/avcodec.h")
     target_include_directories(nxrt PRIVATE "${NXRT_FFMPEG_DIR}/include")
     target_compile_definitions(nxrt PRIVATE NXRT_HAVE_FFMPEG=1)
     target_link_libraries(nxrt PUBLIC "${NXRT_FFMPEG_DIR}/lib/avcodec.lib" "${NXRT_FFMPEG_DIR}/lib/avutil.lib")

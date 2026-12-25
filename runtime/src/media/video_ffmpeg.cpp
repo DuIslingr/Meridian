@@ -243,9 +243,13 @@ AVBufferRef* shared_device() {
     return nullptr;
 }
 
+// The hardware format of the device that was created. The decoder offers one for every backend FFmpeg was built with: CUDA's comes first.
 enum AVPixelFormat pick_fmt(AVCodecContext*, const enum AVPixelFormat* fmts) {
+    const enum AVPixelFormat want = g_used_type == AV_HWDEVICE_TYPE_CUDA ? AV_PIX_FMT_CUDA : g_used_type == AV_HWDEVICE_TYPE_VULKAN ? AV_PIX_FMT_VULKAN : AV_PIX_FMT_D3D11;
     for (const enum AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p)
-        if (*p == AV_PIX_FMT_D3D11 || *p == AV_PIX_FMT_VULKAN || *p == AV_PIX_FMT_CUDA) return *p;
+        if (*p == want) return *p;
+    for (const enum AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p)   // no hardware for this stream: a format in memory
+        if (*p == AV_PIX_FMT_YUV420P || *p == AV_PIX_FMT_NV12) return *p;
     return fmts[0];
 }
 }  // namespace
