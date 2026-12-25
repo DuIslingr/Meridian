@@ -40,7 +40,17 @@ struct Part {
     uint64_t buttons = 0;       // it is the picture of a pad button: that button
     float alpha = 1;            // its own; what is seen is the product up to the root
     uint32_t order = 0;         // drawing order: higher is in front
+    uint32_t frame = 0;         // the frame `order` is from: orders only compare within one
+    uint32_t order0 = 0, frame0 = 0;   // the same of the frame before: a look in the middle of a frame finds parts of both
 };
+
+// Whether a is drawn in front of b. False when no frame has both.
+inline bool in_front(const Part& a, const Part& b) {
+    if (a.frame == b.frame) return a.order > b.order;
+    if (a.frame0 && a.frame0 == b.frame) return a.order0 > b.order;
+    if (b.frame0 && b.frame0 == a.frame) return a.order > b.order0;
+    return false;
+}
 
 struct Entry {
     uint64_t group = 0;         // the part that holds all the entries
@@ -48,6 +58,7 @@ struct Entry {
     uint64_t selected_row = 0;  // the entry the game has selected in that group
     Box box, selected_box;
     uint32_t order = 0;
+    bool covered = false;       // something that fills the picture is drawn in front of it
     bool found() const { return row != 0; }
     bool selected() const { return row && row == selected_row; }
 };
@@ -64,6 +75,7 @@ struct List {
     uint64_t group = 0, row = 0;   // row: the entry under the pointer
     Box box;                       // all entries
     uint32_t order = 0;
+    bool covered = false;
     bool found() const { return group != 0; }
 };
 
@@ -89,6 +101,7 @@ public:
         for (size_t i = 0; i < p_.size(); ++i)
             if (auto f = at.find(p_[i].parent); f != at.end() && f->second != static_cast<int>(i)) up_[i] = f->second;
         seen_.resize(p_.size());
+        std::vector<int> cover;
         for (size_t i = 0; i < p_.size(); ++i) {
             float a = 1;
             bool ok = true;
@@ -98,6 +111,20 @@ public:
                 ok = !p_[k].hidden && a > 0.05f && ++n < 64;
             }
             seen_[i] = ok;
+            const Box& b = p_[i].box;
+            if (ok && a >= 0.5f && b.valid() && b.x0 <= 0.01f && b.y0 <= 0.01f && b.x1 >= 0.99f && b.y1 >= 0.99f) cover.push_back(static_cast<int>(i));
+        }
+        // An entry is covered when all it draws is behind one of them.
+        covered_.assign(p_.size(), 0);
+        if (!cover.empty()) {
+            std::vector<char> bare(p_.size());
+            for (size_t i = 0; i < p_.size(); ++i) {
+                if (!seen_[i] || !p_[i].box.valid()) continue;
+                const bool behind = std::any_of(cover.begin(), cover.end(), [&](int k) { return in_front(p_[k], p_[i]); });
+                int n = 0;
+                for (int k = static_cast<int>(i); k >= 0 && ++n < 64; k = up_[k]) (behind ? covered_ : bare)[k] = 1;
+            }
+            for (size_t i = 0; i < p_.size(); ++i) if (bare[i]) covered_[i] = 0;
         }
         box_.resize(p_.size());
         for (size_t i = 0; i < p_.size(); ++i) {
@@ -196,6 +223,7 @@ public:
             l.group = e.group;
             l.box.add(e.box);
             l.order = std::max(l.order, e.order);
+            l.covered = e.covered;
             if (apart(first, e.box) && (!best.found() || l.order >= best.order || l.group == best.group)) best = l;
         });
         if (best.found()) best = all[best.group].first;
@@ -298,11 +326,12 @@ private:
         Entry e;
         e.group = p_[g].id; e.row = p_[row].id; e.selected_row = p_[sel].id;
         e.box = box_[row]; e.selected_box = box_[sel]; e.order = p_[row].order;
+        e.covered = covered_[row] && covered_[sel];
         return e;
     }
     const std::vector<Part>& p_;
     std::vector<int> up_;
-    std::vector<char> seen_;
+    std::vector<char> seen_, covered_;
     std::vector<Box> box_;
     std::vector<Arrows> arrows_;
     std::vector<List> idle_;
@@ -337,7 +366,7 @@ inline Entry find_row(const PartTree& tree, uint64_t group, uint64_t row) {
 
 class MenuPointer {
 public:
-    static constexpr uint64_t kPressMs = 100, kRestMs = 40, kNoReplyMs = 320, kTapMs = 66, kIgnoreMs = 4000, kClickMs = 4000, kArmedMs = 300, kCrossMs = 1500;
+    static constexpr uint64_t kPressMs = 100, kRestMs = 40, kNoReplyMs = 320, kTapMs = 66, kIgnoreMs = 4000, kClickMs = 4000, kArmedMs = 300, kCrossMs = 1500, kDwellMs = 120;
     static constexpr int kMaxTurns = 4;
 
     struct In {
@@ -348,7 +377,7 @@ public:
         bool left = false, right = false;
         bool other_input = false;   // a key, the wheel or a pad is in use
     };
-    enum class Event { None, ClickSelected, ClickElsewhere, ClickNowhere, ClickPlain, Reached, GaveUp, Arrow, ArrowEnd, OtherPane, Button };
+    enum class Event { None, ClickSelected, ClickElsewhere, ClickNowhere, ClickPlain, Reached, GaveUp, Arrow, ArrowEnd, OtherPane, Button, BackToPane };
     struct Out {
         int dx = 0, dy = 0;         // one step of the stick: right and up are positive
         bool a = false, b = false;
@@ -378,7 +407,12 @@ public:
 
         if (pressed || pending_ || cross_ || armed_ || state_ != Rest::Idle) {
             const PartTree tree(parts);
-            const Entry under = in.inside ? find_entry(tree, in.x, in.y, [&](uint64_t g) { return ignored(g, in.ms); }) : Entry{};
+            const List active = tree.active();
+            if (active.found() && !active.covered && !came_from(active.group)) was_active_[next_active_++ % was_active_.size()] = active.group;
+            Entry under = in.inside ? find_entry(tree, in.x, in.y, [&](uint64_t g) { return ignored(g, in.ms); }) : Entry{};
+            // A window in front of the whole menu: a click is meant for the window. Something that only tints the picture looks the same, but
+            // then the menu follows the stick all the same.
+            if (pressed && under.covered && !answers_covered(under.group)) under = {};
             if (pressed) cross_ = false;
             if (pressed && in.inside && (press_arrow(tree, in, out) || press_prompt(tree, in, out))) return out;
             if (pressed) {
@@ -389,21 +423,26 @@ public:
                     pending_ = true; want_group_ = under.group; want_row_ = under.row; click_ms_ = in.ms; turns_ = 0; tries_ = 0;
                 }
                 else if (cross_to(tree, in, out)) return out;
-                else if (tree.active().found() && !tree.message_at(in.x, in.y)) out.event = Event::ClickNowhere;   // beside the entries of a menu that is in use
+                else if (active.found() && (!active.covered || answers_covered(active.group)) && !tree.message_at(in.x, in.y)) out.event = Event::ClickNowhere;   // beside the entries of a menu that is in use
                 else { out.event = Event::ClickPlain; confirm(in.ms); }
             }
             if (cross_) {   // the other pane was asked for: once it has the selection the click goes on there
                 bool there = false;
                 tree.each_entry([&](const Entry& e) { there |= e.group == want_group_; });
-                if (there) {
+                if (there && !cross_click_) {   // only pointed at: the selection follows the pointer from here
+                    cross_ = false;
+                    armed_ = true;
+                    moved_ms_ = in.ms;
+                } else if (there) {
                     cross_ = false;
                     const Entry e = find_entry(tree, cross_x_, cross_y_, [&](uint64_t g) { return g != want_group_; });
                     if (e.found()) { pending_ = true; want_row_ = e.row; click_ms_ = in.ms; turns_ = tries_ = 0; }
                 } else if (in.ms - click_ms_ > kCrossMs) {
                     cross_ = false;
+                    if (!cross_click_) for (auto& g : was_active_) if (g == want_group_) g = 0;   // back does not lead there: not tried again
                     out.event = Event::GaveUp;
                 }
-            } else steer(in, tree, under, out);
+            } else if (!back_to(tree, active, under, in, out)) steer(in, tree, under, out);
         }
         if (held_a_ || in.ms < a_until_) out.a = true;
         return out;
@@ -451,6 +490,7 @@ private:
         const List to = in.inside ? tree.idle_at(in.x, in.y) : List{};
         if (!to.found()) return false;
         const List from = tree.active();
+        cross_click_ = true;
         if (!from.found() || to.box.y0 >= from.box.y1 || from.box.y0 >= to.box.y1) return false;
         const bool right = to.box.x0 >= from.box.x1 - 0.02f, left = to.box.x1 <= from.box.x0 + 0.02f;
         if (!right && !left) return false;
@@ -470,6 +510,34 @@ private:
         out.entry.box = to.box;
         return true;
     }
+    bool came_from(uint64_t g) const { return g && std::find(was_active_.begin(), was_active_.end(), g) != was_active_.end(); }
+    bool answers_covered(uint64_t g) const { return std::find(answers_covered_.begin(), answers_covered_.end(), g) != answers_covered_.end(); }
+    // The pointer stays over the pane to the left that the selection came from: back leads there. Not into a pane that was never in use:
+    // back could close the menu then.
+    bool back_to(const PartTree& tree, const List& from, const Entry& under, const In& in, Out& out) {
+        const List to = armed_ && !pending_ && state_ == Rest::Idle && in.inside && !in.left && !under.found() ? tree.idle_at(in.x, in.y) : List{};
+        if (!to.found() || !from.found() || from.covered || !came_from(to.group) || to.box.x1 > from.box.x0 + 0.02f || to.box.y0 >= from.box.y1 ||
+            from.box.y0 >= to.box.y1) {
+            over_ = 0;
+            return false;
+        }
+        if (over_ != to.group) { over_ = to.group; over_ms_ = in.ms; }
+        if (in.ms - over_ms_ < kDwellMs) { moved_ms_ = in.ms; return true; }
+        over_ = 0;
+        cross_ = true;
+        cross_click_ = false;
+        want_group_ = to.group;
+        click_ms_ = in.ms;
+        armed_ = false;
+        live_group_ = 0;
+        b_until_ = in.ms + kTapMs;
+        out.b = true;
+        out.event = Event::BackToPane;
+        out.entry.group = to.group;
+        out.entry.row = to.row;
+        out.entry.box = to.box;
+        return true;
+    }
     void reset() { armed_ = pending_ = cross_ = held_a_ = false; hold_dx_ = 0; hold_buttons_ = 0; b_until_ = 0; left_ = right_ = true; a_until_ = 0; state_ = Rest::Idle; live_group_ = 0; }
     // What a confirm opens is not steered by a mouse that rests: armed again with its next move.
     void confirm(uint64_t ms) { held_a_ = left_; a_until_ = ms + kTapMs; live_group_ = 0; armed_ = false; }
@@ -484,7 +552,10 @@ private:
         if (pending_ && in.ms - click_ms_ > kClickMs) { pending_ = false; out.event = Event::GaveUp; out.entry = e; }
         if (state_ == Rest::Press || state_ == Rest::Release) {
             const bool answered = e.found() && e.group == step_group_ && e.selected_row != step_from_;
-            if (answered && !answered_) { answered_ = true; tries_ = 0; live_group_ = e.group; }
+            if (answered && !answered_) {
+                answered_ = true; tries_ = 0; live_group_ = e.group;
+                if (e.covered && !answers_covered(e.group)) answers_covered_[next_covered_++ % answers_covered_.size()] = e.group;
+            }
             if (state_ == Rest::Press) {
                 if (answered_ || in.ms - since_ >= kPressMs) { state_ = Rest::Release; released_ = in.ms; }
                 else { out.dx = dx_; out.dy = dy_; }
@@ -538,7 +609,10 @@ private:
 
     struct Ignored { uint64_t group = 0, until = 0; };
     std::array<Ignored, 8> ignored_{};
-    size_t next_ = 0;
+    size_t next_ = 0, next_active_ = 0, next_covered_ = 0;
+    std::array<uint64_t, 8> was_active_{}, answers_covered_{};
+    bool cross_click_ = true;       // the other pane was clicked, not only pointed at
+    uint64_t over_ = 0, over_ms_ = 0;
     float x_ = -1, y_ = -1;
     bool armed_ = false, pending_ = false, held_a_ = false, left_ = true, right_ = true, answered_ = false;
     bool cross_ = false;

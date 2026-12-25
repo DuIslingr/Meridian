@@ -481,3 +481,123 @@ NXTEST(title_rows_are_where_their_text_is_not_their_glow) {
     CHECK_EQ(second.entry.row, uint64_t{11});
     CHECK(s.click(0.5f, 0.85f).event == MenuPointer::Event::ClickNowhere);
 }
+
+// A window over the whole picture, and the pane the selection came from.
+namespace {
+// Three rows (10..12) with the second selected, and a piece that fills the picture drawn before or after them.
+Screen covered_menu(bool in_front) {
+    Screen s;
+    s.add(1, 0);
+    if (!in_front) s.add(90, 1, {0, 0, 1, 1});
+    for (uint64_t i = 0; i < 3; ++i) {
+        const float y = 0.5f + 0.08f * static_cast<float>(i);
+        Part& row = s.add(10 + i, 1); row.selectable = true; row.selected = i == 1;
+        s.add(20 + i, 10 + i, {0.3f, y, 0.7f, y + 0.07f});
+    }
+    if (in_front) s.add(90, 1, {0, 0, 1, 1});
+    return s;
+}
+}  // namespace
+
+NXTEST(a_click_on_a_window_over_the_whole_menu_confirms_it) {
+    const Screen front = covered_menu(true), back = covered_menu(false);
+    for (const float y : {0.95f, 0.69f}) {   // beside the rows and where one lies behind the window
+        const auto o = front.click(0.5f, y);
+        CHECK(o.event == MenuPointer::Event::ClickPlain);
+        CHECK(o.a);
+    }
+    CHECK(back.click(0.5f, 0.95f).event == MenuPointer::Event::ClickNowhere);
+    CHECK(back.click(0.5f, 0.69f).event == MenuPointer::Event::ClickElsewhere);
+}
+
+NXTEST(what_is_in_front_is_known_in_the_middle_of_a_frame) {
+    // Frame 2 has begun: the parts drawn first have new orders, the others still those of frame 1.
+    for (const bool in_front : {false, true}) {
+        const Screen whole = covered_menu(in_front);
+        for (size_t done = 0; done <= whole.v.size(); ++done) {
+            Screen s = whole;
+            for (size_t i = 0; i < s.v.size(); ++i) {
+                Part& p = s.v[i];
+                p.frame = 1;
+                if (i < done) { p.order0 = p.order; p.frame0 = 1; p.order += 100; p.frame = 2; }
+            }
+            CHECK(s.click(0.5f, 0.95f).event == (in_front ? MenuPointer::Event::ClickPlain : MenuPointer::Event::ClickNowhere));
+        }
+    }
+}
+
+NXTEST(a_menu_that_follows_the_stick_behind_a_tint_is_still_a_menu) {
+    Screen s = covered_menu(true);
+    MenuPointer m;
+    MenuPointer::In in;
+    in.ours = in.inside = true; in.ms = 1000; in.x = 0.5f; in.y = 0.95f;
+    m.poll(in, s.v);
+    in.y = 0.69f;
+    for (int i = 0; i < 60; ++i) {
+        in.ms += 16;
+        if (m.poll(in, s.v).dy < 0) for (Part& p : s.v) if (p.selectable) p.selected = p.id == 12;
+    }
+    in.y = 0.54f; in.ms += 16; in.left = true;
+    CHECK(m.poll(in, s.v).event == MenuPointer::Event::ClickElsewhere);
+}
+
+namespace {
+// Options: the categories at the left (100), the settings at the right (200); back leads from right to left.
+struct TwoPanes {
+    Screen s;
+    MenuPointer m;
+    MenuPointer::In in;
+    int left = 1, right = -1, backs = 0, confirms = 0;
+    bool b = false;
+    TwoPanes() { in.ours = in.inside = true; in.ms = 1000; build(); }
+    void build() {
+        s.v.clear();
+        s.add(1, 0); s.add(100, 1); s.add(200, 1);
+        for (int i = 0; i < 4; ++i) {
+            const float y = 0.2f + 0.06f * static_cast<float>(i);
+            Part& l = s.add(101 + static_cast<uint64_t>(i), 100); l.selectable = true; l.selected = right < 0 && i == left;
+            s.add(111 + static_cast<uint64_t>(i), 101 + static_cast<uint64_t>(i), {0.02f, y, 0.21f, y + 0.055f});
+            Part& r = s.add(201 + static_cast<uint64_t>(i), 200); r.selectable = true; r.selected = i == right;
+            s.add(211 + static_cast<uint64_t>(i), 201 + static_cast<uint64_t>(i), {0.34f, y, 0.9f, y + 0.055f});
+        }
+    }
+    MenuPointer::Out step(float x, float y, bool down = false) {
+        in.ms += 16; in.x = x; in.y = y; in.left = down;
+        const auto o = m.poll(in, s.v);
+        if (o.b && !b) { ++backs; if (right >= 0) right = -1; }
+        if (o.a) ++confirms;
+        b = o.b;
+        if (o.dy && in.ms - moved > 200) { int& at = right < 0 ? left : right; at = std::clamp(at - o.dy, 0, 3); moved = in.ms; }
+        build();
+        return o;
+    }
+    uint64_t moved = 0;
+};
+}  // namespace
+
+NXTEST(pointing_at_the_pane_the_selection_came_from_goes_back_to_it) {
+    TwoPanes t;
+    t.step(0.1f, 0.28f); t.step(0.1f, 0.29f);   // the left pane is in use
+    t.right = 0; t.build();                     // then the right one
+    for (int i = 0; i < 20; ++i) t.step(0.5f, 0.22f + 0.0005f * static_cast<float>(i % 2));
+    CHECK_EQ(t.backs, 0);
+    for (int i = 0; i < 120; ++i) t.step(0.1f, 0.405f);
+    CHECK_EQ(t.backs, 1);
+    CHECK_EQ(t.right, -1);
+    CHECK_EQ(t.left, 3);        // and the entry under the pointer is selected
+    CHECK_EQ(t.confirms, 0);    // but not confirmed
+}
+
+NXTEST(passing_over_the_pane_or_one_never_used_presses_nothing) {
+    TwoPanes t;
+    t.step(0.1f, 0.28f); t.step(0.1f, 0.29f);
+    t.right = 0; t.build();
+    t.step(0.5f, 0.22f);
+    for (int i = 0; i < 5; ++i) t.step(0.2f - 0.03f * static_cast<float>(i), 0.3f);
+    for (int i = 0; i < 20; ++i) t.step(0.5f, 0.22f);
+    CHECK_EQ(t.backs, 0);
+    TwoPanes u;
+    u.right = 0; u.build();
+    for (int i = 0; i < 60; ++i) u.step(0.1f, 0.405f);
+    CHECK_EQ(u.backs, 0);
+}
