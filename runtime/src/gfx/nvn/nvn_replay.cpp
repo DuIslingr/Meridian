@@ -938,6 +938,9 @@ bool g_vp_centered = false;
 
 void split_maybe();   // [nvn] split_draws, defined after end_pass
 
+// What vertex, tessellation and geometry shaders of the open pass wrote into storage buffers, [first, last) guest addresses (vs_writes_wait).
+std::vector<std::pair<uint64_t, uint64_t>> g_vs_wrote;
+
 bool end_pass(bool to_pass = false) {
     if (!P.open) {
         if (!to_pass) {
@@ -955,6 +958,7 @@ bool end_pass(bool to_pass = false) {
     xfb_end_in_pass();
     vkCmdEndRendering(F->cb);
     P.open = false;
+    g_vs_wrote.clear();      // such a pass ends with a full barrier (g_pass_unsafe)
     P.targets_clean = false;
     g_vp_centered = false;
     if (gpass_on()) {
@@ -4900,6 +4904,54 @@ const ShaderInfo* passthrough_tcs_for(const ShaderInfo* vs, const ShaderInfo* te
 }
 const ShaderInfo* tcs_now() { return S.stage[kTessCtl] ? S.stage[kTessCtl] : g_gen_tcs; }
 
+// [nvn] vertex_store_barrier (default 1): draws whose vertex shader writes a storage buffer run one after the other where they share it.
+// XC3 blends a face like that: a draw writes the base shape, and one draw per expression reads it back, adds its offset and writes it, with no
+// NVN barrier between them. The console's GPU runs them in order; here they overlap, and an expression whose write is overwritten by another's
+// is missing for a frame: eyelids that flicker or can be seen through while they close. The draw that reads the shape as its vertices, or
+// captures it with transform feedback, waits for them the same way.
+bool vertex_store_barrier_on() {
+    static const bool on = nxrt::config_get_bool("nvn", "vertex_store_barrier", true);
+    return on;
+}
+bool storage_range_of(const BindingDesc& d, uint64_t* lo, uint64_t* hi) {
+    const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+    if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || b.nvn.source != NvnSource::StorageBuffer) return false;
+    const int slot = b.nvn.index >= 0 ? b.nvn.index : storage_slot_for(d.nvn_stage, b.nvn.c0_offset);
+    if (slot < 0 || slot >= 16) return false;
+    const GState::Bind& bind = S.ssbo[d.nvn_stage][slot];
+    *lo = bind.addr, *hi = bind.addr + bind.size;
+    return bind.addr != 0 && bind.size != 0;
+}
+// Before the draw's pass: ends the open one, with a full barrier, when the draw uses what vertex shaders wrote in it.
+void vs_writes_wait(const ProgLayout& pl) {
+    if (!g_vs_wrote.empty()) {
+        uint64_t lo = 0, hi = 0;
+        const auto wrote = [](uint64_t a, uint64_t b) {
+            for (const auto& w : g_vs_wrote) if (w.first < b && a < w.second) return true;
+            return false;
+        };
+        bool wait = false;
+        for (const BindingDesc& d : pl.bindings) if (!wait && storage_range_of(d, &lo, &hi)) wait = wrote(lo, hi);
+        for (int i = 0; i < 16 && !wait; ++i) if (S.vtx[i].addr && S.vtx[i].size) wait = wrote(S.vtx[i].addr, S.vtx[i].addr + S.vtx[i].size);
+        if (wait) {
+            static bool told = false;
+            if (!told) {
+                told = true;
+                NXLOG_I(kTag, "vertex_store_barrier: draws wait for the storage writes of earlier vertex shaders (first: vs %s)", S.stage[kVertex] ? S.stage[kVertex]->hash.c_str() : "-");
+            }
+            TRACE("    wait for the storage writes of %zu earlier draws' vertex shaders", g_vs_wrote.size());
+            end_pass();
+        }
+    }
+}
+// The draw's pass is open: remember what its vertex, tessellation and geometry shaders write.
+void vs_writes_note(const ProgLayout& pl) {
+    if (!pl.has_storage_writes || !vertex_store_barrier_on()) return;
+    uint64_t lo = 0, hi = 0;
+    for (const BindingDesc& d : pl.bindings)
+        if (d.nvn_stage != kFragment && d.nvn_stage != kCompute && storage_range_of(d, &lo, &hi) && d.shader->refl.bindings[d.index].written) g_vs_wrote.emplace_back(lo, hi);
+}
+
 bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out) {
     rs_start();
     const ShaderInfo* vs = S.stage[kVertex];
@@ -4961,7 +5013,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             ++g_rs.layouts;
         }
     }
-    if (!g_trigger_fs.empty() && !g_trigger_done && trigger_time_ok() && S.stage[kFragment] && S.stage[kFragment]->hash.compare(0, g_trigger_fs.size(), g_trigger_fs) == 0) {
+    if (!g_trigger_fs.empty() && !g_trigger_done && !g_trigger_seen && trigger_time_ok() && S.stage[kFragment] && S.stage[kFragment]->hash.compare(0, g_trigger_fs.size(), g_trigger_fs) == 0) {
         g_trigger_seen = true;
         g_trigger_present = static_cast<int64_t>(counters().presents.load());
     }
@@ -5071,6 +5123,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             if (t && !g_fb_use.count(t)) g_fb_valid.erase(t);
         }
     }
+    vs_writes_wait(*pl);
     rs_mark(kRsFb);
     if (!ensure_pass(g_want_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
@@ -5090,6 +5143,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         return false;
     }
     if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
+    vs_writes_note(*pl);
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
     if (g_draw_uint_samplers != (g_pipe_key_valid ? g_pipe_key.uint_samplers : 0ull)) g_dirty |= kPipe;
