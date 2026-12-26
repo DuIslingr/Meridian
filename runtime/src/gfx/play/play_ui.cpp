@@ -27,6 +27,7 @@
 #include "extras/hdr_pattern.h"
 #include "extras/temporal.h"
 #include "nxrt/frame_limiter.h"
+#include "nxrt/game.h"
 #include "nxrt/input_source.h"
 #include "nxrt/lowlat.h"
 #include "nxrt/nvn_backend.h"
@@ -442,6 +443,15 @@ void load_audio_devices(Page& p) {
     for (const audio::OutputDevice& d : audio::list_output_devices())
         if (!d.name.empty()) p.audio_devices.push_back(d.name);
     p.audio_loaded = true;
+}
+
+// False for an option the running game has no use for (game::Info::menu_hide).
+bool shown(game::MenuHide option) { return (game::info().menu_hide & option) == 0; }
+
+// The highest frame limit the page offers, 0 = any.
+int highest_fps_choice() {
+    if (shown(game::kHideFpsAbovePace)) return 0;
+    return static_cast<int>(config_get_double("nvn", "present_interval_hz", static_cast<double>(game::info().present_interval_hz)));
 }
 
 int window_mode_index(const std::string& mode) {
@@ -1222,7 +1232,7 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
         }
     }
 
-    {
+    if (shown(game::kHideUltrawide)) {
         static constexpr const char* kUwZh[] = {"自动 (超宽 / 16:10 自适应)", "关闭 (锁定 16:9)"};
         static constexpr const char* kUwEn[] = {"Auto (Ultrawide / 16:10 adaptive)", "Off (Lock 16:9)"};
         int uwi = (p.edit.game3d.ultrawide == "off") ? 1 : 0;
@@ -1293,35 +1303,39 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
 
     card_group("帧率与同步", "Frame Rate & Sync");
     if (card_toggle("vsync", "垂直同步 (VSync)", "VSync",
-                    "开启（推荐）：使用 FIFO 呈现模式，消除画面撕裂并防止 AMD 显卡交换链竞态。关闭：使用 Immediate 模式以获得最低延迟。",
-                    "On (recommended on AMD): FIFO presentation prevents tearing and swapchain races. Off: lowest latency.",
+                    "开启：画面与显示器刷新同步，不会撕裂。关闭：不等待显示器，延迟更低。",
+                    "On: frames are shown in step with the display, without tearing. Off: the game does not wait for the display, for lower latency.",
                     &d.vsync)) {
         mark(p);
     }
 
+    const int fps_top = highest_fps_choice();
     {
-        int fidx = 0;
-        for (int i = 0; i < kFpsChoiceCount; ++i)
-            if (kFpsChoices[i] == d.fps_cap) fidx = i;
+        std::vector<int> choices;
+        for (int fps : kFpsChoices)
+            if (!fps_top || (fps > 0 && fps <= fps_top)) choices.push_back(fps);
+        if (fps_top && (choices.empty() || choices.back() != fps_top)) choices.push_back(fps_top);
+        // a saved limit above the top one (or none) runs at the top one, so that is what the page shows
+        int fidx = fps_top ? static_cast<int>(choices.size()) - 1 : 0;
         std::vector<std::string> flabels;
-        flabels.reserve(kFpsChoiceCount);
-        for (int i = 0; i < kFpsChoiceCount; ++i) {
+        for (size_t i = 0; i < choices.size(); ++i) {
+            if (choices[i] == d.fps_cap) fidx = static_cast<int>(i);
             char b[48];
-            fps_label_text(kFpsChoices[i], b, sizeof b);
+            fps_label_text(choices[i], b, sizeof b);
             flabels.emplace_back(b);
         }
         if (card_choice_vec("fps_cap", "帧率上限", "Frame limit",
                             "限制游戏运行帧率。注：在 60Hz 启动下最高封顶 60 fps（保证游戏速度正常），向下限帧（如 30 fps）实时生效。",
                             "Caps frame rate. Note: capped at launch rate (60 fps) to preserve real-time game speed; lower caps apply live.",
                             &fidx, flabels)) {
-            d.fps_cap = kFpsChoices[fidx];
+            d.fps_cap = choices[static_cast<size_t>(fidx)];
             mark(p);
         }
     }
 
-    if (live.refresh_hz > 0.0f) {
+    if (const int cap = live.refresh_hz > 0.0f ? static_cast<int>(std::floor(nxrt::suggest_vrr_cap(live.refresh_hz))) : 0;
+        cap > 0 && (!fps_top || cap <= fps_top)) {
         char vrr[48];
-        const int cap = static_cast<int>(std::floor(nxrt::suggest_vrr_cap(live.refresh_hz)));
         std::snprintf(vrr, sizeof vrr, "%d fps", cap);
         if (card_button("vrr_cap", "一键设为 VRR 最佳上限", "Set VRR-friendly cap",
                         "根据当前显示器刷新率自动设为略低于刷新率的帧数上限，配合 FreeSync / G-Sync 减少输入延迟。",
@@ -1531,8 +1545,8 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         mark(p);
     }
     if (card_toggle("fast_vram", "显存镜像加速", "Faster GPU memory",
-                    "在独立显存保留常用缓冲副本（需额外最多 2 GiB 显存）。nxrt.ini 中的 [nvn] 设置优先于此项。",
-                    "Keeps device-local copies of frequently read buffers. [nvn] in nxrt.ini takes priority.",
+                    "在独立显存保留常用缓冲副本（需额外最多 2 GiB 显存）。开启「帧流水线」时始终启用。nxrt.ini 中的 [nvn] 设置优先于此项。",
+                    "Keeps device-local copies of frequently read buffers. Always on while Frame pipelining is on. [nvn] in nxrt.ini takes priority.",
                     &d.fast_gpu_memory, true)) {
         mark(p);
     }
@@ -1745,7 +1759,7 @@ void tab_audio(const LiveStatus& live, Page& p, float bottom_h) {
         std::snprintf(cnt, sizeof cnt, tr("共 %d 个设备", "%d devices"), static_cast<int>(p.audio_devices.size()));
         if (card_button("refresh_audio", "刷新音频设备列表", "Refresh audio devices",
                         "如果刚插入耳机或切换了声卡，点击此项重新扫描可用输出设备。",
-                        "Rescans available Windows audio output devices.", cnt)) {
+                        "Looks for output devices again, for example after plugging in headphones.", cnt)) {
             load_audio_devices(p);
             set_notice(p, tr("音频设备列表已刷新", "Audio device list refreshed"), false);
         }
@@ -1762,7 +1776,7 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
     pane_begin("tab_controls", bottom_h);
 
     card_group("手柄参数设置 (实时生效)", "Gamepad Tuning (Live)");
-    {
+    if (shown(game::kHidePrompts)) {
         static const char* const kPromptZh[] = {"自动识别 (推荐)", "任天堂 Switch", "微软 Xbox", "索尼 PlayStation", "键盘鼠标"};
         static const char* const kPromptEn[] = {"Auto (recommended)", "Nintendo Switch", "Xbox", "PlayStation", "Keyboard & Mouse"};
         int ps_idx = 0;
@@ -1865,14 +1879,15 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
                       "Multiplier for right-stick camera rotation speed (0.25x - 3.00x).", &pad.look_sens, 0.25, 3.00, 0.05, "%.2fx", false, true)) {
         mark(p);
     }
-    card_group("鼠标 (应用后实时生效)", "Mouse (Live)");
-    if (card_toggle("mouse_cap", "鼠标锁定视角", "Mouse camera capture",
+    const bool mouse_camera = shown(game::kHideMouseCamera);
+    if (mouse_camera) card_group("鼠标 (应用后实时生效)", "Mouse (Live)");
+    if (mouse_camera && card_toggle("mouse_cap", "鼠标锁定视角", "Mouse camera capture",
                     "开启：游戏聚焦时锁定指针并旋转视角。关闭：释放鼠标指针，适合纯手柄或窗口多任务（实时生效）。",
                     "On: capture pointer for mouse camera while focused. Off: leave the cursor free (applies live).",
                     &p.edit.mouse.camera_capture, false, true)) {
         mark(p);
     }
-    if (card_slider_f("mouse_scale", "鼠标灵敏度", "Mouse sensitivity",
+    if (mouse_camera && card_slider_f("mouse_scale", "鼠标灵敏度", "Mouse sensitivity",
                       "鼠标移动多少计数让右摇杆满偏：数值越小转得越快（1 ~ 60）。",
                       "Mouse counts for a fully deflected right stick: smaller turns faster (1 - 60).",
                       &p.edit.mouse.stick_scale, 1.0, 60.0, 1.0, "%.0f", false, true)) {

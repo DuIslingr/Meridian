@@ -41,6 +41,7 @@
 
 #include "nxrt/boot_progress.h"
 #include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/gauge.h"
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"

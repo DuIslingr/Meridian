@@ -14,6 +14,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")       // PKEY_Device_FriendlyName
 #else
+#include <atomic>
 #include <vector>
 
 #include "nxrt/audio_sink.h"
@@ -100,10 +101,16 @@ std::vector<OutputDevice> list_output_devices() {
 
 namespace nxrt::audio {
 
-// Linux has no COM render endpoints. The SDL3 output sink (src/services/audio_out_sdl.cpp) enumerates its own device
-// list; until that lands the list is empty and [audio] device just reports the default sink.
+// Linux has no COM render endpoints: the SDL3 sink (src/gfx/audio_sdl.cpp) lists its devices, once it has registered. Without it (a program
+// that links only the runtime) the list is empty.
+using DeviceListFn = std::vector<OutputDevice> (*)();
+static std::atomic<DeviceListFn> g_device_list{nullptr};
+
+void register_linux_device_list(DeviceListFn fn) { g_device_list.store(fn, std::memory_order_release); }
+
 std::vector<OutputDevice> list_output_devices() {
-    return {};
+    const DeviceListFn fn = g_device_list.load(std::memory_order_acquire);
+    return fn ? fn() : std::vector<OutputDevice>{};
 }
 
 }  // namespace nxrt::audio

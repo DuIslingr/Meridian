@@ -64,6 +64,7 @@ namespace nxrt::audio { void ensure_sdl_audio_sink_registered(); }
 #include "extras/temporal.h"
 #include "menu_mouse.h"
 #include "play_engine.h"
+#include "play_ini_sync.h"
 #include "play_game.h"
 #include "play_selftest.h"
 #include "play_types.h"
@@ -1145,6 +1146,7 @@ void apply_pending_settings(uint64_t now) {
     const int old_monitor = st.settings.display.monitor;
     const int old_w = st.settings.display.width, old_h = st.settings.display.height;
     const Game3dSettings old_g3d = st.settings.game3d;
+    const std::vector<IniChange> ini = ini_changes(st.settings, s);
     st.settings = s;
     st.settings_epoch++;
     lk.unlock();
@@ -1162,6 +1164,11 @@ void apply_pending_settings(uint64_t now) {
     display_tuning(s.display);
     nvn::set_keep_aspect(s.display.keep_aspect);
     apply_game3d_settings(old_g3d, s.game3d);
+    for (const IniChange& c : ini) {   // after the call above, which sets the window size too when the output resolution changes
+        std::string e;
+        if (config_write(c.section, c.key, c.value, &e)) NXLOG_I(kTag, "[%s] %s = %s saved to nxrt.ini (it overrides controls.ini)", c.section, c.key, c.value.c_str());
+        else NXLOG_W(kTag, "cannot save [%s] %s to nxrt.ini: %s", c.section, c.key, e.c_str());
+    }
     if (const GamePlay* gp = game_play(); gp && gp->settings_changed) gp->settings_changed(s);     // the game's display options, lock-on
     extras::set_settings(s.extras);
     extras::hdr_refresh_levels();
@@ -1710,6 +1717,7 @@ bool load() {
     }
     // Display extras: a value set in mpr.ini or in the environment (NXRT_HDR_MODE ...) overrides the file; the file overrides the built-in defaults.
     st.settings.extras = merge_env(st.settings.extras);
+    show_ini_values(&st.settings.display);
     st.dynres_pinned = config_has("play", "dynamic_resolution");
     publish_dynamic_resolution(st.settings.display);
     st.settings.game3d = hydrate_game3d_from_config();

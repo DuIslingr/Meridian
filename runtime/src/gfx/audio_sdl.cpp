@@ -8,18 +8,78 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
+#include "audio_device_pick.h"
 #include "nxrt/audio_sink.h"
+#include "nxrt/config.h"
 #include "nxrt/log.h"
 
 namespace nxrt::audio {
 
 using LinuxSinkFactory = std::shared_ptr<AudioSink> (*)();
 void register_linux_audio_sink(LinuxSinkFactory fn);
+void register_linux_device_list(std::vector<OutputDevice> (*fn)());
 
 namespace {
 
 constexpr const char* kTag = "audio.sdl";
+
+// The sink's thread and the settings page both come here.
+bool ensure_sdl_audio() {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    if (SDL_WasInit(SDL_INIT_AUDIO)) return true;
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return true;
+    NXLOG_W(kTag, "SDL_InitSubSystem(AUDIO) failed: %s", SDL_GetError());
+    return false;
+}
+
+struct Playback {
+    std::vector<SDL_AudioDeviceID> ids;
+    std::vector<std::string> names;
+};
+
+Playback playback_devices() {
+    Playback p;
+    int n = 0;
+    SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n);
+    for (int i = 0; ids && i < n; ++i) {
+        const char* name = SDL_GetAudioDeviceName(ids[i]);
+        if (!name || !*name) continue;
+        p.ids.push_back(ids[i]);
+        p.names.emplace_back(name);
+    }
+    SDL_free(ids);
+    return p;
+}
+
+std::vector<OutputDevice> list_sdl_devices() {
+    std::vector<OutputDevice> out;
+    if (!ensure_sdl_audio()) return out;
+    for (std::string& name : playback_devices().names) {
+        OutputDevice d;
+        d.name = std::move(name);
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+
+// [audio] device: "default" or a device's name (the settings page writes it). A device that is not there now: the system's default.
+SDL_AudioDeviceID chosen_device() {
+    const std::string want = config_get_str("audio", "device", "default");
+    if (is_default_device(want)) return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    const Playback p = playback_devices();
+    const int i = pick_device(p.names, want);
+    if (i < 0) {
+        NXLOG_W(kTag, "output device \"%s\" not found: using the system default", want.c_str());
+        return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    }
+    NXLOG_I(kTag, "output device: %s", p.names[static_cast<size_t>(i)].c_str());
+    return p.ids[static_cast<size_t>(i)];
+}
 
 class SdlAudioSink final : public AudioSink {
 public:
@@ -29,18 +89,17 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         close_locked();
         if (!sample_rate || !channels) return false;
-        if (!SDL_WasInit(SDL_INIT_AUDIO)) {
-            SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-            if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-                NXLOG_W(kTag, "SDL_InitSubSystem(AUDIO) failed: %s", SDL_GetError());
-                return false;
-            }
-        }
+        if (!ensure_sdl_audio()) return false;
         SDL_AudioSpec spec{};
         spec.format = SDL_AUDIO_S16;
         spec.channels = static_cast<int>(channels);
         spec.freq = static_cast<int>(sample_rate);
-        stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+        const SDL_AudioDeviceID dev = chosen_device();
+        stream_ = SDL_OpenAudioDeviceStream(dev, &spec, nullptr, nullptr);
+        if (!stream_ && dev != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+            NXLOG_W(kTag, "the chosen output device does not open (%s): using the system default", SDL_GetError());
+            stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+        }
         if (!stream_) {
             NXLOG_W(kTag, "SDL_OpenAudioDeviceStream(%u Hz, %u ch) failed: %s", sample_rate, channels, SDL_GetError());
             return false;
@@ -151,6 +210,7 @@ std::shared_ptr<AudioSink> make_sdl_audio_sink() {
 
 void ensure_sdl_audio_sink_registered() {
     register_linux_audio_sink(&make_sdl_audio_sink);
+    register_linux_device_list(&list_sdl_devices);
 }
 
 }  // namespace nxrt::audio

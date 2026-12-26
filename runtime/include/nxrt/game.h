@@ -30,6 +30,14 @@ namespace nxrt::game {
 // (system tick 31.25 MHz instead of 19.2 MHz, the NVN2 graphics API).
 enum class Platform : uint8_t { Switch1, Switch2 };
 
+// Options of the shared settings menu that do nothing in a game (Info::menu_hide). The page leaves them out.
+enum MenuHide : uint32_t {
+    kHideUltrawide = 1u << 0,       // the game's picture is always 16:9
+    kHidePrompts = 1u << 2,         // button icons and the confirm button: no prompt module
+    kHideMouseCamera = 1u << 3,     // the mouse is not the camera
+    kHideFpsAbovePace = 1u << 4,    // frame limits above [nvn] present_interval_hz: the game's speed is tied to it
+};
+
 struct Info {
     // ---- identity ----
     const char* id = "";                    // short id, also the stem of the game's file names: "mpr"
@@ -53,6 +61,8 @@ struct Info {
     int present_interval_hz = 0;            // the game paces itself by the console's vsync and steps its logic by a fixed amount per frame:
                                             // the frame limiter holds it to this rate / the NVN window's present interval (60: interval 2 is
                                             // 30 fps), as the console's display does ([nvn] present_interval_hz, gfx/nvn/nvn_present.cpp). 0 = off
+
+    uint32_t menu_hide = 0;                 // MenuHide bits (0: the settings page shows everything)
 
     // ---- files and branding ----
     const char* exe_name = "";              // the game exe: "mpr.exe"
