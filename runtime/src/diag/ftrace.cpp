@@ -45,7 +45,8 @@ constexpr uint32_t kMaxThreads = 1024;
 Ev* g_ev = nullptr;
 size_t g_cap = 0;
 std::atomic<size_t> g_n{0};
-std::mutex g_mu;                                   // names and the file
+std::mutex g_mu;                                   // the names
+std::mutex g_file_mu;                              // the file; never taken by a traced thread. Before g_mu
 std::vector<std::string> g_zone_names;
 std::atomic<uint16_t> g_next_thread{0};
 std::string g_thread_names[kMaxThreads];
@@ -74,16 +75,23 @@ int thread_index() {
     return t_index;
 }
 
-void flush_locked() {
+// g_mu only while the names are copied: a second's events take tens of ms to write, and the render thread waits for g_mu in zone_id().
+void flush() {
+    std::lock_guard<std::mutex> file(g_file_mu);
     if (!g_file) return;
-    // names first so the reader knows every id it meets
-    for (; g_zones_written < g_zone_names.size(); ++g_zones_written) std::fprintf(g_file, "# zone %zu %s\n", g_zones_written, g_zone_names[g_zones_written].c_str());
-    const size_t n = std::min(g_n.load(std::memory_order_acquire), g_cap);
-    const size_t nt = std::min<size_t>(g_next_thread.load(), kMaxThreads);
-    for (; g_threads_written < nt; ++g_threads_written) {
-        const char* nm = g_thread_names[g_threads_written].empty() ? "-" : g_thread_names[g_threads_written].c_str();
-        std::fprintf(g_file, "# thread %zu %u %s\n", g_threads_written, g_thread_tids[g_threads_written], nm);
+    size_t n = 0;
+    std::string names;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        n = std::min(g_n.load(std::memory_order_acquire), g_cap);
+        for (; g_zones_written < g_zone_names.size(); ++g_zones_written) names += "# zone " + std::to_string(g_zones_written) + " " + g_zone_names[g_zones_written] + "\n";
+        const size_t nt = std::min<size_t>(g_next_thread.load(), kMaxThreads);
+        for (; g_threads_written < nt; ++g_threads_written) {
+            const std::string& nm = g_thread_names[g_threads_written];
+            names += "# thread " + std::to_string(g_threads_written) + " " + std::to_string(g_thread_tids[g_threads_written]) + " " + (nm.empty() ? "-" : nm) + "\n";
+        }
     }
+    std::fwrite(names.data(), 1, names.size(), g_file);   // before the events, so the reader knows every id it meets
     for (; g_written < n; ++g_written) {
         const Ev& e = g_ev[g_written];
         std::fprintf(g_file, "%llu %u %u %u %u\n", static_cast<unsigned long long>(e.t0), e.dur, e.thread, e.zone, e.arg);
@@ -94,8 +102,7 @@ void flush_locked() {
 void writer_main() {
     while (!g_stop.load()) {
         for (int i = 0; i < 10 && !g_stop.load(); ++i) Sleep(100);
-        std::lock_guard<std::mutex> lk(g_mu);
-        flush_locked();
+        flush();
     }
 }
 
@@ -253,8 +260,8 @@ void stop() {
     g_stop.store(true);
     if (g_writer.joinable()) g_writer.join();
     if (g_sampler.joinable()) g_sampler.join();
-    std::lock_guard<std::mutex> lk(g_mu);
-    flush_locked();
+    flush();
+    std::lock_guard<std::mutex> file(g_file_mu);
     if (g_file) { std::fclose(g_file); g_file = nullptr; }
 }
 
