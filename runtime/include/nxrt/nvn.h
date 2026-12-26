@@ -69,6 +69,12 @@ bool register_extra_impl(const char* name, HleFn fn);
 bool is_implemented(const char* name);
 size_t implemented_count();
 
+// ---- for a game's own hooks ----------------------------------------------------------------------------------------------
+// A game that draws through one NVNtexture and reads the pixels from the memory of another over the same storage: hold the image of the one it
+// reads before the drawing, then read it back. Guest addresses of initialized NVNtextures; false when there is nothing to hold or read.
+bool texture_hold_image(uint64_t nvn_texture);
+bool texture_read_back(uint64_t nvn_texture);
+
 // ---- reporting --------------------------------------------------------------------------------------------------------
 struct CallStat {
     const Entry* entry;

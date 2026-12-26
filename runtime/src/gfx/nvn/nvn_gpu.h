@@ -60,6 +60,10 @@ void texture_registered(Texture* t);   // the registration half of the above: on
 // texture has no GPU image yet or cannot be read back.
 bool download_texture(Texture* t);
 
+// Makes the texture's image now if it has none. A texture object made later over the same storage then shares it, so what is drawn through that
+// object is still there for this one after the game has finalized the other (Xenoblade 3's save picture). Any thread; waits for the render thread.
+bool hold_texture_image(Texture* t);
+
 // nvnMemoryPoolInvalidateMappedRange / nvnBufferInvalidateMappedRange: the CPU is about to read [addr, +size), which the GPU may have
 // written. Compute results the back end holds in video memory there are copied back first (waits for the GPU). Any thread.
 void cpu_will_read(uint64_t addr, uint64_t size);

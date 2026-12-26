@@ -617,6 +617,14 @@ void nvnTextureInvalidateTexels(const NVNtexture* texture, const NVNtextureView*
     gpu::download_texture(t);
 }
 
+}  // namespace (the two calls of nxrt/nvn.h)
+bool texture_hold_image(uint64_t nvn_texture) { return gpu::hold_texture_image(tex_of(reinterpret_cast<const void*>(nvn_texture))); }
+bool texture_read_back(uint64_t nvn_texture) {
+    Texture* t = tex_of(reinterpret_cast<const void*>(nvn_texture));
+    return t && t->mem && gpu::download_texture(t);
+}
+namespace {
+
 const NVNmemoryPool* nvnTextureGetMemoryPool(const NVNtexture* texture) {
     Texture* t = tex_of(texture);
     return t ? t->b.pool : nullptr;

@@ -723,6 +723,53 @@ NXTEST(download_scaled_render_target) {
     teardown(r);
 }
 
+// ---- 10d: drawn through a second texture object over the same storage that is gone by the time the first one is read (a save picture) ------
+NXTEST(download_after_the_drawn_alias_is_gone) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    for (const bool hold : {false, true}) {
+        const TextureBuilderInfo b = info(NVN_TEXTURE_TARGET_2D, 320, 180, 1, 1, NVN_FORMAT_RGBA8);
+        Tex kept, temp;
+        REQUIRE(make_tex(kept, b));
+        REQUIRE(make_tex(temp, b));
+        temp.t->mem = kept.mem.data();
+        be::texture_registry_add(kept.t.get());
+        if (hold) CHECK(gpu::hold_texture_image(kept.t.get()));
+        be::texture_registry_add(temp.t.get());
+        gpu::run_frame_sync([&](Frame& f) {
+            Texture* t = temp.t.get();
+            CHECK(gpu::tex_gpu_attachment(t) != nullptr);
+            gpu::tex_ensure_current(t, f);
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkClearColorValue c = {{64.0f / 255.0f, 128.0f / 255.0f, 200.0f / 255.0f, 1.0f}};
+            const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(f.cb, gpu::tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &range);
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            gpu::tex_mark_gpu_written(t);
+        });
+        temp.t->destroyed.store(true);                    // nvnTextureFinalize
+        gpu::release_texture_gpu(temp.t.get());
+        be::texture_registry_remove(temp.t.get());
+        temp.t = Ref<Texture>();
+        gpu::finish();
+        CHECK_EQ(gpu::download_texture(kept.t.get()), hold);   // not held: the picture went with the temporary object
+        if (hold) {
+            std::vector<uint8_t> lin(static_cast<size_t>(kept.L.layout.linear_size), 0);
+            tegra::untile(kept.L.desc, kept.L.layout, kept.mem.data(), lin.data());
+            const uint8_t want[4] = {64, 128, 200, 255};
+            size_t bad = 0;
+            for (size_t i = 0; i + 4 <= static_cast<size_t>(320 * 180 * 4); i += 4)
+                if (std::memcmp(&lin[i], want, 4) != 0) ++bad;
+            CHECK_MSG(bad == 0, (std::to_string(bad) + " texels differ from what was drawn").c_str());
+        }
+        be::texture_registry_remove(kept.t.get());
+    }
+    teardown(r);
+}
+
 // ---- 10c: a target counts as drawn every frame only after a few presents in a row -------------------------------------------------
 NXTEST(targets_drawn_once_are_told_from_steady_ones) {
     Rig r;

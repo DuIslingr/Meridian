@@ -3224,6 +3224,17 @@ bool download_texture(Texture* t) {
     return true;
 }
 
+bool hold_texture_image(Texture* t) {
+    if (!t || !active()) return false;
+    bool ok = false;
+    run_on_render_thread([&] {
+        if (t->gpu) { ok = !t->gpu->failed; return; }
+        ok = tex_or_null(t) != nullptr;
+        if (ok) t->cpu_dirty.store(false);   // it is about to be drawn: what the storage holds is not newer than the image
+    });
+    return ok;
+}
+
 
 // ---- BUFFER-target textures: texel buffer views -------------------------------------------------------------------------------
 namespace {
