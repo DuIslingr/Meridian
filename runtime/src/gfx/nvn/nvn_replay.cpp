@@ -2750,7 +2750,7 @@ BufRef held_or_pool(uint64_t addr, uint64_t size, int why, bool flush) {
         }
         if (flush) compute_out_guard(addr, size, why);
     }
-    return resolve_buffer(addr, size);
+    return why == kOutIndirect || why == kOutBufferRead ? resolve_command(addr, size, false) : resolve_buffer(addr, size);
 }
 
 // out_draw_bindings' memo, one slot per binding it checks: the range last found clear of held results, and out_gen() then. The same
@@ -2844,7 +2844,7 @@ uint64_t indirect_index_span(const P_DrawIndirect& p) {
     const uint32_t isz0 = index_size_bytes(static_cast<int>(p.type));
     const uint64_t isz = isz0 ? isz0 : 4;
     const uint64_t stride = p.stride ? static_cast<uint64_t>(p.stride) : 20;
-    const auto whole = [&] { const BufRef b = resolve_buffer(p.index_address, 1); return b.ok && b.avail ? static_cast<uint64_t>(b.avail) : uint64_t{1} << 20; };
+    const auto whole = [&] { const BufRef b = resolve_command(p.index_address, 1, false); return b.ok && b.avail ? static_cast<uint64_t>(b.avail) : uint64_t{1} << 20; };
     uint64_t n = 1;
     if (p.multi && p.count_address) {
         const uint8_t* c = out_overlaps(p.count_address, 4) ? nullptr : cpu_view(p.count_address, 4);
@@ -3320,7 +3320,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             // Cross-chunk read-only graphics SSBO fallback: assemble into a temporary GPU buffer in the prologue
                             // so disjoint chunks never silently truncate a read-only SSBO binding.
                             bi = {dummy_buffer(), 0, 65536};
-                            const auto copies = plan_pool_copy(bind.addr, bind.size, br, false, resolve_buffer);
+                            const auto copies = plan_pool_copy(bind.addr, bind.size, br, false, [](uint64_t a, uint64_t n) { return resolve_buffer(a, n); });
                             VkCommandBuffer pc = copies.empty() ? VK_NULL_HANDLE : F->prologue();
                             gfx::Buffer tmp;
                             if (pc && device().create_buffer(bind.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -3587,24 +3587,26 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             TexResolved r = storage ? resolve_image(d) : resolve_texture(d);
             uint64_t addr = 0, bytes = 0;
             VkFormat vfmt = VK_FORMAT_UNDEFINED;
-            VkBufferView v = r.tex ? tex_buffer_view(r.tex, r.has_view ? &r.view : nullptr, component, shader_fmt, storage, &addr, &bytes, &vfmt) : VK_NULL_HANDLE;
+            bool on_copy = false;   // [nvn] pool_unshared: the view is of the pool's copy already
+            VkBufferView v = r.tex ? tex_buffer_view(r.tex, r.has_view ? &r.view : nullptr, component, shader_fmt, storage, &addr, &bytes, &vfmt, &on_copy) : VK_NULL_HANDLE;
             if (v && r.tex->b.target != NVN_TEXTURE_TARGET_BUFFER && first_time_key("texel-nonbuf " + d.shader->hash + " " + b.name + " " + std::to_string(r.tex->id)))
                 NXLOG_I(kTag, "texture %u (%s %dx%dx%d, target %d) is read as a texel buffer by %s binding %s: it gets a buffer view over its storage (%llu bytes)",
                         r.tex->id, r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height, r.tex->b.depth, r.tex->b.target,
                         d.shader->hash.c_str(), b.name.c_str(), static_cast<unsigned long long>(bytes));
-            if (v && g_shadowing) {                                        // before gpu_wrote: the shadow reads the pool copy while valid
+            if (v && g_shadowing && !on_copy) {                            // before gpu_wrote: the shadow reads the pool copy while valid
                 const BufRef host = resolve_buffer(addr, bytes);
                 const BufRef sh = shadow_of(addr, bytes, host, storage);
                 if (sh.buffer != host.buffer)
                     if (VkBufferView sv = make_buffer_view(sh.buffer, sh.offset, bytes, vfmt)) v = sv;   // offset: non-zero in the pool copy
             }
-            if (v && !g_shadowing && out_lazy() && out_overlaps(addr, bytes)) {   // a draw reads a held compute result as texels: from the copy
+            if (v && !on_copy && !g_shadowing && out_lazy() && out_overlaps(addr, bytes)) {   // a draw reads a held compute result as texels: from the copy
                 const MirrorSpan ms = out_servable(addr, bytes) ? mirror_span(addr, bytes) : MirrorSpan{};
                 VkBufferView mv = ms.buf ? make_buffer_view(ms.buf, ms.offset, bytes, vfmt) : VK_NULL_HANDLE;
                 if (mv) v = mv;
                 else log_once("out-texel", "a draw reads a compute result held in the pool copy as a texel buffer the copy cannot serve: it reads the pool");
             }
-            if (v && storage) gpu_wrote(addr, bytes, kWriteStorage);      // an image buffer may be written by the shader
+            if (v && storage && on_copy) note_gw(addr, bytes);
+            else if (v && storage) gpu_wrote(addr, bytes, kWriteStorage); // an image buffer may be written by the shader
             if (!v) {
                 if (r.tex && first_time_key("texel-buffer " + d.shader->hash + " " + b.name + " " + std::to_string(r.tex->id)))
                     NXLOG_W(kTag, "texel buffer: texture %u (%s, target %d, %dx%dx%d, storage %llu bytes at %p) has no buffer view: shader %s binding %s (NVN slot %d, set %u binding %u)",
@@ -6425,7 +6427,10 @@ void do_draw_indirect(const P_DrawIndirect& p) {
     const uint64_t n_cmds = p.multi && p.count_address ? std::max<uint64_t>(1, p.max_count) : 1;
     BufRef ib = held_or_pool(p.indirect_address, (p.stride ? static_cast<uint64_t>(p.stride) : cmd_size) * (n_cmds - 1) + cmd_size, kOutIndirect, false);
     if (indexed) {
-        BufRef xb = resolve_buffer(p.index_address, 4);
+        BufRef xb;
+        if (mirror_capture_on())   // the whole of it, or the copy may lack pages of it
+            if (const uint64_t n = indirect_index_span(p); n && n <= (8ull << 20)) xb = resolve_command(p.index_address, n, false);
+        if (!xb.ok) xb = resolve_buffer(p.index_address, 4);
         bind_index_buffer_cached(xb.buffer, xb.offset, vk_index_type(static_cast<int>(p.type)));
     }
     if (p.multi && p.count_address) {
@@ -7012,7 +7017,7 @@ void flush_pending_reports() {
     pool_copies.clear();
     pool_copies.reserve(g_pending_reports.size());
     for (const PendingReport& r : g_pending_reports)
-        pool_copies.push_back({r.copy.buffer, r.pool.buffer, r.copy.offset, r.pool.offset});
+        if (r.pool.buffer) pool_copies.push_back({r.copy.buffer, r.pool.buffer, r.copy.offset, r.pool.offset});
     std::sort(pool_copies.begin(), pool_copies.end(), [](const PoolCopyItem& a, const PoolCopyItem& b) {
         if (a.src != b.src) return a.src < b.src;
         if (a.dst != b.dst) return a.dst < b.dst;
@@ -7128,8 +7133,9 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
     g_reports[address] = kReportUnknown;   // the query result lands on the GPU
     if (mirror_capture_on()) {
-        const BufRef pool = resolve_buffer(address, sizeof rep);
-        const BufRef copy = pool.ok ? mirror_capture_bind(address, sizeof rep, true) : BufRef{};
+        const BufRef own = resolve_command(address, sizeof rep, true);   // [nvn] pool_unshared: the copy, written back with the rest of it
+        const BufRef pool = own.snapped ? BufRef{} : resolve_buffer(address, sizeof rep);
+        const BufRef copy = own.snapped ? own : pool.ok ? mirror_capture_bind(address, sizeof rep, true) : BufRef{};
         if (copy.ok && copy.buffer != pool.buffer) {
             flush_pending_reports_if_overlaps(address, sizeof rep);
             g_pending_reports.push_back({address, timestamp, qp, query, stamp_after, pool, copy});
@@ -7337,7 +7343,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     if (t->b.target != NVN_TEXTURE_TARGET_3D && rd > 1) { c.imageSubresource.layerCount = rd; c.imageSubresource.baseArrayLayer = s.layer + static_cast<uint32_t>(std::max(0, r.z)); c.imageOffset.z = 0; c.imageExtent.depth = 1; }
     const uint64_t buf_bytes = stride * ((rh + bh - 1) / bh) * rd;
     if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
-    BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_buffer(p.address, buf_bytes);
+    BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_command(p.address, buf_bytes, true);
     c.bufferOffset = br.offset;
     gfx::Buffer tmp;
     std::vector<PoolCopyRegion> copies;
@@ -7378,7 +7384,8 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
             for (const auto& copy : copies)
                 vkCmdCopyBuffer(F->cb, tmp.buffer, copy.buffer, 1, &copy.region);
         }
-        gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
+        if (br.snapped) note_gw(p.address, buf_bytes);
+        else gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
     }
     if (tmp.buffer) F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
     memory_barrier(F->cb);
@@ -7500,8 +7507,11 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
         transfer_pre_barrier(F->cb);
     }
     replay_tsr_cache_clear();
-    BufRef b = resolve_buffer(gpu_addr, size);
-    if (b.ok) {
+    BufRef b = resolve_command(gpu_addr, size, true);
+    if (b.ok && b.snapped) {
+        note_gw(gpu_addr, size);
+        mirror_capture_update(F->cb, gpu_addr, data, size);
+    } else if (b.ok) {
         gpu_wrote(gpu_addr, size, kWriteUpdate);
         vkCmdUpdateBuffer(F->cb, b.buffer, b.offset, size, data);
         mirror_capture_update(F->cb, gpu_addr, data, size);   // [nvn] mirror_capture: the same bytes into the copy
@@ -8127,13 +8137,14 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_ClearBuffer>();
                 end_pass();
                 replay_tsr_cache_clear();
-                BufRef b = resolve_buffer(p.address, p.size);
+                BufRef b = resolve_command(p.address, p.size, true);
                 const uint64_t total = p.size & ~3ull;
                 uint64_t done = 0;
                 if (b.ok) {
                     if (total) {
                         vkCmdFillBuffer(F->cb, b.buffer, b.offset, total, p.value);
-                        gpu_wrote(p.address, p.size, kWriteFill);
+                        if (b.snapped) note_gw(p.address, p.size);
+                        else gpu_wrote(p.address, p.size, kWriteFill);
                     }
                     done = total;
                 } else {
@@ -8163,12 +8174,13 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_CopyBufferToBuffer>();
                 end_pass();
                 replay_tsr_cache_clear();
-                BufRef s = held_or_pool(p.src, p.size, kOutBufferRead, true), d = resolve_buffer(p.dst, p.size);
+                BufRef s = held_or_pool(p.src, p.size, kOutBufferRead, true), d = resolve_command(p.dst, p.size, true);
                 uint64_t done = 0;
                 if (s.ok && d.ok) {
                     VkBufferCopy c = {s.offset, d.offset, p.size};
                     vkCmdCopyBuffer(F->cb, s.buffer, d.buffer, 1, &c);
-                    gpu_wrote(p.dst, p.size, kWriteCopy);
+                    if (d.snapped) note_gw(p.dst, p.size);
+                    else gpu_wrote(p.dst, p.size, kWriteCopy);
                     done = p.size;
                 } else if (p.size) {
                     const VkBuffer dummy = dummy_buffer();

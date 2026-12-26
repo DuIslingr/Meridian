@@ -175,8 +175,56 @@ uint64_t read_completed() {
             return g->completed.load();
         }
     }
-    if (v > g->completed.load()) g->completed.store(v);
+    uint64_t seen = g->completed.load();
+    if (v > seen) {
+        wb_apply(v);   // [nvn] pool_unshared: the results are in game memory before anyone hears that the submission is done
+        while (seen < v && !g->completed.compare_exchange_weak(seen, v)) {}
+    }
     return g->completed.load();
+}
+
+// [nvn] pool_unshared: applies the results of each submission as soon as it has run. Sync objects do it too (read_completed), but a game may
+// also just look at the memory, for a counter or an event, and never ask.
+struct Writeback {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t want = 0;
+    bool stop = false;
+    std::thread th;
+};
+Writeback g_writeback;
+void writeback_loop() {
+    nxrt::log_set_thread_name("nvn-writeback");
+    std::unique_lock<std::mutex> lk(g_writeback.mu);
+    for (uint64_t done = 0;;) {
+        g_writeback.cv.wait(lk, [&] { return g_writeback.stop || g_writeback.want > done; });
+        if (g_writeback.stop) return;
+        const uint64_t next = done + 1 > g->completed.load() ? done + 1 : g->completed.load() + 1;
+        const uint64_t want = std::min(g_writeback.want, next);
+        lk.unlock();
+        bool lost = g->dev->device_lost();
+        if (!lost && read_completed() < want) {
+            VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &g->timeline;
+            wi.pValues = &want;
+            const VkResult r = vkWaitSemaphores(g->dev->device(), &wi, 50ull * 1000 * 1000);   // short: stop is looked at in between
+            lost = r != VK_SUCCESS && r != VK_TIMEOUT;
+        }
+        const uint64_t now = lost ? UINT64_MAX : read_completed();
+        lk.lock();
+        done = lost ? g_writeback.want : std::max(done, now);
+    }
+}
+void writeback_stop() {
+    {
+        std::lock_guard<std::mutex> lk(g_writeback.mu);
+        g_writeback.stop = true;
+    }
+    g_writeback.cv.notify_all();
+    if (g_writeback.th.joinable()) g_writeback.th.join();
+    g_writeback.stop = false;
+    g_writeback.want = 0;
 }
 
 uint64_t read_present_completed() {
@@ -744,6 +792,14 @@ gfx::Device& device() { return *g->dev; }
 VkDevice vkdev() { return g->dev->device(); }
 Counters& counters() { return g->ctr; }
 Counters* counters_if() { return g ? &g->ctr : nullptr; }
+void writeback_expect(uint64_t serial) {
+    {
+        std::lock_guard<std::mutex> lk(g_writeback.mu);
+        g_writeback.want = std::max(g_writeback.want, serial);
+        if (!g_writeback.th.joinable()) g_writeback.th = std::thread(writeback_loop);
+    }
+    g_writeback.cv.notify_one();
+}
 uint64_t completed_serial() { return g ? g->completed.load() : 0; }
 uint64_t poll_completed() { return g ? read_completed() : 0; }
 uint64_t current_serial() { return g ? (g->recording ? g->recording : g->submitted) : 0; }
@@ -1247,6 +1303,7 @@ uint64_t queue_submit(std::function<void(Frame&)> record, bool wait, bool gpu_do
 uint64_t run_frame_sync(const std::function<void(Frame&)>& fn) {
     return queue_submit(fn, true, true);
 }
+uint64_t submit_frame_for_test(const std::function<void(Frame&)>& fn) { return queue_submit(fn, true, false); }
 
 // ---- gpu.h ---------------------------------------------------------------------------------------------------------------
 bool active() { return g != nullptr; }
@@ -1696,6 +1753,8 @@ void tear_down() {
     for (const char* n : kCounterGauges) nxrt::gauge_unregister(n);
     Gpu* gp = g;
     run_on_render_thread([&] {
+        wait_serial_blocking(gp->submitted);
+        writeback_stop();
         {
             std::lock_guard<std::mutex> l2(gp->pmu);
             gp->last_window = nullptr;

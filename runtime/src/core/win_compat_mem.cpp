@@ -822,6 +822,41 @@ void ww_sync_locked(RegionTable& t, uintptr_t lo, uintptr_t hi) {
     flush_uffd();
 }
 
+// The written pages of [lo, hi), protected again: f(page_lo, page_hi) per run, in ascending order.
+//
+// Protecting pages tells the GPU driver about the whole range the call names, written or not, and amdgpu then waits until the GPU is idle
+// when a host-pointer import (nxrt_gpu_hold) lies in it: 18 ms of an 18 ms GPU job, against 0.04 ms for looking only. XC3's submits spent
+// 4-6 ms a frame there. So look first, and protect only what was written: runs close together in one call, never across memory an import
+// holds that was not written. What is written between the two steps is seen by the second one, or stays marked for the next call.
+constexpr uintptr_t kWwJoin = uintptr_t{2} << 20;
+std::atomic<uint64_t> g_ww_held_n{0}, g_ww_held_ns{0};
+template <class F> void ww_scan_reset_locked(uintptr_t lo, uintptr_t hi, F&& f) {
+    static thread_local std::vector<std::pair<uintptr_t, uintptr_t>> runs;
+    runs.clear();
+    const GpuHeld& held = gpu_held();
+    const bool any_held = held.holds(lo, hi);
+    const bool ok = uffd_ww().scan(lo, hi, false, [&](uintptr_t a, uintptr_t b) {
+        if (!runs.empty() && a - runs.back().second <= kWwJoin && (a == runs.back().second || !any_held || !held.holds(runs.back().first, b)))
+            runs.back().second = b;
+        else
+            runs.emplace_back(a, b);
+    });
+    if (!ok) {
+        uffd_ww().scan(lo, hi, true, f);
+        return;
+    }
+    for (const auto& [a, b] : runs) {
+        const bool waits = any_held && held.holds(a, b);
+        const auto t0 = waits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        uffd_ww().scan(a, b, true, f);
+        if (waits) {
+            g_ww_held_n.fetch_add(1, std::memory_order_relaxed);
+            g_ww_held_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                                   std::memory_order_relaxed);
+        }
+    }
+}
+
 // Dirty pages of the records overlapping [lo, hi), oldest first, at most `cap` of them; reports how many exist.
 size_t ww_collect_locked(uintptr_t lo, uintptr_t hi, void** out, size_t cap) {
     size_t found = 0;
@@ -899,7 +934,7 @@ SIZE_T GetWriteWatch(ULONG reset_flag, void* base_addr, SIZE_T region_size, void
                 bool overflow = false;
                 for (const auto& sp : spans) {
                     if (overflow) break;
-                    uffd_ww().scan(sp.first, sp.second, /*reset=*/true, [&](uintptr_t a, uintptr_t b) {
+                    ww_scan_reset_locked(sp.first, sp.second, [&](uintptr_t a, uintptr_t b) {
                         for (uintptr_t p = a; p < b; p += kPageSize) {
                             if (out_n < want) {
                                 addresses[out_n++] = reinterpret_cast<void*>(p);
@@ -935,6 +970,20 @@ SIZE_T GetWriteWatch(ULONG reset_flag, void* base_addr, SIZE_T region_size, void
         }
     }
     return 0;
+}
+
+void nxrt_ww_held_stats(uint64_t* n, uint64_t* ns) {
+    *n = g_ww_held_n.exchange(0, std::memory_order_relaxed);
+    *ns = g_ww_held_ns.exchange(0, std::memory_order_relaxed);
+}
+
+bool nxrt_ww_page_written(const void* page) {
+    const uintptr_t lo = align_down((uintptr_t)page, kPageSize);
+    std::lock_guard<std::mutex> lk(table().m);
+    WWRecord* rec = ww_record_for(lo);
+    if (!rec || !rec->uffd || rec->get((lo - rec->base) / kPageSize)) return true;
+    bool hit = false;
+    return !uffd_ww().scan(lo, lo + kPageSize, false, [&](uintptr_t, uintptr_t) { hit = true; }) || hit;
 }
 
 // Deviation from Windows: ResetWriteWatch does not decommit the pages (their contents survive), it re-arms them,

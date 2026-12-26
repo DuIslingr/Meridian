@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <source_location>
 #include <string>
 #include <vector>
 
@@ -60,6 +61,7 @@ void run_on_render_thread(const std::function<void()>& fn);
 // Test and one-shot hook: runs fn(Frame&) on the render thread with a fresh command buffer, submits it and waits for the GPU.
 // Returns the serial of the submission.
 uint64_t run_frame_sync(const std::function<void(struct Frame&)>& fn);
+uint64_t submit_frame_for_test(const std::function<void(struct Frame&)>& fn);   // recorded and submitted, not waited for
 // Brings the Vulkan layer up on a device without touching the NVN entry points (tests of nvn_gpu_*.cpp).
 bool init_for_test(gfx::Device& dev, gfx::Renderer* renderer = nullptr);
 void shutdown_for_test();
@@ -140,7 +142,16 @@ struct BufRef {
 };
 // The buffer and offset of `size` bytes at a GPU address. When the address is in no pool (or size runs past the pool), ok is
 // false and the buffer is the dummy buffer (a zeroed 64 KiB buffer) so the draw can go on; this is logged once per address.
-BufRef resolve_buffer(uint64_t gpu_address, uint64_t size);
+BufRef resolve_buffer(uint64_t gpu_address, uint64_t size, std::source_location from = std::source_location::current());
+// The same for a command that is no draw or dispatch binding (copies, fills, updates, indirect arguments, texel buffers). With [nvn]
+// pool_unshared it gets the pool's copy (snapped): a write goes back to the pool after the submission, and note_gpu_write must not be called
+// for it. Otherwise resolve_buffer.
+BufRef resolve_command(uint64_t gpu_address, uint64_t size, bool write, std::source_location from = std::source_location::current());
+// Bytes a command of f reads once (a texture's storage). With pool_unshared: uploaded, or the copy while a result there is on its way.
+BufRef resolve_storage_read(Frame& f, uint64_t gpu_address, uint64_t size, std::source_location from = std::source_location::current());
+bool pools_unshared();
+void wb_apply(uint64_t done);             // [nvn] pool_unshared: results of finished submissions into the pools (read_completed calls it)
+void writeback_expect(uint64_t serial);   // ... and one to look after: applied as soon as it has run, also when nobody asks (nvn_gpu.cpp)
 // Plan the entire transfer before recording commands that reference a temporary buffer.
 struct PoolCopyRegion {
     VkBuffer buffer;
@@ -339,7 +350,8 @@ VkImageLayout tex_sampled_layout(Texture* t);
 // format the SPIR-V declares (UNDEFINED: the texture's own). Null when impossible (the caller logs and leaves the dummy).
 // *gpu_address / *bytes receive the range viewed (for gpu_wrote). Views are kept until their pool's buffer is destroyed.
 VkBufferView tex_buffer_view(Texture* t, const TextureViewInfo* view, int component, VkFormat shader_format, bool storage,
-                             uint64_t* gpu_address = nullptr, uint64_t* bytes = nullptr, VkFormat* format = nullptr);
+                             uint64_t* gpu_address = nullptr, uint64_t* bytes = nullptr, VkFormat* format = nullptr,
+                             bool* on_copy = nullptr);   // on_copy: the view is of the pool's copy (resolve_command)
 // make_buffer_view: a cached texel buffer view (null when Vulkan refuses it, remembered).
 VkBufferView make_buffer_view(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range, VkFormat format);
 // forget_buffer_views: drop (and destroy once the GPU is done) the cached views of a buffer about to be destroyed.

@@ -1956,7 +1956,7 @@ bool gpu_pitch_copy(Texture* t, TexGpu& g, Frame& f, const TexLayout& L) {
     if (!bpb || L.pitch % bpb || L.fmt->block_w != 1 || L.fmt->block_h != 1 || g.base.depth != 1) return false;
     const uint64_t bytes = L.pitch * g.base.height;
     if (bytes > t->storage_size) return false;
-    const BufRef br = resolve_buffer(reinterpret_cast<uint64_t>(t->mem), bytes);
+    const BufRef br = resolve_storage_read(f, reinterpret_cast<uint64_t>(t->mem), bytes);
     if (!br.ok || br.offset % std::max<uint32_t>(4, bpb)) return false;
     memory_barrier(f.cb);                          // earlier GPU writes to the storage
     VkBufferImageCopy r = {};
@@ -2004,10 +2004,11 @@ bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why) {
     // the GOBs of every block row, whole blocks: what the shader may read
     const uint64_t tiled = static_cast<uint64_t>((lv.blocks_y + 8 * lv.gob_blocks_y - 1) / (8 * lv.gob_blocks_y)) * gobs_x * lv.gob_blocks_y * 512;
     if (tiled > t->storage_size) return *why = "storage size", false;
-    const BufRef br = resolve_buffer(reinterpret_cast<uint64_t>(t->mem), tiled);
-    if (!br.ok) return *why = "not in a pool", false;
     if (!untiler_init()) return false;
     Untiler& u = g_untile;
+    if (const Untiler::Entry& busy = u.ring[u.next]; busy.serial && completed_serial() < busy.serial) return false;   // before the bytes are uploaded
+    const BufRef br = resolve_storage_read(f, reinterpret_cast<uint64_t>(t->mem), tiled);
+    if (!br.ok) return *why = "not in a pool", false;
     const VkDeviceSize boff = br.offset & ~(u.ssbo_align - 1);
     const VkDeviceSize delta = br.offset - boff;
     if (delta % 16) return false;
@@ -3234,7 +3235,7 @@ void forget_buffer_views(VkBuffer buffer) {
 }
 
 VkBufferView tex_buffer_view(Texture* t, const TextureViewInfo* view, int component, VkFormat shader_format, bool storage,
-                             uint64_t* gpu_address, uint64_t* bytes, VkFormat* format) {
+                             uint64_t* gpu_address, uint64_t* bytes, VkFormat* format, bool* on_copy) {
     if (!t || !t->fmt || t->b.width <= 0) return VK_NULL_HANDLE;
     // A buffer fetch reads the texture's memory as a run of texels, whatever target the storage was built with (a texture view of BUFFER target,
     // or a 2D/3D texture the game left bound to a samplerBuffer slot): the run is the BUFFER texture's width, else the whole storage.
@@ -3267,7 +3268,8 @@ VkBufferView tex_buffer_view(Texture* t, const TextureViewInfo* view, int compon
     }
     uint64_t n = std::min<uint64_t>(texels, lim.maxTexelBufferElements);
     const uint64_t size = n * fi->bytes;
-    BufRef br = resolve_buffer(addr, size);
+    BufRef br = resolve_command(addr, size, storage);
+    if (on_copy) *on_copy = br.snapped;
     if (!br.ok) return VK_NULL_HANDLE;
     const VkDeviceSize align = std::max<VkDeviceSize>(1, lim.minTexelBufferOffsetAlignment);
     if (br.offset % align) return VK_NULL_HANDLE;

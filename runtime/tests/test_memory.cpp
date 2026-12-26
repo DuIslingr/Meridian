@@ -642,6 +642,58 @@ NXTEST(alias_guard_reserves_until_released_or_mapped) {
 #include <sys/mman.h>
 #include <unistd.h>
 #include "nxrt/win_compat.h"
+// GetWriteWatch with reset returns every written page once, near and far apart, also where a GPU import holds part of the range; what it
+// protects there is counted.
+NXTEST(write_watch_reset_protects_only_what_was_written) {
+    if (!nxrt_ww_fast()) { nxtest::skip("no kernel write tracking"); return; }
+    constexpr size_t kPg = 4096, kSize = 64u << 20;
+    auto* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSize, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
+    CHECK(p != nullptr);
+    if (!p) return;
+    std::vector<void*> out(kSize / kPg);
+    const auto take = [&] {
+        ULONG_PTR n = out.size();
+        ULONG gran = 0;
+        CHECK_EQ(GetWriteWatch(WRITE_WATCH_FLAG_RESET, p, kSize, out.data(), &n, &gran), SIZE_T{0});
+        std::vector<size_t> pages;
+        for (size_t i = 0; i < n; ++i) pages.push_back((static_cast<uint8_t*>(out[i]) - p) / kPg);
+        return pages;
+    };
+    std::memset(p, 1, kSize);
+    take();
+    CHECK(take().empty());
+    nxrt_gpu_hold(p + (32u << 20), 8u << 20);
+    uint64_t n = 0, ns = 0;
+    nxrt_ww_held_stats(&n, &ns);
+    const std::vector<size_t> outside = {0, 1, 2, 9, 700, 5000, 8191, 10240, 16383};   // 8191 and 10240: the pages around the held part
+    for (size_t g : outside) p[g * kPg + 5]++;
+    CHECK(nxrt_ww_page_written(p + 9 * kPg) && !nxrt_ww_page_written(p + 10 * kPg));
+    CHECK(nxrt_ww_page_written(p + 9 * kPg));   // looking changes nothing
+    CHECK(take() == outside);
+    nxrt_ww_held_stats(&n, &ns);
+    CHECK_EQ(n, uint64_t{0});                  // the import's pages were left alone
+    CHECK(!nxrt_ww_page_written(p + 9 * kPg));
+    CHECK(take().empty());
+    const std::vector<size_t> inside = {8191, 8192, 9000, 9002, 10239, 10240};
+    for (size_t g : inside) p[g * kPg]++;
+    CHECK(take() == inside);
+    nxrt_ww_held_stats(&n, &ns);
+    CHECK(n > 0);
+    CHECK(take().empty());
+    // More written pages than the caller has room for: the rest comes with the next calls, each page once.
+    for (size_t g = 0; g < 3000; ++g) p[g * 2 * kPg]++;
+    size_t got = 0;
+    for (int k = 0; k < 40; ++k) {
+        ULONG_PTR m = 100;
+        ULONG gran = 0;
+        CHECK_EQ(GetWriteWatch(WRITE_WATCH_FLAG_RESET, p, kSize, out.data(), &m, &gran), SIZE_T{0});
+        got += m;
+    }
+    CHECK_EQ(got, size_t{3000});
+    nxrt_gpu_drop(p + (32u << 20), 8u << 20);
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+}
+
 // Pages a GPU import holds stay writable for the kernel however they are given back, and are free again once the last import is gone.
 NXTEST(pages_held_by_an_import_outlive_their_release) {
     constexpr size_t kG = 64 * 1024;

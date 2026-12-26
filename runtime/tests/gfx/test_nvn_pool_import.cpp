@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -575,6 +576,161 @@ NXTEST(large_block_keeps_the_bytes_of_its_submission) {
 }
 #endif
 
+#ifndef _WIN32
+// [nvn] pool_unshared: the GPU's results reach the game's memory without an import of it, the write tracking does not take them for the game's
+// writes, and finding those writes at a submit does not wait for the GPU.
+NXTEST(unshared_pool_gets_results_and_captures_without_waiting) {
+    setenv("NXRT_NVN_MIRROR_CAPTURE", "1", 1);
+    setenv("NXRT_NVN_POOL_IMPORT_GRANULE_MB", "8", 1);
+    setenv("NXRT_NVN_POOL_IMPORT_CHUNK_MB", "8", 1);
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    constexpr uint64_t kGranule = 64 * 1024, kBytes = 64 * MiB;
+    auto* mem = reinterpret_cast<uint8_t*>(nxrt::mem::alias_base() + 0x50000000ull);
+    bool mapped = r.dev->features().external_memory_host && gpu::mirror_capture_on() && gpu::mirror_enabled() && gpu::pools_unshared();
+    for (uint64_t o = 0; mapped && o < kBytes; o += kGranule)
+        mapped = VirtualAlloc(mem + o, kGranule, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == mem + o &&
+                 VirtualAlloc(mem + o, kGranule, MEM_COMMIT, PAGE_READWRITE);
+    if (!mapped) {
+        teardown(r);
+        nxtest::skip("needs mirror_capture and pool_unshared from the start of the process");
+        return;
+    }
+    std::memset(mem, 0x11, kBytes);
+    Ref<MemoryPool> p(new MemoryPool());
+    p->base = mem;
+    p->gpu_base = reinterpret_cast<uint64_t>(mem);
+    p->size = kBytes;
+    p->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    pool_register(p.get());
+    gpu::prefetch_pool(p.get());
+    const uint64_t imports = gpu::pool_imports();
+    nxrt::gfx::Buffer seen;
+    CHECK(r.dev->create_buffer(65536, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::Readback, &seen, "seen") == VK_SUCCESS);
+    const auto frame = [&](const std::function<void(gpu::Frame&)>& draws) {
+        const auto cap = gpu::mirror_capture_take();
+        gpu::run_frame_sync([&](gpu::Frame& f) {
+            gpu::mirror_capture_set(cap);
+            gpu::mirror_begin_submit(f, true);
+            draws(f);
+            gpu::memory_barrier(f.cb);
+            gpu::mirror_capture_end(f.cb);
+            gpu::mirror_end_submit();
+        });
+    };
+    const auto look = [&](uint64_t at, uint64_t n) {   // what a draw of the next submission sees
+        frame([&](gpu::Frame& f) {
+            const gpu::BufRef b = gpu::resolve_read(p->gpu_base + at, n, gpu::kReadUniform);
+            CHECK(b.ok && b.snapped);
+            const VkBufferCopy c{b.offset, 0, n};
+            if (b.ok) vkCmdCopyBuffer(f.cb, b.buffer, seen.buffer, 1, &c);
+        });
+        return static_cast<const uint8_t*>(seen.mapped);
+    };
+    // One page: a result that goes back (at 256) and one that stays in the copy (at 1024). Twice: the second time the page is tracked already.
+    for (int round = 0; round < 2; ++round) {
+        const uint32_t v = round ? 0x77777777u : 0x55555555u;
+        frame([&](gpu::Frame& f) {
+            const gpu::BufRef back = gpu::resolve_command(p->gpu_base + 256, 512, true);
+            const gpu::BufRef stay = gpu::mirror_capture_bind(p->gpu_base + 1024, 512, false, true);
+            CHECK(back.ok && back.snapped && stay.ok && stay.snapped);
+            if (back.ok) vkCmdFillBuffer(f.cb, back.buffer, back.offset, 512, v);
+            if (stay.ok) vkCmdFillBuffer(f.cb, stay.buffer, stay.offset, 512, 0x66666666u);
+        });
+        const uint8_t b = static_cast<uint8_t>(v);
+        CHECK(mem[255] == 0x11 && mem[256] == b && mem[767] == b && mem[768] == 0x11 && mem[1024] == 0x11);
+        const uint8_t* o = look(0, 4096);
+        CHECK(o[255] == 0x11 && o[256] == b && o[767] == b && o[1024] == 0x66 && o[1535] == 0x66 && o[1536] == 0x11);
+        o = look(0, 4096);
+        CHECK(o[256] == b && o[1024] == 0x66);
+    }
+    // The game writes to that page after the result came back: that is a write, and its page is captured whole.
+    frame([&](gpu::Frame& f) {
+        const gpu::BufRef back = gpu::resolve_command(p->gpu_base + 256, 512, true);
+        if (back.ok) vkCmdFillBuffer(f.cb, back.buffer, back.offset, 512, 0x88888888u);
+    });
+    mem[3000] = 0x22;
+    const uint8_t* o = look(0, 4096);
+    CHECK(o[256] == 0x88 && o[3000] == 0x22 && o[2999] == 0x11);
+    // ... and before it came back.
+    frame([&](gpu::Frame& f) {
+        const gpu::BufRef back = gpu::resolve_command(p->gpu_base + 256, 512, true);
+        if (back.ok) vkCmdFillBuffer(f.cb, back.buffer, back.offset, 512, 0x99999999u);
+        mem[3001] = 0x23;
+    });
+    o = look(0, 4096);
+    CHECK(o[256] == 0x99 && o[3000] == 0x22 && o[3001] == 0x23);
+    // A result over many pages and an unaligned range, read back through memory alone (nobody asks whether the submission is done).
+    {
+        const uint64_t at = 5 * MiB + 100, n = 300 * 1024 + 4;
+        frame([&](gpu::Frame& f) {
+            const gpu::BufRef w = gpu::resolve_command(p->gpu_base + at, n, true);
+            CHECK(w.ok && w.snapped);
+            if (w.ok) vkCmdFillBuffer(f.cb, w.buffer, w.offset, n, 0xabababab);
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        while (reinterpret_cast<volatile uint8_t*>(mem)[at + n - 1] != 0xab && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {}
+        CHECK(std::all_of(mem + at, mem + at + n, [](uint8_t b) { return b == 0xab; }));
+        CHECK(mem[at - 1] == 0x11 && mem[at + n] == 0x11);
+    }
+    // A texture's storage: the game's bytes, or the copy while a result there is on its way.
+    frame([&](gpu::Frame& f) {
+        const gpu::BufRef up = gpu::resolve_storage_read(f, p->gpu_base + 9 * MiB, 65536);
+        const gpu::BufRef w = gpu::resolve_command(p->gpu_base + 9 * MiB + 4096, 4096, true);
+        const gpu::BufRef cp = gpu::resolve_storage_read(f, p->gpu_base + 9 * MiB, 65536);
+        CHECK(up.ok && w.ok && cp.ok && up.buffer != w.buffer && cp.buffer == w.buffer && cp.offset + 4096 == w.offset);
+    });
+    CHECK_EQ(gpu::pool_imports(), imports);
+    // A busy GPU: a capture of new data takes no longer than without one.
+    {
+        nxrt::gfx::Buffer big;
+        CHECK(r.dev->create_buffer(512 * MiB, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::GpuOnly, &big, "big") == VK_SUCCESS);
+        double worst = 0, busy = 0;
+        for (int i = 0; i < 6; ++i) {
+            const auto cap0 = gpu::mirror_capture_take();
+            const uint64_t ser = gpu::submit_frame_for_test([&](gpu::Frame& f) {
+                gpu::mirror_capture_set(cap0);
+                gpu::mirror_begin_submit(f, true);
+                const gpu::BufRef b = gpu::mirror_capture_bind(p->gpu_base, 4 * MiB, false);
+                CHECK(b.ok && b.snapped);
+                for (int k = 0; k < 24; ++k) {
+                    vkCmdFillBuffer(f.cb, big.buffer, 0, VK_WHOLE_SIZE, static_cast<uint32_t>(k));
+                    gpu::memory_barrier(f.cb);
+                }
+                gpu::mirror_capture_end(f.cb);
+                gpu::mirror_end_submit();
+            });
+            const auto t0 = std::chrono::steady_clock::now();
+            gpu::serial_done(ser);   // asks for it to be handed to the GPU
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            for (uint64_t a = MiB; a < 3 * MiB; a += 8192) mem[a] = static_cast<uint8_t>(i);
+            const auto t1 = std::chrono::steady_clock::now();
+            const auto cap = gpu::mirror_capture_take();
+            const auto t2 = std::chrono::steady_clock::now();
+            CHECK(gpu::wait_serial(ser, 5000000000ull));
+            const auto t3 = std::chrono::steady_clock::now();
+            worst = std::max(worst, std::chrono::duration<double, std::milli>(t2 - t1).count());
+            busy += std::chrono::duration<double, std::milli>(t3 - t0).count() / 6;
+        }
+        std::printf("    GPU busy for %.1f ms: a capture of 256 written pages took %.3f ms at worst\n", busy, worst);
+        CHECK(busy < 4.0 || worst < busy / 2);
+        gpu::finish();
+        r.dev->destroy_buffer(big);
+    }
+    r.dev->destroy_buffer(seen);
+    pool_unregister(p.get());
+    p->dead.store(true);
+    p = Ref<MemoryPool>();
+    gpu::finish();
+    gpu::run_on_render_thread([] { gpu::flush_deferred_destroys(); });
+    for (uint64_t o2 = 0; o2 < kBytes; o2 += kGranule) CHECK(VirtualFree(mem + o2, 0, MEM_RELEASE));
+    teardown(r);
+}
+#endif
+
 #ifdef _WIN32
 NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {
     Rig r;
@@ -614,11 +770,11 @@ NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {
         const auto last = gpu::resolve_buffer(p->gpu_base + bytes - 4, 4);
         CHECK(first.ok && dst.ok && last.ok);
         if (!first.ok || !dst.ok || !last.ok) return;
-        const auto copies = gpu::plan_pool_copy(addr, frame, first, false, gpu::resolve_buffer);
+        const auto copies = gpu::plan_pool_copy(addr, frame, first, false, [](uint64_t a, uint64_t n) { return gpu::resolve_buffer(a, n); });
         CHECK(!copies.empty());
         if (copies.empty()) return;
         std::printf("    NV12 copy regions: %zu\n", copies.size());
-        const auto reverse = gpu::plan_pool_copy(addr, frame, first, true, gpu::resolve_buffer);
+        const auto reverse = gpu::plan_pool_copy(addr, frame, first, true, [](uint64_t a, uint64_t n) { return gpu::resolve_buffer(a, n); });
         CHECK_EQ(reverse.size(), copies.size());
         for (size_t i = 0; i < copies.size() && i < reverse.size(); ++i) {
             CHECK_EQ(reverse[i].region.srcOffset, copies[i].region.dstOffset);
@@ -629,7 +785,7 @@ NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {
             CHECK(gpu::plan_pool_copy(addr, frame, first, false,
                                       [](uint64_t, uint64_t) { return gpu::BufRef{}; }).empty());
         }
-        CHECK(gpu::plan_pool_copy(p->gpu_base + bytes - 4, 8, last, true, gpu::resolve_buffer).empty());
+        CHECK(gpu::plan_pool_copy(p->gpu_base + bytes - 4, 8, last, true, [](uint64_t a, uint64_t n) { return gpu::resolve_buffer(a, n); }).empty());
         submitted = r.dev->submit_once([&](VkCommandBuffer cb) {
             for (const auto& copy : copies) {
                 auto region = copy.region;

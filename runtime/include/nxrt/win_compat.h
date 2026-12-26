@@ -630,6 +630,10 @@ inline void* _aligned_realloc(void* p, SIZE_T size, SIZE_T alignment) {
 SIZE_T GetWriteWatch(ULONG reset_flag, void* base_addr, SIZE_T region_size, void** addresses, ULONG_PTR* count_elements, ULONG* granularity);
 SIZE_T ResetWriteWatch(void* base_addr, SIZE_T region_size);
 bool nxrt_ww_fast();   // write watch through the kernel (userfaultfd async WP + PAGEMAP_SCAN) instead of page faults
+// Whether a write-watched page was written since it was last reset, without resetting it (true also when it is not watched by the kernel).
+bool nxrt_ww_page_written(const void* page);
+// Since the last call: how often GetWriteWatch protected written pages that a GPU import holds (the driver waits for the GPU then), and for how long.
+void nxrt_ww_held_stats(uint64_t* n, uint64_t* ns);
 
 // ---- memory a GPU import holds (gfx/nvn/nvn_gpu_pool.cpp) --------------------------------------------------------------
 // The driver takes no submission at all while an import (VK_EXT_external_memory_host) has pages it cannot reach: the device is lost. From
