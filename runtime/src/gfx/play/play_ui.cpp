@@ -451,6 +451,7 @@ bool shown(game::MenuHide option) { return (game::info().menu_hide & option) == 
 // The highest frame limit the page offers, 0 = any.
 int highest_fps_choice() {
     if (shown(game::kHideFpsAbovePace)) return 0;
+    if (const int top = static_cast<int>(config_get_int("play", "max_fps", game::info().max_fps)); top > 60) return top;
     return static_cast<int>(config_get_double("nvn", "present_interval_hz", static_cast<double>(game::info().present_interval_hz)));
 }
 
@@ -1325,8 +1326,11 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
             flabels.emplace_back(b);
         }
         if (card_choice_vec("fps_cap", "帧率上限", "Frame limit",
-                            "限制游戏运行帧率。注：在 60Hz 启动下最高封顶 60 fps（保证游戏速度正常），向下限帧（如 30 fps）实时生效。",
-                            "Caps frame rate. Note: capped at launch rate (60 fps) to preserve real-time game speed; lower caps apply live.",
+                            fps_top > 60 ? "限制游戏运行帧率，实时生效。高于 60 fps 时游戏速度保持正常；若画面出现异常，请选 60 fps。"
+                                         : "限制游戏运行帧率。注：在 60Hz 启动下最高封顶 60 fps（保证游戏速度正常），向下限帧（如 30 fps）实时生效。",
+                            fps_top > 60 ? "The highest frame rate. Applies live, and the game keeps its normal speed at every setting. The game was made for 60: if "
+                                           "something moves oddly above that, choose 60."
+                                         : "Caps frame rate. Note: capped at launch rate (60 fps) to preserve real-time game speed; lower caps apply live.",
                             &fidx, flabels)) {
             d.fps_cap = choices[static_cast<size_t>(fidx)];
             mark(p);

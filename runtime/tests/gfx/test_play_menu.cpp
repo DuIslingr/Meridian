@@ -69,11 +69,12 @@ void frame(play::UiHost& host) {
 }
 
 // The height of the rows on each tab, in tab order: display, graphics, audio, controls, gameplay, overlay. Leaves the page on the first tab.
-std::vector<float> tab_heights(play::UiHost& host, uint32_t hide) {
+std::vector<float> tab_heights(play::UiHost& host, uint32_t hide, int max_fps = 0) {
     static game::Info info;
     info = game::Info{};
     info.menu_hide = hide;
     info.present_interval_hz = 60;
+    info.max_fps = max_fps;
     const game::Info* before = game::current();
     game::set_current(&info);
     std::vector<float> out;
@@ -115,6 +116,20 @@ NXTEST(hidden_options_take_no_room) {
     CHECK_EQ(xc3[2], all[2]);      // audio: nothing to hide
     CHECK(xc3[3] < all[3] - 100);  // prompts, confirm button, mouse camera
     CHECK_EQ(host.applies, 0);
+}
+
+NXTEST(limits_above_60_are_offered_when_the_game_can_run_them) {
+    nxrt::config_clear();
+    Headless ui;
+    FakeHost host;
+    host.status_.refresh_hz = 120.0f;       // the display's VRR cap, 116, is a row of its own
+    const float at_60 = tab_heights(host, game::kHideFpsAbovePace)[0];
+    const float at_120 = tab_heights(host, game::kHideFpsAbovePace, 120)[0];
+    CHECK(at_120 > at_60 + 20);
+    nxrt::config_set("play", "max_fps", "60");      // turned off in the ini
+    const float turned_off = tab_heights(host, game::kHideFpsAbovePace, 120)[0];
+    CHECK_EQ(turned_off, at_60);
+    nxrt::config_clear();
 }
 
 NXTEST(a_change_reaches_the_overriding_key) {

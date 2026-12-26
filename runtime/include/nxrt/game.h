@@ -35,7 +35,7 @@ enum MenuHide : uint32_t {
     kHideUltrawide = 1u << 0,       // the game's picture is always 16:9
     kHidePrompts = 1u << 2,         // button icons and the confirm button: no prompt module
     kHideMouseCamera = 1u << 3,     // the mouse is not the camera
-    kHideFpsAbovePace = 1u << 4,    // frame limits above [nvn] present_interval_hz: the game's speed is tied to it
+    kHideFpsAbovePace = 1u << 4,    // frame limits above the highest rate the game plays right at (max_fps, else [nvn] present_interval_hz)
 };
 
 struct Info {
@@ -61,6 +61,8 @@ struct Info {
     int present_interval_hz = 0;            // the game paces itself by the console's vsync and steps its logic by a fixed amount per frame:
                                             // the frame limiter holds it to this rate / the NVN window's present interval (60: interval 2 is
                                             // 30 fps), as the console's display does ([nvn] present_interval_hz, gfx/nvn/nvn_present.cpp). 0 = off
+
+    int max_fps = 0;                        // the game module can raise the game's rate up to this at the right speed ([play] max_fps). 0 = it cannot
 
     uint32_t menu_hide = 0;                 // MenuHide bits (0: the settings page shows everything)
 
