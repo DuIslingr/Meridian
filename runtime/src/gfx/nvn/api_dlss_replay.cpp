@@ -630,6 +630,8 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     tf.mv_scale[1] = static_cast<float>(in.height);
     tf.reset = reset;
     tf.frame_ms = frame_ms;
+    tf.depth_inverted = (e.net->flags & kDlssFlagDepthInverted) != 0;
+    extras::temporal_camera_lens(tf.depth_inverted, gpu::depth_mode() == NVN_DEPTH_MODE_NEAR_IS_MINUS_W, &tf.near_z, &tf.far_z, &tf.fov_y);
     tf.sharpness = settings().sharpness;
     static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     for (float* m : {tf.view_to_clip, tf.clip_to_view, tf.clip_to_prev_clip, tf.prev_clip_to_clip}) std::memcpy(m, kIdentity, sizeof kIdentity);
@@ -840,7 +842,10 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     if (u == Upscaler::Fsr3 || u == Upscaler::Dlss) {
         const bool sdk_reset = p.reset != 0 || !n.sdk_valid || n.sdk_in.width != in_img.width || n.sdk_in.height != in_img.height ||
                                n.sdk_out.width != out_img.width || n.sdk_out.height != out_img.height;
-        if (run_sdk(f, u, n, *e, prep, in_img, out_img, tf.jitter, sdk_reset, frame_ms)) {
+        float jitter[2] = {tf.jitter[0], tf.jitter[1]};
+        extras::TaauPrepFrame sdk_prep = prep;
+        extras::split_jitter(jitter, sdk_prep.shift);
+        if (run_sdk(f, u, n, *e, sdk_prep, in_img, out_img, jitter, sdk_reset, frame_ms)) {
             blit_out(f, n.sdk[3].img, out, ro);
             n.sdk_valid = true;
             n.sdk_in = in_img;
@@ -850,7 +855,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             ++n.evals;
             g_in_use.store(static_cast<int>(u), std::memory_order_relaxed);
             maybe_dump(f, n, *e, c, rm, n.sdk[3].img, out, ro);
-            feed_framegen(f, n, prep, in_img, tf.jitter, sdk_reset, tf.depth_inverted, true);
+            feed_framegen(f, n, sdk_prep, in_img, jitter, sdk_reset, tf.depth_inverted, true);
             gpu::hudless_note_scene_drawn();
             return;
         }

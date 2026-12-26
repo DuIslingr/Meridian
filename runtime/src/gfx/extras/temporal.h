@@ -57,6 +57,9 @@ bool temporal_wanted();   // a temporal mode is selected
 // A G-buffer draw: `words` is the vertex stage's uniform slot 0 (bytes / 4 words). Keeps the first block that holds a valid camera this frame.
 void temporal_note_gbuffer(const uint32_t* words, size_t n_words);
 bool temporal_camera_ready();   // a camera was kept since the last evaluation
+// The near and far distance and the vertical field of view of the last camera kept, for an upscaler call that does not come with them. False: none
+// yet, or its depth runs the other way than `inverted`. Render thread.
+bool temporal_camera_lens(bool inverted, bool depth_neg_one, float* near_z, float* far_z, float* fov_y);
 // The scene camera's jitter. Pokopia's own TAA jitter (0x7102574a18, written into a view object's projection at +0xc0) never reaches the
 // G-buffer camera block (its view-projection stays unjittered with the enable forced, run b7), so the runtime jitters every vertex uniform
 // slot 0 block that holds a valid camera: adds a Halton(2, 3) offset of the frame (8 phases, +-0.5 px of width x height) to the view-projection in

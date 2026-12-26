@@ -503,6 +503,35 @@ bool temporal_camera_ready() {
     return st().have_cam.load(std::memory_order_acquire);
 }
 
+namespace {
+// near / far from the projection: NDC z(t) = (p22 * zsgn * t + p23) / (p32 * zsgn * t) for view distance t. Returns whether near is the larger depth.
+bool lens_of(const Camera& c, bool depth_neg_one, float* near_z, float* far_z) {
+    const double a32 = std::fabs(c.p32);
+    auto ndc_at = [&](double t) { return (c.p22 * c.zsgn * t + c.p23) / (a32 * t); };
+    const bool inverted = ndc_at(1.0) > ndc_at(1000.0);
+    const double z_near_ndc = inverted ? 1.0 : (depth_neg_one ? -1.0 : 0.0), z_far_ndc = inverted ? (depth_neg_one ? -1.0 : 0.0) : 1.0;
+    auto dist_at = [&](double z) {
+        const double den = z * a32 - c.p22 * c.zsgn;
+        const double t = std::fabs(den) > 1e-12 ? c.p23 / den : 1e9;
+        return (t > 0 && std::isfinite(t)) ? t : 1e9;
+    };
+    *near_z = static_cast<float>(dist_at(z_near_ndc));
+    *far_z = static_cast<float>(std::min(dist_at(z_far_ndc), 1e9));
+    return inverted;
+}
+}  // namespace
+
+bool temporal_camera_lens(bool inverted, bool depth_neg_one, float* near_z, float* far_z, float* fov_y) {
+    if (!temporal_camera_ready()) return false;
+    const Camera& c = st().cam;
+    float n = 0, f = 0;
+    if (lens_of(c, depth_neg_one, &n, &f) != inverted) return false;
+    *near_z = n;
+    *far_z = f;
+    *fov_y = static_cast<float>(2.0 * std::atan(1.0 / std::fabs(c.proj_u.at(1, 1))));
+    return true;
+}
+
 VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView color, VkImageView depth, VkImageLayout depth_layout, VkExtent2D render,
                               VkExtent2D out, bool depth_neg_one, bool is_hdr) {
     State& s = st();
@@ -642,18 +671,7 @@ VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView 
     f.mv_scale[1] = static_cast<float>(render.height);
     f.reset = reset;
     f.frame_ms = static_cast<float>(std::clamp(ms, 1.0, 100.0));
-    // near / far from the projection: NDC z(t) = (p22 * zsgn * t + p23) / (p32 * zsgn * t) for view distance t
-    const double a32 = std::fabs(cur.p32);
-    auto ndc_at = [&](double t) { return (cur.p22 * cur.zsgn * t + cur.p23) / (a32 * t); };
-    const bool inverted = ndc_at(1.0) > ndc_at(1000.0);
-    const double z_near_ndc = inverted ? 1.0 : (depth_neg_one ? -1.0 : 0.0), z_far_ndc = inverted ? (depth_neg_one ? -1.0 : 0.0) : 1.0;
-    auto dist_at = [&](double z) {
-        const double den = z * a32 - cur.p22 * cur.zsgn;
-        const double t = std::fabs(den) > 1e-12 ? cur.p23 / den : 1e9;
-        return (t > 0 && std::isfinite(t)) ? t : 1e9;
-    };
-    f.near_z = static_cast<float>(dist_at(z_near_ndc));
-    f.far_z = static_cast<float>(std::min(dist_at(z_far_ndc), 1e9));
+    const bool inverted = lens_of(cur, depth_neg_one, &f.near_z, &f.far_z);
     f.depth_inverted = inverted;
     f.is_hdr = is_hdr;
     f.fov_y = static_cast<float>(2.0 * std::atan(1.0 / std::fabs(cur.proj_u.at(1, 1))));

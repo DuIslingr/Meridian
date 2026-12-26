@@ -11,6 +11,7 @@
 #pragma once
 #include <volk.h>
 
+#include <cmath>
 #include <cstdint>
 
 namespace nxrt::gfx {
@@ -48,7 +49,16 @@ struct TaauPrepFrame {
     float mv_scale[2] = {}, mv_offset[2] = {};
     float depth_base[2] = {}, depth_ratio[2] = {1, 1};
     float mv_base[2] = {}, mv_ratio[2] = {1, 1};
+    float shift[2] = {};   // whole texels: output texel t is the input's t + shift (the edge repeats)
 };
+// The SDK upscalers want a jitter of at most half a texel; the game's is that at its own size, and several texels of a scaled target. Moves the
+// whole texels of `jitter` into the returned shift: texel t + shift shows the scene where texel t would with the jitter that is left.
+inline void split_jitter(float jitter[2], float shift[2]) {
+    for (int i = 0; i < 2; ++i) {
+        shift[i] = std::round(jitter[i]);
+        jitter[i] -= shift[i];
+    }
+}
 
 class Taau {
 public:

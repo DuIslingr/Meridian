@@ -23,9 +23,9 @@ struct TaauPush {
 static_assert(sizeof(TaauPush) == 104, "push block of taau.comp");
 
 struct PrepPush {
-    float in_size[2], in_base[2], mv_scale[2], mv_offset[2], depth_base[2], depth_ratio[2], mv_base[2], mv_ratio[2];
+    float in_size[2], in_base[2], mv_scale[2], mv_offset[2], depth_base[2], depth_ratio[2], mv_base[2], mv_ratio[2], shift[2];
 };
-static_assert(sizeof(PrepPush) == 64, "push block of taau_prep.comp");
+static_assert(sizeof(PrepPush) == 72, "push block of taau_prep.comp");
 
 constexpr uint32_t kReset = 1, kDepthInverted = 2, kMotionOut = 4, kMask = 8, kSpatial = 16;
 
@@ -213,6 +213,7 @@ void Taau::record_prep(VkCommandBuffer cb, VkDescriptorSet set, const TaauPrepFr
     copy2(p.depth_ratio, f.depth_ratio);
     copy2(p.mv_base, f.mv_base);
     copy2(p.mv_ratio, f.mv_ratio);
+    copy2(p.shift, f.shift);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, prep_pipe_);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, prep_layout_, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cb, prep_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);

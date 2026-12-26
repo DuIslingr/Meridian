@@ -69,20 +69,26 @@ inline bool real_data_available() {
     return a.good() && b.good();
 }
 
-// Host memory for pools: a pagefile-backed section viewed twice, like the runtime's heap (the back end imports the second view).
+// Host memory for pools: a pagefile-backed section viewed twice, like the runtime's heap (the back end imports the second view). Linux GPU drivers import
+// only anonymous memory (VK_ERROR_INVALID_EXTERNAL_HANDLE for a section), so there it is private memory, as the heap is ([memory] heap_section).
 struct HostMem {
     HANDLE section = nullptr;
     uint8_t* view = nullptr;
     size_t size = 0;
     bool alloc(size_t n) {
         size = (n + 0xfff) & ~size_t(0xfff);
+#if !defined(_WIN32)
+        view = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        return view != nullptr;
+#endif
         section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, static_cast<DWORD>(static_cast<uint64_t>(size) >> 32), static_cast<DWORD>(size), nullptr);
         if (!section) return false;
         view = static_cast<uint8_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, size));
         return view != nullptr;
     }
     void release() {
-        if (view) UnmapViewOfFile(view);
+        if (view && section) UnmapViewOfFile(view);
+        else if (view) VirtualFree(view, 0, MEM_RELEASE);
         if (section) CloseHandle(section);
         view = nullptr;
         section = nullptr;

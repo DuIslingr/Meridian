@@ -1579,6 +1579,10 @@ public:
             reset_contexts();
             follow_size_active_ = follow_size;
         }
+        if (f.depth_inverted != inverted_) {   // a flag of the context
+            reset_contexts();
+            inverted_ = f.depth_inverted;
+        }
         if (follow_size && !slot_for(f.render, f.out)) {
             failed_ = true;
             return false;
@@ -1732,7 +1736,7 @@ private:
         // path can be A/B'd against the plain non-linear one the NS1 recomp's FSR 4.1.2 runs on this same driver.
         const FsrFlags fl = read_fsr_flags();
         non_linear_ = fl.non_linear;
-        uint32_t create_flags = FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
+        uint32_t create_flags = inverted_ ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u;
         if (fl.hdr) create_flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
         if (fl.auto_exposure) create_flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
         if (fl.non_linear) create_flags |= FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
@@ -1769,8 +1773,8 @@ private:
             std::lock_guard<std::mutex> lk(g_ver_mu);
             g_active_version = version_.empty() ? "FSR 3" : version_;
         }
-        NXLOG_I(kTag, "context made: %s, %ux%u -> %ux%u, inverted depth, hdr %d, auto exposure %d", name(), render.width, render.height,
-                out.width, out.height, (cd.flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) ? 1 : 0,
+        NXLOG_I(kTag, "context made: %s, %ux%u -> %ux%u, %s depth, hdr %d, auto exposure %d", name(), render.width, render.height,
+                out.width, out.height, inverted_ ? "inverted" : "forward", (cd.flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) ? 1 : 0,
                 (cd.flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) ? 1 : 0);
         if (active_slot_) {   // the context belongs to its slot from here on; ctx_ must not own (and later destroy) it
             active_slot_->ctx = ctx_;
@@ -1854,6 +1858,7 @@ private:
     uint64_t slot_tick_ = 0;
     uint32_t seen_gen_ = 0;
     bool follow_size_active_ = false;
+    bool inverted_ = true;      // the depth direction the contexts were made for
 
     ffxContext ctx_ = nullptr;
     VkExtent2D max_render_ = {}, max_out_ = {};

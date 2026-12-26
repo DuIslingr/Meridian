@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "api_dlss.h"
+#include "extras/taau.h"
 #include "nvn_app.h"
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
@@ -658,6 +659,53 @@ NXTEST(jittered_static_scene_converges) {
                 last[0], last[1]);
     CHECK(last[0] < 0.75 * first[0]);
     CHECK(last[0] < 0.8 * last[1]);
+}
+
+// Xenoblade 3 at [upscale] render_quality = native: the scene is drawn at the output's size, three times the game's own, so the game's jitter is up
+// to 1.5 texels. The SDK upscalers get it as whole texels moved in their input and at most half a texel of jitter (extras::split_jitter). The
+// upscaler is the configured one: NXRT_DLSS_UPSCALER = fsr3 runs FSR on it. Depth runs forward (near 0), as in that game.
+NXTEST(jitter_of_several_texels_holds_still) {
+    for (const float j : {0.0f, 0.49f, 0.5f, -0.75f, 1.17f, -1.5f}) {
+        float jitter[2] = {j, -j}, shift[2];
+        nxrt::extras::split_jitter(jitter, shift);
+        CHECK(std::fabs(jitter[0]) <= 0.5f && std::fabs(jitter[1]) <= 0.5f);
+        CHECK(jitter[0] + shift[0] == j && jitter[1] + shift[1] == -j);
+    }
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 64;
+    REQUIRE(app.init(o));
+    constexpr int kSize = 256;
+    double change[2] = {}, error[2] = {};
+    for (const bool frame_by_frame : {false, true}) {
+        Pass ps(app, kSize, kSize, kSize, kSize);
+        REQUIRE(ps.ok());
+        REQUIRE(ps.init(0, 0x2));   // motion vectors at the render size, depth not inverted
+        std::vector<float> prev;
+        for (uint32_t frame = 0; frame < 48; ++frame) {
+            float jx, jy;
+            halton_jitter(frame, &jx, &jy);
+            jx *= 3.0f;
+            jy *= 3.0f;
+            std::vector<float> c(static_cast<size_t>(kSize) * kSize * 4, 1.0f);
+            for (int y = 0; y < kSize; ++y)
+                for (int x = 0; x < kSize; ++x) {
+                    float* p = &c[(static_cast<size_t>(y) * kSize + x) * 4];
+                    p[0] = p[1] = p[2] = scene(x + 0.5f - jx, y + 0.5f - jy);
+                }
+            ps.set_color(c);
+            ps.evaluate(jx, jy, frame == 0 || frame_by_frame);
+            std::vector<float> cur = output_red(ps);
+            if (frame >= 40) change[frame_by_frame] += mean_change(cur, prev) / 8.0;
+            prev = std::move(cur);
+        }
+        error[frame_by_frame] = error_vs_scene(ps);
+        ps.d.n_finalize(ps.net());
+    }
+    std::printf("    %s: mean change between frames %.5f (%.5f with a reset every frame), mean error %.4f (%.4f)\n", be::dlss_upscaler_in_use(),
+                change[0], change[1], error[0], error[1]);
+    CHECK(change[0] < 0.25 * change[1]);
 }
 
 // The history follows the motion vectors: a scene panning right by one render pixel a frame is tracked with the game's vectors (previous
