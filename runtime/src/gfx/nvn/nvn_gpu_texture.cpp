@@ -77,6 +77,7 @@ struct TexGpu {
     bool early = false, up_hashed = false;              // up_hashed: up_hash is the content hash of the storage the last upload read
     uint64_t up_hash = 0;
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
+    uint32_t drawn_at = 0, drawn_run = 0;               // present of the last GPU write, and how many presents in a row had one (tex_drawn_steadily)
     float scale = 1.0f;                                 // resolution scale: base is the NVN size times this ([gfx] render_scale, render targets only)
     bool scale_blocked = false;                         // was scaled, brought back to 1 (bound as a storage image, or paired with an unscaled target)
     std::map<std::array<uint32_t, 12>, VkImageView> views;
@@ -2299,10 +2300,24 @@ void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level) {
     if (g && g->sparse) sparse_bind_for_copy(t, *g, layer, level);
 }
 
+// A target the game draws frame after frame: a draw left out of it is made up for by the next frame. Not one that was only just drawn for the
+// first time in a while: a picture the game draws once and then shows (XC3's loading screen tips, the picture in a save) would stay blank.
+constexpr uint32_t kDrawnGap = 8, kDrawnSteady = 4;
+bool tex_drawn_steadily(Texture* t) {
+    const TexGpu* g = t ? t->gpu : nullptr;
+    if (!g) return true;       // no image: nothing is drawn into it
+    const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+    return g->drawn_run >= kDrawnSteady && now - g->drawn_at <= kDrawnGap;
+}
+
 void tex_mark_gpu_written(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
     ++g->h_gpu_writes;
+    if (const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed)); !g->drawn_run || now != g->drawn_at) {
+        g->drawn_run = g->drawn_run && now - g->drawn_at <= kDrawnGap ? g->drawn_run + 1 : 1;
+        g->drawn_at = now;
+    }
     g->gpu_written = true;
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
 }
@@ -3130,15 +3145,26 @@ void texture_registered(Texture* t) { texprep::on_registered(t); }
 
 // Copies every level of a render target back into the game's storage (block-linear, tiled with tegra::tile). Only when the GPU
 // image holds the newest data: it exists, it was written by the GPU (or uploaded) and the CPU did not write since. Pitch-linear,
-// transcoded, depth and format-fallback textures are not read back.
+// transcoded, depth and format-fallback textures are not read back. An image that is not made as the game asked for it (another size:
+// render_scale; float16: tex_promote_float) is first blitted into one that is: the game reads its own size and format.
 bool download_texture(Texture* t) {
     if (!t || !active() || !t->mem || !t->fmt || !t->block_linear) return false;
     TexGpu* g = t->gpu;
-    if (!g || g->failed || g->depth || g->transcoded || g->sparse || g->format != t->fmt->vk) return false;
-    if (g->scale != 1.0f) {
-        static int logged = 0;
-        if (logged++ < 10) NXLOG_W(kTag, "texture %u: a scaled render target is not read back into game memory", t->id);
-        return false;
+    if (!g || g->failed || g->depth || g->transcoded || g->sparse || (g->format != t->fmt->vk && !g->promoted)) return false;
+    const bool convert = g->scale != 1.0f || g->format != t->fmt->vk;
+    if (convert) {
+        const auto can = [](VkFormat f, VkFormatFeatureFlags want) {
+            VkFormatProperties p = {};
+            vkGetPhysicalDeviceFormatProperties(device().physical(), f, &p);
+            return (p.optimalTilingFeatures & want) == want;
+        };
+        if (g->type != VK_IMAGE_TYPE_2D || shape_of(*t).samples > 1 ||
+            !can(g->format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
+            !can(t->fmt->vk, VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+            static int logged = 0;
+            if (logged++ < 10) NXLOG_W(kTag, "texture %u: a scaled render target of this kind is not read back into game memory", t->id);
+            return false;
+        }
     }
     if (t->cpu_dirty.load()) return false;
     if (!(g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || g->layout == VK_IMAGE_LAYOUT_UNDEFINED) return false;
@@ -3148,11 +3174,33 @@ bool download_texture(Texture* t) {
 
     finish();   // earlier submissions must be done before the copy reads the image
     gfx::Buffer rb;
+    gfx::Image own;      // convert: the picture as the game made it
     run_frame_sync([&](Frame& f) {
+        const Shape s = shape_of(*t);
+        std::string err;
+        if (convert && device().create_image(make_desc(s, t->fmt->vk, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0), &own, &err) != VK_SUCCESS) {
+            NXLOG_W(kTag, "texture %u: no image to read it back through (%s)", t->id, err.c_str());
+            return;
+        }
         if (device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &rb, "nvn texture readback") != VK_SUCCESS)
             return;
         const VkImageLayout prev = g->layout;
         move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (convert) {
+            image_barrier(f.cb, own.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, s.levels, 0, s.layers);
+            std::vector<VkImageBlit> blits;
+            for (uint32_t l = 0; l < std::min(s.levels, g->levels); ++l) {
+                const VkExtent3D a = level_extent(g->base, l), b = level_extent(s.base, l);
+                VkImageBlit r = {};
+                r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, std::min(s.layers, g->layers)};
+                r.srcOffsets[1] = {static_cast<int32_t>(a.width), static_cast<int32_t>(a.height), 1};
+                r.dstOffsets[1] = {static_cast<int32_t>(b.width), static_cast<int32_t>(b.height), 1};
+                blits.push_back(r);
+            }
+            vkCmdBlitImage(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, own.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           static_cast<uint32_t>(blits.size()), blits.data(), VK_FILTER_LINEAR);
+            image_barrier(f.cb, own.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, s.levels, 0, s.layers);
+        }
         std::vector<VkBufferImageCopy> regions;
         for (uint32_t l = 0; l < L.levels; ++l) {
             const tegra::LevelLayout& lv = L.layout.levels[l];
@@ -3162,10 +3210,11 @@ bool download_texture(Texture* t) {
             r.imageExtent = {lv.width, lv.height, lv.depth};
             regions.push_back(r);
         }
-        vkCmdCopyImageToBuffer(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, static_cast<uint32_t>(regions.size()),
+        vkCmdCopyImageToBuffer(f.cb, convert ? own.image : g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, static_cast<uint32_t>(regions.size()),
                                regions.data());
         move_layout(f, *g, prev);
     });
+    if (own.image) device().destroy_image(own);   // run_frame_sync has waited for the GPU
     if (!rb) return false;
     device().invalidate_buffer(rb);
     std::vector<uint8_t> lin(static_cast<size_t>(size));

@@ -5181,7 +5181,9 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         ++g_rs.keys;
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
-        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl); }
+        bool once = false;            // a target that is not drawn every frame: this draw is not skipped while its pipeline is built
+        for (uint32_t i = 0; i < S.ncolor && !once; ++i) once = S.color_tex[i] && !tex_drawn_steadily(S.color_tex[i].get());
+        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, once); }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;
@@ -6742,6 +6744,15 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
         }
     }
     VkPipeline pipe = compute_pipeline(cs, *pl);
+    if (!pipe) {                      // still being built: waited for when it writes an image that is not written every frame
+        bool once = false;
+        for (const BindingDesc& d : pl->bindings) {
+            if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || !d.shader->refl.bindings[d.index].written) continue;
+            const TexResolved r = resolve_image(d);
+            if (r.tex && !tex_drawn_steadily(r.tex)) { once = true; break; }
+        }
+        if (once) pipe = compute_pipeline(cs, *pl, true);
+    }
     if (!pipe) return;
     vkCmdBindPipeline(F->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     g_bound_pipeline = VK_NULL_HANDLE;

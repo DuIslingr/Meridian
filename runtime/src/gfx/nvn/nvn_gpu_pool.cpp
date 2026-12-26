@@ -2083,7 +2083,9 @@ std::shared_ptr<void> mirror_capture_take() {
     std::unique_lock<std::mutex> wb_lk(g_wb_mu, std::defer_lock);
     if (pools_unshared()) wb_lk.lock();
     CapArena* a = nullptr;
-    int64_t poll_ns = 0, copy_ns = 0;
+    int64_t poll_ns = 0, copy_ns = 0, slow_ns = 0;
+    uint64_t n_pages = 0, slow_bytes = 0, slow_pages = 0;
+    const auto t_locked = std::chrono::steady_clock::now();
     for (Mirror* mp : g_mirrors) {
         Mirror& m = *mp;
         if (!m.ww || !mem::ww::region_is_vamm(m.ww) || !mirror_has_any_chunk(m)) continue;   // heap pools & empty mirrors skipped
@@ -2091,7 +2093,10 @@ std::shared_ptr<void> mirror_capture_take() {
         const auto tp0 = std::chrono::steady_clock::now();
         mem::ww::capture_poll(m.ww, pages);
         const auto tp1 = std::chrono::steady_clock::now();
-        poll_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(tp1 - tp0).count();
+        const int64_t one_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tp1 - tp0).count();
+        poll_ns += one_ns;
+        n_pages += pages.size();
+        if (one_ns > slow_ns) { slow_ns = one_ns; slow_bytes = m.pg->size; slow_pages = pages.size(); }
         if (m.unshared) wb_drop_own(m, pages);
         if (pages.empty()) continue;
         if (!std::is_sorted(pages.begin(), pages.end())) std::sort(pages.begin(), pages.end());
@@ -2117,6 +2122,14 @@ std::shared_ptr<void> mirror_capture_take() {
         copy_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - tp1).count();
     }
     const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (ns > 8'000'000) {       // the game's thread stood here for a frame: say where
+        static int logged = 0;
+        if (logged++ < 100)
+            NXLOG_I("nvn.pool", "capture took %.1f ms: %.1f before the scan, %.1f scan, %.1f copy; %llu pages; slowest pool: %.1f ms for %llu MB, %llu pages",
+                    ns / 1e6, std::chrono::duration<double, std::milli>(t_locked - t0).count(), poll_ns / 1e6, copy_ns / 1e6,
+                    static_cast<unsigned long long>(n_pages), slow_ns / 1e6, static_cast<unsigned long long>(slow_bytes >> 20),
+                    static_cast<unsigned long long>(slow_pages));
+    }
     g_cap_take_ns.fetch_add(ns, std::memory_order_relaxed);
     g_cap_take_poll_ns.fetch_add(poll_ns, std::memory_order_relaxed);
     g_cap_take_copy_ns.fetch_add(copy_ns, std::memory_order_relaxed);

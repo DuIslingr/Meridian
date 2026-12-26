@@ -119,7 +119,8 @@ struct GraphicsKey {
 
 
 // The pipeline for a key, created on first use (logged; counters). Null on failure (the draw is skipped).
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
+// `must`: the draw is not repeated by the next frame (tex_drawn_steadily), so it is never skipped while its pipeline is built.
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, bool must = false);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
 
@@ -170,7 +171,7 @@ struct PrewarmStats {
     double wait_ms = 0;
 };
 PrewarmStats prewarm_stats();
-VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout);
+VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout, bool must = false);
 VkShaderModule shader_module(const ShaderInfo* s);
 // [nvn] spv_hot (ShaderCache::hot_poll): the shader's SPIR-V words were replaced in place. Drops the modules made from the old words and every
 // pipeline that used it, so the next draw builds them from the new ones; the program layouts stay (the interface did not change). Waits for the

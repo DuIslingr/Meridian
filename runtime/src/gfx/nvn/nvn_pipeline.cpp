@@ -1506,7 +1506,7 @@ bool must_run(const GraphicsKey& key) {
 }
 }  // namespace
 
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, bool must) {
     const uint64_t h = key.hash();
     GfxFastSlot& fs = g_gfx_fast[h & (kGfxFastSlots - 1)];
     if (fs.gen == g_gfx_fast_gen && fs.hash == h && fs.key == key) {
@@ -1521,7 +1521,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     for (auto& e : bucket)
         if (e.first == key) {
             counters().pipeline_cache_hits.fetch_add(1, std::memory_order_relaxed);
-            if (e.up && !e.second && e.up->state.load(std::memory_order_acquire) == 0 && (!gpl_frames_flowing() || must_run(key))) {
+            if (e.up && !e.second && e.up->state.load(std::memory_order_acquire) == 0 && (!gpl_frames_flowing() || must || must_run(key))) {
                 // built in the background, and the game is loading or the draw must run: build or wait for it here, like a build at the draw would
                 auto pj = g_gfx_pending.find(e.up.get());
                 if (pj != g_gfx_pending.end()) async_need(pj->second);
@@ -1552,7 +1552,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     }
     std::shared_ptr<PipeUpgrade> up;
     bool pending = false;
-    const bool wait = must_run(key);
+    const bool wait = must || must_run(key);
     pipe = gpl_link(key, layout, later ? nullptr : &up, wait ? nullptr : &pending); // linked from shader parts compiled ahead (null: not eligible or a part failed)
     if (later) up = later;
     prewarm_record(key);                         // every key a draw asked for: the next run builds it from boot
@@ -1597,10 +1597,11 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     return pipe;
 }
 
-VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
+VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout, bool must) {
     ensure_cache();
     // a dispatch that writes buffers and no image is waited for (must_run): image passes are drawn again by the next frame
-    const auto skippable = [cs] {
+    const auto skippable = [cs, must] {
+        if (must) return false;
         bool image = false;
         for (const DescriptorBinding& b : cs->refl.bindings) image |= b.used && b.type == DescriptorType::StorageImage;
         return image || !writes_buffer(cs);

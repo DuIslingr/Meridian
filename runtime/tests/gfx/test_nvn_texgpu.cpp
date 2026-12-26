@@ -686,6 +686,74 @@ NXTEST(download_render_target_after_clear) {
     teardown(r);
 }
 
+// ---- 10b: a target rendered at another size is read back at the size the game made it --------------------------------------------
+NXTEST(download_scaled_render_target) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    {
+        Tex x;
+        CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 1, NVN_FORMAT_RGBA8)));
+        Texture* t = x.t.get();
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            CHECK(gpu::tex_rescale(t, f, 2.0f, "test"));
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkClearColorValue c = {};
+            const float rgba[4] = {64.0f / 255.0f, 128.0f / 255.0f, 200.0f / 255.0f, 1.0f};
+            std::memcpy(c.float32, rgba, sizeof rgba);
+            const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(f.cb, gpu::tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &range);
+            gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            gpu::tex_mark_gpu_written(t);
+        });
+        CHECK_EQ(gpu::tex_scale(t), 2.0f);
+        CHECK(gpu::download_texture(t));
+        std::vector<uint8_t> lin(static_cast<size_t>(x.L.layout.linear_size), 0);
+        tegra::untile(x.L.desc, x.L.layout, x.mem.data(), lin.data());
+        const uint8_t want[4] = {64, 128, 200, 255};
+        size_t bad = 0;
+        for (size_t i = 0; i + 4 <= static_cast<size_t>(64 * 64 * 4); i += 4)
+            if (std::memcmp(&lin[i], want, 4) != 0) ++bad;
+        CHECK_MSG(bad == 0, (std::to_string(bad) + " texels differ from the clear colour").c_str());
+        CHECK_EQ(gpu::tex_scale(t), 2.0f);           // the image itself stays as it was
+    }
+    teardown(r);
+}
+
+// ---- 10c: a target counts as drawn every frame only after a few presents in a row -------------------------------------------------
+NXTEST(targets_drawn_once_are_told_from_steady_ones) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    {
+        Tex x;
+        CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 16, 16, 1, 1, NVN_FORMAT_RGBA8)));
+        Texture* t = x.t.get();
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+        gpu::run_on_render_thread([&] {
+            auto& presents = gpu::counters().presents;
+            gpu::tex_mark_gpu_written(t);
+            gpu::tex_mark_gpu_written(t);                  // two passes in one frame are one frame
+            CHECK(!gpu::tex_drawn_steadily(t));
+            for (int i = 0; i < 2; ++i) { presents.fetch_add(1); gpu::tex_mark_gpu_written(t); }
+            CHECK(!gpu::tex_drawn_steadily(t));
+            presents.fetch_add(2);                         // every other frame counts too
+            gpu::tex_mark_gpu_written(t);
+            CHECK(gpu::tex_drawn_steadily(t));
+            presents.fetch_add(100);                       // and after a pause it starts again
+            CHECK(!gpu::tex_drawn_steadily(t));
+            gpu::tex_mark_gpu_written(t);
+            CHECK(!gpu::tex_drawn_steadily(t));
+        });
+    }
+    teardown(r);
+}
+
 // ---- 11: a format the device cannot make: null, counted once --------------------------------------------------------------------
 NXTEST(failure_no_format) {
     Rig r;

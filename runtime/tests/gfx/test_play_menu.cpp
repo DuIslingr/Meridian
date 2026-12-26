@@ -69,12 +69,13 @@ void frame(play::UiHost& host) {
 }
 
 // The height of the rows on each tab, in tab order: display, graphics, audio, controls, gameplay, overlay. Leaves the page on the first tab.
-std::vector<float> tab_heights(play::UiHost& host, uint32_t hide, int max_fps = 0) {
+std::vector<float> tab_heights(play::UiHost& host, uint32_t hide, int max_fps = 0, const play::GameDefaults* own = nullptr) {
     static game::Info info;
     info = game::Info{};
     info.menu_hide = hide;
     info.present_interval_hz = 60;
     info.max_fps = max_fps;
+    info.play_defaults = own;
     const game::Info* before = game::current();
     game::set_current(&info);
     std::vector<float> out;
@@ -129,6 +130,24 @@ NXTEST(limits_above_60_are_offered_when_the_game_can_run_them) {
     nxrt::config_set("play", "max_fps", "60");      // turned off in the ini
     const float turned_off = tab_heights(host, game::kHideFpsAbovePace, 120)[0];
     CHECK_EQ(turned_off, at_60);
+    nxrt::config_clear();
+}
+
+NXTEST(a_games_own_settings_show_under_their_switch) {
+    nxrt::config_clear();
+    Headless ui;
+    FakeHost host;
+    static constexpr play::GameToggle toggle[] = {{.id = "far", .section = "game", .key = "far", .default_val = true, .label_en = "Far", .experimental = false}};
+    static constexpr play::GameChoiceOption values[] = {{"2", "2x", "2x"}, {"3", "3x", "3x"}};
+    static constexpr play::GameChoice choice[] = {{.id = "how_far", .section = "game", .key = "how_far", .parent_key = "far", .label_en = "How far", .options = values, .option_count = 2}};
+    static constexpr play::GameDefaults defaults = {.toggles = toggle, .toggle_count = 1, .choices = choice, .choice_count = 1};
+    const float none = tab_heights(host, 0)[4];
+    const float on = tab_heights(host, 0, 0, &defaults)[4];
+    nxrt::config_set("game", "far", "false");
+    const float off = tab_heights(host, 0, 0, &defaults)[4];
+    std::printf("    gameplay tab: %.0f, with the switch %.0f, switched off %.0f\n", none, on, off);
+    CHECK(off > none + 20);     // the switch
+    CHECK(on > off + 20);       // and its value while it is on
     nxrt::config_clear();
 }
 

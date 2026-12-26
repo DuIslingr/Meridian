@@ -320,6 +320,8 @@ void pool_texture_remade(Texture* t);
 VkImageLayout tex_layout(Texture* t);
 // The texture has been (or is about to be) written by the GPU: no more uploads from memory until the CPU writes it.
 void tex_mark_gpu_written(Texture* t);
+// The GPU has been writing it in each of the last few presents. False: what is drawn into it now may never be drawn again.
+bool tex_drawn_steadily(Texture* t);
 void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level);   // a sparse texture: bind the mapped tiles a copy writes
 VkImage tex_image(Texture* t);
 VkFormat tex_vk_format(Texture* t);
