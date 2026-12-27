@@ -5005,6 +5005,7 @@ void vs_writes_note(const ProgLayout& pl) {
         if (d.nvn_stage != kFragment && d.nvn_stage != kCompute && storage_range_of(d, &lo, &hi) && d.shader->refl.bindings[d.index].written) g_vs_wrote.emplace_back(lo, hi);
 }
 
+#include "nvn_xfb_rec.inc"   // [nvn] xfb_rec: a record of the feedback sections (off by default)
 bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* topo_out) {
     rs_start();
     const ShaderInfo* vs = S.stage[kVertex];
@@ -5449,7 +5450,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         if (xb.ok) {
             if (!xb_copy) gpu_wrote(S.xfb[0].addr, S.xfb[0].size ? S.xfb[0].size : xb.avail, kWriteXfb);
             if (!g_xfb_counter) {
-                if (device().create_buffer(kXfbSlots * kXfbSlotBytes, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Upload,
+                if (device().create_buffer(kXfbSlots * kXfbSlotBytes, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload,
                                            &g_xfb_counter, "nvn xfb counter") != VK_SUCCESS)
                     g_xfb_counter = gfx::Buffer();
             }
@@ -5596,6 +5597,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     rs_mark(kRsVb);
     ++g_rs.draws;
     ++g_split_since;          // [nvn] split_draws
+    xfb_rec_draw(mode);
     return true;
 }
 
@@ -6073,6 +6075,7 @@ void snapshot_instances(uint32_t first_instance, uint32_t instances) {
 
 void do_draw_arrays(const P_DrawArrays& p) {
     count_primitives(p.mode, p.count, p.instance_count);
+    if (g_xfb_active) xfb_rec_step(p.count, 0);
     VkPrimitiveTopology topo;
     if (!begin_draw(static_cast<int>(p.mode), false, 0, &topo)) { counters().draws_skipped.fetch_add(1); return; }
     snapshot_instances(p.base_instance, std::max<uint32_t>(1, p.instance_count));
@@ -6491,15 +6494,17 @@ void do_draw_xfb(const P_DrawXfb& p) {
     if (!g_xfb_counter || it == g_xfb_slot_of.end() || !g_xfb_slot_written[it->second]) {
         TRACE("DrawTransformFeedback control %llx: the section wrote nothing", static_cast<unsigned long long>(p.control));   // zero bytes: zero vertices
         counters().draws_skipped.fetch_add(1);
+        xfb_rec_skip(it == g_xfb_slot_of.end() ? "unknown control" : "nothing written", p.control);
         return;
     }
     if (prim_conversion(static_cast<int>(p.mode)) != PrimConversion::None) { note_unsupported("DrawTransformFeedback of a quad/polygon/line-loop primitive"); return; }
     const uint32_t slot = it->second;
     g_xfb_slot_used[slot] = ++g_xfb_use;
+    if (g_xfb_active) xfb_rec_step(0, p.control);
     end_pass();
     memory_barrier(F->cb);   // the section's writes (feedback buffer, counter) before the vertex fetch and the indirect read
     VkPrimitiveTopology topo;
-    if (!begin_draw(static_cast<int>(p.mode), false, 0, &topo)) { counters().draws_skipped.fetch_add(1); return; }
+    if (!begin_draw(static_cast<int>(p.mode), false, 0, &topo)) { counters().draws_skipped.fetch_add(1); xfb_rec_skip("draw refused", p.control); return; }
     earlyz_refuse_indirect("DrawTransformFeedback");   // [nvn] earlyz: only the direct paths issue the pre-pass geometry
     uint32_t stride = g_key_attr_count ? S.stream[g_key_binding[0]].stride : 0;
     for (uint32_t b = 0; !stride && b < 16; ++b) stride = S.stream[b].stride;
@@ -8475,8 +8480,10 @@ void run_list(const CmdList& list, int depth) {
                     g_xfb_active = true;
                     g_xfb_have_counter = false;
                     g_dirty |= kPipe | kDesc;
+                    xfb_rec_begin(p.address);
                 } else if (r.op() == Op::EndXfb) {
                     xfb_end_in_pass();
+                    xfb_rec_end();
                     g_xfb_active = false;
                     g_xfb_have_counter = false;
                     g_dirty |= kPipe | kDesc;
