@@ -34,7 +34,7 @@ spirv_harness --version                                           # raised when 
 | `harness/` | the program; `translator/` builds Ryujinx's shader translator with the `.patch` files applied to copies |
 | `ampere/decoder` | instruction decoder for the Switch 2's Ampere shaders |
 | `ampere/frontend` | Ampere instructions to the translator's intermediate code |
-| `third_party/ryubing` | the three Ryujinx projects it needs, unmodified (MIT) |
+| `third_party/ryubing` | the three Ryujinx projects it needs (MIT), from Ryujinx Canary 1.4.4. `Ryujinx.Common` is cut down to what the translator uses; in `Ryujinx.Graphics.Shader`, `Instructions/InstEmitAttribute.cs` has the zero-register fix. All other changes are the `.patch` files |
 | `docs/`, `licenses/` | notes on Ampere and the thread-group size; licences of what this is built on |
 
 It comes from `tools/shaders` of [xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp). Changed here: vector stores that use the

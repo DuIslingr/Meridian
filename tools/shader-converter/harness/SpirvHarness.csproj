@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!-- Offline Maxwell/Ampere -> SPIR-V through Ryujinx's shader translator (MIT). translator/Ryujinx.Graphics.Shader.csproj builds it
-       from third_party/ryubing (unmodified files), with the patches in translator/ applied to copies of the files they touch. -->
+       from third_party/ryubing, with the patches in translator/ applied to copies of the files they touch. -->
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
