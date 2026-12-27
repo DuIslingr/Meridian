@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// A vertex buffer whose address is 2 modulo 4, with a packed colour next to the float position: what the opening of XC3's Future Redeemed
-// draws, and what hangs a Radeon card when the draw reads it in place. The picture is that of the aligned buffer, and the draws of a submission
-// share one copy. Real shaders of the game (position = attribute 0, colour = attribute 1); skipped when that data is not on this machine.
+// Vertex data whose address or stride is no multiple of its components: what the opening of XC3's Future Redeemed draws, and what hangs a Radeon
+// card when the draw reads it in place. The picture is that of the aligned data, and the draws of a submission share one copy. Data that only
+// looks odd (16-bit components) is read in place. Real shaders of the game (position = attribute 0, colour = attribute 1); skipped when that
+// data is not on this machine.
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
 #include "nvn_app.h"
+#include "nvn_format.h"
 NXTEST_GROUP(gfx_nvn_vertex_align)
 
 using namespace nvnapp;
@@ -14,10 +16,8 @@ using namespace nvnapp;
 namespace {
 
 constexpr int kW = 64, kH = 48;
-struct V { float p[4]; uint8_t c[4]; };
-static_assert(sizeof(V) == 20);
 
-bool draw_square(App& app, NVNprogram* prog, const App::Buf& vb, std::vector<uint8_t>* px) {
+bool draw_square(App& app, NVNprogram* prog, const App::Buf& vb, bool half_floats, int stride, std::vector<uint8_t>* px) {
     auto target = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
     const App::Buf out = app.make_buffer(kW * kH * 4);
     if (!target) return false;
@@ -34,11 +34,11 @@ bool draw_square(App& app, NVNprogram* prog, const App::Buf& vb, std::vector<uin
     api.nvnCommandBufferClearColor(c, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
     NVNvertexAttribState a[2];
     for (auto& s : a) api.nvnVertexAttribStateSetDefaults(&s);
-    api.nvnVertexAttribStateSetFormat(&a[0], NVN_FORMAT_RGBA32F, 0);
-    api.nvnVertexAttribStateSetFormat(&a[1], NVN_FORMAT_RGBA8, 16);
+    api.nvnVertexAttribStateSetFormat(&a[0], half_floats ? NVN_FORMAT_RGBA16F : NVN_FORMAT_RGBA32F, 0);
+    api.nvnVertexAttribStateSetFormat(&a[1], NVN_FORMAT_RGBA8, half_floats ? 8 : 16);
     NVNvertexStreamState s;
     api.nvnVertexStreamStateSetDefaults(&s);
-    api.nvnVertexStreamStateSetStride(&s, sizeof(V));
+    api.nvnVertexStreamStateSetStride(&s, stride);
     api.nvnCommandBufferBindVertexAttribState(c, 2, a);
     api.nvnCommandBufferBindVertexStreamState(c, 1, &s);
     NVNpolygonState ps;
@@ -91,7 +91,25 @@ size_t square_pixels(const std::vector<uint8_t>& px) {
 
 }  // namespace
 
-NXTEST(address_2_modulo_4) {
+NXTEST(component_sizes) {
+    using nxrt::nvn::vertex_component_bytes;
+    uint32_t n = 0;
+    CHECK(vertex_component_bytes(VK_FORMAT_R8_SNORM, &n) == 1 && n == 1);
+    CHECK(vertex_component_bytes(VK_FORMAT_R8G8_UINT, &n) == 1 && n == 2);
+    CHECK(vertex_component_bytes(VK_FORMAT_R8G8B8_UNORM, &n) == 1 && n == 3);
+    CHECK(vertex_component_bytes(VK_FORMAT_R8G8B8A8_SNORM, &n) == 1 && n == 4);
+    CHECK(vertex_component_bytes(VK_FORMAT_R16_UINT, &n) == 2 && n == 2);
+    CHECK(vertex_component_bytes(VK_FORMAT_R16G16_SFLOAT, &n) == 2 && n == 4);
+    CHECK(vertex_component_bytes(VK_FORMAT_R16G16B16_UNORM, &n) == 2 && n == 6);
+    CHECK(vertex_component_bytes(VK_FORMAT_R16G16B16A16_SFLOAT, &n) == 2 && n == 8);
+    CHECK(vertex_component_bytes(VK_FORMAT_R32_UINT, &n) == 4 && n == 4);
+    CHECK(vertex_component_bytes(VK_FORMAT_R32G32B32_SFLOAT, &n) == 4 && n == 12);
+    CHECK(vertex_component_bytes(VK_FORMAT_R32G32B32A32_SFLOAT, &n) == 4 && n == 16);
+    CHECK(vertex_component_bytes(VK_FORMAT_A2B10G10R10_SNORM_PACK32, &n) == 4 && n == 4);
+    CHECK(vertex_component_bytes(VK_FORMAT_B10G11R11_UFLOAT_PACK32, &n) == 4 && n == 4);
+}
+
+NXTEST(odd_address_and_stride) {
     if (!real_data_available()) { nxtest::skip("shader corpus / cache not found"); return; }
     App app;
     App::Opts o;
@@ -103,24 +121,34 @@ NXTEST(address_2_modulo_4) {
     auto prog = app.make_program({&vs, &fs});
     REQUIRE(prog != nullptr);
     const auto copies = [] { return nxrt::nvn::backend_stats().aligned_vertex_copies; };
-    const uint64_t before = copies();
     const float at[6][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.5f, 0.5f}, {-0.5f, -0.5f}, {0.5f, 0.5f}, {-0.5f, 0.5f}};
-    V quad[6];
-    for (int i = 0; i < 6; ++i) quad[i] = {{at[i][0], at[i][1], 0, 1}, {255, 128, 0, 255}};
-    const App::Buf aligned = app.make_buffer(sizeof quad, quad);
-    App::Buf odd = app.make_buffer(sizeof quad + 2);
-    std::memcpy(odd.ptr + 2, quad, sizeof quad);
-    odd.address += 2;
-    odd.size = sizeof quad;
-    std::vector<uint8_t> px;
-    REQUIRE(draw_square(app, prog.get(), aligned, &px));
-    CHECK_EQ(square_pixels(px), size_t(32 * 24));
-    CHECK_EQ(copies() - before, 0ull);
-    REQUIRE(draw_square(app, prog.get(), odd, &px));
-    CHECK_EQ(square_pixels(px), size_t(32 * 24));
-    CHECK_EQ(copies() - before, 1ull);
+    const uint8_t colour[4] = {255, 128, 0, 255};
+    struct Case { const char* what; int shift; bool half_floats; int stride; uint64_t copies; };
+    const Case cases[] = {{"aligned", 0, false, 20, 0}, {"address 2 modulo 4", 2, false, 20, 1}, {"stride 22", 0, false, 22, 1},
+                          {"both", 2, false, 22, 1},    {"address 1 modulo 4, stride 21", 1, false, 21, 1},
+                          {"16-bit components at 2 modulo 4, stride 14", 2, true, 14, 0}, {"16-bit components at 1 modulo 4", 1, true, 14, 1}};
+    for (const Case& k : cases) {
+        App::Buf b = app.make_buffer(static_cast<size_t>(k.stride) * 6 + 4);
+        std::memset(b.ptr, 0xEE, b.size);
+        b.ptr += k.shift;
+        b.address += static_cast<uint64_t>(k.shift);
+        b.size = static_cast<size_t>(k.stride) * 5 + (k.half_floats ? 12 : 20);   // the last vertex ends with its attributes
+        for (int i = 0; i < 6; ++i) {
+            uint8_t* v = b.ptr + i * k.stride;
+            const float p[4] = {at[i][0], at[i][1], 0, 1};
+            const uint16_t h[4] = {static_cast<uint16_t>(p[0] < 0 ? 0xB800 : 0x3800), static_cast<uint16_t>(p[1] < 0 ? 0xB800 : 0x3800), 0, 0x3C00};
+            if (k.half_floats) std::memcpy(v, h, 8); else std::memcpy(v, p, 16);
+            std::memcpy(v + (k.half_floats ? 8 : 16), colour, 4);
+        }
+        const uint64_t before = copies();
+        std::vector<uint8_t> px;
+        std::printf("    %s:", k.what);
+        REQUIRE(draw_square(app, prog.get(), b, k.half_floats, k.stride, &px));
+        CHECK_EQ(square_pixels(px), size_t(32 * 24));
+        CHECK_EQ(copies() - before, k.copies);
+    }
     const auto v = app.validation();
-    std::printf("    %llu copies, validation: %llu errors %s\n", static_cast<unsigned long long>(copies() - before), static_cast<unsigned long long>(v.errors), v.first_error.c_str());
+    std::printf("    validation: %llu errors %s\n", static_cast<unsigned long long>(v.errors), v.first_error.c_str());
     // (lavapipe: the stream-out pipelines built at start have a complaint of their own)
     CHECK(v.errors == 0 || v.first_error.find("PointSize-12588") != std::string::npos);
     app.shutdown();

@@ -411,4 +411,15 @@ bool vk_format_is_integer(VkFormat f) {
     }
 }
 
+uint32_t vertex_component_bytes(VkFormat f, uint32_t* texel) {
+    // the core formats are numbered by component size, then component count, with 7 numeric forms each (8 and 16 bits) or 3 (32 bits)
+    uint32_t comp = 4, n = 1;
+    if (f >= VK_FORMAT_R8_UNORM && f <= VK_FORMAT_R8G8_SRGB) comp = 1, n = f <= VK_FORMAT_R8_SRGB ? 1 : 2;
+    else if (f >= VK_FORMAT_R8G8B8_UNORM && f <= VK_FORMAT_B8G8R8A8_SRGB) comp = 1, n = f <= VK_FORMAT_B8G8R8_SRGB ? 3 : 4;
+    else if (f >= VK_FORMAT_R16_UNORM && f <= VK_FORMAT_R16G16B16A16_SFLOAT) comp = 2, n = (f - VK_FORMAT_R16_UNORM) / 7 + 1;
+    else if (f >= VK_FORMAT_R32_UINT && f <= VK_FORMAT_R32G32B32A32_SFLOAT) n = (f - VK_FORMAT_R32_UINT) / 3 + 1;
+    if (texel) *texel = comp * n;
+    return comp;
+}
+
 }  // namespace nxrt::nvn

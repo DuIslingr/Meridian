@@ -217,40 +217,11 @@ VkDescriptorSet g_bound_ds[5] = {};
 VkDescriptorSetLayout g_bound_ds_set_layout[5] = {};
 uint32_t g_bound_ds_push_bytes = 0;
 VkShaderStageFlags g_bound_ds_push_stages = 0;
-struct BoundVbSlot { VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0, size = 0, stride = 0; uint64_t nvn_addr = 0, nvn_size = 0; bool valid = false; };
+struct BoundVbSlot { VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0, size = 0, stride = 0; uint64_t nvn_addr = 0, nvn_size = 0; bool valid = false, copied = false; };
 VkCommandBuffer g_bound_vb_cb = VK_NULL_HANDLE;
 BoundVbSlot g_bound_vb[16] = {};
 uint32_t g_vb_safe_mask = 0;    // bit b set when bound VB slot b is already GPU-safe (VRAM mirror, SnapMap snapshot, or dummy)
 
-// Vertex buffers whose address is no multiple of 4. NVN takes them; Vulkan wants every attribute aligned to its component size, and Radeon cards
-// (RDNA) hang on a packed attribute (RGBA8) read from such an address: XC3's Future Redeemed opening, a model whose vertices start at ...1e.
-// The draws read an aligned copy instead, one per range and submission.
-struct AlignedVb { uint64_t addr = 0, size = 0; UploadAlloc copy; };
-std::vector<AlignedVb> g_aligned_vb;   // of this submission (its upload memory)
-bool align_vertex_buffer(uint64_t addr, uint64_t size, BufRef* br) {
-    if (!(br->offset & 3) || !br->ok || !F) return false;
-    const uint64_t n = std::min<uint64_t>(size, br->avail);
-    const AlignedVb* hit = nullptr;
-    for (const AlignedVb& a : g_aligned_vb)
-        if (a.addr == addr && a.size == n) { hit = &a; break; }
-    if (!hit) {
-        const uint8_t* host = static_cast<const uint8_t*>(host_ptr(addr));
-        UploadAlloc u = host && n ? F->upload(n, 16) : UploadAlloc();
-        if (!u) { *br = BufRef{dummy_buffer(), 0, 65536, false, true}; return false; }   // no picture of it, but no hang either
-        std::memcpy(u.ptr, host, static_cast<size_t>(n));
-        g_aligned_vb.push_back({addr, n, u});
-        hit = &g_aligned_vb.back();
-        counters().aligned_vertex_copies.fetch_add(1, std::memory_order_relaxed);
-        static bool said = false;
-        if (!said) {
-            said = true;
-            NXLOG_I(kTag, "vertex buffer at %llx (%llu bytes) is not 4-byte aligned: draws read an aligned copy (logged once)",
-                    static_cast<unsigned long long>(addr), static_cast<unsigned long long>(n));
-        }
-    }
-    *br = BufRef{hit->copy.buffer, hit->copy.offset, n, true, true};
-    return true;
-}
 VkCommandBuffer g_bound_ib_cb = VK_NULL_HANDLE;
 VkBuffer g_bound_ib_buf = VK_NULL_HANDLE;
 VkDeviceSize g_bound_ib_off = 0;
@@ -459,6 +430,66 @@ VkPrimitiveTopology g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 bool g_restart = false, g_restart_valid = false;
 uint32_t g_key_attr_count = 0;
 uint8_t g_key_binding[16] = {};
+
+// Vertex data that is not aligned to its components. NVN takes any address and stride; Vulkan wants each attribute at a multiple of its component
+// size, and Radeon cards (RDNA) hang on some that are not: the opening of XC3's Future Redeemed has a model whose vertices start at ...1e and one
+// with 34 bytes per vertex, both with floats. Such draws read a copy with an aligned address and stride, one per range and submission.
+bool first_time_key(const std::string& key);
+struct VbLayout {               // what the attributes of the bound pipeline read from one binding
+    uint8_t align = 1;          // the largest component
+    uint8_t ok_mod4 = 0xF;      // bit r: an address of r modulo 4 suits every attribute
+    uint32_t extent = 0;        // end of the last attribute in a vertex
+    void add(uint32_t offset, VkFormat f) {
+        uint32_t texel = 0;
+        const uint32_t c = vertex_component_bytes(f, &texel);
+        align = static_cast<uint8_t>(std::max<uint32_t>(align, c));
+        extent = std::max(extent, offset + texel);
+        for (uint32_t r = 0; r < 4; ++r)
+            if ((offset + r) % c) ok_mod4 &= static_cast<uint8_t>(~(1u << r));
+    }
+    bool suits(uint64_t addr, uint64_t stride) const { return ((ok_mod4 >> (addr & 3)) & 1) && stride % align == 0; }
+};
+VbLayout g_key_vb[16];
+struct AlignedVb { uint64_t addr = 0, size = 0; uint32_t from = 0, stride = 0, shift = 0; BufRef copy; };
+std::vector<AlignedVb> g_aligned_vb;   // of this submission (its upload memory)
+constexpr uint64_t kAlignedVbMax = 16ull << 20;   // a game may bind the rest of a large pool
+
+// The copy of [addr, +size) with `stride` bytes per vertex; *new_stride: of the copy. Not ok: no copy (the address cannot be made to suit).
+BufRef aligned_vertex_buffer(const VbLayout& l, uint64_t addr, uint64_t size, uint32_t stride, uint32_t* new_stride) {
+    const uint32_t ns = stride % l.align ? (std::max(stride, l.extent) + 3) & ~3u : stride;
+    const uint32_t shift = l.ok_mod4 ? static_cast<uint32_t>(std::countr_zero(l.ok_mod4)) : 0;
+    *new_stride = ns;
+    for (const AlignedVb& a : g_aligned_vb)
+        if (a.addr == addr && a.size == size && a.from == stride && a.stride == ns && a.shift == shift) return a.copy;
+    const auto once = [&](const char* what) {
+        if (first_time_key(std::string("vertex-align ") + what))
+            NXLOG_I(kTag, "vertex buffer at %llx (%llu bytes, %u per vertex) is not aligned to its components: %s (logged once)",
+                    static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size), stride, what);
+    };
+    if (!l.ok_mod4) { once("attributes at mixed offsets, read in place"); return {}; }
+    const BufRef src = resolve_buffer(addr, size);
+    const uint8_t* host = src.ok ? static_cast<const uint8_t*>(host_ptr(addr)) : nullptr;
+    uint64_t n = std::min<uint64_t>(size, src.avail);
+    if (n > kAlignedVbMax) { n = kAlignedVbMax; once("only its first 16 MiB are copied"); }
+    const uint64_t recs = ns != stride ? (n + stride - 1) / stride : 0;
+    const uint64_t bytes = recs ? recs * ns : n;
+    UploadAlloc u = host && n ? F->upload(bytes + shift, 16) : UploadAlloc();
+    BufRef out{dummy_buffer(), 0, 65536, true, true};   // no memory: no picture of it, but no hang either
+    if (u) {
+        uint8_t* to = u.ptr + shift;
+        if (!recs) std::memcpy(to, host, static_cast<size_t>(n));
+        for (uint64_t i = 0; i < recs; ++i) {
+            const uint64_t have = std::min<uint64_t>(ns, n - i * stride);
+            std::memcpy(to + i * ns, host + i * stride, static_cast<size_t>(have));
+            if (have < ns) std::memset(to + i * ns + have, 0, static_cast<size_t>(ns - have));
+        }
+        out = BufRef{u.buffer, u.offset + shift, bytes, true, true};
+        once(recs ? "draws read a copy with a wider stride" : "draws read an aligned copy");
+    }
+    counters().aligned_vertex_copies.fetch_add(1, std::memory_order_relaxed);
+    g_aligned_vb.push_back({addr, size, stride, ns, shift, out});
+    return out;
+}
 uint32_t g_key_inst_mask = 0;   // bit b set when current pipeline binding b is per-instance (divisor > 0)
 // Occlusion counter (NVN_COUNTER_TYPE_SAMPLES_PASSED): ResetCounter starts a Vulkan occlusion query outside any pass; it stays active across
 // the passes that follow (the console counts continuously); ReportCounter ends it and copies its 64-bit result into the report.
@@ -5250,9 +5281,11 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         g_key_attr_count = key.attr_count;
         g_key_dummy_binding = key.dummy_binding;
         g_key_inst_mask = 0;
+        for (VbLayout& l : g_key_vb) l = VbLayout();
         for (uint32_t i = 0; i < key.attr_count; ++i) {
             const uint8_t b = key.attr[i].binding;
             g_key_binding[i] = b;
+            if (b < 16) g_key_vb[b].add(key.attr[i].offset, static_cast<VkFormat>(key.attr[i].format));
             if (b < 16 && key.binding_instance[b] && !(g_key_dummy_binding && b == static_cast<uint8_t>(g_key_dummy_binding - 1)))
                 g_key_inst_mask |= 1u << b;
         }
@@ -5583,22 +5616,27 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 // Size 0 is an empty binding (resolving it would mean the rest of the pool).
                 const bool empty_vb = !vb.addr || vb.size == 0;
                 const VkDeviceSize want_stride = empty_vb ? 0 : static_cast<VkDeviceSize>(S.stream[binding].stride);
-                if (!((vb_dirty_mask >> binding) & 1u) && cur.valid && cur.nvn_addr == vb.addr && cur.nvn_size == vb.size && cur.stride == want_stride)
+                const bool copied = !empty_vb && !g_key_vb[binding].suits(vb.addr, want_stride);
+                if (!copied && !cur.copied && !((vb_dirty_mask >> binding) & 1u) && cur.valid && cur.nvn_addr == vb.addr && cur.nvn_size == vb.size && cur.stride == want_stride)
                     continue;
-                BufRef br = !empty_vb ? resolve_read(vb.addr, vb.size, S.stream[binding].divisor > 0 ? kReadVertexInst : kReadVertex) : BufRef{dummy_buffer(), 0, 65536, false, true};
-                if (!empty_vb) align_vertex_buffer(vb.addr, vb.size, &br);
+                BufRef br;
+                uint32_t copy_stride = 0;
+                if (copied) br = aligned_vertex_buffer(g_key_vb[binding], vb.addr, vb.size, static_cast<uint32_t>(want_stride), &copy_stride);
+                const bool from_copy = br.ok;
+                if (!from_copy) br = !empty_vb ? resolve_read(vb.addr, vb.size, S.stream[binding].divisor > 0 ? kReadVertexInst : kReadVertex) : BufRef{dummy_buffer(), 0, 65536, false, true};
                 vbuf[binding] = br.buffer;
                 voff[binding] = br.offset;
-                vsize[binding] = !empty_vb ? std::min<VkDeviceSize>(vb.size, br.avail) : br.avail;
-                vstride[binding] = want_stride;
+                vsize[binding] = !empty_vb && !from_copy ? std::min<VkDeviceSize>(vb.size, br.avail) : br.avail;
+                vstride[binding] = from_copy ? copy_stride : want_stride;
                 if (br.snapped || empty_vb) g_vb_safe_mask |= 1u << binding;
                 else g_vb_safe_mask &= ~(1u << binding);
                 if (!cur.valid || cur.buf != vbuf[binding] || cur.off != voff[binding] || cur.size != vsize[binding] || cur.stride != vstride[binding]) {
-                    cur = {vbuf[binding], voff[binding], vsize[binding], vstride[binding], vb.addr, vb.size, true};
+                    cur = {vbuf[binding], voff[binding], vsize[binding], vstride[binding], vb.addr, vb.size, true, from_copy};
                     vchg_mask |= static_cast<uint16_t>(1u << binding);
                 } else {
                     cur.nvn_addr = vb.addr;
                     cur.nvn_size = vb.size;
+                    cur.copied = from_copy;
                 }
             }
         }

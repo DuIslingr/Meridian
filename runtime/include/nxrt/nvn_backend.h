@@ -136,7 +136,7 @@ bool prepare_shaders(const ShaderPrepareOptions& o, ShaderPrepareResult* r);
 
 struct BackendStats {
     uint64_t submits = 0, lists_replayed = 0, draws = 0, draws_skipped = 0, dispatches = 0, clears = 0, copies = 0, presents = 0;
-    uint64_t aligned_vertex_copies = 0;   // vertex buffers at an address that is no multiple of 4, copied for the draws of a submission
+    uint64_t aligned_vertex_copies = 0;   // vertex buffers not aligned to their components, copied for the draws of a submission
     uint64_t passes = 0, pass_breaks = 0, pipelines_created = 0, pipeline_cache_hits = 0, descriptor_sets = 0;
     uint64_t textures_created = 0, texture_uploads = 0, texture_upload_bytes = 0, bc7_transcodes = 0, textures_failed = 0;
     uint64_t pools_imported = 0, unresolved_addresses = 0, missing_handles = 0, unsupported_ops = 0;

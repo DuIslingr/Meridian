@@ -39,5 +39,8 @@ VkFormat vertex_format(int nvn_format);
 // A Vulkan integer colour/vertex format (UINT or SINT of 8, 16 or 32 bits and the packed 2-10-10-10 forms), and whether it is the signed one.
 bool vk_format_is_integer(VkFormat f);
 bool vk_format_is_signed_int(VkFormat f);
+// Bytes of one component of an uncompressed vertex format (a packed 32-bit format is one component of 4): what Vulkan wants an attribute's
+// address to be a multiple of. *texel (if given): the bytes of the whole attribute.
+uint32_t vertex_component_bytes(VkFormat f, uint32_t* texel = nullptr);
 
 }  // namespace nxrt::nvn
