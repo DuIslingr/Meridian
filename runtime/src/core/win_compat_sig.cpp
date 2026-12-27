@@ -93,7 +93,10 @@ thread_local bool tls_in_handler = false;
 
 // No-progress guard: a VEH that says CONTINUE_EXECUTION without fixing the cause re-faults at the same instruction.
 // After enough identical faults in a row the fault is passed on (SEH -> filter -> death) instead of looping forever.
-struct FaultStreak { uint64_t rip = 0, addr = 0; int n = 0; };
+// Identical includes access_lost_count(): when pages lost access since the last fault, this one can be a new fault on a page the
+// handler did repair. The write tracker does that to every page it arms again (mem/write_watch.cpp): a store that hits the same word
+// after each arm faults at the same rip and address every time, and was taken for a loop after 16 of them (2026-12-27).
+struct FaultStreak { uint64_t rip = 0, addr = 0, lost = 0; int n = 0; };
 thread_local FaultStreak tls_streak;
 
 // ---- signal -> Windows exception code -----------------------------------------------------------------------------------
@@ -437,8 +440,9 @@ void on_signal(int sig, siginfo_t* si, void* uc_) {
 
     // no-progress detection
     FaultStreak& st = tls_streak;
-    if (st.rip == ctx.Rip && st.addr == (uint64_t)rec.ExceptionInformation[1]) { if (st.n < 100) ++st.n; }
-    else { st.rip = ctx.Rip; st.addr = (uint64_t)rec.ExceptionInformation[1]; st.n = 1; }
+    const uint64_t lost = access_lost_count();   // before the handlers run: whatever takes the page away after their repair counts as new
+    if (st.rip == ctx.Rip && st.addr == (uint64_t)rec.ExceptionInformation[1] && st.lost == lost) { if (st.n < 100) ++st.n; }
+    else { st.rip = ctx.Rip; st.addr = (uint64_t)rec.ExceptionInformation[1]; st.lost = lost; st.n = 1; }
     const bool looping = st.n >= 16;
 
     EXCEPTION_POINTERS ep { &rec, &ctx };
