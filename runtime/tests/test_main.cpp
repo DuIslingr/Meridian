@@ -4,6 +4,7 @@
 
 #ifndef _WIN32
 #include "nxrt/win_compat.h"   // _putenv_s and the CRT helpers the mechanical <windows.h> rewrite routes here
+#include <atomic>
 #include <sys/personality.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -30,7 +31,7 @@ std::vector<Child>& children() {
     static std::vector<Child> v;
     return v;
 }
-static thread_local int t_failures = 0;
+static std::atomic<int> t_failures{0};      // from every thread: graphics tests check on the render thread
 static thread_local bool t_skipped = false;
 void fail(const char* file, int line, const char* expr, const std::string& detail) {
     std::printf("    FAILED %s:%d: %s %s\n", file, line, expr, detail.c_str());
@@ -190,7 +191,7 @@ static int run_all(int argc, char** argv) {
         c.fn();
         if (t_failures) {
             failed++;
-            std::printf("[ FAIL ] %s (%d check(s) failed)\n", full.c_str(), t_failures);
+            std::printf("[ FAIL ] %s (%d check(s) failed)\n", full.c_str(), t_failures.load());
         } else if (t_skipped) {
             skipped++;
             std::printf("[ SKIP ] %s\n", full.c_str());
