@@ -467,9 +467,8 @@ BufRef aligned_vertex_buffer(const VbLayout& l, uint64_t addr, uint64_t size, ui
                     static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size), stride, what);
     };
     if (!l.ok_mod4) { once("attributes at mixed offsets, read in place"); return {}; }
-    const BufRef src = resolve_buffer(addr, size);
-    const uint8_t* host = src.ok ? static_cast<const uint8_t*>(host_ptr(addr)) : nullptr;
-    uint64_t n = std::min<uint64_t>(size, src.avail);
+    uint64_t n = std::min<uint64_t>(size, pool_bytes_from(addr));
+    const uint8_t* host = n ? static_cast<const uint8_t*>(host_ptr(addr)) : nullptr;
     if (n > kAlignedVbMax) { n = kAlignedVbMax; once("only its first 16 MiB are copied"); }
     const uint64_t recs = ns != stride ? (n + stride - 1) / stride : 0;
     const uint64_t bytes = recs ? recs * ns : n;

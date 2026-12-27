@@ -2444,6 +2444,11 @@ BufRef resolve_storage_read(Frame& f, uint64_t gpu_address, uint64_t size, std::
     return resolve_buffer(gpu_address, size, from);
 }
 
+uint64_t pool_bytes_from(uint64_t gpu_address) {
+    const BufRef r = resolve_in_pool(gpu_address, 1, nullptr, nullptr, nullptr, /*need_import=*/false);
+    return r.ok ? r.avail : 0;
+}
+
 BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
     if (g_mirror_on && mirror_capture_on()) return mirror_capture_bind(gpu_address, size, false, false, use == kReadVertex);
     MemoryPool* mp = nullptr;

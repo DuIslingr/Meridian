@@ -4,6 +4,7 @@
 // looks odd (16-bit components) is read in place. Real shaders of the game (position = attribute 0, colour = attribute 1); skipped when that
 // data is not on this machine.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -127,8 +128,19 @@ NXTEST(odd_address_and_stride) {
     const Case cases[] = {{"aligned", 0, false, 20, 0}, {"address 2 modulo 4", 2, false, 20, 1}, {"stride 22", 0, false, 22, 1},
                           {"both", 2, false, 22, 1},    {"address 1 modulo 4, stride 21", 1, false, 21, 1},
                           {"16-bit components at 2 modulo 4, stride 14", 2, true, 14, 0}, {"16-bit components at 1 modulo 4", 1, true, 14, 1}};
+    const char* un = std::getenv("NXRT_NVN_POOL_UNSHARED");   // as the game runs, with NXRT_NVN_MIRROR_CAPTURE=1
+    const bool unshared = un && !std::strcmp(un, "1");
+    std::vector<std::unique_ptr<Pool>> pools;   // alive until the back end is gone
+    uint64_t imports = 0;
     for (const Case& k : cases) {
-        App::Buf b = app.make_buffer(static_cast<size_t>(k.stride) * 6 + 4);
+        // a pool of its own: nothing but the draw reads it
+        auto pool = app.make_pool(1 << 20);
+        REQUIRE(pool != nullptr);
+        App::Buf b;
+        b.size = static_cast<size_t>(k.stride) * 6 + 4;
+        b.ptr = pool->base();
+        b.address = app.api.nvnMemoryPoolGetBufferAddress(pool->obj.get());
+        pools.push_back(std::move(pool));
         std::memset(b.ptr, 0xEE, b.size);
         b.ptr += k.shift;
         b.address += static_cast<uint64_t>(k.shift);
@@ -146,7 +158,12 @@ NXTEST(odd_address_and_stride) {
         REQUIRE(draw_square(app, prog.get(), b, k.half_floats, k.stride, &px));
         CHECK_EQ(square_pixels(px), size_t(32 * 24));
         CHECK_EQ(copies() - before, k.copies);
+        // the copy is the CPU's work: it must not import the pool ([nvn] pool_unshared: each import slows down every later capture)
+        const uint64_t now = nxrt::nvn::backend_stats().pools_imported;
+        if (unshared && k.copies) CHECK_EQ(now, imports);
+        imports = now;
     }
+    std::printf("    pools imported: %llu\n", static_cast<unsigned long long>(imports));
     const auto v = app.validation();
     std::printf("    validation: %llu errors %s\n", static_cast<unsigned long long>(v.errors), v.first_error.c_str());
     // (lavapipe: the stream-out pipelines built at start have a complaint of their own)

@@ -151,6 +151,9 @@ BufRef resolve_command(uint64_t gpu_address, uint64_t size, bool write, std::sou
 // Bytes a command of f reads once (a texture's storage). With pool_unshared: uploaded, or the copy while a result there is on its way.
 BufRef resolve_storage_read(Frame& f, uint64_t gpu_address, uint64_t size, std::source_location from = std::source_location::current());
 bool pools_unshared();
+// Bytes the CPU can read from a GPU address on, to the end of its pool (0: in no pool). Never imports the pool: with pool_unshared an import
+// makes every later capture wait for the GPU.
+uint64_t pool_bytes_from(uint64_t gpu_address);
 void wb_apply(uint64_t done);             // [nvn] pool_unshared: results of finished submissions into the pools (read_completed calls it)
 void writeback_expect(uint64_t serial);   // ... and one to look after: applied as soon as it has run, also when nobody asks (nvn_gpu.cpp)
 // Plan the entire transfer before recording commands that reference a temporary buffer.
