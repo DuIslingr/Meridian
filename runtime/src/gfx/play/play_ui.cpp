@@ -2010,15 +2010,17 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
     pane_end(live);
 }
 
-// The GameChoice rows that belong to toggle `t`, indented under it; each cycles its options and writes the value live.
+// The GameChoice rows that belong to toggle `t`, indented under it; each cycles its options and writes the value live. With an empty toggle
+// the rows that belong to none, not indented.
 void draw_game_choices(const GameDefaults& gd, const GameToggle& t, Page& p) {
-    if (!gd.choices || gd.choice_count == 0 || !t.key) return;
+    if (!gd.choices || gd.choice_count == 0) return;
     bool indented = false;
     for (unsigned i = 0; i < gd.choice_count; ++i) {
         const GameChoice& c = gd.choices[i];
-        if (!c.id || !c.section || !c.key || !c.parent_key || !c.options || c.option_count == 0) continue;
-        if ((t.section && std::strcmp(c.section, t.section) != 0) || std::strcmp(c.parent_key, t.key) != 0) continue;
-        if (!indented) {
+        if (!c.id || !c.section || !c.key || !c.options || c.option_count == 0) continue;
+        if (!c.parent_key != !t.key) continue;
+        if (t.key && ((t.section && std::strcmp(c.section, t.section) != 0) || std::strcmp(c.parent_key, t.key) != 0)) continue;
+        if (!indented && t.key) {
             ImGui::Indent(px(22.0f));
             indented = true;
         }
@@ -2099,6 +2101,7 @@ void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
                 ImGui::Unindent(px(22.0f));
             }
         }
+        if (!experimental) draw_game_choices(*gd, GameToggle{}, p);
     };
 
     draw_game_toggles(false, "游戏体验增强 (实时生效)", "Game Enhancements (Live)");

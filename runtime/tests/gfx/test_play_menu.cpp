@@ -148,6 +148,9 @@ NXTEST(a_games_own_settings_show_under_their_switch) {
     std::printf("    gameplay tab: %.0f, with the switch %.0f, switched off %.0f\n", none, on, off);
     CHECK(off > none + 20);     // the switch
     CHECK(on > off + 20);       // and its value while it is on
+    static constexpr play::GameChoice own[] = {{.id = "how_fine", .section = "game", .key = "how_fine", .label_en = "How fine", .options = values, .option_count = 2}};
+    static constexpr play::GameDefaults with_own = {.toggles = toggle, .toggle_count = 1, .choices = own, .choice_count = 1};
+    CHECK(tab_heights(host, 0, 0, &with_own)[4] > off + 20);    // a value without a switch is there all the time
     nxrt::config_clear();
 }
 

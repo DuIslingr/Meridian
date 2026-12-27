@@ -356,12 +356,13 @@ struct GameChoiceOption {
     const char* label_en = nullptr;  // English label (UTF-8)
 };
 
-// A live multi-value nxrt.ini setting, drawn as a cycling row under its parent GameToggle while that toggle is on.
+// A live multi-value nxrt.ini setting, drawn as a cycling row under its parent GameToggle while that toggle is on; without a parent, after
+// the toggles.
 struct GameChoice {
     const char* id = nullptr;          // unique ImGui widget id
     const char* section = nullptr;     // nxrt.ini section, shared with the parent toggle
     const char* key = nullptr;         // nxrt.ini key
-    const char* parent_key = nullptr;  // the GameToggle key this row belongs to
+    const char* parent_key = nullptr;  // the GameToggle key this row belongs to; null: a row of its own
     const char* label_zh = nullptr;
     const char* label_en = nullptr;
     const char* desc_zh = nullptr;
