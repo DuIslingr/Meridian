@@ -452,6 +452,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 case "SUST": EmitSustAmpere(ctx, i); return;
             case "SUATOM": EmitSuatomAmpere(ctx, i, false); return;
             case "SUATOM.CAS": EmitSuatomAmpere(ctx, i, true); return;
+            case "SURED": EmitSuatomAmpere(ctx, i, false, false); return;
                 case "SULD": EmitSuldAmpere(ctx, i); return;
 
                 // ---- warp
@@ -1825,13 +1826,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ctx.ImageStore(type, format, TextureFlags.None, binding, sources.ToArray());
         }
 
-        static void EmitSuatomAmpere(EmitterContext ctx, SassInst i, bool cas)
+        static void EmitSuatomAmpere(EmitterContext ctx, SassInst i, bool cas, bool result = true)
         {
             // SUATOM[.CAS] Rd, [Ra], Rb, bank, handle  (HANDOVER 75): an atomic on an image through a handle, the operation in
             // bits 87..91 and the size in 73..76. A predicate result (81..84 != 7) is refused: no block the game sends uses one.
+            // SURED [Ra], Rb, bank, handle: the same fields, no result.
             IReadOnlyList<Op> o = i.Operands;
-            if (o.Count < 5 || o[0].Kind != OperandKind.Reg || o[1].Kind != OperandKind.Mem || o[2].Kind != OperandKind.Reg) throw Unsup("form");
-            if (((i.Hi >> 17) & 7) != 7) throw Unsup("predicate result");
+            if (!result) o = [default, .. o];
+            if (o.Count < 5 || (result && o[0].Kind != OperandKind.Reg) || o[1].Kind != OperandKind.Mem || o[2].Kind != OperandKind.Reg) throw Unsup("form");
+            if (result && ((i.Hi >> 17) & 7) != 7) throw Unsup("predicate result");
             string dim = i.Mods.FirstOrDefault(m => m is "1D" or "2D" or "3D" or "1D_BUFFER" or "1D_ARRAY" or "2D_ARRAY") ?? throw Unsup("shape");
             SamplerType type = dim switch
             {
@@ -1841,6 +1844,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int ra = o[1].Reg;
             if (ra >= 255 || o[1].IndexReg >= 0 || o[1].Offset != 0) throw Unsup("address");
             int bank = (int)o[3].ImmBits, handle = (int)o[4].ImmBits;
+            // only the 32-bit unsigned operand is known for certain without a result to compare
+            if (!result && ((i.Hi >> 9) & 0xf) != 0) throw Unsup("operand size");
             TextureFlags flags = cas ? TextureFlags.CAS : (int)((i.Hi >> 23) & 0xf) switch
             {
                 1 => TextureFlags.Minimum, 2 => TextureFlags.Maximum, 3 => TextureFlags.Increment, 4 => TextureFlags.Decrement,
@@ -1862,7 +1867,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             TextureFormat format = Ryujinx.Graphics.Shader.StructuredIr.ShaderProperties.GetTextureFormatAtomic(ctx.TranslatorContext.GpuAccessor, handle);
             SetBindingPair binding = ctx.ResourceManager.GetTextureOrImageBinding(Instruction.ImageAtomic, type, format, flags, CbufSlotOf(ctx, bank), handle);
             IrOperand res = ctx.ImageAtomic(type, format, flags, binding, sources.ToArray());
-            if (res != null) Dst(ctx, o[0], res);
+            if (result && res != null) Dst(ctx, o[0], res);
         }
 
         static void EmitSuldAmpere(EmitterContext ctx, SassInst i)

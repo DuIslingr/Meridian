@@ -157,7 +157,8 @@ std::vector<ProcBlock> snapshot_processes() {
     // second through iostreams kept the guard at ~20 % of a core.
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
-    static std::vector<ProcBlock> others;
+    // Never freed: the guard's thread still asks while the program's exit destroys the statics.
+    static std::vector<ProcBlock>& others = *new std::vector<ProcBlock>;
     static long long others_ns = 0;
     const long long now = now_ns_mono();
     const bool refresh_others = others.empty() || now - others_ns >= 1000000000ll;
@@ -188,7 +189,7 @@ std::vector<ProcBlock> snapshot_processes() {
             t.unique_thread = reinterpret_cast<PVOID>((uintptr_t)tid);
             pb.threads.push_back(t);
         }
-        static std::wstring my_name;
+        static std::wstring& my_name = *new std::wstring;
         if (my_name.empty())
             for (char ch : read_comm(pid)) my_name.push_back((wchar_t)(unsigned char)ch);
         pb.name = my_name;

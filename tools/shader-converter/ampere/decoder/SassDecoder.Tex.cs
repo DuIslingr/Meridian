@@ -90,6 +90,14 @@ namespace Nx.Shaders.Ampere
         // and the emitter reads them, so nothing is lost to a spelling here. 0x595 is the compare-and-swap form.
         Op12(0x593, c => Suatom(c, false));
         Op12(0x595, c => Suatom(c, true));
+        // SURED: the same without a result (XC3 counts pixels by brightness into a 12-cell image with it).
+        Op12(0x59f, c =>
+        {
+            c.Op = "SURED";
+            c.Mod(ImgDim[c.I(61, 3)]);
+            c.Add(MemOp(c, c.I(24, 8), null, -1, 0), c.R(32));  // [Ra] address, Rb the operand
+            TexHandle(c, false);                                // bank, handle
+        });
         }
 
         static string Channels(int m)
