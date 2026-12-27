@@ -1139,6 +1139,8 @@ DWORD UnDecorateSymbolName(const char* name, char* out, DWORD max_len, DWORD fla
 // through nxrt_rec_. Limitations (documented for reviewers): sigsetjmp-based — C++ destructors do NOT run when the
 // handler fires, so the try body must live in a function with no live objects that need destruction across the fault
 // (the original SEH sites only read the exception record and return error codes).
+// The block may be left in any way (return, break, a C++ exception): NX_TRY_SCOPE unlinks the frame. It is unlinked already while the
+// NX_CATCH body runs, so a fault in there goes to the outer block, as with __except.
 #include <csetjmp>
 struct NX_TRY_FRAME {
     sigjmp_buf buf;
@@ -1148,12 +1150,19 @@ struct NX_TRY_FRAME {
     NX_TRY_FRAME* prev;
 };
 NX_TRY_FRAME* nxrt_seh_push(NX_TRY_FRAME* storage);   // links storage into this thread's try stack, returns storage
-void nxrt_seh_pop(NX_TRY_FRAME* frame);               // unlinks
+void nxrt_seh_pop(NX_TRY_FRAME* frame);               // unlinks; nothing to do when a caught fault unlinked it before
+struct NX_TRY_SCOPE {
+    NX_TRY_FRAME frame;
+    NX_TRY_SCOPE() { ::nxrt_seh_push(&frame); }
+    ~NX_TRY_SCOPE() { ::nxrt_seh_pop(&frame); }
+    NX_TRY_SCOPE(const NX_TRY_SCOPE&) = delete;
+    NX_TRY_SCOPE& operator=(const NX_TRY_SCOPE&) = delete;
+};
 
 #define NX_TRY                                                        \
     do {                                                              \
-        NX_TRY_FRAME nxrt_frame__;                                    \
-        NX_TRY_FRAME* nxrt_frame_ = ::nxrt_seh_push(&nxrt_frame__);   \
+        NX_TRY_SCOPE nxrt_scope_;                                     \
+        NX_TRY_FRAME* const nxrt_frame_ = &nxrt_scope_.frame;         \
         if (sigsetjmp(nxrt_frame_->buf, 1) == 0) {
 #define NX_CATCH                                                      \
         } else {                                                      \
@@ -1161,7 +1170,6 @@ void nxrt_seh_pop(NX_TRY_FRAME* frame);               // unlinks
             EXCEPTION_POINTERS* nxrt_ep_ = &nxrt_frame_->pointers;
 #define NX_END_TRY                                                    \
         }                                                             \
-        ::nxrt_seh_pop(nxrt_frame_);                                  \
     } while (0)
 
 // Shorthands for the two SEH filter shapes the codebase uses:
@@ -1171,7 +1179,7 @@ void nxrt_seh_pop(NX_TRY_FRAME* frame);               // unlinks
 #define NX_SEH_CATCH_IS(CODE, H)      NX_CATCH { if (nxrt_rec_->ExceptionCode != (CODE)) ::nxrt_seh_continue_search(); H; } NX_END_TRY
 
 // Re-offers the fault being handled in an NX_CATCH body to the outer chain (the CONTINUE_SEARCH branch of a
-// Windows filter): unlinks this frame and dispatches the same record to the VEH list, outer try frames, filter.
+// Windows filter): dispatches the same record to the VEH list, outer try frames, filter.
 void nxrt_seh_continue_search();
 
 // RaiseException: dispatches the synthetic exception through the same VEH -> NX_TRY -> filter chain as a real fault.

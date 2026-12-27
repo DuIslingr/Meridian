@@ -188,11 +188,10 @@ __declspec(noinline) bool write_passes_or_faults(uint64_t addr) {
         return true;
     }
 #else
-    volatile bool faulted = false;     // no return inside NX_TRY: it would leave the frame linked
     NX_TRY {
         store_word(addr);
-    } NX_SEH_CATCH_IS(EXCEPTION_ACCESS_VIOLATION, faulted = true);
-    return faulted;
+        return false;
+    } NX_SEH_CATCH_IS(EXCEPTION_ACCESS_VIOLATION, return true);
 #endif
 }
 
@@ -206,11 +205,10 @@ __declspec(noinline) bool read_passes_or_faults(uint64_t addr) {
         return true;
     }
 #else
-    volatile bool faulted = false;     // no return inside NX_TRY: it would leave the frame linked
     NX_TRY {
         load_word(addr);
-    } NX_SEH_CATCH_IS(EXCEPTION_ACCESS_VIOLATION, faulted = true);
-    return faulted;
+        return false;
+    } NX_SEH_CATCH_IS(EXCEPTION_ACCESS_VIOLATION, return true);
 #endif
 }
 
