@@ -26,6 +26,7 @@
 #include "nvn_gpu.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_hudless.h"
+#include "nvn_pipeline.h"
 #include "nvn_texdata.h"
 #include "nvn_texprep.h"
 #include "nvn_texture_layout.h"
@@ -599,6 +600,77 @@ NXTEST(sampler_tuning) {
         set_tuning(0, 1.0f);
         CHECK(gpu::sampler_for(Lin) == lin0);
     });
+    teardown(r);
+}
+
+// ---- 8c: samplers kept by the replay and in the pool descriptor sets follow a tuning change without a new registration ------------
+NXTEST(kept_samplers_follow_tuning) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().sampler_anisotropy) std::printf("    anisotropy is not available on this GPU: its step is skipped\n");
+    gpu::run_frame_sync([&](Frame& f) {
+        struct Reset {
+            ~Reset() {
+                gfx::tuning().anisotropy.store(0);
+                gfx::tuning().lod_bias.store(0.0f);
+                gfx::tuning().upscale_lod_bias.store(0.0f);
+            }
+        } reset;
+        auto sp = Ref<be::SamplerPool>(new be::SamplerPool());
+        auto tp = Ref<be::TexturePool>(new be::TexturePool());
+        tp->entries.resize(4);
+        SamplerInfo material;      // what the upscaler's bias applies to: the game asked for anisotropy
+        material.min_filter = NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR;
+        material.mag_filter = NVN_MAG_FILTER_LINEAR;
+        material.max_anisotropy = 4;
+        SamplerInfo nearest;
+        nearest.min_filter = NVN_MIN_FILTER_NEAREST;
+        nearest.mag_filter = NVN_MAG_FILTER_NEAREST;
+        sp->entries = {material, nearest};
+        sp->used = {1, 1};
+        pool_note_change(*sp, 0);
+        pool_note_change(*sp, 1);
+
+        const bool sets = gpu::pool_set_layout() != VK_NULL_HANDLE;
+        std::vector<Texture*> prep;
+        gpu::pool_textures_to_prepare(tp.get(), prep);
+        const VkSampler first = gpu::replay_pool_sampler(sp.get(), 0), near0 = gpu::replay_pool_sampler(sp.get(), 1);
+        CHECK(first != VK_NULL_HANDLE);
+        if (sets) {
+            CHECK(gpu::pool_set(tp.get(), sp.get(), f) != VK_NULL_HANDLE);
+            gpu::pool_textures_to_prepare(tp.get(), prep);
+            CHECK(!gpu::pool_state_moved(tp.get(), sp.get()));
+        }
+        auto changed = [&](const char* what) {
+            const VkSampler now = gpu::replay_pool_sampler(sp.get(), 0);
+            std::printf("    %s: sampler %s\n", what, now == first ? "kept" : "new");
+            CHECK(now != first);
+            CHECK(now == gpu::sampler_for(material));
+            CHECK(gpu::replay_pool_sampler(sp.get(), 1) == near0);
+            if (sets) {
+                CHECK(gpu::pool_state_moved(tp.get(), sp.get()));
+                CHECK(gpu::pool_set(tp.get(), sp.get(), f) != VK_NULL_HANDLE);
+                CHECK(!gpu::pool_state_moved(tp.get(), sp.get()));
+            }
+        };
+        gfx::tuning().upscale_lod_bias.store(-0.5f);
+        changed("upscaler bias");
+        gfx::tuning().upscale_lod_bias.store(0.0f);
+        CHECK(gpu::replay_pool_sampler(sp.get(), 0) == first);
+        gfx::tuning().lod_bias.store(-0.5f);
+        changed("LOD bias");
+        gfx::tuning().lod_bias.store(0.0f);
+        if (r.dev->features().sampler_anisotropy) {
+            gfx::tuning().anisotropy.store(16);
+            changed("anisotropy");
+        }
+        gpu::replay_pool_sampler(nullptr, 0);
+    });
+    gpu::finish();
+    gpu::run_on_render_thread([] { gpu::pool_sets_shutdown(); });
     teardown(r);
 }
 

@@ -374,8 +374,18 @@ VkImageView tex_present_view_linear(Texture* t, bool* decoded);
 VkImageView dummy_view(VkImageViewType type, bool depth_compare);
 VkImageView dummy_view(VkImageViewType type, bool depth_compare, int component);
 VkSampler dummy_sampler();
+// The display settings and the upscaler's mip bias that sampler_for works into a sampler (nxrt/gfx_tuning.h). Whoever keeps an answer of
+// sampler_for keeps the tuning it was made with, and asks again when sampler_tuning() differs.
+struct SamplerTuning {
+    int aniso = 0;
+    float bias = 0.0f, up_bias = 0.0f;
+    bool operator==(const SamplerTuning&) const = default;
+};
+SamplerTuning sampler_tuning();
 // Sampler for the NVN sampler state (cached forever). Never null.
 VkSampler sampler_for(const SamplerInfo& s);
+// For tests: the sampler the replay binds for sampler `id` of a pool, from its copy of the pool. A null pool empties the replay's copies.
+VkSampler replay_pool_sampler(SamplerPool* sp, uint32_t id);
 // Buffer <-> image copies with the NVN conventions (used by the replay for CopyBufferToTexture etc.).
 // Debug: the content of level 0 / layer 0 of a texture the GPU has written, as a PNG (HDR values squashed with x / (1 + x), integer
 // formats show their low bytes as colour) and its per-channel statistics. Render thread; waits for the GPU. False: not dumpable.

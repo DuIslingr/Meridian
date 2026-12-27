@@ -1673,8 +1673,7 @@ struct TpoolSnap {
 struct SpoolSnap {
     Ref<SamplerPool> pool;
     uint64_t version = ~0ull;
-    int aniso = -1;
-    float bias = 1e9f;
+    SamplerTuning tune;       // what the entries' Vulkan samplers were made with
     struct Entry {
         SamplerInfo smp;
         VkSampler vk = VK_NULL_HANDLE;
@@ -1685,13 +1684,11 @@ struct SpoolSnap {
     void sync(SamplerPool* sp) {
         if (!sp) return;
         const uint64_t v = sp->version_atomic.load(std::memory_order_acquire);
-        const int a = nxrt::gfx::tuning().anisotropy.load(std::memory_order_relaxed);
-        const float b = nxrt::gfx::tuning().lod_bias.load(std::memory_order_relaxed);
-        if (pool.get() == sp && version == v && aniso == a && bias == b) return;
+        const SamplerTuning now = sampler_tuning();
+        if (pool.get() == sp && version == v && tune == now) return;
         if (pool.get() == sp && version == v) {
             for (Entry& e : entries) e.vk = VK_NULL_HANDLE;
-            aniso = a;
-            bias = b;
+            tune = now;
             return;
         }
         std::shared_lock<std::shared_mutex> lk(sp->lock);
@@ -1709,7 +1706,7 @@ struct SpoolSnap {
                     entries[id].vk = VK_NULL_HANDLE;
                 }
             }
-            if (aniso != a || bias != b) {
+            if (tune != now) {
                 for (Entry& e : entries) e.vk = VK_NULL_HANDLE;
             }
         } else {
@@ -1722,8 +1719,7 @@ struct SpoolSnap {
             }
         }
         version = nv;
-        aniso = a;
-        bias = b;
+        tune = now;
     }
     VkSampler get_vk(uint32_t sid) {
         Entry& e = entries[sid];
@@ -8959,6 +8955,12 @@ void replay_shutdown() {
     replay_scene_shutdown();
     replay_workbench_shutdown();
     g_fb_clone_n.store(0, std::memory_order_relaxed);
+}
+
+VkSampler replay_pool_sampler(SamplerPool* sp, uint32_t id) {
+    if (!sp) { g_spool_snap.clear(); return VK_NULL_HANDLE; }
+    SpoolSnap* snap = g_spool_snap.sync(sp);
+    return id < snap->entries.size() && snap->entries[id].used ? snap->get_vk(id) : VK_NULL_HANDLE;
 }
 
 // Gauge (nxrt/gauge.h): reads the atomic mirror above, never the map. Removed before the globals are destroyed.

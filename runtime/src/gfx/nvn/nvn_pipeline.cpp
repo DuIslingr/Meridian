@@ -1728,6 +1728,7 @@ struct PoolCopy {
     VkDescriptorSet set = VK_NULL_HANDLE;
     bool written = false;                       // every element written once
     uint64_t tex_version = 0, smp_version = 0;  // the registrations it holds
+    SamplerTuning tune;                         // the filtering its samplers were made with
     uint64_t used = 0, used_before = 0;         // serial of the last submission that bound it, and of the one before that
     std::vector<uint32_t> pending;              // texture ids holding the dummy until their texture is in its sampled layout
 };
@@ -1944,6 +1945,7 @@ bool pending_ready(const PoolCopy& c, TexturePool* tp) {
 void update_copy(PoolCopy& c, TexturePool* tp, SamplerPool* sp) {
     std::vector<uint32_t> ids;
     uint64_t tv = 0, sv = 0;
+    const SamplerTuning tune = sampler_tuning();
     if (!c.written) {
         changed_since(tp, 0, &tv, ids);
         changed_since(sp, 0, &sv, ids);
@@ -1959,7 +1961,7 @@ void update_copy(PoolCopy& c, TexturePool* tp, SamplerPool* sp) {
         } else {
             write_pool_textures(c, tp, nullptr);
         }
-        if (changed_since(sp, c.smp_version, &sv, ids)) {
+        if (changed_since(sp, c.smp_version, &sv, ids) && c.tune == tune) {
             ids.erase(std::remove_if(ids.begin(), ids.end(), [](uint32_t id) { return id >= kPoolSamplerCount; }), ids.end());
             if (!ids.empty()) write_pool_samplers(c, sp, &ids);
         } else {
@@ -1968,6 +1970,7 @@ void update_copy(PoolCopy& c, TexturePool* tp, SamplerPool* sp) {
     }
     c.tex_version = tv;
     c.smp_version = sv;
+    c.tune = tune;
 }
 
 PoolPair* pool_pair(TexturePool* tp, SamplerPool* sp) {
@@ -2080,7 +2083,7 @@ VkDescriptorSet pool_set(TexturePool* tp, SamplerPool* sp, Frame& f) {
     const uint64_t tv = version_of(tp), sv = version_of(sp);
     if (pp->cur >= 0) {
         const PoolCopy& c = pp->copies[static_cast<size_t>(pp->cur)];
-        if (c.written && c.tex_version == tv && c.smp_version == sv && !pending_ready(c, tp)) return bind(pp->cur);
+        if (c.written && c.tex_version == tv && c.smp_version == sv && c.tune == sampler_tuning() && !pending_ready(c, tp)) return bind(pp->cur);
     }
     // a set no submission in flight (nor this open recording) reads: prefer the current idle copy if valid, else any idle copy
     const uint64_t done = poll_completed();
@@ -2232,7 +2235,7 @@ bool pool_state_moved(TexturePool* tp, SamplerPool* sp) {
         if (p->tp.get() != tp || p->sp.get() != sp) continue;
         if (p->cur < 0) return true;
         const PoolCopy& c = p->copies[static_cast<size_t>(p->cur)];
-        return c.tex_version != version_of(tp) || c.smp_version != version_of(sp) || pending_ready(c, tp);
+        return c.tex_version != version_of(tp) || c.smp_version != version_of(sp) || c.tune != sampler_tuning() || pending_ready(c, tp);
     }
     return true;
 }
