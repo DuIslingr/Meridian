@@ -12,6 +12,7 @@
 // Everything above "the runtime cache" is plain C++ with no dependency on the rest of the runtime.
 #pragma once
 
+#include "nvn_shader_convert.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -332,7 +333,13 @@ public:
     // load_stub. Null if the hash has no usable .spv. Any thread.
     const ShaderInfo* load_stub(const std::string& hash);
     void release_stub_spirv(const ShaderInfo* s);   // frees the words; the caller guarantees nobody is using them (single threaded point)
+    // Shaders without a translation are translated by this program as they are asked for, and kept in the cache (nvn_shader_convert.h). Call
+    // it before find() is used. "" = off: such a shader stays missing.
+    void set_converter(const std::string& program);
+    // A cache folder for a converter to fill: `dir` with a results.tsv of only the header line. True if it is there afterwards.
+    static bool create_empty(const std::string& dir);
     size_t loaded() const;   // ShaderInfos built so far
+    size_t converted() const;   // of those, translated in this run
     size_t missing() const;  // hashes asked for that have no usable .spv (or do not reflect)
     bool is_open() const;
     const std::string& dir() const;
@@ -343,6 +350,9 @@ private:
     // `record`: the resources column of this block's results.tsv line, or null.
     const ShaderInfo* load(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size,
                            const std::string* record);
+    // The converter's answer for a block the cache lacks: SPIR-V in `spv`, its resources column in `record`. False: not translated.
+    bool convert(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size, std::string& spv, std::string& record);
+    void keep_converted(const std::string& hash, const ConvertedShader& shader);   // <dir>/<hash>.spv, its results.tsv line, the index
     // hot_poll: the .spv read again (same post-processing as load(): the resources record, the NVN2 compute table, the pool arrays), and put
     // in place only when same_interface() accepts it. False (logged) otherwise: the words on disk are then not a drop-in for these.
     bool reload_spirv(ShaderInfo& s, const std::string& hash);
@@ -400,6 +410,8 @@ private:
     mutable std::mutex lock_;
     std::string dir_;
     bool open_ = false;
+    std::unordered_set<std::string> converted_;                             // translated in this run (lock_)
+    std::mutex keep_mu_;                                                    // one writer of results.tsv
     std::string results_;                                                   // results.tsv, read once
     int resources_col_ = -1;                                                // column index of "resources"
     std::unordered_map<std::string, std::pair<size_t, size_t>> lines_;     // hash -> (offset, length) in results_
@@ -407,6 +419,7 @@ private:
     std::unordered_set<uintptr_t> bad_controls_;                           // malformed control pointers (logged once)
     std::unordered_map<std::string, std::unique_ptr<ShaderInfo>> stubs_;   // load_stub (see there); null: no usable .spv
     size_t loaded_ = 0, missing_ = 0;
+    std::unique_ptr<ShaderConverter> converter_;                            // last: its reader thread ends before the members it uses go
 };
 
 // The process-wide cache. Opens itself on first use from config [nvn] shader_cache (environment NXRT_NVN_SHADER_CACHE);

@@ -29,6 +29,16 @@ NXTEST(speed_changes_carry_on_from_the_value_reached) {
     CHECK_EQ(w.apply(1105), 1405ull);
 }
 
+NXTEST(a_change_before_the_last_one_took_effect) {
+    Warp w;
+    w.set_speed(900, 4, 100);           // from 1000 on
+    w.set_speed(910, 1, 100);           // a button right after it: from 1100 on
+    CHECK_EQ(w.apply(950), 950ull);
+    CHECK_EQ(w.apply(1010), 1040ull);
+    CHECK_EQ(w.apply(1100), 1400ull);
+    CHECK_EQ(w.apply(1110), 1410ull);
+}
+
 NXTEST(the_game_clock_never_goes_back_across_changes) {
     Warp w;
     std::atomic<bool> stop{false}, back{false};
@@ -40,9 +50,9 @@ NXTEST(the_game_clock_never_goes_back_across_changes) {
             last = t;
         }
     });
-    for (int i = 0; i < 100; ++i) {
-        w.set_speed(nxrt::kernel::raw_system_tick(), i % 2 ? 1 : 4, nxrt::kernel::tick_hz() / 200);
-        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+    for (int i = 0; i < 60; ++i) {
+        w.set_speed(nxrt::kernel::raw_system_tick(), i % 2 ? 1 : 4, nxrt::kernel::tick_hz() / 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // closer together than the change is ahead
     }
     stop.store(true);
     reader.join();

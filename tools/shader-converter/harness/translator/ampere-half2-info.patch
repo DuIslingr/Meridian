@@ -1,0 +1,15 @@
+Ryujinx shader translator: operand types of the packed half instructions (ampere-half2-instruction.patch).
+Applied at build time by translator/Ryujinx.Graphics.Shader.csproj to a copy under the build
+folder. The Ryujinx code in the context lines is MIT.
+--- a/StructuredIr/InstructionInfo.cs
++++ b/StructuredIr/InstructionInfo.cs
+@@ -133,6 +133,9 @@
+             Add(Instruction.VoteAll,                  AggregateType.Bool,   AggregateType.Bool);
+             Add(Instruction.VoteAllEqual,             AggregateType.Bool,   AggregateType.Bool);
+             Add(Instruction.VoteAny,                  AggregateType.Bool,   AggregateType.Bool);
++            Add(Instruction.HalfAdd2x16,              AggregateType.U32,    AggregateType.U32,     AggregateType.U32);
++            Add(Instruction.HalfFusedMultiplyAdd2x16, AggregateType.U32,    AggregateType.U32,     AggregateType.U32,     AggregateType.U32);
++            Add(Instruction.HalfShuffle2x16,          AggregateType.U32,    AggregateType.U32,     AggregateType.U32);
+ #pragma warning restore IDE0055
+         }
+ 

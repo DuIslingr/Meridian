@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -292,6 +294,106 @@ NXTEST(corpus_all_blocks_through_shader_cache) {
 // The preload pack (nvn_shaders.cpp "the preload pack") round trip: a cache whose order file lists 40 real shaders writes
 // <dir>.preload.pack.new after its boot preload; the next cache renames it to preload.pack and serves those shaders from it with the
 // .spv files gone. Real .spv files because load_stub reflects them; skipped without a shader cache.
+// A converter that ends at once, one that talks nonsense and one that never answers: the shader is missing, as without a converter, and
+// the game goes on. Needs no real converter.
+NXTEST(converter_that_does_not_work) {
+#ifdef _WIN32
+    nxtest::skip("no shader converter on Windows");
+#else
+    const std::string hash = "0123456789abcdef";
+    uint8_t code[64] = {}, ctrl[0x880];
+    make_control(ctrl, sizeof code, 0, 0);
+    auto ask = [&](const std::string& program, int ms) {
+        int kept = 0;
+        ShaderConverter c(program, [&](const std::string&, const ConvertedShader&) { ++kept; });
+        ConvertedShader r = c.convert(hash, code, sizeof code, ctrl, sizeof ctrl, ms);
+        CHECK(!r.ok);
+        CHECK(!r.error.empty());
+        CHECK(!c.convert(hash, code, sizeof code, ctrl, sizeof ctrl, ms).ok);
+        CHECK_EQ(kept, 0);
+    };
+    ask("/no/such/program", 1000);
+    ask("/bin/false", 1000);
+    ask("/bin/cat", 1000);
+    const fs::path script = fs::temp_directory_path() / "nxrt_test_converter.sh";
+    std::ofstream(script) << "#!/bin/sh\nexec sleep 20\n";
+    fs::permissions(script, fs::perms::owner_all);
+    const auto t0 = std::chrono::steady_clock::now();
+    ask(script.string(), 200);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));   // it does not leave by itself: ended with force
+    std::error_code ec;
+    fs::remove(script, ec);
+#endif
+}
+
+// NXRT_TEST_SHADER_CONVERTER = the spirv_harness program, NXRT_TEST_SHADER_BLOCKS = a folder with manifest.tsv, code_ and ctrl_ files:
+// an empty cache fills itself from several threads, and the next run finds everything without a converter.
+NXTEST(converter_fills_an_empty_cache) {
+    const char* program = std::getenv("NXRT_TEST_SHADER_CONVERTER");
+    const char* blocks = std::getenv("NXRT_TEST_SHADER_BLOCKS");
+    std::string manifest;
+    if (!program || !blocks || !read_file(fs::path(blocks) / "manifest.tsv", manifest)) {
+        nxtest::skip("NXRT_TEST_SHADER_CONVERTER / NXRT_TEST_SHADER_BLOCKS not set");
+        return;
+    }
+    struct Block { std::string hash, code, ctrl; const ShaderInfo* a = nullptr; };
+    std::vector<Block> list;
+    for (const std::string& line : split(manifest, '\n')) {
+        const std::vector<std::string> f = split(line, '\t');
+        if (f.size() < 13 || f[0] == "id") continue;
+        Block b;
+        b.hash = f[10];
+        if (read_file(fs::path(blocks) / f[11], b.code) && read_file(fs::path(blocks) / f[12], b.ctrl)) list.push_back(std::move(b));
+    }
+    CHECK(list.size() > 10);
+    const fs::path dir = fs::temp_directory_path() / "nxrt_test_converter" / "spirv";
+    std::error_code ec;
+    fs::remove_all(dir.parent_path(), ec);
+    CHECK(ShaderCache::create_empty(dir.string()));
+    nxrt::config_set("nvn", "shader_order", "");
+    size_t made = 0, lost = 0;
+    {
+        ShaderCache c;
+        CHECK(c.open(dir.string()));
+        c.set_converter(program);
+        std::vector<std::thread> t;
+        std::mutex mu;
+        for (int k = 0; k < 4; ++k)
+            t.emplace_back([&] {
+                for (Block& b : list) {
+                    const ShaderInfo* s = c.find(reinterpret_cast<const uint8_t*>(b.code.data()), reinterpret_cast<const uint8_t*>(b.ctrl.data()));
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (b.a) CHECK(b.a == s);   // every thread gets the same one
+                    b.a = s;
+                }
+            });
+        for (std::thread& x : t) x.join();
+        made = c.converted();
+        lost = c.missing();
+    }
+    CHECK_EQ(made + lost, list.size());   // one translation per shader, however many threads asked
+    CHECK(made > lost);
+    // the same shaders from the files alone
+    ShaderCache again;
+    CHECK(again.open(dir.string()));
+    size_t found = 0, same = 0;
+    std::string tsv;
+    CHECK(read_file(dir / "results.tsv", tsv));
+    for (Block& b : list) {
+        const ShaderInfo* s = again.find(reinterpret_cast<const uint8_t*>(b.code.data()), reinterpret_cast<const uint8_t*>(b.ctrl.data()));
+        if (!s) continue;
+        ++found;
+        std::string file;
+        same += read_file(dir / (b.hash + ".spv"), file) && file.size() % 4 == 0 && tsv.find("\n" + b.hash + "\t") != std::string::npos;
+    }
+    CHECK_EQ(found, made);
+    CHECK_EQ(same, made);
+    CHECK_EQ(size_t(std::count(tsv.begin(), tsv.end(), '\n')), made + 1);
+    std::printf("  %zu made while running, %zu the converter cannot do\n", made, lost);
+    nxrt::config_set("nvn", "shader_order", "shader_order.txt");
+    fs::remove_all(dir.parent_path(), ec);
+}
+
 NXTEST(preload_pack_round_trip) {
     if (!shader_cache().is_open()) {
         nxtest::skip("shader cache not open (no results.tsv in the configured or default folder)");

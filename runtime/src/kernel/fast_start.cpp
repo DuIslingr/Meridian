@@ -21,7 +21,7 @@ Warp g_warp;
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-void change_clock(unsigned speed) { g_warp.set_speed(kernel::raw_system_tick(), speed, kernel::tick_hz() / 200); }   // 5 ms ahead
+void change_clock(unsigned speed) { g_warp.set_speed(kernel::raw_system_tick(), speed, kernel::tick_hz() / 20); }   // 50 ms ahead
 }  // namespace
 
 unsigned speed() { return g_speed.load(std::memory_order_relaxed); }

@@ -1531,6 +1531,11 @@ const ShaderInfo* ShaderCache::find(const uint8_t* code, const uint8_t* control)
 }
 
 namespace {
+// The bytes of a control section that belong to it (what the shader corpus keeps in ctrl_<hash>.bin).
+uint32_t control_bytes(const ShaderControl& c, const uint8_t* control) {
+    return c.nvn2 ? std::max<uint32_t>(0xd8, rd32(control + 0x30)) : 0x880;
+}
+
 // [nvn] dump_missing (NXRT_NVN_DUMP_MISSING): a folder that receives every block the cache has no translation for, in the layout of
 // the shader corpus (code_<hash>.bin, ctrl_<hash>.bin, manifest.tsv), so `spirv_harness --batch <folder>` can translate it.
 // The stage is the word at control +0x714 (0 vertex, 1 fragment, 2 geometry, 5 compute).
@@ -1544,7 +1549,7 @@ void dump_missing_block(const std::string& hash, const uint8_t* code, const uint
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     const ShaderControl c = read_control(control);
-    const uint32_t kCtrlBytes = c.nvn2 ? std::max<uint32_t>(0xd8, rd32(control + 0x30)) : 0x880;
+    const uint32_t kCtrlBytes = control_bytes(c, control);
     uint32_t stage_word = 0;
     if (c.nvn2) stage_word = static_cast<uint32_t>(c.stage);
     else std::memcpy(&stage_word, control + 0x714, 4);
@@ -1567,7 +1572,101 @@ void dump_missing_block(const std::string& hash, const uint8_t* code, const uint
                   kCtrlBytes, c.program_start, c.program_size, c.const_offset, c.const_size, hash.c_str(), hash.c_str(), hash.c_str());
     m << row;
 }
+// The columns a translator's results.tsv line has to have, in this order, to be added to the cache's own file.
+constexpr const char* kResultsHeader =
+    "hash\tgroup\tstage\tstages_using\tstatus\tms\tspv_bytes\tresources\ttranslator_messages\terror\tdraw_time_queries\tglslc_reflection";
+constexpr int kResultsMs = 5, kResultsResources = 7;
 }  // namespace
+
+bool ShaderCache::create_empty(const std::string& dir) {
+    std::error_code ec;
+    if (std::filesystem::exists(dir + "/results.tsv", ec)) return true;
+    std::filesystem::create_directories(dir, ec);
+    std::ofstream f(dir + "/results.tsv", std::ios::binary);
+    f << kResultsHeader << '\n';
+    return static_cast<bool>(f.flush());
+}
+
+void ShaderCache::set_converter(const std::string& program) {
+    converter_.reset();
+    if (program.empty() || !is_open()) return;
+    if (resources_col_ != kResultsResources) {
+        NXLOG_W("nvn", "shader converter: %s/results.tsv has other columns than the converter writes; missing shaders stay missing", dir_.c_str());
+        return;
+    }
+    converter_ = std::make_unique<ShaderConverter>(program, [this](const std::string& hash, const ConvertedShader& s) { keep_converted(hash, s); });
+    NXLOG_I("nvn", "shader converter: shaders without a translation go to %s", program.c_str());
+}
+
+// The converter's reader thread. The file is complete under its own name or not there; the line comes after it, so a line always has its file.
+void ShaderCache::keep_converted(const std::string& hash, const ConvertedShader& s) {
+    if (s.row.compare(0, hash.size() + 1, hash + "\t") != 0 || s.row.find_first_of("\r\n") != std::string::npos) return;
+    std::lock_guard keep(keep_mu_);
+    bool first;
+    size_t n;
+    bool have_line;   // a shader whose file was deleted: the file only
+    {
+        std::lock_guard lk(lock_);
+        have_line = lines_.count(hash) != 0;
+        first = converted_.insert(hash).second;
+        n = converted_.size();
+    }
+    if (!first) return;   // two threads that asked one right after the other
+    NXLOG_I("nvn", "shader %s: had no translation, made now in %s ms (%zu in this run)", hash.c_str(), column_text(s.row, kResultsMs).c_str(), n);
+    if (!have_line) {
+        std::lock_guard lk(lock_);
+        if (!results_.empty() && results_.back() != '\n') results_ += '\n';
+        const size_t at = results_.size();
+        results_ += s.row;
+        results_ += '\n';
+        lines_.emplace(hash, std::make_pair(at, s.row.size()));
+    }
+    const std::string path = dir_ + "/" + hash + ".spv", part = path + ".part";
+    std::error_code ec;
+    bool good;
+    {
+        std::ofstream f(part, std::ios::binary | std::ios::trunc);
+        f.write(s.spv.data(), static_cast<std::streamsize>(s.spv.size()));
+        good = static_cast<bool>(f.flush());
+    }
+    if (good) std::filesystem::rename(part, path, ec);
+    if (!good || ec) {
+        good = false;
+        std::filesystem::remove(part, ec);
+    } else if (!have_line) {
+        // a file whose last line has no line end would swallow the new one
+        std::string line;
+        std::ifstream in(dir_ + "/results.tsv", std::ios::binary);
+        char last = '\n';
+        if (in.seekg(-1, std::ios::end)) in.get(last);
+        in.close();
+        if (last != '\n') line += '\n';
+        line += s.row + '\n';
+        std::ofstream f(dir_ + "/results.tsv", std::ios::binary | std::ios::app);
+        f.write(line.data(), static_cast<std::streamsize>(line.size()));
+        good = static_cast<bool>(f.flush());
+    }
+    static std::atomic<bool> told{false};
+    if (!good && !told.exchange(true))
+        NXLOG_W("nvn", "shader converter: %s cannot be written; the shaders translated in this run are translated again in the next one", dir_.c_str());
+}
+
+bool ShaderCache::convert(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size, std::string& spv, std::string& record) {
+    if (!converter_) return false;
+    NXFT("shader.convert");
+    const auto t0 = std::chrono::steady_clock::now();
+    // The first one starts the program (some 10 ms); most take 1 ms, the largest some 100 ms.
+    constexpr int kWaitMs = 4000;
+    ConvertedShader r = converter_->convert(hash, code, code_size, control, control_bytes(read_control(control), control), kWaitMs);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!r.ok) {
+        NXLOG_W("nvn", "shader %s: not translated (%.0f ms): %s", hash.c_str(), ms, r.error.c_str());
+        return false;
+    }
+    spv = std::move(r.spv);
+    record = column_text(r.row, kResultsResources);
+    return true;
+}
 
 const ShaderInfo* ShaderCache::load(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size,
                                     const std::string* record_ptr) {
@@ -1590,13 +1689,17 @@ const ShaderInfo* ShaderCache::load(const std::string& hash, const uint8_t* code
     NXFT("shader.load");
     std::unique_ptr<Preloaded> pre = take_preloaded(hash);   // waits for a worker that is reading this file: one read, not two
     std::vector<uint32_t> words;
+    std::string converted_record;
     if (pre) {
         words = std::move(pre->words);
     } else {
         std::string bytes;
         if (!read_spv(hash, bytes) || bytes.empty() || bytes.size() % 4) {
-            dump_missing_block(hash, code, control, code_size);
-            return miss("no usable " + dir_ + "/" + hash + ".spv");
+            if (!convert(hash, code, control, code_size, bytes, converted_record)) {
+                dump_missing_block(hash, code, control, code_size);
+                return miss("no usable " + dir_ + "/" + hash + ".spv");
+            }
+            record_ptr = &converted_record;
         }
         words.resize(bytes.size() / 4);
         std::memcpy(words.data(), bytes.data(), bytes.size());
@@ -1812,6 +1915,11 @@ size_t ShaderCache::loaded() const {
     return loaded_;
 }
 
+size_t ShaderCache::converted() const {
+    std::lock_guard lk(lock_);
+    return converted_.size();
+}
+
 size_t ShaderCache::missing() const {
     std::lock_guard lk(lock_);
     return missing_;
@@ -1837,10 +1945,12 @@ namespace {
 struct ShaderCacheGauges {
     explicit ShaderCacheGauges(const ShaderCache& c) {
         nxrt::gauge_register("nvn.shaders.loaded", [&c] { return static_cast<int64_t>(c.loaded()); });
+        nxrt::gauge_register("nvn.shaders.converted", [&c] { return static_cast<int64_t>(c.converted()); });
         nxrt::gauge_register("nvn.shaders.missing", [&c] { return static_cast<int64_t>(c.missing()); });
     }
     ~ShaderCacheGauges() {
         nxrt::gauge_unregister("nvn.shaders.loaded");
+        nxrt::gauge_unregister("nvn.shaders.converted");
         nxrt::gauge_unregister("nvn.shaders.missing");
     }
 };
@@ -1852,8 +1962,12 @@ ShaderCache& shader_cache() {
     static std::once_flag once;
     std::call_once(once, [] {
         std::string configured = nxrt::config_get_str("nvn", "shader_cache", "");
+        const std::string converter = ShaderConverter::find_program();
         if (!configured.empty()) {
+            // No cache there yet: with a converter it fills itself as the game asks for its shaders.
+            if (!converter.empty()) ShaderCache::create_empty(configured);
             cache.open(configured);  // logs its own failure
+            cache.set_converter(converter);
             return;
         }
         // The working directory first, then the folder of the executable.
@@ -1862,7 +1976,10 @@ ShaderCache& shader_cache() {
         for (const std::string& dir : candidates) {
             std::error_code ec;
             if (!std::filesystem::exists(dir + "/results.tsv", ec)) continue;
-            if (cache.open(dir)) return;
+            if (cache.open(dir)) {
+                cache.set_converter(converter);
+                return;
+            }
         }
         NXLOG_W("nvn", "no shader cache: set [nvn] shader_cache (NXRT_NVN_SHADER_CACHE) to a folder with results.tsv");
     });

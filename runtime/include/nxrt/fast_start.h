@@ -15,22 +15,22 @@ class Warp {
 public:
     uint64_t apply(uint64_t raw) const {
         const Map* m = map_.load(std::memory_order_acquire);
-        if (!m) return raw;
-        return raw < m->raw0 ? m->out0 - (m->raw0 - raw) * m->before : m->out0 + (raw - m->raw0) * m->speed;
+        while (m && raw < m->raw0) m = m->before;   // a change that is still ahead
+        return m ? m->out0 + (raw - m->raw0) * m->speed : raw;
     }
     // The change takes effect `ahead` ticks after `raw`. Changing at `raw` itself would let the clock step back: other threads read times past
-    // `raw` at the old speed before they see the change.
+    // `raw` at the old speed before they see the change. `ahead` has to outlast a pause of the calling thread in here.
     void set_speed(uint64_t raw, unsigned speed, uint64_t ahead) {
         std::lock_guard<std::mutex> lk(mu_);
         const Map* old = map_.load(std::memory_order_relaxed);
         if (!old && speed == 1) return;
         const uint64_t at = (old ? std::max(raw, old->raw0) : raw) + ahead;
-        // the old one stays: a reader may hold it (two per run)
-        map_.store(new Map{at, apply(at), speed, old ? old->speed : 1}, std::memory_order_release);
+        // the old one stays: it is the clock until `at`, and a reader may hold it (two per run)
+        map_.store(new Map{at, apply(at), speed, old}, std::memory_order_release);
     }
 
 private:
-    struct Map { uint64_t raw0, out0, speed, before; };
+    struct Map { uint64_t raw0, out0, speed; const Map* before; };
     std::atomic<const Map*> map_{nullptr};
     std::mutex mu_;
 };

@@ -16,6 +16,8 @@ their path; components fetched at build time by CMake (`FetchContent`, see
 | NVIDIA Streamline | `third_party/fefw-recomp/runtime/third_party/nvidia_streamline` | MIT (see its `license.txt`) |
 | dav1d (movie decoding) | `third_party/fefw-recomp/runtime/third_party/dav1d` | BSD-2-Clause (see its `COPYING`) |
 | DejaVu Sans (fonts) | `third_party/fefw-recomp/runtime/assets/fonts` | Bitstream Vera / public domain additions |
+| Shader converter | `tools/shader-converter` (from `tools/shaders` of [xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp)) | its licence copies are in `tools/shader-converter/licenses` |
+| Ryujinx / Ryubing: `Ryujinx.Graphics.Shader`, `Ryujinx.Common`, `Spv.Generator` | `tools/shader-converter/third_party/ryubing` | MIT (see its `LICENSE.txt`) |
 | Kenney input prompts | `third_party/fefw-recomp/runtime/assets/prompts` | CC0 |
 | nxnative Opus HLE (ported into `x2_opus301.cpp`) | `xc2/src/x2_opus301.cpp` | **MIT** (see `LICENSE.nxnative.MIT`) |
 

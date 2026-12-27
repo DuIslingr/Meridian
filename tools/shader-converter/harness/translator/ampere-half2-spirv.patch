@@ -1,0 +1,57 @@
+Ryujinx shader translator: SPIR-V for the packed half instructions (ampere-half2-instruction.patch): f16vec2 maths, Float16.
+Applied at build time by translator/Ryujinx.Graphics.Shader.csproj to a copy under the build
+folder. The Ryujinx code in the context lines is MIT.
+--- a/CodeGen/Spirv/Instructions.cs
++++ b/CodeGen/Spirv/Instructions.cs
+@@ -139,6 +139,9 @@
+             Add(Instruction.Truncate,                 GenerateTruncate);
+             Add(Instruction.UnpackDouble2x32,         GenerateUnpackDouble2x32);
+             Add(Instruction.UnpackHalf2x16,           GenerateUnpackHalf2x16);
++            Add(Instruction.HalfAdd2x16,              GenerateHalfAdd2x16);
++            Add(Instruction.HalfFusedMultiplyAdd2x16, GenerateHalfFusedMultiplyAdd2x16);
++            Add(Instruction.HalfShuffle2x16,          GenerateHalfShuffle2x16);
+             Add(Instruction.VectorExtract,            GenerateVectorExtract);
+             Add(Instruction.VoteAll,                  GenerateVoteAll);
+             Add(Instruction.VoteAllEqual,             GenerateVoteAllEqual);
+@@ -1563,6 +1566,41 @@
+             return new OperationResult(AggregateType.FP32, result);
+         }
+ 
++        // Both lanes of a packed half pair at once, on f16vec2 (Float16), without a trip through fp32.
++        private static SpvInstruction GetHalf2x16(CodeGenContext context, IAstNode source, out SpvInstruction type)
++        {
++            type = context.TypeHalf2();
++
++            return context.Bitcast(type, context.GetU32(source));
++        }
++
++        private static OperationResult GenerateHalfAdd2x16(CodeGenContext context, AstOperation operation)
++        {
++            SpvInstruction a = GetHalf2x16(context, operation.GetSource(0), out SpvInstruction type);
++            SpvInstruction b = GetHalf2x16(context, operation.GetSource(1), out _);
++
++            return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), context.FAdd(type, a, b)));
++        }
++
++        private static OperationResult GenerateHalfFusedMultiplyAdd2x16(CodeGenContext context, AstOperation operation)
++        {
++            SpvInstruction a = GetHalf2x16(context, operation.GetSource(0), out SpvInstruction type);
++            SpvInstruction b = GetHalf2x16(context, operation.GetSource(1), out _);
++            SpvInstruction c = GetHalf2x16(context, operation.GetSource(2), out _);
++
++            return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), context.GlslFma(type, a, b, c)));
++        }
++
++        // Lane `Index` of the first source in the low half, lane `Index` of the second one in the high half.
++        private static OperationResult GenerateHalfShuffle2x16(CodeGenContext context, AstOperation operation)
++        {
++            SpvInstruction a = GetHalf2x16(context, operation.GetSource(0), out SpvInstruction type);
++            SpvInstruction b = GetHalf2x16(context, operation.GetSource(1), out _);
++            SpvInstruction result = context.VectorShuffle(type, a, b, operation.Index, operation.Index + 2);
++
++            return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), result));
++        }
++
+         private static OperationResult GenerateVectorExtract(CodeGenContext context, AstOperation operation)
+         {
+             SpvInstruction vector = context.GetWithType(operation.GetSource(0), out AggregateType vectorType);

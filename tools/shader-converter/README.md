@@ -1,0 +1,41 @@
+# shader-converter
+
+`spirv_harness` turns the game's own shader code (NVN, Maxwell and Ampere) into SPIR-V for Vulkan. The port uses it twice, both times on
+the player's machine and with the player's own dump:
+
+- **at setup**: `tools/shader-cache/convert_dump.py` takes every shader stored in the dump's archives and converts it (under a minute);
+- **while playing**: the runtime (`runtime-src/src/gfx/nvn/nvn_shader_convert.h`) keeps `spirv_harness --serve` running and hands it each
+  shader that has no translation yet. The game puts some of its shaders together at run time, so those are in no file.
+
+No converted shader is part of this repository or of a release.
+
+## Build
+
+```bash
+tools/shader-converter/build.sh
+```
+
+Needs the .NET 11 SDK, clang and `patch`. The result, `bin/spirv_harness`, is one native program of about 5 MB without other files.
+
+## Use
+
+```bash
+spirv_harness --batch <blocks> --out <folder> --jobs 8 --no-val   # a folder written by tools/shader-cache/xc3_extract.py
+spirv_harness --serve                                             # requests on stdin, answers on stdout; format in harness/Serve.cs
+spirv_harness --version                                           # raised when the same code is translated differently
+```
+
+`--spirv-val <program>` instead of `--no-val` checks every result with the Vulkan SDK's validator.
+
+## Layout
+
+| path | what |
+|---|---|
+| `harness/` | the program; `translator/` builds Ryujinx's shader translator with the `.patch` files applied to copies |
+| `ampere/decoder` | instruction decoder for the Switch 2's Ampere shaders |
+| `ampere/frontend` | Ampere instructions to the translator's intermediate code |
+| `third_party/ryubing` | the three Ryujinx projects it needs, unmodified (MIT) |
+| `docs/`, `licenses/` | notes on Ampere and the thread-group size; licences of what this is built on |
+
+It comes from `tools/shaders` of [xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp). Changed here: vector stores that use the
+zero register, tensor products (HMMA) in packed 16-bit maths, `--serve`, `--version`, and the build as a native program.

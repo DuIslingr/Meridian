@@ -1,0 +1,17 @@
+Ryujinx shader translator: instructions on packed half pairs, for the Ampere tensor products (HMMA).
+HalfAdd2x16 and HalfFusedMultiplyAdd2x16 work on both lanes; HalfShuffle2x16 = (a[Index], b[Index]).
+Applied at build time by translator/Ryujinx.Graphics.Shader.csproj to a copy under the build
+folder. The Ryujinx code in the context lines is MIT.
+--- a/IntermediateRepresentation/Instruction.cs
++++ b/IntermediateRepresentation/Instruction.cs
+@@ -126,6 +126,10 @@
+         VoteAllEqual,
+         VoteAny,
+ 
++        HalfAdd2x16,
++        HalfFusedMultiplyAdd2x16,
++        HalfShuffle2x16,
++
+         Count,
+ 
+         FP32 = 1 << 16,

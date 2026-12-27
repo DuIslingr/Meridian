@@ -8,6 +8,7 @@
 #include <cstring>
 #include <vector>
 
+#include "nvn_shaders.h"
 #include "nvn_app.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
@@ -37,7 +38,10 @@ struct Scene {
         o.height = 48;
         if (!app.init(o)) return false;
         if (!App::load_shader("3ff4148ac8c36268", &vs) || !App::load_shader("8030a80d45327f71", &gs)) return false;
-        if (lose_gs) gs.code.back() ^= 0x5a;
+        if (lose_gs) {
+            gs.code.back() ^= 0x5a;
+            nxrt::nvn::be::shader_cache().set_converter("");   // it would translate this one too
+        }
         prog = app.make_program({&vs, &gs});
         if (!prog) return false;
         auto& api = app.api;

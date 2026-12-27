@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Offline Maxwell/Ampere -> SPIR-V through Ryujinx's shader translator (MIT). translator/Ryujinx.Graphics.Shader.csproj builds it
+       from third_party/ryubing (unmodified files), with the patches in translator/ applied to copies of the files they touch. -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>spirv_harness</AssemblyName>
+    <RootNamespace>SpirvHarness</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- every worker allocates heavily; workstation GC stops them all on each collection (about 4x slower) -->
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <!-- .NET 9+ marks win-x64 apphosts CET-compatible by default; unpatched Windows 10 20H1/20H2/21H1 builds on
+         CET-capable CPUs abort at startup with exit 2148734214 ("Your Windows doesn't fully support CET", #45). -->
+    <CETCompat>false</CETCompat>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="translator/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="translator/Ryujinx.Graphics.Shader.csproj" />
+  </ItemGroup>
+
+</Project>

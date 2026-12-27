@@ -1,0 +1,31 @@
+Ryujinx shader translator: no BindlessToArray on Vulkan. It turns a handle read from a constant buffer at a variable offset
+into an array of QueryTextureArrayLengthFromBuffer textures indexed by offset / 8 and clamped to that length, but an NVN2
+uniform block's size is not known offline (Fire Emblem Fortune's Weave reads handles at c[0xe][idx * 8 + 0x340], past any
+fixed guess). Those handles go to the pool lookup instead (ampere-bindless-pool.patch). Applied at build time by
+translator/Ryujinx.Graphics.Shader.csproj to a copy under the build folder. The Ryujinx code in the context lines is MIT.
+Second change: WarpValueReuse (ampere/frontend) after the first optimization round.
+--- a/Translation/Optimizations/Optimizer.cs
++++ b/Translation/Optimizations/Optimizer.cs
+@@ -16,6 +16,11 @@
+ 
+             RunOptimizationPasses(context.Blocks, context.ResourceManager);
+ 
++            if (WarpValueReuse.RunPass(context.Blocks))
++            {
++                RunOptimizationPasses(context.Blocks, context.ResourceManager);
++            }
++
+             // TODO: Some of those are not optimizations and shouldn't be here.
+ 
+             GlobalToStorage.RunPass(context.Hfm, context.Blocks, context.ResourceManager, context.GpuAccessor, context.TargetLanguage);
+@@ -29,10 +34,6 @@
+                 {
+                     BindlessToArray.RunPassOgl(context.Blocks[blkIndex], context.ResourceManager);
+                 }
+-                else
+-                {
+-                    BindlessToArray.RunPass(context.Blocks[blkIndex], context.ResourceManager, context.GpuAccessor);
+-                }
+ 
+                 BindlessElimination.RunPass(context.Blocks[blkIndex], context.ResourceManager, context.GpuAccessor);
+ 
