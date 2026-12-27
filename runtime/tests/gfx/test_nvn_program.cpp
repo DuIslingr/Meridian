@@ -270,12 +270,14 @@ NXTEST(found_stages_are_kept_when_another_is_missing) {
         CHECK(!hp->linked);
         CHECK(hp->stage[0] != nullptr && hp->stage[0]->stage == ShaderStage::Vertex);
         CHECK(hp->stage[1] == nullptr);
+        CHECK(hp->missing_stages != 0);
     }
     // A later call clears the earlier stages first: count 0 leaves none.
     CHECK_EQ(set_shaders(&prog, 0, nullptr), 1);
     if (hp) {
         CHECK(hp->stage[0] == nullptr);
         CHECK(hp->code_hash[0] == 0u);
+        CHECK(hp->missing_stages == 0);
         CHECK(hp->linked);
     }
     fin(&prog);

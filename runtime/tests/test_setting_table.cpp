@@ -4,6 +4,7 @@
 #include <zstd.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -213,4 +214,13 @@ NXTEST(numbers_read_back_as_they_were) {
         CHECK(e.size() == 1 && e[0].v[0] == v);
     }
     CHECK_EQ(number_text(2.1f), std::string("2.1"));
+}
+
+NXTEST(zero_has_no_sign) {
+    Folder d;
+    Table t = make();
+    t.start(kGame, d.p);
+    CHECK(t.set(2, {-0.0f}));
+    CHECK(!std::signbit(t.change(2).v[0]));
+    CHECK_EQ(number_text(-0.0f), std::string("0"));
 }

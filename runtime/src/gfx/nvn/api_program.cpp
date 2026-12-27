@@ -148,6 +148,7 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
         p->code_hash[s] = 0;
     }
     p->missing[0] = 0;
+    p->missing_stages = 0;
     ++p->serial;
     p->linked = false;
     p->gpl_bound.store(0, std::memory_order_relaxed);
@@ -161,6 +162,8 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
         const ShaderInfo* si = (code && control) ? shader_cache().find(code, control) : nullptr;
         if (!si) {
             report_missing(code, control);
+            const int lost = control ? read_control(control).stage : -1;
+            p->missing_stages |= lost >= 0 && lost < 6 ? static_cast<uint8_t>(1u << lost) : 0x1fu;   // stage not told: no draw of the program can be whole
             if (code && control) {   // remembered for the trace of the program's binds and dispatches
                 const std::string key = missing_key(code, control);
                 const size_t used = std::strlen(p->missing);
@@ -182,7 +185,7 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
     }
     p->linked = all_found;
     if (all_found && gpu::active()) gpu::prewarm_program_shaders(p->stage);
-    // A block missing from the shader cache leaves the program unlinked (its draws are skipped). The call still reports success: the game treats a
+    // A block missing from the shader cache leaves the program unlinked (its draws are skipped: begin_draw, missing_stages). The call still reports success: the game treats a
     // failed SetShaders as "shader not built" and rebuilds it (programs, buffer allocations out of its pool allocator) on every bind, which costs
     // milliseconds per attempt under the allocator's lock and grows without bound (S18). [nvn] accept_unlinked = 0 restores the old return value.
     static const bool accept_unlinked = config_get_bool("nvn", "accept_unlinked", true);

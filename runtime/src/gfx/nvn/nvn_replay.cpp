@@ -65,6 +65,7 @@ constexpr int kMaxDepth = 8;
 
 struct GState {
     const ShaderInfo* stage[6] = {};
+    uint8_t missing_stages = 0;     // bit per stage whose bound program has a shader without a translation there
     struct Bind { uint64_t addr = 0, size = 0; };
     Bind vtx[16], ubo[6][16], ssbo[6][16], xfb[4];
     uint64_t tex[6][64] = {};
@@ -5006,6 +5007,13 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     rs_start();
     const ShaderInfo* vs = S.stage[kVertex];
     if (!vs) { log_once("draw-no-vs", "draw without a vertex shader skipped"); return false; }
+    // A program with a shader that has no translation is not drawn at all. Without its geometry or fragment shader the rest of it would still
+    // run: meshes in the wrong place, targets with undefined colours, wrong vertices captured. (A capture never runs the fragment shader.)
+    if (const uint32_t lost = S.missing_stages & (g_xfb_active ? 0x1du : 0x1fu)) {
+        log_once("draw-missing-stage", "draws of programs with an untranslated shader are left out");
+        TRACE("draw left out: stages %02x of its program have no translated shader", lost);
+        return false;
+    }
     if (!S.render_enable) return false;
     ++g_draw_idx;
     if (S.stage[kFragment] && skip_fs_draw(S.stage[kFragment]->hash)) return false;
@@ -5885,13 +5893,14 @@ bool bind_u32_indices(const std::vector<uint32_t>& idx) {
 }
 
 // [nvn] draw_ring = N (default 32, 0 = off): the last N draws/dispatches/blits the replay submitted, printed by the freeze watchdog and
-// on VK_ERROR_DEVICE_LOST. A GPU that hangs gives no error of its own - the only thing left is what it was given just before it stopped.
+// on VK_ERROR_DEVICE_LOST (count 0: an indirect draw). A GPU that hangs gives no error of its own - the only thing left is what it was given just before it stopped.
 struct RingDraw {
     enum Kind { kDraw, kDispatch, kBlit };
     Kind kind = kDraw;
     long long frame = 0;
     const ShaderInfo* sa = nullptr;   // draw: vs | dispatch: cs
     const ShaderInfo* sb = nullptr;   // draw: fs
+    const ShaderInfo* sg = nullptr;   // draw: gs
     char a[48] = {};                  // blit: src desc
     char b[48] = {};                  // blit: dst desc
     uint32_t x = 0, y = 0, z = 0;
@@ -5899,13 +5908,34 @@ struct RingDraw {
     bool flag = false;      // draw: indexed | dispatch: indirect | blit: copy(true)/linear(false)
     uint64_t no_chunk_delta = 0;
 };
-constexpr size_t kDrawRingCap = 256;
+constexpr size_t kDrawRingCap = 16384;      // a power of two; with hang_markers the last few frames must fit
+constexpr size_t kDrawRingPrintCap = 1024;
 RingDraw g_ring[kDrawRingCap];
 std::atomic<uint64_t> g_ring_total{0};
 uint64_t g_ring_last_no_chunk = 0;
 size_t draw_ring_cap() {
-    static const size_t n = static_cast<size_t>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "draw_ring", 32), 0, static_cast<int64_t>(kDrawRingCap)));
+    static const size_t n = static_cast<size_t>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "draw_ring", 32), 0, static_cast<int64_t>(kDrawRingPrintCap)));
     return n;
+}
+// [nvn] hang_markers (diagnostic, default 0; AMD): the GPU writes the number of each draw, dispatch and blit into memory when it reaches it and
+// once everything before it is done. When the device is lost the report then lists what was running, not only what had been submitted last.
+gfx::Buffer g_hang_buf;
+bool hang_markers_ready() {
+    static bool want = nxrt::config_get_bool("nvn", "hang_markers", false);
+    if (!want || g_hang_buf) return want;
+    if (!draw_ring_cap() || !device().features().buffer_marker ||
+        device().create_buffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &g_hang_buf, "nvn hang markers") != VK_SUCCESS || !g_hang_buf.mapped) {
+        NXLOG_W(kTag, "hang_markers: not possible here (needs VK_AMD_buffer_marker and draw_ring)");
+        return want = false;
+    }
+    std::memset(g_hang_buf.mapped, 0, 16);
+    NXLOG_I(kTag, "hang_markers: on");
+    return true;
+}
+void hang_mark(uint32_t number) {
+    if (!hang_markers_ready()) return;
+    vkCmdWriteBufferMarkerAMD(F->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_hang_buf.buffer, 0, number);
+    vkCmdWriteBufferMarkerAMD(F->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_hang_buf.buffer, 4, number);
 }
 inline RingDraw& draw_ring_alloc() {
     const uint64_t idx = g_ring_total.load(std::memory_order_relaxed);
@@ -5914,11 +5944,13 @@ inline RingDraw& draw_ring_alloc() {
     d.no_chunk_delta = nc >= g_ring_last_no_chunk ? (nc - g_ring_last_no_chunk) : 0;
     g_ring_last_no_chunk = nc;
     d.a[0] = d.b[0] = '\0';
-    d.sa = d.sb = nullptr;
+    d.sa = d.sb = d.sg = nullptr;
     return d;
 }
 inline void draw_ring_commit() {
-    g_ring_total.store(g_ring_total.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    const uint64_t number = g_ring_total.load(std::memory_order_relaxed) + 1;
+    g_ring_total.store(number, std::memory_order_release);
+    hang_mark(static_cast<uint32_t>(number));
 }
 void draw_ring_note(uint32_t count, uint32_t instances, bool indexed) {
     if (!draw_ring_cap()) return;
@@ -5927,6 +5959,7 @@ void draw_ring_note(uint32_t count, uint32_t instances, bool indexed) {
     d.frame = static_cast<long long>(counters().presents.load(std::memory_order_relaxed));
     d.sa = S.stage[kVertex];
     d.sb = S.stage[kFragment];
+    d.sg = S.stage[kGeometry];
     d.x = count;
     d.y = instances;
     d.pw = P.extent.width;
@@ -5958,35 +5991,57 @@ void draw_ring_note_blit(Texture* src, Texture* dst, uint32_t sw, uint32_t sh, u
     d.flag = copy_only;
     draw_ring_commit();
 }
+std::string draw_ring_line(const RingDraw& d) {
+    char line[512];
+    if (d.kind == RingDraw::kDraw) {
+        const char* fsh = (d.sb && !d.sb->hash.empty()) ? d.sb->hash.c_str() : "-";
+        const char* vsh = (d.sa && !d.sa->hash.empty()) ? d.sa->hash.c_str() : "-";
+        const char* gsh = (d.sg && !d.sg->hash.empty()) ? d.sg->hash.c_str() : "-";
+        std::snprintf(line, sizeof line, "frame %lld  draw  fs %.47s  vs %.47s  gs %.47s  %s  count %u  instances %u  pass %ux%u c%u d%u  no_chunk +%llu\n",
+                      d.frame, fsh, vsh, gsh, d.flag ? "indexed" : "arrays", d.x, d.y,
+                      d.pw, d.ph, d.cfmt, d.dfmt, static_cast<unsigned long long>(d.no_chunk_delta));
+    } else if (d.kind == RingDraw::kDispatch) {
+        const char* csh = (d.sa && !d.sa->hash.empty()) ? d.sa->hash.c_str() : "-";
+        std::snprintf(line, sizeof line, "frame %lld  dispatch  cs %.47s  groups %ux%ux%u%s  no_chunk +%llu\n",
+                      d.frame, csh, d.x, d.y, d.z, d.flag ? " (indirect)" : "",
+                      static_cast<unsigned long long>(d.no_chunk_delta));
+    } else {
+        std::snprintf(line, sizeof line, "frame %lld  %s  %s -> %s  no_chunk +%llu\n",
+                      d.frame, d.flag ? "copy" : "blit", d.a, d.b,
+                      static_cast<unsigned long long>(d.no_chunk_delta));
+    }
+    return line;
+}
+// What the GPU was working on, from the hang markers ("" without them, or when it had finished everything). A marker stands before its draw,
+// so the last one passed names the first draw that may not be done; the last one reached, the last draw that may have started.
+std::string hang_report() {
+    if (!g_hang_buf.mapped) return "";
+    const volatile uint32_t* m = static_cast<const volatile uint32_t*>(g_hang_buf.mapped);
+    const uint64_t total = g_ring_total.load(std::memory_order_acquire);
+    const auto widen = [total](uint32_t v) { return total - static_cast<uint32_t>(static_cast<uint32_t>(total) - v); };
+    if (!m[0]) return "";
+    const uint64_t reached = widen(m[0]), passed = m[1] ? widen(m[1]) : 0;
+    char line[200];
+    std::snprintf(line, sizeof line, "\n--- hang markers: the GPU was between draws %llu and %llu; %llu recorded ---\n", static_cast<unsigned long long>(passed),
+                  static_cast<unsigned long long>(reached), static_cast<unsigned long long>(total));
+    std::string out = line;
+    const uint64_t oldest = total > kDrawRingCap ? total - kDrawRingCap + 1 : 1;
+    const uint64_t from = std::max(oldest, passed > 4 ? passed - 4 : 1), to = std::min({total, reached + 2, from + 80});
+    for (uint64_t n = from; n <= to; ++n) {
+        std::snprintf(line, sizeof line, "%s%llu  ", n >= passed && n <= reached ? "> " : "  ", static_cast<unsigned long long>(n));
+        out += line + draw_ring_line(g_ring[(n - 1) & (kDrawRingCap - 1)]);
+    }
+    return out;
+}
 std::string draw_ring_report() {
     const size_t cap = draw_ring_cap();
     if (!cap) return "";
-    std::string out = "\n--- the last draws/dispatches/blits the replay submitted ([nvn] draw_ring, oldest first) ---\n";
+    std::string out = hang_report() + "\n--- the last draws/dispatches/blits the replay submitted ([nvn] draw_ring, oldest first) ---\n";
     const uint64_t total = g_ring_total.load(std::memory_order_acquire);
     if (total == 0) return out + "(none recorded)\n";
     const uint64_t n = std::min<uint64_t>(total, cap);
     const uint64_t start = total - n;
-    char line[512];
-    for (uint64_t i = start; i < total; ++i) {
-        const RingDraw& d = g_ring[i & (kDrawRingCap - 1)];
-        if (d.kind == RingDraw::kDraw) {
-            const char* fsh = (d.sb && !d.sb->hash.empty()) ? d.sb->hash.c_str() : "-";
-            const char* vsh = (d.sa && !d.sa->hash.empty()) ? d.sa->hash.c_str() : "-";
-            std::snprintf(line, sizeof line, "frame %lld  draw  fs %.47s  vs %.47s  %s  count %u  instances %u  pass %ux%u c%u d%u  no_chunk +%llu\n",
-                          d.frame, fsh, vsh, d.flag ? "indexed" : "arrays", d.x, d.y,
-                          d.pw, d.ph, d.cfmt, d.dfmt, static_cast<unsigned long long>(d.no_chunk_delta));
-        } else if (d.kind == RingDraw::kDispatch) {
-            const char* csh = (d.sa && !d.sa->hash.empty()) ? d.sa->hash.c_str() : "-";
-            std::snprintf(line, sizeof line, "frame %lld  dispatch  cs %.47s  groups %ux%ux%u%s  no_chunk +%llu\n",
-                          d.frame, csh, d.x, d.y, d.z, d.flag ? " (indirect)" : "",
-                          static_cast<unsigned long long>(d.no_chunk_delta));
-        } else {
-            std::snprintf(line, sizeof line, "frame %lld  %s  %s -> %s  no_chunk +%llu\n",
-                          d.frame, d.flag ? "copy" : "blit", d.a, d.b,
-                          static_cast<unsigned long long>(d.no_chunk_delta));
-        }
-        out += line;
-    }
+    for (uint64_t i = start; i < total; ++i) out += draw_ring_line(g_ring[i & (kDrawRingCap - 1)]);
     return out;
 }
 static const bool g_ring_registered = (nxrt::diag_add_report(draw_ring_report), true);
@@ -6438,6 +6493,7 @@ void do_draw_indirect(const P_DrawIndirect& p) {
     const bool indexed = p.type != 0xffffffffu;
     VkPrimitiveTopology topo;
     if (!begin_draw(static_cast<int>(p.mode), indexed, indexed ? static_cast<int>(p.type) : 0, &topo)) { counters().draws_skipped.fetch_add(1); return; }
+    draw_ring_note(0, 0, indexed);
     earlyz_refuse_indirect("an indirect draw");   // [nvn] earlyz: only the direct paths issue the pre-pass geometry
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
     const uint32_t isz = indexed ? index_size_bytes(static_cast<int>(p.type)) : 0;
@@ -6501,6 +6557,7 @@ void do_draw_xfb(const P_DrawXfb& p) {
     memory_barrier(F->cb);   // the section's writes (feedback buffer, counter) before the vertex fetch and the indirect read
     VkPrimitiveTopology topo;
     if (!begin_draw(static_cast<int>(p.mode), false, 0, &topo)) { counters().draws_skipped.fetch_add(1); xfb_rec_skip("draw refused", p.control); return; }
+    draw_ring_note(0, 0, false);
     earlyz_refuse_indirect("DrawTransformFeedback");   // [nvn] earlyz: only the direct paths issue the pre-pass geometry
     uint32_t stride = g_key_attr_count ? S.stream[g_key_binding[0]].stride : 0;
     for (uint32_t b = 0; !stride && b < 16; ++b) stride = S.stream[b].stride;
@@ -7579,9 +7636,15 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
 }
 
 // ---- the interpreter ----------------------------------------------------------------------------------------------------------
+// GState::missing_stages once `p` is bound.
+uint8_t missing_after(const P_BindProgram& p) {
+    const uint32_t stages = p.stages & 0x3fu;
+    return static_cast<uint8_t>((S.missing_stages & ~stages) | (p.program ? p.program->missing_stages & stages : 0u));
+}
 void apply_bind_program(const P_BindProgram& p) {
     for (int st = 0; st < 6; ++st)
         if (p.stages & (1u << st)) S.stage[st] = p.program ? p.program->stage[st] : nullptr;
+    S.missing_stages = missing_after(p);
     if (g_trace && (p.stages & (1u << kCompute))) {
         g_cs_missing = (p.program && !p.program->stage[kCompute]) ? std::string(p.program->missing) : std::string();
         if (!g_cs_missing.empty()) TRACE("bind program: compute block(s) %s not in the shader cache", g_cs_missing.c_str());
@@ -7629,7 +7692,7 @@ bool bind_is_same(const RecordReader& r) {
             const auto& p = r.payload<P_BindProgram>();
             for (int st = 0; st < 6; ++st)
                 if ((p.stages & (1u << st)) && S.stage[st] != (p.program ? p.program->stage[st] : nullptr)) return false;
-            return true;
+            return S.missing_stages == missing_after(p);
         }
         case Op::BindBuffers: {
             const auto& p = r.payload<P_BindBuffers>();
@@ -7781,6 +7844,7 @@ void run_list(const CmdList& list, int depth) {
                         if (S.stage[st] != ns) { same = false; S.stage[st] = ns; }
                     }
                 }
+                S.missing_stages = missing_after(p);
                 if (g_trace && (p.stages & (1u << kCompute))) {
                     g_cs_missing = (p.program && !p.program->stage[kCompute]) ? std::string(p.program->missing) : std::string();
                     if (!g_cs_missing.empty()) TRACE("bind program: compute block(s) %s not in the shader cache", g_cs_missing.c_str());
@@ -8904,6 +8968,9 @@ void replay_shutdown() {
     g_spool_snap.clear();
     if (g_xfb_counter) device().destroy_buffer(g_xfb_counter);
     g_xfb_counter = gfx::Buffer();
+    if (g_hang_buf) device().destroy_buffer(g_hang_buf);
+    g_hang_buf = gfx::Buffer();
+    S.missing_stages = 0;
     g_xfb_began = g_xfb_active = g_draw_xfb = g_xfb_have_counter = false;
     g_xfb_slot_of.clear();
     g_xfb_slot_next = g_xfb_cur = 0;

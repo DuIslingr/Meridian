@@ -147,6 +147,7 @@ struct DeviceFeatures {
     bool anti_lag = false;                // VK_AMD_anti_lag (AMD Anti-Lag 2)
     bool memory_budget = false;           // VK_EXT_memory_budget
     bool device_fault = false;            // VK_EXT_device_fault
+    bool buffer_marker = false;           // VK_AMD_buffer_marker ([nvn] hang_markers)
     bool device_diagnostic_checkpoints = false;   // VK_NV_device_diagnostic_checkpoints
 };
 

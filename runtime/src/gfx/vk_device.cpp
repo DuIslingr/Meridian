@@ -805,6 +805,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     // availability chain with the others, so nothing is enabled that the physical device does not report (issue 10).
     VkPhysicalDeviceFaultFeaturesEXT adf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     add_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME, &adf);
+    features_.buffer_marker = has_dext(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    if (features_.buffer_marker) dev_exts.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
     features_.device_diagnostic_checkpoints = has_dext(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (features_.device_diagnostic_checkpoints) dev_exts.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     features_.external_memory_host = has_dext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);

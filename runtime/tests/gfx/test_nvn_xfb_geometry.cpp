@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "nvn_app.h"
+#include "nxrt/config.h"
+#include "nxrt/diag.h"
 NXTEST_GROUP(gfx_nvn_xfb_geometry)
 
 using namespace nvnapp;
@@ -28,12 +30,14 @@ struct Scene {
     NVNcommandBuffer* c = nullptr;
 
     // `mode`: the source's kind of the geometry shader's c3[3].w (0: only hands the source on; 1 with c3[4].x > 0: makes particles)
-    bool init(float mode) {
+    // `lose_gs`: the geometry shader is one the shader cache has no translation of
+    bool init(float mode, bool lose_gs = false) {
         App::Opts o;
         o.width = 64;
         o.height = 48;
         if (!app.init(o)) return false;
         if (!App::load_shader("3ff4148ac8c36268", &vs) || !App::load_shader("8030a80d45327f71", &gs)) return false;
+        if (lose_gs) gs.code.back() ^= 0x5a;
         prog = app.make_program({&vs, &gs});
         if (!prog) return false;
         auto& api = app.api;
@@ -142,5 +146,38 @@ NXTEST(a_later_step_draws_what_an_earlier_one_captured) {
     std::printf("    7 sources: %d after the first step, %d after the second\n", first, second);
     CHECK_EQ(first, 7);
     CHECK_EQ(second, 7);
+    if (nxrt::config_get_bool("nvn", "hang_markers", false)) {   // run with NXRT_NVN_HANG_MARKERS=1: everything is done, so the last draw is both passed and reached
+        const std::string r = nxrt::diag_extra_reports();
+        const size_t at = r.find("--- hang markers: ");
+        REQUIRE(at != std::string::npos);
+        unsigned long long passed = 0, reached = 1, total = 2;
+        std::sscanf(r.c_str() + at, "--- hang markers: the GPU was between draws %llu and %llu; %llu recorded", &passed, &reached, &total);
+        std::printf("    %s\n", r.substr(at, 700).c_str());
+        CHECK(passed == reached && reached == total && total >= 2);
+    }
+    s.app.shutdown();
+}
+
+// Without its geometry shader the program is not drawn: the vertex shader's own vertices must not land in the buffer.
+NXTEST(a_step_without_its_geometry_shader_captures_nothing) {
+    if (!real_data_available()) { nxtest::skip("work/shader_cache not found"); return; }
+    Scene s;
+    REQUIRE(s.init(0.0f, true));
+    const std::vector<float> start = sources(7, 32, 123.0f, 0.0f);
+    App::Buf a = s.app.make_buffer(start.size() * 4, start.data());
+    const std::vector<float> zero(start.size(), 0.0f);
+    App::Buf b = s.app.make_buffer(zero.size() * 4, zero.data());
+    App::Buf control = s.app.make_buffer(64);
+    s.begin(a, b, control.address);
+    s.app.api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_POINTS, 0, 7);
+    s.end(control.address);
+    s.app.end_and_submit(*s.cb);
+    s.app.finish();
+    int written = 0;
+    for (size_t i = 0; i < zero.size() * 4; ++i) written += b.ptr[i] != 0;
+    const auto st = nxrt::nvn::backend_stats();
+    std::printf("    %d bytes written, draws %llu skipped %llu\n", written, static_cast<unsigned long long>(st.draws), static_cast<unsigned long long>(st.draws_skipped));
+    CHECK_EQ(written, 0);
+    CHECK_EQ(st.draws_skipped, 1ull);
     s.app.shutdown();
 }

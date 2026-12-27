@@ -2249,7 +2249,7 @@ float table_step(const settings::Row& row, float v, float game, int dir) {
     if (row.kind == settings::Kind::Whole) return v + static_cast<float>(dir * (g_pane.held ? 5 : 1));
     const double size = std::max(std::fabs(static_cast<double>(v)), std::fabs(static_cast<double>(game)));
     const double step = size > 0 ? std::pow(10.0, std::floor(std::log10(size) + 1e-6) - 1.0) : 0.01;
-    return static_cast<float>(std::round((v + dir * step * (g_pane.held ? 5 : 1)) / step) * step);
+    return static_cast<float>(std::round((v + dir * step * (g_pane.held ? 5 : 1)) / step) * step) + 0.0f;   // + 0: never -0
 }
 void table_store(Page& p, settings::Table& t, std::size_t i, const settings::Value& v) {
     std::string err;

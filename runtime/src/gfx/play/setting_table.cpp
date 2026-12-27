@@ -220,6 +220,7 @@ bool parse(std::string_view data, std::vector<Entry>* out, std::string* err) {
 }
 
 std::string number_text(float v) {
+    if (v == 0) return "0";   // -0 too
     char b[48];
     const auto r = std::to_chars(b, b + sizeof b, v);
     return {b, r.ptr};
@@ -363,7 +364,7 @@ bool Table::set(size_t i, const Value& v, std::string* err) {
         float x = v[static_cast<size_t>(k)];
         if (!std::isfinite(x)) return fail(err, "not a number");
         if (r.kind == Kind::Switch || r.kind == Kind::Whole) x = std::round(x);
-        c.v[static_cast<size_t>(k)] = std::clamp(x, r.lo, r.hi);
+        c.v[static_cast<size_t>(k)] = std::clamp(x, r.lo, r.hi) + 0.0f;   // never -0
     }
     if (changes_[i] == c) return true;
     changes_[i] = c;

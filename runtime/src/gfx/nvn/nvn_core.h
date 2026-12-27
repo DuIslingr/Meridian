@@ -296,6 +296,7 @@ struct Program : Obj {
     const ShaderInfo* stage[6] = {};
     uint64_t code_hash[6] = {};
     char missing[64] = {};                  // keys of the blocks SetShaders found no translation for (trace: "cs -" dispatches)
+    uint8_t missing_stages = 0;             // bit per stage given to SetShaders that has no translation: a draw with one of them bound is left out
     bool linked = false;
     uint32_t serial = 0;
     std::atomic<uint8_t> gpl_bound{0};      // 1 once a command buffer was recorded with these shaders (the shader parts are queued first); reset by SetShaders
