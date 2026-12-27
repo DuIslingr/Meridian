@@ -221,6 +221,36 @@ struct BoundVbSlot { VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0, size =
 VkCommandBuffer g_bound_vb_cb = VK_NULL_HANDLE;
 BoundVbSlot g_bound_vb[16] = {};
 uint32_t g_vb_safe_mask = 0;    // bit b set when bound VB slot b is already GPU-safe (VRAM mirror, SnapMap snapshot, or dummy)
+
+// Vertex buffers whose address is no multiple of 4. NVN takes them; Vulkan wants every attribute aligned to its component size, and Radeon cards
+// (RDNA) hang on a packed attribute (RGBA8) read from such an address: XC3's Future Redeemed opening, a model whose vertices start at ...1e.
+// The draws read an aligned copy instead, one per range and submission.
+struct AlignedVb { uint64_t addr = 0, size = 0; UploadAlloc copy; };
+std::vector<AlignedVb> g_aligned_vb;   // of this submission (its upload memory)
+bool align_vertex_buffer(uint64_t addr, uint64_t size, BufRef* br) {
+    if (!(br->offset & 3) || !br->ok || !F) return false;
+    const uint64_t n = std::min<uint64_t>(size, br->avail);
+    const AlignedVb* hit = nullptr;
+    for (const AlignedVb& a : g_aligned_vb)
+        if (a.addr == addr && a.size == n) { hit = &a; break; }
+    if (!hit) {
+        const uint8_t* host = static_cast<const uint8_t*>(host_ptr(addr));
+        UploadAlloc u = host && n ? F->upload(n, 16) : UploadAlloc();
+        if (!u) { *br = BufRef{dummy_buffer(), 0, 65536, false, true}; return false; }   // no picture of it, but no hang either
+        std::memcpy(u.ptr, host, static_cast<size_t>(n));
+        g_aligned_vb.push_back({addr, n, u});
+        hit = &g_aligned_vb.back();
+        counters().aligned_vertex_copies.fetch_add(1, std::memory_order_relaxed);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            NXLOG_I(kTag, "vertex buffer at %llx (%llu bytes) is not 4-byte aligned: draws read an aligned copy (logged once)",
+                    static_cast<unsigned long long>(addr), static_cast<unsigned long long>(n));
+        }
+    }
+    *br = BufRef{hit->copy.buffer, hit->copy.offset, n, true, true};
+    return true;
+}
 VkCommandBuffer g_bound_ib_cb = VK_NULL_HANDLE;
 VkBuffer g_bound_ib_buf = VK_NULL_HANDLE;
 VkDeviceSize g_bound_ib_off = 0;
@@ -5556,6 +5586,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 if (!((vb_dirty_mask >> binding) & 1u) && cur.valid && cur.nvn_addr == vb.addr && cur.nvn_size == vb.size && cur.stride == want_stride)
                     continue;
                 BufRef br = !empty_vb ? resolve_read(vb.addr, vb.size, S.stream[binding].divisor > 0 ? kReadVertexInst : kReadVertex) : BufRef{dummy_buffer(), 0, 65536, false, true};
+                if (!empty_vb) align_vertex_buffer(vb.addr, vb.size, &br);
                 vbuf[binding] = br.buffer;
                 voff[binding] = br.offset;
                 vsize[binding] = !empty_vb ? std::min<VkDeviceSize>(vb.size, br.avail) : br.avail;
@@ -8764,6 +8795,7 @@ void replay_begin_submit(Frame& f) {
     g_split_t0 = std::chrono::steady_clock::now();
     for (UploadAlloc& u : g_push_buf) u = UploadAlloc();   // the upload memory of the last submission
     g_cs_c0 = UploadAlloc();
+    g_aligned_vb.clear();
     // one support buffer per submission (Ryujinx SupportBuffer: render scales 1.0, no BGRA remap)
     g_support = f.upload(sizeof(SupportBuffer), 256);
     g_support_scaled.clear();
