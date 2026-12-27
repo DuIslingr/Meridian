@@ -480,10 +480,33 @@ bool g_xfb_have_counter = false;     // a counter buffer holds the bytes written
 gfx::Buffer g_xfb_counter;
 // One byte counter per feedback control buffer (NVN's Begin/End/Draw take its address): slot * 16 bytes into g_xfb_counter. vkCmdEndTransformFeedbackEXT
 // writes the bytes of the section there; DrawTransformFeedback reads them (vkCmdDrawIndirectByteCountEXT). written: the slot holds a count.
-constexpr uint32_t kXfbSlots = 256, kXfbSlotBytes = 16;
+// With all slots in use the one that was not begun or drawn for the longest time is taken over: a particle effect draws from its count in the
+// next frame, and one lost count is the end of that effect.
+constexpr uint32_t kXfbSlots = 4096, kXfbSlotBytes = 16;
 std::unordered_map<uint64_t, uint32_t> g_xfb_slot_of;
 uint32_t g_xfb_slot_next = 0, g_xfb_cur = 0;
 bool g_xfb_slot_written[kXfbSlots] = {};
+uint64_t g_xfb_slot_addr[kXfbSlots] = {}, g_xfb_slot_used[kXfbSlots] = {}, g_xfb_use = 0;
+uint32_t xfb_slot_for(uint64_t control) {
+    const auto it = g_xfb_slot_of.find(control);
+    uint32_t slot = 0;
+    if (it != g_xfb_slot_of.end()) {
+        slot = it->second;
+    } else {
+        if (g_xfb_slot_next < kXfbSlots) {
+            slot = g_xfb_slot_next++;
+        } else {
+            slot = static_cast<uint32_t>(std::min_element(g_xfb_slot_used, g_xfb_slot_used + kXfbSlots) - g_xfb_slot_used);
+            g_xfb_slot_of.erase(g_xfb_slot_addr[slot]);
+        }
+        g_xfb_slot_of.emplace(control, slot);
+        g_xfb_slot_addr[slot] = control;
+    }
+    g_xfb_slot_used[slot] = ++g_xfb_use;
+    return slot;
+}
+// The geometry shader of a feedback draw, or null: the vertex shader's outputs are captured.
+const ShaderInfo* xfb_gs();
 // Windowed GPU counters for the primitive counters (13 = primitives generated, 14 = feedback primitives written): a ResetCounter whose window
 // (up to the matching ReportCounter, in the same list) holds an indirect or feedback draw starts a query the GPU counts those draws with;
 // the CPU counts the other draws exactly (count_primitives) but cannot know the primitives of a draw whose arguments the GPU holds.
@@ -3959,12 +3982,13 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
 // ---- draws -------------------------------------------------------------------------------------------------------------------
 const ShaderInfo* tcs_now();   // the program's control shader, or the generated pass-through one (below)
 bool fs_list_matches(const char* key);   // defined with the dynamic state below
+const ShaderInfo* xfb_gs() { return xfb_geometry(S.stage[kGeometry]) ? S.stage[kGeometry] : nullptr; }
 bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     std::memset(&key, 0, sizeof key);
     const bool xfb = g_draw_xfb;
     key.stage[0] = S.stage[kVertex];
     key.stage[1] = xfb ? nullptr : S.stage[kFragment];
-    key.stage[2] = xfb ? nullptr : S.stage[kGeometry];
+    key.stage[2] = xfb ? xfb_gs() : S.stage[kGeometry];
     if (!xfb && topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {      // begin_draw checked: both tessellation stages, patches
         key.tess[0] = tcs_now();
         key.tess[1] = S.stage[kTessEval];
@@ -5013,13 +5037,13 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     } else {
         g_gen_tcs = nullptr;
     }
-    const bool draw_xfb = g_xfb_active && device().features().transform_feedback && vs && xfb_stride(vs) != 0;
+    const bool draw_xfb = g_xfb_active && device().features().transform_feedback && vs && (xfb_gs() || xfb_stride(vs) != 0);
     if (draw_xfb != g_draw_xfb) {
         g_draw_xfb = draw_xfb;
         g_dirty |= kPipe | kDesc;
     }
     if (g_dirty & (kPipe | kDesc)) {
-        const ShaderInfo* stages[6] = {vs, draw_xfb ? nullptr : S.stage[kFragment], draw_xfb ? nullptr : S.stage[kGeometry],
+        const ShaderInfo* stages[6] = {vs, draw_xfb ? nullptr : S.stage[kFragment], draw_xfb ? xfb_gs() : S.stage[kGeometry],
                                        draw_xfb ? nullptr : tcs_now(), draw_xfb ? nullptr : S.stage[kTessEval], nullptr};
         // 1024-entry direct-mapped render-thread cache (layouts live until pipeline_shutdown): avoids mutex + std::map on shader switches
         struct PlSlot { const ShaderInfo* s[6] = {}; const ProgLayout* pl = nullptr; uint64_t gen = 0; };
@@ -5401,7 +5425,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (g_xfb_active) {
         static std::unordered_map<std::string, bool> seen;
         if (seen.emplace(S.stage[kVertex]->hash, true).second)
-            NXLOG_I("nvn.xfb", "draw under transform feedback: vs %s mode %d attrs %u xfb0 %llx/%llu", S.stage[kVertex]->hash.c_str(), mode, S.attr_count,
+            NXLOG_I("nvn.xfb", "draw under transform feedback: vs %s gs %s mode %d attrs %u xfb0 %llx/%llu", S.stage[kVertex]->hash.c_str(),
+                    xfb_gs() ? xfb_gs()->hash.c_str() : "-", mode, S.attr_count,
                     static_cast<unsigned long long>(S.xfb[0].addr), static_cast<unsigned long long>(S.xfb[0].size));
     }
     if (g_pipe != g_bound_pipeline) {
@@ -6470,6 +6495,7 @@ void do_draw_xfb(const P_DrawXfb& p) {
     }
     if (prim_conversion(static_cast<int>(p.mode)) != PrimConversion::None) { note_unsupported("DrawTransformFeedback of a quad/polygon/line-loop primitive"); return; }
     const uint32_t slot = it->second;
+    g_xfb_slot_used[slot] = ++g_xfb_use;
     end_pass();
     memory_barrier(F->cb);   // the section's writes (feedback buffer, counter) before the vertex fetch and the indirect read
     VkPrimitiveTopology topo;
@@ -8444,15 +8470,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 if (r.op() == Op::BeginXfb) {
                     xfb_end_in_pass();    // a section still open in the pass ends where the new one starts
-                    auto sit = g_xfb_slot_of.find(p.address);
-                    if (sit == g_xfb_slot_of.end()) {
-                        if (g_xfb_slot_next >= kXfbSlots) {   // all counters in use: start over (a DrawTransformFeedback of an older control buffer then draws nothing)
-                            g_xfb_slot_of.clear();
-                            g_xfb_slot_next = 0;
-                        }
-                        sit = g_xfb_slot_of.emplace(p.address, g_xfb_slot_next++).first;
-                    }
-                    g_xfb_cur = sit->second;
+                    g_xfb_cur = xfb_slot_for(p.address);
                     g_xfb_slot_written[g_xfb_cur] = false;
                     g_xfb_active = true;
                     g_xfb_have_counter = false;

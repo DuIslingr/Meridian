@@ -67,7 +67,7 @@ std::atomic<bool> g_cache_big{false};         // the file loaded at start was la
 std::map<std::pair<const ShaderInfo*, std::vector<uint32_t>>, VkShaderModule> g_variants;
 std::unordered_map<const ShaderInfo*, VkShaderModule> g_dual_src;
 std::unordered_map<const ShaderInfo*, std::pair<VkShaderModule, bool>> g_no_out;   // (module, owned by this map)      // fragment shaders with private outputs (passes without colour attachments)
-std::map<std::pair<const ShaderInfo*, size_t>, std::pair<VkShaderModule, uint32_t>> g_xfb_mod;   // vertex shaders with the captured outputs (+ how many integer attributes were patched in), their stride       // fragment shaders with the second blend source at Location 0, Index 1
+std::map<std::pair<const ShaderInfo*, size_t>, std::pair<VkShaderModule, uint32_t>> g_xfb_mod;   // vertex shaders with the captured outputs (+ how many integer attributes were patched in; a geometry shader: 256 + its input topology), their stride       // fragment shaders with the second blend source at Location 0, Index 1
 // One pipeline per key. `up`: a linked pipeline (nvn_gpl.cpp) that a background thread is replacing with an optimised one; the lookup swaps it in.
 struct GfxEntry {
     GraphicsKey first;
@@ -428,16 +428,20 @@ VkShaderModule shader_module(const ShaderInfo* s) {
 // stream-out draw still has to declare a uint input where the attribute is an integer format, or the pipeline is
 // VUID-VkGraphicsPipelineCreateInfo-Input-08733 (the transform and the attribute patch touch different things, so
 // both apply).
-static const std::pair<VkShaderModule, uint32_t>& xfb_variant(const ShaderInfo* vs, const std::vector<SpvIntSlot>& ints) {
+// A geometry shader is captured the same way; its input primitive is the draw's (`gs_topo`), as in producer_module.
+static const std::pair<VkShaderModule, uint32_t>& xfb_variant(const ShaderInfo* vs, const std::vector<SpvIntSlot>& ints, uint32_t gs_topo = 0) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
-    const auto key = std::make_pair(vs, ints.size());
+    const bool geometry = vs->stage == ShaderStage::Geometry;
+    const auto key = std::make_pair(vs, geometry ? size_t{256} + gs_topo : ints.size());
     auto it = g_xfb_mod.find(key);
     if (it != g_xfb_mod.end()) return it->second;
     std::vector<uint32_t> patched;
     std::vector<SpvXfbOutput> lay;
     uint32_t stride = 0;
     VkShaderModule m = VK_NULL_HANDLE;
-    if (spirv_add_xfb(vs->spirv, patched, &lay, &stride)) {
+    std::vector<uint32_t> topo_words;
+    const bool topo_patched = geometry && spirv_gs_input_topology(vs->spirv, gs_topo, topo_words);
+    if (spirv_add_xfb(topo_patched ? topo_words : vs->spirv, patched, &lay, &stride)) {
         if (!ints.empty()) {
             std::vector<uint32_t> with_int;
             if (spirv_int_attributes(patched, ints, with_int)) {
@@ -450,7 +454,7 @@ static const std::pair<VkShaderModule, uint32_t>& xfb_variant(const ShaderInfo* 
         m = create_module(patched, vs->hash.c_str());
         std::string desc;
         for (const SpvXfbOutput& o : lay) desc += " loc" + std::to_string(o.location) + "x" + std::to_string(o.components) + "@" + std::to_string(o.offset);
-        NXLOG_I(kTag, "%s: transform feedback variant, %u bytes per vertex:%s", vs->hash.c_str(), stride, desc.c_str());
+        NXLOG_I(kTag, "%s: transform feedback variant%s, %u bytes per vertex:%s", vs->hash.c_str(), geometry ? " (geometry shader)" : "", stride, desc.c_str());
     } else {
         NXLOG_W(kTag, "%s: no transform feedback variant could be made (no Location outputs?)", vs->hash.c_str());
     }
@@ -458,6 +462,9 @@ static const std::pair<VkShaderModule, uint32_t>& xfb_variant(const ShaderInfo* 
 }
 
 uint32_t xfb_stride(const ShaderInfo* vs) { return vs ? xfb_variant(vs, {}).second : 0; }
+
+// Any Location output is captured, whatever the draw's primitive: asked without making a module.
+bool xfb_geometry(const ShaderInfo* gs) { return gs && gs->stage == ShaderStage::Geometry && !gs->refl.outputs.empty(); }
 
 static VkShaderModule no_output_module(const ShaderInfo* fs) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
@@ -1016,8 +1023,16 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out) {
     const std::vector<SpvIntSlot> int_slots = key_int_slots(key);
     for (int i = 0; i < 3; ++i) {
         if (!key.stage[i]) continue;
-        if (key.xfb && i != 0) continue;     // stream-out draws run the vertex stage only
-        if (key.xfb) {
+        // Stream-out draws have no fragment stage. The last stage before it is captured: the geometry shader when the program has one
+        // (it makes and drops the vertices: XC3's GPU particles are born there), else the vertex shader.
+        if (key.xfb && i == 1) continue;
+        if (key.xfb && i == 2) {
+            VkShaderModule m = xfb_variant(key.stage[2], {}, key.topology).first;
+            if (!m) return false;
+            out->m[2] = m;
+            continue;
+        }
+        if (key.xfb && !key.stage[2]) {
             VkShaderModule m = xfb_variant(key.stage[0], int_slots).first;
             if (!m) return false;
             out->m[0] = m;
