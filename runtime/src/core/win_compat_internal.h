@@ -124,6 +124,9 @@ bool ww_on_fault(uintptr_t addr, bool is_write);
 // syscall that writes there (read/pread into a guest buffer) does not fail with EFAULT: the kernel never raises SIGSEGV for
 // a copy into user memory, it just refuses it.
 void ww_release_range(uintptr_t addr, size_t len);
+// How often pages of the region table lost access (a protection taken away, a decommit, an unmap), all threads. It goes up before the
+// pages change, so a thread that faults on such a page sees the new value. Used by the signal layer's no-progress guard.
+uint64_t access_lost_count();
 
 }  // namespace wc
 

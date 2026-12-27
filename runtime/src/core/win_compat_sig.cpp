@@ -91,9 +91,20 @@ thread_local NX_TRY_FRAME* tls_try_top = nullptr;
 thread_local NX_TRY_FRAME* tls_catch_frame = nullptr;   // frame whose handler is currently running (continue_search target)
 thread_local bool tls_in_handler = false;
 
+// Continues in frame f's NX_CATCH body. The frame is unlinked first: a fault in that body, or its nxrt_seh_continue_search, belongs to the
+// outer frames.
+[[noreturn]] void jump_to_catch(NX_TRY_FRAME* f) {
+    tls_try_top = f->prev;
+    tls_catch_frame = f;
+    siglongjmp(f->buf, 1);
+}
+
 // No-progress guard: a VEH that says CONTINUE_EXECUTION without fixing the cause re-faults at the same instruction.
 // After enough identical faults in a row the fault is passed on (SEH -> filter -> death) instead of looping forever.
-struct FaultStreak { uint64_t rip = 0, addr = 0; int n = 0; };
+// Identical includes access_lost_count(): when pages lost access since the last fault, this one can be a new fault on a page the
+// handler did repair. The write tracker does that to every page it arms again (mem/write_watch.cpp): a store that hits the same word
+// after each arm faults at the same rip and address every time, and was taken for a loop after 16 of them (2026-12-27).
+struct FaultStreak { uint64_t rip = 0, addr = 0, lost = 0; int n = 0; };
 thread_local FaultStreak tls_streak;
 
 // ---- signal -> Windows exception code -----------------------------------------------------------------------------------
@@ -437,8 +448,9 @@ void on_signal(int sig, siginfo_t* si, void* uc_) {
 
     // no-progress detection
     FaultStreak& st = tls_streak;
-    if (st.rip == ctx.Rip && st.addr == (uint64_t)rec.ExceptionInformation[1]) { if (st.n < 100) ++st.n; }
-    else { st.rip = ctx.Rip; st.addr = (uint64_t)rec.ExceptionInformation[1]; st.n = 1; }
+    const uint64_t lost = access_lost_count();   // before the handlers run: whatever takes the page away after their repair counts as new
+    if (st.rip == ctx.Rip && st.addr == (uint64_t)rec.ExceptionInformation[1] && st.lost == lost) { if (st.n < 100) ++st.n; }
+    else { st.rip = ctx.Rip; st.addr = (uint64_t)rec.ExceptionInformation[1]; st.lost = lost; st.n = 1; }
     const bool looping = st.n >= 16;
 
     EXCEPTION_POINTERS ep { &rec, &ctx };
@@ -470,8 +482,7 @@ void on_signal(int sig, siginfo_t* si, void* uc_) {
         f->pointers.ContextRecord = &f->ctx;
         st.n = 0;                              // a caught fault is progress
         tls_in_handler = false;
-        tls_catch_frame = f;
-        siglongjmp(f->buf, 1);
+        jump_to_catch(f);
     }
 
     // 3) top-level filter.
@@ -508,8 +519,7 @@ void dispatch_synthetic(EXCEPTION_RECORD& rec, NX_CONTEXT64& ctx) {
         f->pointers.ExceptionRecord = &f->record;
         f->pointers.ContextRecord = &f->ctx;
         tls_streak.n = 0;
-        tls_catch_frame = f;
-        siglongjmp(f->buf, 1);
+        jump_to_catch(f);
     }
     if (filter) filter(&ep);
     // unhandled: return. The runtime callsites follow with TerminateProcess, which exits the process.
@@ -534,7 +544,7 @@ void offer_record(NX_TRY_FRAME& f) {
         t->ctx = f.ctx;
         t->pointers.ExceptionRecord = &t->record;
         t->pointers.ContextRecord = &t->ctx;
-        siglongjmp(t->buf, 1);
+        jump_to_catch(t);
     }
     if (filter) filter(&ep);
 }
@@ -594,10 +604,7 @@ void RaiseException(DWORD code, DWORD flags, DWORD n_args, const ULONG_PTR* args
 }
 
 void nxrt_seh_continue_search() {
-    // The NX_CATCH body runs after this frame was longjmp'd out of; walk the stack for the frame the macro
-    // created (its record address is the one the catch body is reading is not recoverable portably, so we
-    // re-offer via a temporary fed by the innermost popped frame's data stored at jump time).
-    // Simpler contract: the catch body's frame pointer is tls_catch_frame__, set by the signal layer pre-jump.
+    // The frame whose NX_CATCH body is running: set, and the frame unlinked, by jump_to_catch.
     if (!tls_catch_frame) return;
     NX_TRY_FRAME* f = tls_catch_frame;
     tls_catch_frame = nullptr;
@@ -615,7 +622,7 @@ NX_TRY_FRAME* nxrt_seh_push(NX_TRY_FRAME* s) {
 
 void nxrt_seh_pop(NX_TRY_FRAME* frame) {
     if (tls_try_top == frame) { tls_try_top = frame->prev; return; }
-    // popped out of order (should not happen: NX_END_TRY always runs): unlink by walking.
+    // not on top: a caught fault unlinked it before its NX_CATCH body ran. Walk anyway, in case it was popped out of order.
     for (NX_TRY_FRAME* f = tls_try_top; f; f = f->prev)
         if (f->prev == frame) { f->prev = frame->prev; break; }
 }

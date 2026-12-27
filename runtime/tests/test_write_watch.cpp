@@ -176,6 +176,8 @@ namespace {
 // The store sits in a non-inlined callee: clang-cl's SEH only models faults at call sites (see test_memory.cpp).
 __declspec(noinline) void store_word(uint64_t addr) { *reinterpret_cast<volatile uint32_t*>(addr) = 0x55aa; }
 
+__declspec(noinline) void load_word(uint64_t addr) { (void)*reinterpret_cast<volatile uint32_t*>(addr); }
+
 // A write that may fault; true when the fault went past the tracker to the caller's own handler. (SEH needs a function without destructors.)
 __declspec(noinline) bool write_passes_or_faults(uint64_t addr) {
 #ifdef _WIN32
@@ -188,6 +190,23 @@ __declspec(noinline) bool write_passes_or_faults(uint64_t addr) {
 #else
     NX_TRY {
         store_word(addr);
+        return false;
+    } NX_SEH_CATCH_IS(EXCEPTION_ACCESS_VIOLATION, return true);
+#endif
+}
+
+// The same for a read.
+__declspec(noinline) bool read_passes_or_faults(uint64_t addr) {
+#ifdef _WIN32
+    __try {
+        load_word(addr);
+        return false;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return true;
+    }
+#else
+    NX_TRY {
+        load_word(addr);
         return false;
     } NX_SEH_CATCH_IS(EXCEPTION_ACCESS_VIOLATION, return true);
 #endif
@@ -214,6 +233,65 @@ NXTEST(foreign_fault_passes_on_at_once) {
     CHECK(!write_passes_or_faults(mem::kHeapBase + 31 * kPg + 4));
     teardown(r);
 }
+
+// One store that hits the same word again after every arm (a counter the game writes once per frame) faults at the same instruction and
+// address each time, with nothing else in between. Each fault is a new one: the page was released and armed again since.
+NXTEST(same_store_after_every_arm) {
+    ww::Region* r = setup();
+    REQUIRE(r != nullptr);
+    const uint64_t faults0 = ww::faults();
+    int failed = 0;
+    for (int i = 0; i < 100; ++i) {
+        CHECK(ww::arm(r, 5, 1));
+        failed += write_passes_or_faults(mem::kHeapBase + 5 * kPg + 64) ? 1 : 0;
+    }
+    CHECK_EQ(failed, 0);
+    CHECK_EQ(ww::faults(), faults0 + 100);
+    teardown(r);
+}
+
+// The same for a load that hits a guarded page after every guard.
+NXTEST(same_load_after_every_guard) {
+    ww::Region* r = setup();
+    REQUIRE(r != nullptr);
+    const uint64_t faults0 = ww::guard_faults();
+    int failed = 0;
+    for (int i = 0; i < 100; ++i) {
+        CHECK(ww::arm(r, 6, 1));
+        CHECK(ww::guard(r, 6, 1));
+        failed += read_passes_or_faults(mem::kHeapBase + 6 * kPg + 64) ? 1 : 0;
+    }
+    CHECK_EQ(failed, 0);
+    CHECK_EQ(ww::guard_faults(), faults0 + 100);
+    teardown(r);
+}
+
+#ifndef _WIN32
+namespace {
+uint64_t g_stuck_addr = 0;
+int g_stuck_calls = 0;
+LONG CALLBACK claims_without_repair(EXCEPTION_POINTERS* ep) {
+    if (ep->ExceptionRecord->NumberParameters < 2 || ep->ExceptionRecord->ExceptionInformation[1] != g_stuck_addr) return EXCEPTION_CONTINUE_SEARCH;
+    ++g_stuck_calls;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+}  // namespace
+
+// The Linux signal layer's guard against a handler that claims a fault and repairs nothing (win_compat_sig.cpp) still ends the loop.
+NXTEST(handler_without_repair_does_not_loop) {
+    ww::Region* r = setup();
+    REQUIRE(r != nullptr);
+    DWORD was = 0;
+    REQUIRE(VirtualProtect(reinterpret_cast<void*>(mem::kHeapBase + 30 * kPg), kPg, PAGE_READONLY, &was));
+    g_stuck_addr = mem::kHeapBase + 30 * kPg + 8;
+    g_stuck_calls = 0;
+    PVOID h = AddVectoredExceptionHandler(1, claims_without_repair);
+    CHECK(write_passes_or_faults(g_stuck_addr));
+    RemoveVectoredExceptionHandler(h);
+    CHECK_EQ(g_stuck_calls, 15);
+    teardown(r);
+}
+#endif
 
 NXTEST(writers_race_for_the_same_armed_pages) {
     ww::Region* r = setup();

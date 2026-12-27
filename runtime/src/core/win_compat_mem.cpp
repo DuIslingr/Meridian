@@ -13,6 +13,7 @@
 #include "nxrt/memory.h"   // kAliasBase/kAliasSize, kSysResBase/kKernelBase: the windows this table owns outright
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstdio>
@@ -125,6 +126,10 @@ RegionTable& table() {
     static RegionTable t;
     return t;
 }
+
+// See access_lost_count (win_compat_internal.h). Called with the region-table lock held, before the pages change.
+std::atomic<uint64_t> g_access_lost{0};
+void note_access_lost() { g_access_lost.fetch_add(1, std::memory_order_seq_cst); }
 
 Region* find_row_locked(RegionTable& t, uintptr_t addr) {
     size_t i = t.lower_bound(addr);
@@ -417,6 +422,7 @@ void nxrt_gpu_drop(const void* base, SIZE_T size) {
     while (a != b && a->second != hi) ++a;
     if (a == b) return;
     h.held.erase(a);
+    note_access_lost();
     for (const auto& [ga, gb] : h.take(lo, hi)) {
         // Page by page only where another import still holds a part.
         if (!h.holds(ga, gb)) { munmap((void*)ga, gb - ga); continue; }
@@ -518,6 +524,7 @@ void* VirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect) {
         if (watch) r.ww = true;   // MEM_WRITE_WATCH commit onto an existing reservation arms the row too
         const WWRecord* wr = r.ww ? ww_record_for(r.alloc_base) : nullptr;
         const int row_prot = (r.ww && !(wr && wr->uffd)) ? PROT_READ : mmap_prot;
+        if ((r.state & MEM_COMMIT) && (prot_to_mmap(r.protect) & ~row_prot)) note_access_lost();   // a commit over committed pages
         if (mprotect((void*)r.base, r.size, row_prot) != 0) {
             set_errno_win(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
@@ -558,6 +565,7 @@ BOOL VirtualFree(void* addr, SIZE_T size, DWORD free_type) {
             // pages while the GPU kept the old ones - stale/missing textures, and device loss once the driver dropped them
             // (2026-11-25). NXRT_DECOMMIT_DONTNEED=1 brings the old behaviour back for comparison.
             if (rr.state & MEM_COMMIT) {
+                note_access_lost();
                 static const bool dontneed = [] { const char* e = std::getenv("NXRT_DECOMMIT_DONTNEED"); return e && *e == '1'; }();
                 if (dontneed) {
                     madvise((void*)rr.base, rr.size, MADV_DONTNEED);
@@ -589,6 +597,7 @@ BOOL VirtualFree(void* addr, SIZE_T size, DWORD free_type) {
         uintptr_t end = r->base;
         size_t i = t.lower_bound(want);
         while (i < t.rows.size() && t.rows[i].alloc_base == want) { end = t.rows[i].base + t.rows[i].size; ++i; }
+        note_access_lost();
         if (GpuHeld& h = gpu_held(); h.holds(want, end)) {   // left to the import: see nxrt_gpu_hold
             if (mprotect((void*)want, end - want, PROT_READ | PROT_WRITE) != 0) { set_errno_win(ERROR_INVALID_ADDRESS); return FALSE; }
             h.ghosts[want] = end;
@@ -619,6 +628,8 @@ BOOL VirtualProtect(void* addr, SIZE_T size, DWORD new_prot, DWORD* old_prot) {
         if (rr.base >= want + size) break;
         if (rr.base + rr.size <= want) { ++i; continue; }
         if (rr.state & MEM_COMMIT) {
+            const int had = (rr.protect & PAGE_GUARD) ? PROT_NONE : prot_to_mmap(rr.protect);
+            if (had & ~mmap_prot) note_access_lost();
             if (mprotect((void*)rr.base, rr.size, mmap_prot) != 0) { set_errno_win(ERROR_INVALID_ADDRESS); return FALSE; }
         }
         // A protection change is the caller taking the pages over: write-watch no longer arms them, and Windows
@@ -773,6 +784,7 @@ void ww_rearm_locked(RegionTable& t, uintptr_t lo, uintptr_t hi) {
                     flush_uffd();
                     const int real = prot_to_mmap(r.protect);
                     const int armed = real & ~PROT_WRITE;
+                    note_access_lost();
                     mprotect((void*)rl, rh - rl, armed);
                 }
                 if (WWRecord* rec = wr) {
@@ -1003,6 +1015,8 @@ SIZE_T ResetWriteWatch(void* base_addr, SIZE_T region_size) {
 // mapped PROT_READ, so the first write to it lands here: record the page dirty, give it its real protection and let
 // the instruction run again. The dirty bit doubles as the released flag, so a second write to the page is not ours.
 namespace wc {
+uint64_t access_lost_count() { return g_access_lost.load(std::memory_order_seq_cst); }
+
 void ww_release_range(uintptr_t addr, size_t len) {
     if (!len) return;
     RegionTable& t = table();
@@ -1229,6 +1243,7 @@ BOOL UnmapViewOfFile(const void* addr) {
         }
         ++i;
     }
+    note_access_lost();
     if (munmap((void*)want, end - want) != 0) { set_errno_win(ERROR_INVALID_ADDRESS); return FALSE; }
     t.rows.erase(t.rows.begin() + (long)t.lower_bound(want), t.rows.begin() + (long)i);
     // The view is gone: a section CloseHandle'd while views were live can finally die here.
