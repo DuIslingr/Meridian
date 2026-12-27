@@ -708,6 +708,70 @@ NXTEST(jitter_of_several_texels_holds_still) {
     CHECK(change[0] < 0.25 * change[1]);
 }
 
+// Small glowing motes that drift over a still scene, drawn blended: they are in no depth or motion vector, and Xenoblade 3 gives no bias mask. A
+// temporal upscaler takes them for noise. Red over grey, so what is left of a mote is red minus green at its centre, against the input's.
+NXTEST(motes_without_motion_vectors_stay) {
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 64;
+    REQUIRE(app.init(o));
+    constexpr int kSize = 256, kMotes = 25;
+    for (const float radius : {1.5f, 3.0f, 6.0f})
+        for (const float speed : {0.5f, 2.0f, 5.0f}) {
+            Pass ps(app, kSize, kSize, kSize, kSize);
+            REQUIRE(ps.ok());
+            REQUIRE(ps.init(0, 0x3));
+            App::Buf upload = app.make_buffer(static_cast<size_t>(kSize) * kSize * 8);
+            double kept = 0;
+            int n = 0;
+            for (uint32_t frame = 0; frame < 40; ++frame) {
+                float jx, jy;
+                halton_jitter(frame, &jx, &jy);
+                jx *= 3.0f;
+                jy *= 3.0f;
+                std::vector<float> c(static_cast<size_t>(kSize) * kSize * 4, 1.0f);
+                for (int y = 0; y < kSize; ++y)
+                    for (int x = 0; x < kSize; ++x) {
+                        float* p = &c[(static_cast<size_t>(y) * kSize + x) * 4];
+                        p[0] = p[1] = p[2] = 0.1f + 0.3f * scene(x + 0.5f - jx, y + 0.5f - jy);
+                    }
+                float mx[kMotes], my[kMotes];
+                for (int i = 0; i < kMotes; ++i) {
+                    const float dir = 2.4f * i;
+                    mx[i] = 28.0f + 50.0f * (i % 5) + std::cos(dir) * speed * (static_cast<float>(frame) - 32.0f);
+                    my[i] = 28.0f + 50.0f * (i / 5) + std::sin(dir) * speed * (static_cast<float>(frame) - 32.0f);
+                    for (int y = std::max(0, static_cast<int>(my[i] - 12)); y < std::min(kSize, static_cast<int>(my[i] + 13)); ++y)
+                        for (int x = std::max(0, static_cast<int>(mx[i] - 12)); x < std::min(kSize, static_cast<int>(mx[i] + 13)); ++x) {
+                            const float d = std::hypot(x + 0.5f - jx - mx[i], y + 0.5f - jy - my[i]);
+                            c[(static_cast<size_t>(y) * kSize + x) * 4] += 0.6f * std::clamp(radius + 0.5f - d, 0.0f, 1.0f);
+                        }
+                }
+                // by a GPU copy: nothing is presented here, and a picture the CPU writes every frame is read once per present ([nvn] tex_stream)
+                auto* half = reinterpret_cast<uint16_t*>(upload.ptr);
+                for (size_t i = 0; i < c.size(); ++i) half[i] = to_half(c[i]);
+                ps.evaluate(jx, jy, frame == 0, 0, 0, 0, 0, [&](NVNcommandBuffer* cmd) {
+                    app.api.nvnCommandBufferSetCopyRowStride(cmd, kSize * 8);
+                    const NVNcopyRegion all{0, 0, 0, kSize, kSize, 1};
+                    app.api.nvnCommandBufferCopyBufferToTexture(cmd, upload.address, ps.color->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+                });
+                if (frame < 24) continue;
+                for (int i = 0; i < kMotes; ++i) {
+                    const int x = static_cast<int>(mx[i]), y = static_cast<int>(my[i]);
+                    if (x < 8 || y < 8 || x >= kSize - 8 || y >= kSize - 8) continue;
+                    float px[4];
+                    ps.at(x, y, px);
+                    kept += (px[0] - px[1]) / 0.6;
+                    ++n;
+                }
+            }
+            kept /= n;
+            std::printf("    %s: motes of radius %.1f moving %.1f texels a frame: %.0f%% left\n", be::dlss_upscaler_in_use(), radius, speed, 100 * kept);
+            CHECK(kept > (radius < 2.0f ? 0.2 : 0.8));   // the smallest are dimmed by every temporal upscaler (FSR 4.1: 37%, FSR 3.1: 29%)
+            ps.d.n_finalize(ps.net());
+        }
+}
+
 // The history follows the motion vectors: a scene panning right by one render pixel a frame is tracked with the game's vectors (previous
 // minus current position, in render UV units with the motion vector scale of the render size) better than with none.
 NXTEST(history_follows_the_motion_vectors) {
