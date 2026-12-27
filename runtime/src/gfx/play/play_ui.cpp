@@ -36,6 +36,7 @@
 #include "nxrt/play.h"
 #include "nxrt/platform.h"
 #include "nxrt/play.h"
+#include "nxrt/setting_table.h"
 #include "play_game.h"
 #include "play_hints.h"
 
@@ -240,7 +241,7 @@ struct Page {
     double monitors_at = -1e9;
     std::vector<std::string> audio_devices;
     bool audio_loaded = false;
-    int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Gameplay, 5 Overlay (XC3 has no Character tab)
+    int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Gameplay, 5 Overlay (XC3 has no Character tab), 6 Advanced (settings::table())
 };
 
 gfx::Overlay* g_menu_ov = nullptr;
@@ -503,7 +504,7 @@ struct PaneState {
 PaneState g_pane;
 
 // ---- Crisp minimalist vector icons (drawn directly on ImDrawList, zero font glyph dependencies) --------------------------------------
-enum class UiIcon { None, Monitor, Picture, Audio, Gamepad, Layers, Power, Globe, Close, Check, Revert, Pulse, Bolt, Person };
+enum class UiIcon { None, Monitor, Picture, Audio, Gamepad, Layers, Power, Globe, Close, Check, Revert, Pulse, Bolt, Person, Sliders };
 
 void draw_ui_icon(ImDrawList* dl, UiIcon icon, ImVec2 c, float s, ImU32 col) {
     const float r = s * 0.5f;
@@ -603,6 +604,13 @@ void draw_ui_icon(ImDrawList* dl, UiIcon icon, ImVec2 c, float s, ImU32 col) {
             dl->AddCircle(ImVec2(c.x, c.y - r * 0.34f), r * 0.34f, col, 14, t);
             dl->PathArcTo(ImVec2(c.x, c.y + r * 0.86f), r * 0.70f, 3.55f, 5.87f, 12);
             dl->PathStroke(col, 0, t);
+            break;
+        case UiIcon::Sliders:
+            for (int i = 0; i < 3; ++i) {
+                const float y = c.y + r * (static_cast<float>(i) - 1.0f) * 0.62f, k = c.x + r * (i == 1 ? 0.35f : -0.35f);
+                dl->AddLine(ImVec2(c.x - r * 0.88f, y), ImVec2(c.x + r * 0.88f, y), col, t);
+                dl->AddCircleFilled(ImVec2(k, y), s * 0.12f, col);
+            }
             break;
         default: break;
     }
@@ -2218,6 +2226,263 @@ void tab_overlay(UiHost& host, const LiveStatus& live, Page& p, float bottom_h) 
     pane_end(live);
 }
 
+// ---- Tab 6: Advanced: the game's own table of settings (nxrt/setting_table.h) ---------------------------------------------------------
+struct TablePage {
+    int section = 1;                    // 0: what is changed; then the table's groups
+    int file = 0;
+    std::vector<std::string> files;
+    double files_at = -1e9;
+    int open = -1;                      // the colour whose parts are shown
+    int edit = -1, part = 0;            // the value being typed; part -1: all parts of a colour
+    bool ask = false, by_pad = false;   // open the box at the end of this frame
+    char text[96] = {};
+};
+TablePage g_table;
+
+std::string table_value_text(settings::Kind k, const settings::Value& v) {
+    std::string s;
+    for (int i = 0; i < settings::count_of(k); ++i) s += (i ? "  " : "") + settings::number_text(v[static_cast<std::size_t>(i)]);
+    return s;
+}
+// One press of an arrow: 1 to 10 % of the value, to a round number.
+float table_step(const settings::Row& row, float v, float game, int dir) {
+    if (row.kind == settings::Kind::Whole) return v + static_cast<float>(dir * (g_pane.held ? 5 : 1));
+    const double size = std::max(std::fabs(static_cast<double>(v)), std::fabs(static_cast<double>(game)));
+    const double step = size > 0 ? std::pow(10.0, std::floor(std::log10(size) + 1e-6) - 1.0) : 0.01;
+    return static_cast<float>(std::round((v + dir * step * (g_pane.held ? 5 : 1)) / step) * step);
+}
+void table_store(Page& p, settings::Table& t, std::size_t i, const settings::Value& v) {
+    std::string err;
+    const settings::Value game = t.game_value(i);
+    const bool same = std::equal(v.begin(), v.begin() + settings::count_of(t.row(i).kind), game.begin());
+    if (!(same ? t.reset(i, &err) : t.set(i, v, &err))) set_notice(p, err, true);
+    else set_notice(p, std::string(t.row(i).name) + (same ? tr("：游戏原值", ": the game's value") : ": " + table_value_text(t.row(i).kind, t.change(i).v)), false);
+}
+void table_ask(settings::Table& t, std::size_t i, int part, const settings::Value& now) {
+    g_table.edit = static_cast<int>(i);
+    g_table.part = part;
+    g_table.ask = true;
+    g_table.by_pad = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false) || ImGui::IsKeyReleased(ImGuiKey_GamepadFaceDown);
+    const std::string s = part < 0 ? table_value_text(t.row(i).kind, now) : settings::number_text(now[static_cast<std::size_t>(part)]);
+    std::snprintf(g_table.text, sizeof g_table.text, "%s", s.c_str());
+}
+
+void table_row(Page& p, settings::Table& t, std::size_t i, const settings::Change& ch) {
+    using settings::Kind;
+    const settings::Row& row = t.row(i);
+    const settings::Value game = t.game_value(i), now = ch.on ? ch.v : game;
+    const std::string label = (ch.on ? "* " : "") + std::string(row.name);
+    const bool late = row.at_start && game[0] == 0.0f;      // off in the game: views are made without it
+    const auto on_off = [](float v) { return v != 0.0f ? tr("开", "on") : tr("关", "off"); };
+    std::string desc = row.text;
+    if (row.fixed) {      // what the game has there is not known
+        draw_card_raw(row.name, row.name, tr("此处不可更改", "not changed here"), row.text, false, false, false, false, true);
+        return;
+    }
+    desc += std::string("\n\n") + tr("游戏原值：", "The game's value: ") + (row.kind == Kind::Switch ? on_off(game[0]) : table_value_text(row.kind, game));
+    if (row.kind == Kind::Switch && !row.at_start) desc += tr("（场景会自行改变）", " (scenes may change it)");
+    if (late) desc += tr("\n\n游戏默认关闭：开启后从下次启动游戏起生效。", "\n\nThe game has this off: turned on, it applies from the next start of the game.");
+    else if (row.at_start) desc += tr("\n\n游戏本身在某些画面中不使用此效果，那里不会开启。", "\n\nSome screens, such as menus, never use it; it stays off there.");
+    if (row.kind != Kind::Switch)
+        desc += tr("\n\n左右键调整；点击或按 A 键可直接输入数值，或恢复原值。", "\n\nLeft and right change it; click it or press A to type a value or go back to the game's.");
+    if (row.kind == Kind::Color3 || row.kind == Kind::Color4)
+        desc += tr("\n红、绿、蓝：1 为满。", "\nRed, green, blue: 1 is full.");
+
+    ImGui::PushID(static_cast<int>(i));
+    const std::string shown = row.kind == Kind::Switch ? on_off(now[0]) : table_value_text(row.kind, now);
+    if (row.kind == Kind::Switch && row.at_start) {
+        if (draw_card_raw("switch", label.c_str(), "", desc.c_str(), false, late, !late, ch.on, false, -1.0f, now[0] != 0.0f ? 1 : 0) != 0)
+            table_store(p, t, i, {now[0] != 0.0f ? 0.0f : 1.0f});
+    } else if (row.kind == Kind::Switch) {
+        // Scenes switch these themselves, so "the game decides" is a choice of its own.
+        const int at = !ch.on ? 0 : now[0] != 0.0f ? 1 : 2;
+        const char* text = at == 0 ? tr("由游戏决定", "The game decides") : on_off(now[0]);
+        if (const int s = draw_card_raw("choice", label.c_str(), text, desc.c_str(), true, false, true, ch.on, false); s != 0) {
+            const int to = (at + (s == -1 ? 2 : 1)) % 3;
+            std::string err;
+            if (!(to == 0 ? t.reset(i, &err) : t.set(i, {to == 1 ? 1.0f : 0.0f}, &err))) set_notice(p, err, true);
+        }
+    } else if (settings::count_of(row.kind) == 1) {
+        const int s = draw_card_raw("number", label.c_str(), shown.c_str(), desc.c_str(), true, false, true, ch.on, false);
+        if (s == 2) table_ask(t, i, 0, now);
+        else if (s != 0) table_store(p, t, i, {std::clamp(table_step(row, now[0], game[0], s), row.lo, row.hi)});
+    } else {
+        const bool open = g_table.open == static_cast<int>(i);
+        if (draw_card_raw("colour", label.c_str(), shown.c_str(), desc.c_str(), false, false, true, ch.on, false) != 0)
+            g_table.open = open ? -1 : static_cast<int>(i);
+        if (open) {
+            ImGui::Indent(px(22.0f));
+            const char* const names[] = {tr("红", "Red"), tr("绿", "Green"), tr("蓝", "Blue"), tr("第四个值", "Fourth value")};
+            for (int k = 0; k < settings::count_of(row.kind); ++k) {
+                const std::size_t n = static_cast<std::size_t>(k);
+                ImGui::PushID(k);
+                const int s = draw_card_raw("part", names[k], settings::number_text(now[n]).c_str(), desc.c_str(), true, false, true, ch.on && now[n] != game[n], false);
+                if (s == 2) {
+                    table_ask(t, i, k, now);
+                } else if (s != 0) {
+                    settings::Value v = now;
+                    v[n] = std::clamp(table_step(row, now[n], game[n], s), row.lo, row.hi);
+                    table_store(p, t, i, v);
+                }
+                ImGui::PopID();
+            }
+            if (draw_card_raw("all", tr("输入全部数值，或恢复原值", "Type all of them, or go back to the game's"), "", desc.c_str(), false, false, true, false, false) == 2)
+                table_ask(t, i, -1, now);
+            ImGui::Unindent(px(22.0f));
+        }
+    }
+    ImGui::PopID();
+}
+
+// The box a value is typed in.
+void table_box(Page& p, settings::Table& t) {
+    if (g_table.ask) ImGui::OpenPopup("##table_value");
+    const bool fresh = g_table.ask;
+    g_table.ask = false;
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (!ImGui::BeginPopupModal("##table_value", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) return;
+    const std::size_t i = static_cast<std::size_t>(std::clamp(g_table.edit, 0, static_cast<int>(t.size()) - 1));
+    const settings::Row& row = t.row(i);
+    const settings::Value game = t.game_value(i);
+    const int count = g_table.part < 0 ? settings::count_of(row.kind) : 1;
+    ImGui::TextColored(kGold, "%s", row.name);
+    ImGui::Text("%s%s", tr("游戏原值：", "The game's value: "), table_value_text(row.kind, game).c_str());
+    if (row.kind == settings::Kind::Whole) ImGui::Text("%s%g - %g", tr("整数：", "Whole numbers: "), row.lo, row.hi);
+    ImGui::Dummy(ImVec2(0.0f, px(4.0f)));
+    ImGui::SetNextItemWidth(px(360.0f));
+    if (fresh && !g_table.by_pad) ImGui::SetKeyboardFocusHere();
+    bool ok = ImGui::InputText("##value", g_table.text, sizeof g_table.text, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+
+    // One number may be written with a decimal comma; several are parted by spaces or commas.
+    std::string typed = g_table.text;
+    std::replace(typed.begin(), typed.end(), ',', count == 1 ? '.' : ' ');
+    std::vector<settings::Entry> got;
+    const bool valid = typed.find_first_of("=:#\n\"[]{}") == typed.npos && settings::parse("x = " + typed, &got, nullptr) && got.size() == 1 &&
+                       got[0].count == count && !got[0].always;
+    ImGui::TextColored(valid ? kTip : kOrange, "%s", valid        ? tr("按 Enter 确定", "Enter takes it")
+                                                     : count == 1 ? tr("请输入一个数字", "Type a number")
+                                                                  : tr("请输入以空格分隔的数字", "Type the numbers, parted by spaces"));
+    ImGui::Dummy(ImVec2(0.0f, px(4.0f)));
+    ImGui::BeginDisabled(!valid);
+    if (fresh && g_table.by_pad) ImGui::SetKeyboardFocusHere();
+    ok |= ImGui::Button(tr("确定", "OK"), ImVec2(px(108.0f), px(34.0f)));
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    const bool back = ImGui::Button(tr("恢复原值", "The game's value"), ImVec2(px(168.0f), px(34.0f)));
+    ImGui::SameLine();
+    const bool cancel = ImGui::Button(tr("取消", "Cancel"), ImVec2(px(108.0f), px(34.0f))) || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                        ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+    if (ok && valid) {
+        const settings::Change ch = t.change(i);
+        settings::Value v = ch.on ? ch.v : game;
+        if (g_table.part < 0) v = got[0].v;
+        else v[static_cast<std::size_t>(g_table.part)] = got[0].v[0];
+        for (float& x : v) x = std::clamp(x, row.lo, row.hi);
+        table_store(p, t, i, v);
+    } else if (back) {
+        table_store(p, t, i, game);
+    }
+    if ((ok && valid) || back || cancel) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+void table_files(Page& p, settings::Table& t) {
+    TablePage& g = g_table;
+    if (const double now = ImGui::GetTime(); now - g.files_at > 2.0) {
+        g.files_at = now;
+        const std::string was = g.file < static_cast<int>(g.files.size()) ? g.files[static_cast<std::size_t>(g.file)] : std::string();
+        g.files = t.files();
+        const auto it = std::find(g.files.begin(), g.files.end(), was);
+        g.file = it == g.files.end() ? 0 : static_cast<int>(it - g.files.begin());
+    }
+    const std::u8string dir = t.folder().u8string();
+    const std::string where(dir.begin(), dir.end());
+    const std::string zh = "可载入的文件放在这个文件夹里：\n" + where +
+                           "\n\n支持带名称的文本、JSON，以及游戏自己的 .bin。文件里与原值相同的设置不算修改。\n\n当前的修改保存在 changes.txt；用文本编辑器改动它，游戏会在一两秒内生效。";
+    const std::string en = "Files that can be loaded go into this folder:\n" + where +
+                           "\n\nThe text and JSON with names, and the game's own .bin. A setting that has the game's value in the file is no change.\n\n"
+                           "The changes in use are in changes.txt. Edit it in a text editor and the game takes that over within a second or two.";
+    if (g.files.empty()) {
+        draw_card_raw("table_file", tr("文件", "File"), tr("文件夹里没有", "none in the folder"), tr(zh.c_str(), en.c_str()), false, false, false, false, true);
+    } else {
+        card_choice_vec("table_file", "文件", "File", zh.c_str(), en.c_str(), &g.file, g.files, false, true);
+        const std::string& name = g.files[static_cast<std::size_t>(g.file)];
+        if (card_button("table_load", "载入此文件", "Load this file",
+                        "用文件中的设置替换当前的修改。之前的修改保存为 previous.txt，可以再载入回来。",
+                        "Replaces the changes with those in the file. The ones you had are kept as previous.txt, which can be loaded again.")) {
+            settings::LoadReport rep;
+            std::string err;
+            if (!t.load(name, &rep, &err)) {
+                set_notice(p, name + ": " + err, true);
+            } else {
+                std::string s = format_line(tr("已载入：%d 项修改", "Loaded: %d changed"), rep.changed);
+                if (const int left = rep.unknown + rep.fixed + rep.invalid; left)
+                    s += format_line(tr("，%d 项未使用（%d 未知，%d 由移植版管理，%d 数值无效）", ", %d left out (%d unknown, %d the port's own, %d not allowed)"), left, rep.unknown, rep.fixed,
+                                     rep.invalid);
+                set_notice(p, s, false);
+            }
+            g.files_at = -1e9;
+        }
+    }
+    if (t.change_count() > 0 &&
+        card_button("table_reset", "全部恢复原值", "Back to the game's values", "取消所有修改。它们保存为 previous.txt，可以再载入回来。",
+                    "Takes back every change. They are kept as previous.txt, which can be loaded again.")) {
+        std::string err;
+        if (!t.reset_all(&err)) set_notice(p, err, true);
+        else set_notice(p, tr("已全部恢复原值", "All back to the game's values"), false);
+        g.files_at = -1e9;
+    }
+}
+
+void tab_table(const LiveStatus& live, Page& p, float bottom_h) {
+    pane_begin("tab_table", bottom_h);
+    settings::Table* const t = settings::table();
+    card_group("游戏自身的画面设置", "The Game's Own Graphics Settings");
+    if (!t || !t->ready()) {
+        draw_card_raw("table_wait", tr("游戏尚未读取设置", "The game has not read its settings yet"), "", tr("请等待标题画面。", "Wait for the title screen."), false, false, false, false,
+                      true);
+        pane_end(live);
+        return;
+    }
+    bool use = config_get_bool(t->section(), t->key(), true);
+    if (card_toggle("table_use", "使用我的修改", "Use my changes",
+                    "关闭：游戏使用自己的数值，修改会保留。可用来对比前后效果。",
+                    "Off: the game uses its own values and the changes are kept. Handy to compare the two.", &use, false, true)) {
+        std::string err;
+        if (!config_write(t->section(), t->key(), use ? "true" : "false", &err)) set_notice(p, err, true);
+        else set_notice(p, use ? tr("正在使用修改", "Changes in use") : tr("使用游戏原值", "The game's values in use"), false);
+    }
+    if (const std::string e = t->file_error(); !e.empty())
+        draw_card_raw("table_error", ("changes.txt: " + e).c_str(), "", e.c_str(), false, false, false, false, true);
+    if (!use) {
+        pane_end(live);
+        return;
+    }
+    table_files(p, *t);
+
+    const std::vector<settings::Change> changes = t->changes();
+    const int changed = static_cast<int>(std::count_if(changes.begin(), changes.end(), [](const settings::Change& c) { return c.on; }));
+    std::vector<std::string> sections{format_line(tr("已修改 (%d)", "Changed (%d)"), changed)};
+    for (std::size_t g = 0; g < t->group_count(); ++g) sections.push_back(tr(t->group(g).zh, t->group(g).en));
+    g_table.section = std::clamp(g_table.section, 0, static_cast<int>(sections.size()) - 1);
+    const std::string title = sections[static_cast<std::size_t>(g_table.section)];
+    card_choice_vec("table_section", "分类", "Section", "选择要显示的设置。带 * 的已修改。", "Which settings are shown. A * marks the changed ones.", &g_table.section, sections, false, true);
+
+    card_group(title.c_str(), title.c_str());
+    bool any = false;
+    for (std::size_t i = 0; i < t->size(); ++i) {
+        if (g_table.section == 0 ? !changes[i].on : t->row(i).group != g_table.section - 1) continue;
+        any = true;
+        table_row(p, *t, i, changes[i]);
+    }
+    if (!any) draw_card_raw("table_none", tr("没有修改", "Nothing is changed"), "", tr("选择一个分类。", "Choose a section above."), false, false, false, false, true);
+    // The row the pad was on may have gone from the list of changes.
+    if (g_table.section == 0 && t->change_count() < changed) g_pane.focus_first = true;
+    table_box(p, *t);
+    pane_end(live);
+}
+
 // ---- Pill Category Tab Bar (matches mockup: full-width glass pill track + glowing orange active pill + vector icons) --------------
 void draw_category_tabs(Page& p) {
     struct TabDef {
@@ -2232,8 +2497,9 @@ void draw_category_tabs(Page& p) {
         {"控制", "Controls", UiIcon::Gamepad},
         {"玩法", "Gameplay", UiIcon::Bolt},
         {"界面", "Overlay", UiIcon::Layers},
+        {"高级", "Advanced", UiIcon::Sliders},   // only with a table of the game's own settings
     };   // XC3: sin la pestaña de personaje (los ajustes de busto y cadera son del XCX y en este juego no hacen nada)
-    constexpr int kTabCount = static_cast<int>(sizeof kTabs / sizeof kTabs[0]);
+    const int kTabCount = static_cast<int>(sizeof kTabs / sizeof kTabs[0]) - (settings::table() ? 0 : 1);
 
     const float total_w = ImGui::GetContentRegionAvail().x;
     const float btn_w = total_w / static_cast<float>(kTabCount);
@@ -2343,6 +2609,7 @@ void draw_settings_page(UiHost& host) {
         case 2: tab_audio(live, p, bottom_h); break;
         case 3: tab_controls(host, live, p, bottom_h); break;
         case 4: tab_gameplay(live, p, bottom_h); break;
+        case 6: tab_table(live, p, bottom_h); break;
         default: tab_overlay(host, live, p, bottom_h); break;
     }
 

@@ -349,6 +349,7 @@ struct Overlay::Impl {
     float ui_scale = 0.f;             // 0: not applied yet
     bool backend_ready = false;
     std::atomic<bool> visible{false};
+    std::atomic<bool> typing{false};     // a text field of the menu has the keyboard
     std::mutex mu;                    // guards the ImGui context: events arrive on the game's main thread, drawing happens on the presenting thread
     int toggle_sc = SDL_SCANCODE_F1;
     bool restore_relative = false;
@@ -1352,7 +1353,7 @@ bool Overlay::wants_cursor() const {
     return blocks_game();
 }
 bool Overlay::wants_text_input() const {
-    return impl_->kb_poll() || picker_open();
+    return impl_->kb_poll() || picker_open() || (impl_->visible && impl_->typing.load(std::memory_order_relaxed));
 }
 
 void Overlay::add_panel(const std::string& title, std::function<void()> fn) { impl_->panels.push_back({title, std::move(fn)}); }
@@ -2665,6 +2666,7 @@ void Overlay::draw(const FrameInfo& f) {
         dl->AddConvexPolyFilled(poly, 7, IM_COL32(255, 255, 255, 255));
         dl->AddPolyline(poly, 7, IM_COL32(0, 0, 0, 255), ImDrawFlags_Closed, 1.5f * k);
     }
+    s.typing.store(s.visible && ImGui::GetIO().WantTextInput, std::memory_order_relaxed);
     ImGui::Render();
     const ImDrawData* dd = ImGui::GetDrawData();
     const bool has_imgui = dd && dd->TotalVtxCount > 0;
