@@ -318,6 +318,8 @@ size_t pipeline_count();
 
 // Pipelines being compiled right now, on any thread (a frame that ran long while this was non-zero was waiting on, or competing with, a compile): the
 // hitch log shows it. Every vkCreateGraphicsPipelines of the back end goes through the wrapper.
+// The most compiles that were inside the driver at the same time; with [nvn] serial_compiles that is 1.
+int compiles_at_driver_peak();
 inline std::atomic<int>& compiles_in_flight() {
     static std::atomic<int> n{0};
     return n;

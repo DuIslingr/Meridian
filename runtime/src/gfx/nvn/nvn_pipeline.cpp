@@ -1417,12 +1417,30 @@ struct WithModules {
     WithModules& operator=(const WithModules&) = delete;
 };
 
+// [nvn] serial_compiles: one compile at the driver at a time. NVIDIA's Unix driver (580.178.04) was seen to deadlock in its compiler with several.
+std::mutex g_serial_mu;
+bool serial_compiles() {
+    static const bool on = nxrt::config_get_bool("nvn", "serial_compiles", false);
+    return on;
+}
+std::atomic<int> g_at_driver{0}, g_at_driver_peak{0};
+struct AtDriver {
+    AtDriver() {
+        const int n = g_at_driver.fetch_add(1) + 1;
+        for (int p = g_at_driver_peak.load(); p < n && !g_at_driver_peak.compare_exchange_weak(p, n);) {}
+    }
+    ~AtDriver() { g_at_driver.fetch_sub(1); }
+};
+
 // Around the driver's compile: the journal, and what the strikes of an earlier crash ask for.
 template <class Info, class Create> VkResult journaled(uint64_t id, bool compute, Info& info, const std::string& shaders, Create create) {
     PipeJournal& j = pipe_journal();
     const int strikes = j.strikes(id);
     if (strikes >= 2) return VK_ERROR_UNKNOWN;
     if (strikes == 1) info.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    std::unique_lock<std::mutex> alone(g_serial_mu, std::defer_lock);
+    if (serial_compiles()) alone.lock();            // before the journal: waiting here is not a compile that hangs
+    const AtDriver at;
     const int slot = j.begin(id, compute, shaders.c_str());
     if (slot >= 0 && gfx::fault_hit(gfx::Fault::CompileCrash)) {
         NXLOG_W(kTag, "%s", j.crashed().c_str());      // and no end(): so the file looks after a crash
@@ -1433,6 +1451,8 @@ template <class Info, class Create> VkResult journaled(uint64_t id, bool compute
     return r;
 }
 }  // namespace
+
+int compiles_at_driver_peak() { return g_at_driver_peak.load(); }
 
 VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* gi, VkPipeline* out) {
     compiles_in_flight().fetch_add(1, std::memory_order_relaxed);

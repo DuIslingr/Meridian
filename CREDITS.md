@@ -139,6 +139,8 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | d7c645110: up to 32 vertex attributes |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | f062e14f0, e6ef55269: a depth outside the range is clamped to 0..1 with the depth clamp off (here through VK_KHR_depth_clamp_zero_one) |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 65ff7298c, 650240033, 7f5123580: storage sizes, alignments, classes and ZCull sizes of textures as the Switch driver answers them |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c973b8fbd: a wait for a sync nothing fenced fails at once |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 0aae8f941, 75b49fbec: pipelines made one at a time (here a setting) |
 
 ## Ideas, without code
 
