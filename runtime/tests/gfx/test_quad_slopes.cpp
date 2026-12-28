@@ -49,7 +49,7 @@ bool valid(const std::vector<uint32_t>& w) {
         f.write(reinterpret_cast<const char*>(w.data()), static_cast<std::streamsize>(w.size() * 4));
     }
     const std::string cmd = std::string("\"\"") + kSpirvVal + "\" --target-env vulkan1.3 \"" + tmp.string() + "\"\"";
-    const bool ok = std::system(cmd.c_str()) == 0;
+    const bool ok = nxtest::shell(cmd) == 0;
     fs::remove(tmp, ec);
     return ok;
 }

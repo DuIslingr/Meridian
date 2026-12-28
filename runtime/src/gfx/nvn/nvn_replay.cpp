@@ -136,6 +136,7 @@ struct Pass {
     Target color[8];
     Target depth;
     VkExtent2D extent = {0, 0};
+    uint32_t layers = 1;        // the layers every attachment has in common: a clear covers all of them
     VkExtent2D game_extent = {0, 0};   // the same in the game's pixels: what the attachments' size was before `scale`
     VkFormat color_fmt[8] = {};
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
@@ -182,7 +183,8 @@ void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot);
 // and its lookups were ~1.7 % of the render thread; rt agent, notes/rt.md). Grows when half full.
 struct SetCache {
     struct Slot { uint64_t key = 0, gen = 0; VkDescriptorSet ds = VK_NULL_HANDLE; };
-    std::vector<Slot> slots = std::vector<Slot>(8192);
+    std::vector<Slot> slots;
+    explicit SetCache(size_t n = 8192) : slots(n) {}
     uint64_t gen = 1;
     size_t used = 0;
     static size_t mix(uint64_t k) { k ^= k >> 33; k *= 0xff51afd7ed558ccdull; k ^= k >> 33; return static_cast<size_t>(k); }
@@ -212,6 +214,71 @@ struct SetCache {
     void clear() { ++gen; used = 0; }
 };
 SetCache g_set_cache;
+// [nvn] set_keep (default on): descriptor sets that hold only sampled textures are kept across frames. The game binds the same
+// texture sets frame after frame (XC3 field: 2,600 sets a frame, two thirds of them allocated and written again each frame, 0.8 ms
+// of the render thread in the driver). A kept set is never written again, so frames in flight may share it. All of them are dropped
+// when any image view, buffer view or sampler is destroyed (the driver may hand the handle out again) and when they pass kKeepMax;
+// their pools are destroyed once the frames that may still use them have finished. While something destroys views every few frames
+// (loading, streaming) nothing is kept: making the pools again would cost more than the sets.
+struct SetKeep {
+    static constexpr uint32_t kPoolSets = 8192, kKeepMax = 4 * kPoolSets, kQuietFrames = 30;
+    SetCache cache{2048};        // small on purpose: the same few hundred sets every frame, so its slots stay in the processor's cache
+    std::vector<VkDescriptorPool> pools;
+    uint64_t gen = 0;            // gfx::view_destroy_generation() the kept sets were made under
+    uint32_t count = 0;
+    bool fallback = false;       // this submission made a set that should have been kept but could not be
+    uint64_t frame = 0, last_drop = 0, drops = 0, hits = 0, made = 0;
+    VkDescriptorPool cur = VK_NULL_HANDLE;
+};
+SetKeep g_keep;
+bool set_keep_on() {
+    static const bool on = nxrt::config_get_bool("nvn", "set_keep", true);
+    return on;
+}
+void set_keep_drop(bool now) {
+    if (g_keep.pools.empty() && !g_keep.count) return;
+    std::vector<VkDescriptorPool> pools;
+    pools.swap(g_keep.pools);
+    g_keep.cache.clear();
+    g_keep.count = 0;
+    g_keep.cur = VK_NULL_HANDLE;
+    g_keep.last_drop = g_keep.frame;
+    ++g_keep.drops;
+    auto destroy = [pools] { for (VkDescriptorPool p : pools) vkDestroyDescriptorPool(vkdev(), p, nullptr); };
+    if (now || !F) destroy();
+    else F->defer(destroy);
+}
+// May sets be kept right now? Drops the kept ones first when a view was destroyed since they were made.
+bool set_keep_usable() {
+    if (!set_keep_on()) return false;
+    const uint64_t g = nxrt::gfx::view_destroy_generation();
+    if (g != g_keep.gen) { set_keep_drop(false); g_keep.gen = g; }
+    return g_keep.frame - g_keep.last_drop >= SetKeep::kQuietFrames;
+}
+VkDescriptorSet set_keep_alloc(VkDescriptorSetLayout layout) {
+    if (g_keep.count >= SetKeep::kKeepMax) { set_keep_drop(false); return VK_NULL_HANDLE; }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!g_keep.cur) {
+            const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SetKeep::kPoolSets * 8u}};
+            VkDescriptorPoolCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            ci.maxSets = SetKeep::kPoolSets;
+            ci.poolSizeCount = 1;
+            ci.pPoolSizes = sizes;
+            if (vkCreateDescriptorPool(vkdev(), &ci, nullptr, &g_keep.cur) != VK_SUCCESS) { g_keep.cur = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+            g_keep.pools.push_back(g_keep.cur);
+        }
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = g_keep.cur;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &layout;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        const VkResult r = vkAllocateDescriptorSets(vkdev(), &ai, &set);
+        if (r == VK_SUCCESS) { ++g_keep.count; ++g_keep.made; return set; }
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) return VK_NULL_HANDLE;
+        g_keep.cur = VK_NULL_HANDLE;   // full: the next pool
+    }
+    return VK_NULL_HANDLE;
+}
 VkPipeline g_bound_pipeline = VK_NULL_HANDLE;
 VkCommandBuffer g_bound_ds_cb = VK_NULL_HANDLE;
 VkPipelineLayout g_bound_ds_layout = VK_NULL_HANDLE;
@@ -1134,7 +1201,9 @@ Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
         if (v.has_levels) tg.level = static_cast<uint32_t>(v.min_level);
         if (v.has_layers) {
             tg.layer = static_cast<uint32_t>(v.min_layer);
-            tg.layers = std::max(1, v.num_layers);
+            // a count of zero spans the layers that are left, as for sampled views (fefw-recomp 86a968c: whole cube maps)
+            tg.layers = v.num_layers == 0 && t && tg.layer < static_cast<uint32_t>(t->layers) && t->b.target != NVN_TEXTURE_TARGET_3D
+                ? static_cast<uint32_t>(t->layers) - tg.layer : static_cast<uint32_t>(std::max(1, v.num_layers));
         }
         else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) tg.layers = t->layers;   // a view without layers
         if (v.has_format) {
@@ -1444,6 +1513,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         if (colors[i].imageView) layer_count = std::min(layer_count, std::max<uint32_t>(1, P.color[i].layers));
     if (have_depth) layer_count = std::min(layer_count, std::max<uint32_t>(1, P.depth.layers));
     ri.layerCount = layer_count == UINT32_MAX ? 1 : layer_count;
+    P.layers = ri.layerCount;
     uint32_t last = 0;
     for (uint32_t i = 0; i < S.ncolor; ++i)
         if (colors[i].imageView) last = i + 1;
@@ -3242,6 +3312,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
     const bool use_tpl = (!use_push0 && pl.templates[set] != VK_NULL_HANDLE && nb <= 64 && !(set == 0 && pl.push_set0) && vkUpdateDescriptorSetWithTemplate != nullptr);
     DescTemplateSlot tpl_slots[64];
     size_t tpl_idx = 0;
+    bool only_textures = true;   // [nvn] set_keep: every binding is a sampled texture
     if (use_push0) { out_push0->count = 0; out_push0->ready = false; }
 
     std::vector<VkWriteDescriptorSet>* p_writes = nullptr;
@@ -3280,6 +3351,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             w.descriptorCount = 1;
             w.descriptorType = d.type;
         }
+        if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) only_textures = false;
         if (d.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
             VkDescriptorBufferInfo bi = {dummy_buffer(), 0, 65536};
             switch (b.nvn.source) {
@@ -3748,13 +3820,24 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
         return VK_NULL_HANDLE;
     }
     if (use_tpl) {
-        if (const VkDescriptorSet hit = g_set_cache.find(key)) { ++g_rs.set_hits; return hit; }
+        // A set that may be kept is looked up among the kept ones first: this submission's table is emptied every frame, so a
+        // lookup in it reads memory the processor no longer holds (150 ns each, 0.2 ms a frame on an Arrow Lake laptop chip).
+        const bool keep = only_textures && tpl_idx > 0 && set_keep_usable();
+        if (keep) {
+            if (const VkDescriptorSet hit = g_keep.cache.find(key)) { ++g_rs.set_hits; ++g_keep.hits; return hit; }
+        }
+        if (!keep || g_keep.fallback) {
+            if (const VkDescriptorSet hit = g_set_cache.find(key)) { ++g_rs.set_hits; return hit; }
+        }
         RsScope rs_alloc(kRsAlloc);
-        VkDescriptorSet ds = F->alloc_set(pl.sets[set]);
+        VkDescriptorSet ds = keep ? set_keep_alloc(pl.sets[set]) : VK_NULL_HANDLE;
+        const bool kept = ds != VK_NULL_HANDLE;
+        if (!ds) ds = F->alloc_set(pl.sets[set]);
         if (!ds) return VK_NULL_HANDLE;
         g_rs.set_writes += tpl_idx;
         vkUpdateDescriptorSetWithTemplate(vkdev(), ds, pl.templates[set], tpl_slots);
-        g_set_cache.put(key, ds);
+        if (kept) g_keep.cache.put(key, ds);
+        else { g_set_cache.put(key, ds); if (keep) g_keep.fallback = true; }   // could not be kept: this submission's table has it
         return ds;
     }
     std::vector<VkWriteDescriptorSet>& writes = *p_writes;
@@ -5167,23 +5250,29 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         const ShaderInfo* stages[6] = {vs, draw_xfb ? nullptr : S.stage[kFragment], draw_xfb ? xfb_gs() : S.stage[kGeometry],
                                        draw_xfb ? nullptr : tcs_now(), draw_xfb ? nullptr : S.stage[kTessEval], nullptr};
         // 1024-entry direct-mapped render-thread cache (layouts live until pipeline_shutdown): avoids mutex + std::map on shader switches
+        // Two entries per slot: with one, the few hundred programs of a field frame pushed each other out 180 times a frame, and each
+        // of those took the layout mutex and walked the map.
         struct PlSlot { const ShaderInfo* s[6] = {}; const ProgLayout* pl = nullptr; uint64_t gen = 0; };
-        constexpr size_t kPlSlots = 1024;
-        static PlSlot pl_cache[kPlSlots];
+        constexpr size_t kPlSlots = 2048;
+        static PlSlot pl_cache[kPlSlots][2];
         const uint64_t gen = prog_layout_gen();
         uint64_t h = reinterpret_cast<uintptr_t>(stages[0]) ^ (reinterpret_cast<uintptr_t>(stages[1]) * 0x9e3779b97f4a7c15ull) ^
                      (reinterpret_cast<uintptr_t>(stages[2]) * 0xbf58476d1ce4e5b9ull) ^ (reinterpret_cast<uintptr_t>(stages[3]) << 7) ^
                      (reinterpret_cast<uintptr_t>(stages[4]) << 13);
         h ^= h >> 30;
         h *= 0xbf58476d1ce4e5b9ull;
-        PlSlot& sl = pl_cache[(h >> 27) & (kPlSlots - 1)];
-        if (sl.gen == gen && sl.pl && std::memcmp(stages, sl.s, sizeof stages) == 0) {
-            g_pl = sl.pl;
+        PlSlot* way = pl_cache[(h >> 27) & (kPlSlots - 1)];
+        if (way[0].gen == gen && way[0].pl && std::memcmp(stages, way[0].s, sizeof stages) == 0) {
+            g_pl = way[0].pl;
+        } else if (way[1].gen == gen && way[1].pl && std::memcmp(stages, way[1].s, sizeof stages) == 0) {
+            g_pl = way[1].pl;
+            std::swap(way[0], way[1]);            // the one used last is looked at first and replaced last
         } else {
             g_pl = prog_layout(stages);
-            std::memcpy(sl.s, stages, sizeof stages);
-            sl.pl = g_pl;
-            sl.gen = gen;
+            way[1] = way[0];
+            std::memcpy(way[0].s, stages, sizeof stages);
+            way[0].pl = g_pl;
+            way[0].gen = gen;
             ++g_rs.layouts;
         }
     }
@@ -7396,7 +7485,7 @@ VkClearRect full_rect() {
     VkClearRect r = {};
     r.rect = S.nsc ? scissor_rect(S.sc[0]) : VkRect2D{{0, 0}, P.extent};
     r.baseArrayLayer = 0;
-    r.layerCount = 1;
+    r.layerCount = P.layers;
     return r;
 }
 
@@ -7515,7 +7604,7 @@ void do_clear_texture(const P_ClearTexture& p) {
         if (p.region.x != 0 || p.region.y != 0 || (p.region.w && static_cast<uint32_t>(p.region.w) < e.width) || (p.region.h && static_cast<uint32_t>(p.region.h) < e.height))
             note_unsupported("ClearTexture of a sub-region (the whole level is cleared)");
     }
-    VkImageSubresourceRange rng = {tex_aspect(t), s.level, 1, s.layer, p.has_view && p.view.has_layers ? static_cast<uint32_t>(std::max(1, p.view.num_layers)) : tex_layers(t)};
+    VkImageSubresourceRange rng = {tex_aspect(t), s.level, 1, s.layer, p.has_view && p.view.has_layers ? (p.view.num_layers == 0 && s.layer < tex_layers(t) ? tex_layers(t) - s.layer : static_cast<uint32_t>(std::max(1, p.view.num_layers))) : tex_layers(t)};
     if (tex_is_depth(t)) {
         VkClearDepthStencilValue v = {};
         std::memcpy(&v.depth, &p.value[0], 4);
@@ -8550,7 +8639,8 @@ void run_list(const CmdList& list, int depth) {
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
                     CounterWindow& cw = g_cw[gen ? 0 : 1];
                     if (cw.active >= 0) { end_pass(true); cw_end_query(cw, !gen); cw.active = -1; }   // an unreported window is over
-                    if (counter_window_has_gpu_draw(r, p.type) && cw_ready(cw, !gen)) {
+                    // gpu_draw_count: a list without such a draw (the usual case) is not read to its end for every reset
+                    if (list.gpu_draw_count && counter_window_has_gpu_draw(r, p.type) && cw_ready(cw, !gen)) {
                         static bool noted = false;
                         if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (first): its window holds an indirect or feedback draw", p.type); }
                         end_pass(true);
@@ -8825,6 +8915,12 @@ void replay_begin_submit(Frame& f) {
     ++g_dbg_frame;
     P = Pass();
     g_set_cache.clear();
+    g_keep.fallback = false;
+    if (++g_keep.frame % 1200 == 0) {
+        NXLOG_D(kTag, "set_keep: %u sets kept in %zu pools; in the last 1200 submissions %llu found, %llu made, dropped %llu times", g_keep.count, g_keep.pools.size(),
+                static_cast<unsigned long long>(g_keep.hits), static_cast<unsigned long long>(g_keep.made), static_cast<unsigned long long>(g_keep.drops));
+        g_keep.hits = g_keep.made = g_keep.drops = 0;
+    }
     {   // [nvn] tex_preupload (default on): textures whose background preparation has finished are uploaded here, outside every pass. An area
         // load (XC2 NS2: 402 textures, 256 MiB in one frame) otherwise ended and restarted the render pass at the first draw of each one
         // (prepare_textures): hundreds of pass breaks inside the G-buffer pass, ~90 ms of GPU time for one frame.
@@ -9145,6 +9241,7 @@ void replay_shutdown() {
     }
     g_shadows.clear();
     g_set_cache.clear();
+    set_keep_drop(true);
     replay_tsr_cache_clear();
     g_fb_use.clear();
     g_fb_valid.clear();

@@ -4,6 +4,7 @@
 //   NXTEST(does_thing) { CHECK_EQ(1 + 1, 2); }
 // Child-process modes (for crash/watchdog self-tests): NXTEST_CHILD(name) { ... } runs on `nxrt_tests --child name`.
 #pragma once
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -46,6 +47,15 @@ std::string to_s(const T& v) {
         return std::string(v);
     }
 }
+// std::system for a line written for cmd.exe, which strips the outermost pair of quotes from a line that starts with one: `""prog" args"`.
+// Other shells take the line without that pair.
+inline int shell(std::string line) {
+#ifndef _WIN32
+    if (line.size() > 2 && line.compare(0, 2, "\"\"") == 0 && line.back() == '"') line = line.substr(1, line.size() - 2);
+#endif
+    return std::system(line.c_str());
+}
+
 }  // namespace nxtest
 
 #define NXTEST_GROUP(name) static constexpr const char* kNxGroup = #name;

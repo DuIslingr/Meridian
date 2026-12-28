@@ -92,6 +92,19 @@ struct Deferred {
     std::function<void()> fn;
 };
 
+// [nvn] staging_ring_mb (default 128, 0 = off): uploads over 16 MiB go into one persistent host-visible buffer used as a ring, released as
+// the submissions that read it complete, instead of a new buffer each. An area load brings hundreds of megabytes in a few frames, and every new
+// buffer took fresh memory that was freed again some frames later. Made at the first such upload; one that does not fit (the ring is full of
+// data the GPU has not read yet, or it is over half the ring) gets its own buffer as before. Render thread only. From fefw-recomp 19f219b
+// (GPL-3.0-or-later).
+struct StagingRing {
+    gfx::Buffer buf;
+    VkDeviceSize size = 0, head = 0, tail = 0;
+    std::deque<std::pair<uint64_t, VkDeviceSize>> live;   // (serial, end offset) of each allocation, oldest first
+    bool tried = false;
+};
+std::atomic<uint64_t> g_ring_bytes{0}, g_ring_own_bytes{0};
+
 struct Gpu {
     gfx::Device* dev = nullptr;
     gfx::Renderer* rend = nullptr;
@@ -131,6 +144,7 @@ struct Gpu {
     int last_index = -1;
     std::chrono::steady_clock::time_point last_present{};
     Slot slots[kSlots];
+    StagingRing ring;
     std::vector<gfx::Buffer> upload_pool;   // render-thread pool of reusable kUploadBytes chunks (eliminates per-frame vkAllocateMemory/vkFreeMemory)
     VkQueryPool qpool = VK_NULL_HANDLE;   // frame trace: two timestamps per slot
     VkQueryPool gpool = VK_NULL_HANDLE;   // GPU pass profiler ([prof] gpu_passes): kGpMax timestamps per slot
@@ -754,8 +768,68 @@ UploadAlloc Frame::upload(VkDeviceSize size, VkDeviceSize align) {
     return staging(size + align);
 }
 
+// The ring's allocation of `size` bytes for submission `serial` (aligned to 256: copies, uniform and storage offsets), or an empty one.
+UploadAlloc ring_alloc(VkDeviceSize size, uint64_t serial) {
+    StagingRing& r = g->ring;
+    if (!r.tried) {
+        r.tried = true;
+        const int64_t mb = config_get_int("nvn", "staging_ring_mb", 128);
+        if (mb > 0) {
+            const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(std::min<int64_t>(mb, 4096)) << 20;
+            if (g->dev->create_buffer(bytes, usage, gfx::MemoryUse::Upload, &r.buf, "nvn staging ring") == VK_SUCCESS && r.buf.mapped) {
+                r.size = bytes;
+                NXLOG_I(kTag, "staging ring: %llu MB for large texture uploads ([nvn] staging_ring_mb)", static_cast<unsigned long long>(bytes >> 20));
+            } else {
+                if (r.buf.buffer) g->dev->destroy_buffer(r.buf);
+                r.buf = gfx::Buffer{};
+                NXLOG_W(kTag, "staging ring: no buffer of %lld MB: every large upload gets its own staging buffer", static_cast<long long>(mb));
+            }
+        }
+    }
+    if (!r.size || size > r.size / 2) return {};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint64_t done = attempt ? poll_completed() : completed_serial();
+        while (!r.live.empty() && r.live.front().first <= done) {
+            r.tail = r.live.front().second;
+            r.live.pop_front();
+        }
+        VkDeviceSize off = 0;
+        bool fits = false;
+        if (r.live.empty()) {                       // nothing in flight: from the start
+            r.head = r.tail = 0;
+            fits = true;
+        } else if (r.head > r.tail) {               // live data in [tail, head): after the head, or wrapped into [0, tail)
+            off = (r.head + 255) & ~VkDeviceSize{255};
+            if (off + size > r.size) {
+                off = 0;
+                fits = size <= r.tail;
+            } else {
+                fits = true;
+            }
+        } else {                                    // wrapped: live data in [tail, end) and [0, head); head == tail is full
+            off = (r.head + 255) & ~VkDeviceSize{255};
+            fits = off + size <= r.tail;
+        }
+        if (!fits) continue;
+        r.head = off + size;
+        r.live.emplace_back(serial, r.head);
+        UploadAlloc a;
+        a.buffer = r.buf.buffer;
+        a.offset = off;
+        a.ptr = static_cast<uint8_t*>(r.buf.mapped) + off;
+        a.size = size;
+        g_ring_bytes.fetch_add(size, std::memory_order_relaxed);
+        return a;
+    }
+    return {};
+}
+
 UploadAlloc Frame::staging(VkDeviceSize size) {
     if (size <= kUploadBytes) return upload(size, 256);
+    if (UploadAlloc a = ring_alloc(size, serial)) return a;
+    g_ring_own_bytes.fetch_add(size, std::memory_order_relaxed);
     g_staging_overflows.fetch_add(1, std::memory_order_relaxed);
     Slot& s = *static_cast<Slot*>(slot);
     gfx::Buffer b;
@@ -1772,6 +1846,8 @@ void register_counter_gauges() {
     // What the hitch log (nxrt/gauge.h) shows for a slow frame: growth of these during the frame, read lock-free on the presenting thread.
     static const bool hitch_registered = [] {
         nxrt::hitch_add_counter("pipelines_created", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.pipelines_created.load(std::memory_order_relaxed) : 0; });
+        nxrt::hitch_add_counter("staging_ring_kb", []() -> uint64_t { return g_ring_bytes.load(std::memory_order_relaxed) >> 10; });
+        nxrt::hitch_add_counter("staging_own_kb", []() -> uint64_t { return g_ring_own_bytes.load(std::memory_order_relaxed) >> 10; });
         nxrt::hitch_add_counter("texture_uploads", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.texture_uploads.load(std::memory_order_relaxed) : 0; });
         nxrt::hitch_add_counter("texture_upload_kb", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.texture_upload_bytes.load(std::memory_order_relaxed) >> 10 : 0; });
         nxrt::hitch_add_counter("bc7_transcodes", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.bc7_transcodes.load(std::memory_order_relaxed) : 0; });
@@ -1819,6 +1895,7 @@ void tear_down() {
     if (gp->th.joinable()) gp->th.join();
     gfx::Device& d = *gp->dev;
     vkDeviceWaitIdle(d.device());
+    if (gp->ring.buf.buffer) d.destroy_buffer(gp->ring.buf);
     for (Slot& s : gp->slots) {
         for (auto& b : s.upload_overflow) d.destroy_buffer(b);
         s.upload_overflow.clear();

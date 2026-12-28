@@ -19,8 +19,14 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#ifndef _WIN32
+#include <link.h>
+#include <sys/mman.h>
+#endif
 
 #include "nxrt/ftrace.h"
 #include "nxrt/config.h"
@@ -577,6 +583,44 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
         return;
     }
     trap("indirect call to an address that is not a known function", addr);
+}
+
+// After Aionios Native 1f89614 by Puddz (GPL-3.0-or-later), which measured 20 ms frames whenever a part of the code ran for the first time.
+void read_code_ahead() {
+    if (!config_get_bool("core", "code_ahead", true)) return;
+    std::thread([] {
+        log_set_thread_name("code-ahead");
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t bytes = 0;
+        bool ok = true;
+#ifdef _WIN32
+        auto* const image = reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));
+        const auto* const pe = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
+        WIN32_MEMORY_RANGE_ENTRY all{image, pe->OptionalHeader.SizeOfImage};
+        bytes = all.NumberOfBytes;
+        ok = PrefetchVirtualMemory(GetCurrentProcess(), 1, &all, 0) != 0;
+#else
+        struct Seg { uintptr_t at; size_t size; };
+        std::vector<Seg> segs;
+        dl_iterate_phdr([](struct dl_phdr_info* info, size_t, void* out) -> int {
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const auto& ph = info->dlpi_phdr[i];
+                if (ph.p_type == PT_LOAD && !(ph.p_flags & PF_W)) static_cast<std::vector<Seg>*>(out)->push_back({info->dlpi_addr + ph.p_vaddr, ph.p_filesz});
+            }
+            return 1;                                   // the first object is the program itself
+        }, &segs);
+        // In steps: the kernel holds the address space's lock over each call, and a thread that maps memory waits for it.
+        constexpr size_t kStep = size_t{2} << 20;
+        for (const Seg& s : segs) {
+            const uintptr_t end = s.at + s.size;
+            for (uintptr_t a = s.at & ~uintptr_t{4095}; a < end && ok; a += kStep)
+                ok = madvise(reinterpret_cast<void*>(a), std::min<size_t>(kStep, end - a), 22 /* MADV_POPULATE_READ, Linux 5.14 */) == 0;
+            bytes += s.size;
+        }
+#endif
+        NXLOG_I("boot", "program code: %.0f MB %s in %.0f ms ([core] code_ahead)", static_cast<double>(bytes) / 1e6, ok ? "read ahead" : "not read ahead",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }).detach();
 }
 
 }  // namespace nxrt

@@ -935,6 +935,20 @@ void move_layout(Frame& f, TexGpu& g, VkImageLayout to) {
     g.layout = to;
 }
 
+// Adds `r`, or one region per layer when a block-compressed level ends in a partial block: some drivers lose the last block column of the
+// layers after the first when such a level is copied in one region (EmblemWeave d9c2813b and 5e654ade, GPL-3.0-or-later).
+void push_layer_regions(std::vector<VkBufferImageCopy>& out, const VkBufferImageCopy& r, uint32_t block_w, uint32_t block_h, uint64_t layer_bytes) {
+    const uint32_t layers = r.imageSubresource.layerCount;
+    if (layers < 2 || (r.imageExtent.width % block_w == 0 && r.imageExtent.height % block_h == 0)) { out.push_back(r); return; }
+    for (uint32_t i = 0; i < layers; ++i) {
+        VkBufferImageCopy one = r;
+        one.bufferOffset += static_cast<uint64_t>(i) * layer_bytes;
+        one.imageSubresource.baseArrayLayer += i;
+        one.imageSubresource.layerCount = 1;
+        out.push_back(one);
+    }
+}
+
 // Copies buffer regions (already offset to the staging buffer) into every level of the image, then leaves it readable by shaders.
 void copy_regions_to_image(Frame& f, TexGpu& g, VkBuffer buf, const std::vector<VkBufferImageCopy>& regions) {
     move_layout(f, g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -2253,7 +2267,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
         r.bufferOffset = st.offset + pl.offset;
         r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, g->layers};
         r.imageExtent = {pl.width, pl.height, pl.depth};
-        regions.push_back(r);
+        push_layer_regions(regions, r, std::max(1u, static_cast<uint32_t>(prep.block_w)), std::max(1u, static_cast<uint32_t>(prep.block_h)), g->layers ? pl.size / g->layers : pl.size);
     }
     copy_regions_to_image(f, *g, st.buffer, regions);
     {   // what the copy was given, for the texdump history line
@@ -3209,7 +3223,7 @@ bool download_texture(Texture* t) {
             r.bufferOffset = lv.linear_offset;
             r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, g->layers};
             r.imageExtent = {lv.width, lv.height, lv.depth};
-            regions.push_back(r);
+            push_layer_regions(regions, r, L.desc.block_w, L.desc.block_h, lv.linear_slice_size);
         }
         vkCmdCopyImageToBuffer(f.cb, convert ? own.image : g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, static_cast<uint32_t>(regions.size()),
                                regions.data());

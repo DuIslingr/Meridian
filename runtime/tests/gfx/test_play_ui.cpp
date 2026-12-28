@@ -183,7 +183,7 @@ NXTEST(bindings_empty_and_300_each_in_fresh_process) {
     for (const char* k : kids) {
         // cmd /c strips the outer pair of quotes, so the whole command is wrapped in one more pair.
         const std::string cmd = std::string("\"\"") + exe + "\" --child " + k + "\"";
-        const int rc = std::system(cmd.c_str());
+        const int rc = nxtest::shell(cmd);
         CHECK_MSG(rc == 0, std::string("child ") + k + " returned " + std::to_string(rc));
     }
 }

@@ -15,6 +15,10 @@ namespace nxrt {
 // ---- lifted functions ----------------------------------------------------------------------------------------------
 // Registration may happen at any time (module load); lookups are lock free and safe against concurrent registration.
 void fn_register(uint64_t guest_addr, GuestFn fn);
+
+// Reads the whole program (the game's translated code, well over 100 MB) from disk on a background thread and maps it, so that a frame that
+// runs a part of it for the first time does not wait for the disk. [core] code_ahead (default true). Called once by the game's main().
+void read_code_ahead();
 GuestFn fn_lookup(uint64_t guest_addr);
 size_t fn_count();
 void fn_clear();                                  // tests only: no thread may be inside a lookup

@@ -33,7 +33,7 @@ int run_val(const std::vector<uint32_t>& w, const std::string& tag, std::string&
         if (!f) return -1;
     }
     const std::string cmd = "\"\"" + spirv_val() + "\" --target-env vulkan1.3 " + spv + " > " + txt + " 2>&1\"";
-    const int rc = std::system(cmd.c_str());
+    const int rc = nxtest::shell(cmd);
     std::ifstream f(txt);
     log.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     if (log.size() > 600) log.resize(600);
