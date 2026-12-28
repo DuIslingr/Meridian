@@ -924,6 +924,79 @@ NXTEST(sleep_ns_and_sleep_svc) {
     end_case();
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+// A thread starts with the mode its FPCR says, whatever its maker's is, and a mode host code leaves in an SVC is put back after it.
+namespace {
+std::atomic<uint32_t> g_csr_start, g_csr_after, g_csr_fz;
+void fn_fp_mode(::Ctx* c) {
+    g_csr_start = _mm_getcsr() & 0xFFC0u;
+    nxrt::svc_dispatch(c, 0xF1, 0);
+    g_csr_after = _mm_getcsr() & 0xFFC0u;
+    nx_set_fpcr(c, 0x01400000u);                        // flush to zero, round up: the guest's own wish stays
+    nxrt::svc_dispatch(c, 0xF1, 0);
+    g_csr_fz = _mm_getcsr() & 0xFFC0u;
+    c->x[0] = 0;
+}
+}  // namespace
+
+NXTEST(guest_thread_keeps_its_floating_point_mode) {
+    begin();
+    nxrt::svc_register(0xF1, [](::Ctx*) { _mm_setcsr(0x7F80u); });   // a library that leaves "round to zero"
+    const uint32_t mine = _mm_getcsr();
+    _mm_setcsr(0x9FC0u);
+    const uint32_t h = make_thread(fn_fp_mode, 0, 44, 0, "fp-mode");
+    const uint32_t rc = h ? k::thread_start(h) : ~0u;
+    _mm_setcsr(mine);
+    REQUIRE(h);
+    CHECK_EQ(rc, k::kOk);
+    CHECK(join_guest(h, "fp-mode"));
+    nxrt::svc_register(0xF1, nullptr);
+    CHECK_EQ(g_csr_start.load(), 0x1F80u);
+    CHECK_EQ(g_csr_after.load(), 0x1F80u);
+    CHECK_EQ(g_csr_fz.load(), 0xDFC0u);                 // RC up (2 << 13), FTZ and DAZ
+    end_case();
+}
+#endif
+
+// [sched] yield_backoff_us: a guest thread that has done nothing but yield for 2 ms sleeps at each yield; another SVC ends that.
+namespace {
+std::atomic<int64_t> g_yield_run, g_yield_mixed;   // the shortest yield of each kind, ns
+int64_t shortest_yield(int64_t for_ns, bool other_svc) {
+    int64_t best = INT64_MAX;
+    ::Ctx tick{};
+    for (const int64_t t0 = mono_ns(); mono_ns() - t0 < for_ns;) {
+        ::Ctx c{};
+        const int64_t a = mono_ns();
+        nxrt::svc_dispatch(&c, 0x0B, 0);
+        best = std::min(best, mono_ns() - a);
+        if (other_svc) nxrt::svc_dispatch(&tick, 0x1E, 0);
+    }
+    return best;
+}
+void fn_yielder(::Ctx* c) {
+    (void)shortest_yield(3 * kMs, false);               // past the 2 ms
+    g_yield_run = shortest_yield(20 * kMs, false);
+    g_yield_mixed = shortest_yield(20 * kMs, true);
+    c->x[0] = 0;
+}
+}  // namespace
+
+NXTEST(yield_backoff_sleeps_only_in_a_run_of_yields) {
+    begin();
+    for (const bool on : {true, false}) {
+        nxrt::config_set("sched", "yield_backoff_us", on ? "400" : "0");
+        g_yield_run = -1;
+        const uint32_t h = make_thread(fn_yielder, 0, 44, 0, "yielder");
+        REQUIRE(h);
+        CHECK_EQ(k::thread_start(h), k::kOk);
+        CHECK(join_guest(h, "yielder"));
+        if (on) CHECK(g_yield_run.load() >= 390000);
+        else CHECK(g_yield_run.load() < 300000);
+        CHECK(g_yield_mixed.load() < 300000);
+    }
+    end_case();
+}
+
 // ---- handle table ------------------------------------------------------------------------------------------------------------------------------
 
 NXTEST(handle_table_add_get_close) {
@@ -1136,6 +1209,14 @@ NXTEST(event_svcs_signal_reset_clear) {
     cl.x[0] = hw;
     CHECK_EQ(svc_rc(&cl, 0x12), k::kOk);                      // ClearEvent
     CHECK_EQ(wait1(hr, 0), k::kTimedOut);
+
+    // The writable end can be signaled and cleared, not waited for or reset.
+    CHECK_EQ(wait1(hw, 0), k::kInvalidHandle);
+    ::Ctx r3{};
+    r3.x[0] = hw;
+    CHECK_EQ(svc_rc(&r3, 0x17), k::kInvalidHandle);
+    // Nor is a shared memory a thing to wait for.
+    CHECK_EQ(wait1(k::handle_add(std::make_shared<k::KSharedMemory>()), 0), k::kInvalidHandle);
     end_case();
 }
 

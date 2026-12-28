@@ -27,6 +27,7 @@
 #include "nxrt/frame_limiter.h"
 #include "nxrt/game.h"
 #include "nxrt/gfx.h"
+#include "nxrt/host_path.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
@@ -185,7 +186,7 @@ void load_modules(const Game& game, const std::string& exefs) {
     boot::g_modules_total.store(static_cast<uint64_t>(game.module_count));
     for (int i = 0; i < game.module_count; i++) {
         const Module& g = game.modules[i];
-        const std::string path = exefs + "/" + g.file;
+        const std::string path = host_path_any_case(exefs + "/" + g.file);
         std::error_code ec;
         if (!std::filesystem::is_regular_file(path, ec))
             die("%s is missing. --exefs names the folder with the ExeFS of your own copy of the game.", path.c_str());

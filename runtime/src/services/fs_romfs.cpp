@@ -32,6 +32,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/game.h"
+#include "nxrt/host_path.h"
 #include "nxrt/log.h"
 #include "nxrt/nup.h"
 #include "nxrt/romfs.h"
@@ -103,6 +104,20 @@ Node* find_kid(Node& dir, const std::string& name) {
     for (Node& k : dir.kids)
         if (k.name == name) return &k;
     return nullptr;
+}
+
+// The entry a mod's file or folder of this name stands for: the one of that name, else the only one that differs in upper and lower case
+// (mods are made on systems that do not tell them apart). The game asks for its own spelling, so a second entry would never be read.
+Node* find_kid_any_case(Node& dir, const std::string& name) {
+    if (Node* k = find_kid(dir, name)) return k;
+    const std::string want = lower_ascii(name);
+    Node* hit = nullptr;
+    for (Node& k : dir.kids)
+        if (k.name.size() == name.size() && lower_ascii(k.name) == want) {
+            if (hit) return nullptr;
+            hit = &k;
+        }
+    return hit;
 }
 
 bool read_whole_host_file(const std::wstring& path, std::vector<uint8_t>& out) {
@@ -179,6 +194,7 @@ namespace {
 
 using romfs::config_name_list;
 using romfs::find_kid;
+using romfs::find_kid_any_case;
 using romfs::HostFile;
 using romfs::long_path;
 using romfs::lower_ascii;
@@ -329,7 +345,8 @@ bool is_hex16(const std::string& s) {
 
 std::filesystem::path mod_romfs_root(const std::filesystem::path& mod) {
     std::error_code ec;
-    auto dir = [&ec](const std::filesystem::path& p) {
+    auto dir = [&ec](const std::filesystem::path& asked) {
+        const std::filesystem::path p = host_path_any_case(asked);
         return std::filesystem::is_directory(p, ec) ? p : std::filesystem::path();
     };
     if (std::filesystem::path plain = dir(mod / "romfs"); !plain.empty()) return plain;
@@ -342,7 +359,7 @@ std::filesystem::path mod_romfs_root(const std::filesystem::path& mod) {
         if (std::filesystem::path q = dir(mod / id / "romfs"); !q.empty()) return q;
     }
     for (const char* base : {"atmosphere/contents", "contents"}) {
-        const std::filesystem::path root = mod / base;
+        const std::filesystem::path root = host_path_any_case(mod / base);
         if (!std::filesystem::is_directory(root, ec)) continue;
         std::filesystem::path own_hit;
         std::vector<std::filesystem::path> any_hits;
@@ -378,7 +395,8 @@ void overlay_dir(Node& dir, const std::filesystem::path& host, ModStats& st,
             NXLOG_W("mods", "mod %s: skipping %s (a symbolic link or unreadable)", st.name.c_str(), (dir.path + "/" + name).c_str());
             continue;
         }
-        Node* kid = find_kid(dir, name);
+        Node* kid = find_kid_any_case(dir, name);
+        if (kid) name = kid->name;
         if (std::filesystem::is_directory(stat)) {
             if (kid && !kid->is_dir) {
                 NXLOG_W("mods", "mod %s: %s is a file in the game and a folder in the mod: skipped", st.name.c_str(),
@@ -439,7 +457,7 @@ void apply_mods(romfs::Build& out) {
     {
         std::error_code e;
         const std::filesystem::path want = std::filesystem::absolute(
-            std::filesystem::path(config_get_str("fs", "romfs", "game/romfs")), e);
+            std::filesystem::path(host_path_any_case(config_get_str("fs", "romfs", "game/romfs"))), e);
         if (e || !std::filesystem::exists(want, e)) return;
         if (!std::filesystem::equivalent(want, out.game, e) || e) return;
         out.is_game = true;
@@ -501,13 +519,14 @@ void apply_mods(romfs::Build& out) {
         if (lit != extra_layers.end()) {
             for (const std::string& rel : lit->second) {
                 std::error_code lec;
-                const std::filesystem::path opt_dir = mod_dir / std::filesystem::path(rel);
+                const std::filesystem::path opt_dir = host_path_any_case(mod_dir / std::filesystem::path(rel));
                 const std::filesystem::file_status fst = std::filesystem::symlink_status(opt_dir, lec);
                 if (lec || std::filesystem::is_symlink(fst) || !std::filesystem::is_directory(fst)) {
                     NXLOG_W("mods", "mods: %s: option layer %s missing or invalid: skipped", name.c_str(), rel.c_str());
                     continue;
                 }
-                const std::filesystem::path use_dir = std::filesystem::is_directory(opt_dir / "romfs", lec) ? (opt_dir / "romfs") : opt_dir;
+                const std::filesystem::path inner = host_path_any_case(opt_dir / "romfs");
+                const std::filesystem::path use_dir = std::filesystem::is_directory(inner, lec) ? inner : opt_dir;
                 overlay_dir(root, use_dir, st, out.files);
                 mod.layers.push_back(opt_dir);
             }

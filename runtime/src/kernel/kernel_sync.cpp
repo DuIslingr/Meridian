@@ -599,7 +599,7 @@ uint32_t wait_synchronization(const uint32_t* handles, int32_t count, int64_t ti
     std::vector<std::shared_ptr<KObject>> objs;
     for (int i = 0; i < count; i++) {
         auto o = handle_get(handles[i]);
-        if (!o) {
+        if (!o || !o->waitable()) {        // the console refuses an event's writable end, a session or a shared memory the same way
             if (index_out) *index_out = -1;
             return kInvalidHandle;
         }

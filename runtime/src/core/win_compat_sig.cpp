@@ -64,6 +64,9 @@ thread_local bool tls_altstack_set = false;
 
 void on_signal(int sig, siginfo_t* si, void* uc_);   // defined below; needed by the sigaction wiring
 
+// SIGABRT is no fault: abort() of a driver, an assertion or an exception nobody caught. It gets a report like the others.
+constexpr int kSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+
 void install_actions_once() {
     static std::once_flag f;
     std::call_once(f, [] {
@@ -71,8 +74,7 @@ void install_actions_once() {
         sa.sa_sigaction = on_signal;
         sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   // no SA_NODEFER: a fault inside the handler must kill, not recurse
         sigemptyset(&sa.sa_mask);
-        for (int sig : { SIGSEGV, SIGBUS, SIGILL, SIGFPE })
-            sigaction(sig, &sa, nullptr);
+        for (int sig : kSignals) sigaction(sig, &sa, nullptr);
     });
 }
 
@@ -406,7 +408,7 @@ bool fault_is_stack_overflow(const siginfo_t* si, uint64_t rsp) {
 // ============================================================================
 void on_signal(int sig, siginfo_t* si, void* uc_) {
     if (tls_in_handler) {              // a fault inside the handler: stop, die via default disposition
-        for (int s : { SIGSEGV, SIGBUS, SIGILL, SIGFPE }) signal(s, SIG_DFL);
+        for (int s : kSignals) signal(s, SIG_DFL);
         tls_in_handler = false;
         return;
     }
@@ -416,6 +418,26 @@ void on_signal(int sig, siginfo_t* si, void* uc_) {
     NX_CONTEXT64 ctx;
     fill_ctx(&ctx, uc);
     EXCEPTION_RECORD rec {};
+    // A signal somebody sent (kill, raise, abort) is no fault of the instruction it interrupts, and si_addr holds the sender's pid: no
+    // handler may repair it and no NX_TRY frame may catch it. It is reported and ends the process.
+    if (sig == SIGABRT || si->si_code <= 0) {
+        rec.ExceptionCode = NXRT_EXCEPTION_SIGNAL;
+        rec.ExceptionAddress = reinterpret_cast<void*>(ctx.Rip);
+        rec.NumberParameters = 2;
+        rec.ExceptionInformation[0] = static_cast<ULONG_PTR>(sig);
+        rec.ExceptionInformation[1] = si->si_code <= 0 ? static_cast<ULONG_PTR>(si->si_pid) : 0;
+        LPTOP_LEVEL_EXCEPTION_FILTER filter;
+        {
+            std::lock_guard<std::mutex> lk(g_veh_mtx);
+            filter = g_filter;
+        }
+        EXCEPTION_POINTERS ep { &rec, &ctx };
+        if (filter) filter(&ep);
+        for (int s : kSignals) signal(s, SIG_DFL);
+        tls_in_handler = false;
+        raise(sig);                    // blocked until this handler returns: the process then ends by it
+        return;
+    }
     rec.ExceptionCode = code_for_signal(sig, si);
     if (sig == SIGSEGV && rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && fault_is_stack_overflow(si, ctx.Rsp))
         rec.ExceptionCode = EXCEPTION_STACK_OVERFLOW;   // guard-page hit: Windows spells the fault this way
@@ -435,7 +457,9 @@ void on_signal(int sig, siginfo_t* si, void* uc_) {
 #else
         rec.ExceptionInformation[0] = fault_is_store(ctx.Rip) ? 1 : 0;
 #endif
-        rec.ExceptionInformation[1] = reinterpret_cast<ULONG_PTR>(si->si_addr);
+        // SI_KERNEL: a general protection fault (an address no pointer can have, such as freed memory's fill pattern); the kernel does not say
+        // which address, and Windows gives ~0 for it.
+        rec.ExceptionInformation[1] = sig == SIGSEGV && si->si_code == SI_KERNEL ? ~ULONG_PTR{0} : reinterpret_cast<ULONG_PTR>(si->si_addr);
     }
 
     // Write watch ahead of everything: a write to an armed page (mem/write_watch.cpp maps those PROT_READ) is not
@@ -496,7 +520,7 @@ void on_signal(int sig, siginfo_t* si, void* uc_) {
     }
 
     // 4) unclaimed: restore default dispositions and return; the pending signal kills the process.
-    for (int s : { SIGSEGV, SIGBUS, SIGILL, SIGFPE }) signal(s, SIG_DFL);
+    for (int s : kSignals) signal(s, SIG_DFL);
     tls_in_handler = false;
 }
 

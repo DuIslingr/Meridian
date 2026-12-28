@@ -143,6 +143,20 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 65ff7298c, 650240033, 7f5123580: storage sizes, alignments, classes and ZCull sizes of textures as the Switch driver answers them |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c973b8fbd: a wait for a sync nothing fenced fails at once |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 0aae8f941, 75b49fbec: pipelines made one at a time (here a setting) |
+| [peiikai/LASRecomp](https://github.com/peiikai/LASRecomp) | MIT | f88df7be0: a thread that only yields sleeps a little at each yield (as a setting) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | b3153473: the floating-point mode of game threads put back when host code changed it |
+| [scarletnx/amberlith](https://github.com/scarletnx/amberlith) | GPL-3.0 | docs/cases.tsv: a wait on a handle that cannot be waited on answers InvalidHandle |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 9fb4d842a, b06555076: the output of a web page that was closed |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c9dddf655, 6d56d8c35, d1d517dac, 77dd78230, 08601a04b, 4f79b18a2: transfer storages, stored open contexts, acc:u1, the movie maker, key code maps and small commands |
+| [sostenesfreitas/ocarina-recomp](https://github.com/sostenesfreitas/ocarina-recomp) | GPL-3.0 | 1e41f464c: a settings file that may come from somebody else cannot name a library to load |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | a823c7b9, dd07d8b5: sound goes on after the output device was unplugged |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | a002612e: the game hears of the window's focus (idea; as a setting) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 18fe4256, b3c92714: the guest memory map and its last changes in the crash report (idea) |
+| [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | MIT | 13eb24e0a, 43a06b9fe, ef59ca18b, 8a65cef7b: sent signals, driver messages and the write tracking method in the log (idea) |
+| [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0 | cfb0710: a save commit and a save's .meta survive a power cut (idea) |
+| [OpenSmash-Ultimate/ssbu-recomp](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | GPL-3.0 | 31cc0b08: files and folders of a dump and of mods are found in any upper and lower case on Linux (idea) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | ea045cfa: the launcher says why a game ended badly (idea) |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 9a4e31d16, c46c8b1b0, 065c0981a: streamed storage reads take a console's time (idea; as a setting) |
 
 ## Ideas, without code
 

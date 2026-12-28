@@ -12,6 +12,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/game.h"
+#include "nxrt/host_path.h"
 #include "nxrt/ipc.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
@@ -377,7 +378,7 @@ uint64_t language_code_u64(Language l) {
     return v;
 }
 
-std::string romfs_dir() { return config_get_str("fs", "romfs", "game/romfs"); }
+std::string romfs_dir() { return host_path_any_case(config_get_str("fs", "romfs", "game/romfs")); }
 
 std::string save_dir() {
     std::string d = config_get_str("fs", "save_dir", "");

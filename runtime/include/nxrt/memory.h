@@ -6,6 +6,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -107,5 +108,8 @@ struct VmInfo {
 };
 void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm);   // perm: bit0 R, bit1 W, bit2 X
 VmInfo vm_query(uint64_t addr);                 // the block containing addr, or the free gap around it
+// For a crash report: the blocks nearest to addr, and the last changes of the map within 16 MiB of it, newest first (the last 1024 changes are
+// kept). Never waits: a map that is being changed right now is said to be locked.
+std::string vm_describe(uint64_t addr);
 
 }  // namespace nxrt::mem

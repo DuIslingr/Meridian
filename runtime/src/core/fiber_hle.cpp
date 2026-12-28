@@ -15,6 +15,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
+#include "fp_mode.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -148,6 +149,7 @@ VOID CALLBACK fiber_entry(void* param) {
     Ctx* c = f->ctx;
     NXLOG_I("fiber", "fiber 0x%llx starts (entry 0x%llx, arg 0x%llx, sp 0x%llx)", (unsigned long long)f->guest,
             (unsigned long long)f->fn, (unsigned long long)f->arg, (unsigned long long)f->stack_top);
+    fp_mode_sync(c, "at the fiber's start", true);
     dispatch_call(c, f->fn);
     // The entry returned: the guest value is the next fiber to switch to (null: back to the caller and finish).
     const uint64_t next = c->x[0];

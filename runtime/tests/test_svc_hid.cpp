@@ -312,3 +312,13 @@ NXTEST(hid_send_vibration_value_reaches_sink) {
     REQUIRE(send().ok());
     CHECK_EQ(seen.calls, 1);
 }
+
+// SetNpadCaptureButtonAssignment (135) and ClearNpadCaptureButtonAssignment (136): accepted, no output.
+NXTEST(hid_capture_button_assignment) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    Hid h;
+    REQUIRE(open_hid(h));
+    CHECK_EQ(h.service.call(135, nxsvc::Args().with_pid().u32(1).align(8).u64(kAruid).u64(1)).result, 0u);
+    CHECK_EQ(h.service.call(136, nxsvc::Args().with_pid().u64(kAruid)).result, 0u);
+}

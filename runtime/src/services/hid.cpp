@@ -962,6 +962,8 @@ void setup_hid(ipc::Service& svc) {
         return 0;
     });
     ignore_cmd(svc, 134, "SetNpadAnalogStickUseCenterClamp");
+    ignore_cmd(svc, 135, "SetNpadCaptureButtonAssignment");     // (style set, aruid, buttons): there is no capture button to give away
+    ignore_cmd(svc, 136, "ClearNpadCaptureButtonAssignment");
 
     // ---- vibration
     svc.add_cmd(200, "GetVibrationDeviceInfo", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {

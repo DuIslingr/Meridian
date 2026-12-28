@@ -14,7 +14,7 @@
 
 namespace nxrt::kernel {
 // diag/crash.cpp: whether MapPhysicalMemory granted the page (see svc_memory.cpp).
-bool physical_page_granted(uint64_t addr);
+int physical_page_granted(uint64_t addr);
 
 // ---- result codes (module | description << 9; the low 9 bits are the module, kernel = 1) ----------------------------------
 constexpr uint32_t make_result(uint32_t module, uint32_t desc) { return module | (desc << 9); }
@@ -55,6 +55,7 @@ enum class ObjType { Unknown, Thread, Event, Session, SharedMemory, TransferMemo
 struct KObject {
     virtual ~KObject() = default;
     virtual ObjType type() const { return ObjType::Unknown; }
+    virtual bool waitable() const { return false; }        // WaitSynchronization takes it: threads and the readable end of an event
     virtual bool signaled() const { return false; }        // for WaitSynchronization
     virtual void consume() {}                              // called on the object WaitSynchronization returned
 };
@@ -66,6 +67,7 @@ struct KEvent : KObject {                                  // readable and writa
     std::shared_ptr<EventState> state = std::make_shared<EventState>();
     bool writable = false;
     ObjType type() const override { return ObjType::Event; }
+    bool waitable() const override { return !writable; }   // the console's writable end is no synchronization object
     bool signaled() const override { return state->signaled; }
 };
 
@@ -117,6 +119,8 @@ struct KThread : KObject {
     std::atomic<bool> aged{false};      // starvation guard (starvation_guard.cpp): the host leaves this thread ready, so its yields keep the processor
     std::atomic<uint64_t> host_affinity{0};   // the host affinity mask sched_apply (or a starvation boost) last gave the host thread
     std::atomic<int> last_proc{-1};     // host processor the thread was on at its last SVC (svc_dispatch), for the starvation line
+    uint64_t yield_since = 0;           // [sched] yield_backoff_us (svc_thread.cpp): when the thread began to do nothing but yield (0: it does not) ...
+    uint64_t yield_regs[10] = {};       // ... and its x19 to x28 then
     int occ_group = 0;                  // [kernel] occupancy (occupancy.cpp): 0 none, 1 main, 2.. a named game pool; set before the thread starts
     // wait state, protected by the kernel lock (kernel_sync.cpp)
     bool wake = false;
@@ -127,6 +131,7 @@ struct KThread : KObject {
     std::weak_ptr<KThread> self;
     ~KThread() override;                // closes host_handle
     ObjType type() const override { return ObjType::Thread; }
+    bool waitable() const override { return true; }
     bool signaled() const override { return exited; }
 };
 

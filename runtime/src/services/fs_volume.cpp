@@ -32,6 +32,11 @@ namespace nxrt::services::fs {
 namespace {
 
 std::atomic<int> g_crash_point{0};
+std::atomic<std::vector<std::string>*> g_disk_order{nullptr};   // tests: what was written to disk and decided, in order
+
+void note_order(const char* what, const std::string& name) {
+    if (std::vector<std::string>* v = g_disk_order.load(std::memory_order_relaxed)) v->push_back(std::string(what) + " " + name);
+}
 
 stdfs::path u8(const std::string& s) { return stdfs::u8path(s); }
 std::string to_u8(const stdfs::path& p) {
@@ -129,7 +134,8 @@ HANDLE open_host(const stdfs::path& p, bool write, DWORD disposition) {
 
 // Writes a file's data out of the OS cache (before a commit is decided). True when it is on disk, or when the file system has no such
 // call (ERROR_INVALID_FUNCTION: some network and virtual drives); false with GetLastError() when the file can't be opened or flushed.
-bool flush_to_disk(const stdfs::path& p) {
+bool flush_file(const stdfs::path& p) {
+    note_order("file", to_u8(p.filename()));
     HANDLE h = CreateFileW(p.wstring().c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
 #ifndef _WIN32
     // a save copied from a read-only place keeps its permissions; a read handle is enough to flush here
@@ -158,13 +164,18 @@ void move_over(const stdfs::path& from, const stdfs::path& to, std::error_code& 
 #endif
 }
 
-// The renames of a commit are on disk once the folders are (Linux; NTFS keeps its own order).
-void sync_folder([[maybe_unused]] const stdfs::path& dir) {
+// Names (new files, renames, deletions) are on disk once their folder is (Linux; NTFS keeps its own order). False only when the disk could
+// not take it: some network and virtual drives have no such call for a folder.
+bool sync_folder(const stdfs::path& dir) {
+    note_order("folder", to_u8(dir.filename()));
 #ifndef _WIN32
     const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return;
-    ::fsync(fd);
+    if (fd < 0) return true;
+    const bool ok = ::fsync(fd) == 0 || (errno != EIO && errno != ENOSPC && errno != EDQUOT);
     ::close(fd);
+    return ok;
+#else
+    return true;
 #endif
 }
 
@@ -295,10 +306,16 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
                 if (!stdfs::exists(work / u8(arg), ec) && stdfs::exists(root / u8(arg), ec)) moved.insert(arg);
             }
     std::set<stdfs::path> touched;
+    // The folders whose names a step may change: those on the way to `rel`, which may be new themselves.
+    const auto touch = [&](const std::string& rel) {
+        touched.insert(root);
+        for (size_t i = rel.find('/'); i != std::string::npos; i = rel.find('/', i + 1)) touched.insert(root / u8(rel.substr(0, i)));
+    };
     int n = 0;
     for (const std::string& line : lines) {
         const std::string arg = line.substr(2);
         if (line[0] == 'W' || line[0] == 'R' || work.empty() || root.empty()) continue;
+        if (line[0] == 'D' || line[0] == 'M' || line[0] == 'F') touch(arg);
         if (line[0] == 'D') {
             ec.clear();
             if (moved.empty()) stdfs::remove_all(root / u8(arg), ec);
@@ -328,7 +345,6 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
                 stdfs::create_directories(b.parent_path(), ec);
                 ec.clear();
                 move_over(a, b, ec);
-                touched.insert(b.parent_path());
                 if (ec) {
                     NXLOG_E("fs", "commit: moving %s failed: %s", arg.c_str(), ec.message().c_str());
                     return -1;
@@ -344,12 +360,23 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
         }
         if (stop_after > 0 && n >= stop_after) return n;
     }
-    for (const stdfs::path& d : touched) sync_folder(d);    // before the marker goes: it is what finishes an interrupted commit
+    // Before the marker goes: it is what finishes an interrupted commit.
+    bool synced = true;
+    for (const stdfs::path& d : touched) synced = sync_folder(d) && synced;
+    if (!synced) {
+        NXLOG_E("fs", "commit: the folders of %s could not be written to disk: the commit is run again later", to_u8(root).c_str());
+        return -1;
+    }
+    note_order("finished", to_u8(marker.filename()));
+    ec.clear();
     stdfs::remove(marker, ec);
+    if (ec) NXLOG_W("fs", "commit: %s could not be removed (%s): it is run again at the next start", to_u8(marker).c_str(), ec.message().c_str());
     return n;
 }
 
 }  // namespace
+
+bool flush_to_disk(const stdfs::path& p) { return flush_file(p); }
 
 // ---- path hygiene ----------------------------------------------------------------------------------------------------------------
 
@@ -595,6 +622,7 @@ void Volume::set_backup(const std::string& save_root) {
 }
 
 void Volume::set_crash_point_for_tests(int point) { g_crash_point = point; }
+void Volume::record_disk_order_for_tests(std::vector<std::string>* out) { g_disk_order = out; }
 
 void Volume::recover(const std::string& root_s) {
     const stdfs::path root = u8(root_s);
@@ -871,7 +899,7 @@ uint32_t Volume::commit() {
             dirs.push_back(g);
         } else {
             files.push_back(g);
-            if (!flush_to_disk(it->path())) {
+            if (!flush_file(it->path())) {
                 ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
                 break;
             }
@@ -883,6 +911,14 @@ uint32_t Volume::commit() {
     if (ec) {
         NXLOG_E("fs", "commit %s: the changed files could not all be listed and written to disk (%s): not committed", to_u8(s.root).c_str(),
                 ec.message().c_str());
+        return rc::kGenericFailure;
+    }
+    // The names of the staged files too: a marker on disk beside a work folder that lost a file would take the old committed file for the
+    // new one (apply_marker) and leave a save made of two states.
+    bool named = !have_work || sync_folder(s.work);
+    for (const std::string& d : dirs) named = sync_folder(s.work / u8(d)) && named;
+    if (!named) {
+        NXLOG_E("fs", "commit %s: the work folder could not be written to disk: not committed", to_u8(s.root).c_str());
         return rc::kGenericFailure;
     }
     for (const std::string& d : dirs) body += "M " + d + "\n";
@@ -904,7 +940,7 @@ uint32_t Volume::commit() {
         j.flush();
         if (!j) return rc::kGenericFailure;
     }
-    if (!flush_to_disk(s.journal_file)) {
+    if (!flush_file(s.journal_file) || !sync_folder(s.root.parent_path())) {      // its folder holds the work folder's name as well
         NXLOG_E("fs", "commit %s: the change list could not be written to disk (error %lu): not committed", to_u8(s.root).c_str(),
                 static_cast<unsigned long>(GetLastError()));
         std::error_code rm;
@@ -913,6 +949,7 @@ uint32_t Volume::commit() {
     }
     if (!MoveFileExW(s.journal_file.wstring().c_str(), s.marker.wstring().c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return rc::kGenericFailure;
+    note_order("decided", to_u8(s.marker.filename()));
     if (g_crash_point == 1) return rc::kGenericFailure;   // decided, nothing applied
 
     // Phase 2: apply. A crash in here is repaired by the next recover().

@@ -9,6 +9,8 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -120,9 +122,34 @@ void svc_start_thread(::Ctx* c) { svc_ret(c, thread_start(static_cast<uint32_t>(
 
 void svc_exit_thread(::Ctx*) { thread_exit(); }
 
+// A yield. On the console it gives the core to the next thread of the same priority; here, with nothing else ready, it returns at once, and a
+// thread that waits by yielding keeps a whole host processor busy. With [sched] yield_backoff_us such a thread sleeps that long at each yield
+// once it has done nothing else for 2 ms: no other SVC, and x19 to x28 the same each time, so its loop is not working through anything.
+void yield_thread(::Ctx* c) {
+    static std::atomic<uint64_t> seen_gen{0};
+    static std::atomic<int64_t> setting_ns{0};
+    if (const uint64_t gen = nxrt::config_generation(); seen_gen.load(std::memory_order_acquire) != gen) {
+        const int64_t us = nxrt::config_get_int("sched", "yield_backoff_us", 0);
+        setting_ns = us <= 0 ? int64_t{0} : std::clamp<int64_t>(us, 250, 2000) * 1000;   // below 250 a sleep is itself a loop of yields on Windows
+        seen_gen.store(gen, std::memory_order_release);
+    }
+    const int64_t backoff_ns = setting_ns.load(std::memory_order_relaxed);
+    KThread* t = current_thread();
+    if (!backoff_ns || !t) return yield_host();
+    const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    if (!t->yield_since || std::memcmp(t->yield_regs, &c->x[19], sizeof t->yield_regs) != 0) {
+        t->yield_since = now;
+        std::memcpy(t->yield_regs, &c->x[19], sizeof t->yield_regs);
+        return yield_host();
+    }
+    if (now - t->yield_since < 2000000) return yield_host();
+    sleep_ns(backoff_ns);
+}
+
 void svc_sleep_thread(::Ctx* c) {              // x0 ns (0, -1, -2 = yield variants)
     int64_t ns = static_cast<int64_t>(X(c, 0));
-    if (ns <= 0) return yield_host();
+    if (ns <= 0) return yield_thread(c);
+    if (KThread* t = current_thread()) t->yield_since = 0;
     KThread* t = current_thread();
     if (t) t->blocked = true;
     sleep_ns(ns);
@@ -220,7 +247,7 @@ void svc_clear_event(::Ctx* c) {               // w0 event handle
 
 void svc_reset_signal(::Ctx* c) {              // w0 readable event handle: InvalidState when it was not signaled
     auto e = handle_as<KEvent>(static_cast<uint32_t>(X(c, 0)));
-    if (!e) return svc_ret(c, kInvalidHandle);
+    if (!e || e->writable) return svc_ret(c, kInvalidHandle);
     if (!e->state->signaled.exchange(false)) return svc_ret(c, kInvalidState);   // of two racing resets exactly one gets Ok
     svc_ret(c, kOk);
 }

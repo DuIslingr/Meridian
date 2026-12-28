@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "game_info.h"
@@ -186,6 +187,7 @@ private:
     int current_page_ = 0;
 
     std::wstring game_dir_;
+    HANDLE game_process_ = nullptr;    // the game started by launch_game
     bool game_dir_pinned_ = false;     // --game: do not write the folder to mpr_launcher.ini
     GameStatus game_;
     Settings cur_;                     // the settings the pages edit (whole file, including what no page shows)
@@ -514,7 +516,7 @@ void App::play() {
 void App::launch_game() {
     if (!store_and_save(false)) return;
     std::wstring err;
-    if (!start_game(game_dir_, &err, cmd_.game_args)) {
+    if (!start_game(game_dir_, &err, cmd_.game_args, &game_process_)) {
         message(hwnd_, err.empty() ? L"The game could not be started." : err, MB_OK | MB_ICONWARNING);
         return;
     }
@@ -790,6 +792,8 @@ int App::run() {
             DispatchMessageW(&msg);
         }
     }
+    // The window is gone. This process stays until the game ends, to say why when it ended badly.
+    if (const std::wstring why = wait_for_game(std::exchange(game_process_, nullptr)); !why.empty()) message(nullptr, why, MB_OK | MB_ICONWARNING);
     return static_cast<int>(msg.wParam);
 }
 

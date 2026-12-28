@@ -13,6 +13,7 @@
 #include <set>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -21,6 +22,12 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include "nxrt/win_compat.h"
+#endif
 
 #include "fs_romfs.h"
 #include "nxrt/nup.h"
@@ -33,6 +40,7 @@ bool media_film_active();   // video_codec.cpp: a film's decoder is alive right 
 #include "nxrt/game.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
+#include "nxrt/host_path.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
@@ -184,7 +192,10 @@ bool write_meta(const std::string& key, const SaveMeta& m) {
         written = static_cast<bool>(out);
     }
     ec.clear();
-    if (written) stdfs::rename(tmp, meta_of(key), ec);
+    // On disk before it gets its name, and the name after it: a power cut leaves the old file or the new one, not an empty one.
+    if (written && (!fs::flush_to_disk(tmp) || !MoveFileExW(tmp.wstring().c_str(), meta_of(key).wstring().c_str(),
+                                                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)))
+        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
     if (!written || ec) {
         NXLOG_E("fs", "save data %s: cannot write %s (%s)", key.c_str(), meta_of(key).string().c_str(), written ? ec.message().c_str() : "write failed");
         std::error_code rm;
@@ -590,9 +601,25 @@ void trace_read(const fs::RomfsImage* img, int64_t off, int64_t size) {
             name[0] ? "file=" : "", name, name[0] ? "" : "");
 }
 
+// [fs] stream_mb_s: a small read that goes on where the same thread's last read of the same storage ended is one piece of a stream (a movie's
+// read-ahead, music), and takes the time it has at this rate. Some games size their buffers for a console's storage and fill a heap when the
+// pieces come as fast as a PC reads them. First reads, reads elsewhere and big ones (loading) never wait. Returns how long this one takes.
+int64_t stream_read_ns(const void* storage, int64_t off, int64_t size, double bytes_per_s) {
+    if (!(bytes_per_s > 0)) return 0;
+    constexpr int64_t kPiece = 64 << 10;
+    thread_local const void* last = nullptr;
+    thread_local int64_t next = 0;
+    const bool goes_on = last == storage && next == off;
+    last = storage;
+    next = off + size;
+    return goes_on && size <= kPiece ? static_cast<int64_t>(static_cast<double>(size) * 1e9 / bytes_per_s) : 0;
+}
+
 std::shared_ptr<Service> make_storage_rom(std::shared_ptr<fs::RomfsImage> img) {
-    return make_iface("nn::fssrv::sf::IStorage", [img](Service& s) {
-        s.add_cmd(0, "Read", [img](Request& req, Response&) -> uint32_t {
+    const double stream_rate = config_get_double("fs", "stream_mb_s", 0.0) * 1e6;
+    if (stream_rate > 0) NXLOG_I("fs", "streamed reads take their time at %.2f MB/s ([fs] stream_mb_s)", stream_rate / 1e6);
+    return make_iface("nn::fssrv::sf::IStorage", [img, stream_rate](Service& s) {
+        s.add_cmd(0, "Read", [img, stream_rate](Request& req, Response&) -> uint32_t {
             const int64_t off = req.arg<int64_t>(0);
             const int64_t size = req.arg<int64_t>(8);
             trace_read(img.get(), off, size);
@@ -603,7 +630,14 @@ std::shared_ptr<Service> make_storage_rom(std::shared_ptr<fs::RomfsImage> img) {
             if (static_cast<uint64_t>(off) + static_cast<uint64_t>(size) > img->size()) return fs::rc::kOutOfRange;
             // Games look whether a RomFS is there with a buffer that is not (ScarletNX 679552102): an error, not a crash of the host.
             if (out.addr >= mem::kMainBase && !mem::is_mapped(out.addr, static_cast<uint64_t>(size))) return fs::rc::kInvalidArgument;
-            return img->read(static_cast<uint64_t>(off), reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), static_cast<uint64_t>(size)) ? 0 : fs::rc::kGenericFailure;
+            const auto begin = std::chrono::steady_clock::now();
+            if (!img->read(static_cast<uint64_t>(off), reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), static_cast<uint64_t>(size)))
+                return fs::rc::kGenericFailure;
+            if (int64_t ns = stream_read_ns(img.get(), off, size, stream_rate); ns > 0) {
+                ns -= std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count();
+                if (ns > 0) kernel::sleep_ns(ns);
+            }
+            return 0;
         });
         s.add_cmd(1, "Write", [](Request&, Response&) -> uint32_t { return kUnsupportedWrite; });
         s.add_cmd(2, "Flush", [](Request&, Response&) -> uint32_t { return 0; });
@@ -655,13 +689,13 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
     std::string name(16, '0');
     for (int i = 0; i < 16; ++i) name[15 - i] = "0123456789abcdef"[static_cast<unsigned>(id >> (4 * i)) & 0xF];
     const std::string base = config_get_str("aoc", "dir", "game/dlc") + "/" + name;
-    std::string dir = base + "/romfs";
+    std::string dir = host_path_any_case(base + "/romfs");
     std::string err;
     auto img = std::make_shared<fs::RomfsImage>();
     if (!img->build(dir, &err)) {
         // Some dumps keep an extra "0" level between the content id and romfs - <aoc>/<id>/0/romfs, as in issue #20.
         // Try that before giving up, and log which one served so a wrong dump is visible in one line.
-        const std::string alt = base + "/0/romfs";
+        const std::string alt = host_path_any_case(base + "/0/romfs");
         std::string err2;
         auto alt_img = std::make_shared<fs::RomfsImage>();
         if (!alt_img->build(alt, &err2)) {

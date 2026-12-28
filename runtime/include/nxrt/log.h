@@ -23,6 +23,7 @@ struct LogOptions {
 // Calling logf before log_init initialises with defaults.
 void log_init(const LogOptions& opt = {});
 void log_shutdown();                   // flush and close the file
+bool log_holds_stderr();   // stderr went nowhere and was joined to the log file ([log] driver_messages)
 void log_flush();
 void log_set_level(LogLevel l);
 LogLevel log_level();

@@ -30,6 +30,7 @@
 
 #include "../src/services/fs_romfs.h"
 #include "nxrt/config.h"
+#include "nxrt/host_path.h"
 #include "nxrt/romfs.h"
 #include "test_framework.h"
 
@@ -844,6 +845,36 @@ NXTEST(romfs_add_on_supplies_contents) {
     CHECK_EQ(text("/shout.txt", 6), "THERE");
     CHECK_EQ(text("/made.txt"), "made");
     CHECK_EQ(text("/z.txt"), "plain");
+}
+
+// A mod made where upper and lower case are the same still replaces the game's files, and its layout folders are found.
+NXTEST(romfs_mods_with_names_in_another_case) {
+    TempTree t;
+    const auto rom = t.root / "romfs", mods = t.root / "mods";
+    std::error_code ec;
+    std::filesystem::create_directories(rom / "model" / "hero", ec);
+    std::filesystem::create_directories(mods / "Skin" / "RomFS" / "Model" / "Hero", ec);
+    { std::ofstream(long_path(rom / "model" / "hero" / "body.dat"), std::ios::binary) << "vanilla"; }
+    { std::ofstream(long_path(mods / "Skin" / "RomFS" / "Model" / "Hero" / "Body.DAT"), std::ios::binary) << "skin"; }
+    { std::ofstream(long_path(mods / "Skin" / "RomFS" / "Model" / "New.dat"), std::ios::binary) << "new"; }
+    struct ConfigGuard {
+        ~ConfigGuard() { nxrt::config_clear(); }
+    } cg;
+    nxrt::config_set("fs", "romfs", utf8(rom).c_str());
+    nxrt::config_set("fs", "mods", utf8(mods).c_str());
+    RomfsImage img;
+    REQUIRE(build_from(rom, img));
+    auto read_txt = [&](const char* path) -> std::string {
+        uint64_t off = 0, sz = 0;
+        if (!img.file_extent(path, &off, &sz)) return {};
+        std::string s(static_cast<size_t>(sz), '\0');
+        return img.read(off, s.data(), sz) ? s : std::string();
+    };
+    CHECK_EQ(read_txt("/model/hero/body.dat"), "skin");
+    CHECK_EQ(read_txt("/model/New.dat"), "new");
+    // the paths a dump and a mod are looked up by
+    CHECK(std::filesystem::exists(nxrt::host_path_any_case(t.root / "ROMFS" / "Model" / "hero" / "BODY.dat"), ec));
+    CHECK(nxrt::host_path_any_case(t.root / "ROMFS" / "none") == t.root / "ROMFS" / "none");
 }
 
 NXTEST(romfs_mods_m4_option_layers_and_pending_rebuild) {

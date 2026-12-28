@@ -115,6 +115,7 @@ struct HostSink {
     bool open_ok = false;
     uint64_t written = 0;   // frames the sink accepted since it was opened: the sink's write position
     uint64_t gen = 0;       // bumped on every (re)open, so a stream knows its positions belong to another opening
+    std::chrono::steady_clock::time_point next_try{};   // after a failed open: when to try again (opening can take long, buffers come every few ms)
 };
 HostSink& host() {
     static HostSink h;
@@ -141,7 +142,15 @@ bool open_host_locked(uint32_t rate, uint32_t channels) {
     HostSink& h = host();
     if (!h.sink) h.sink = own_sink();
     auto cur = h.sink;
-    if (rate == h.rate && channels == h.channels && h.open_ok) return true;
+    const bool same = rate == h.rate && channels == h.channels;
+    if (same && h.open_ok) {
+        if (!cur->lost()) return true;
+        NXLOG_W("audout", "the output device of %s is gone or another one was chosen: opening a device again", cur->name());
+        h.next_try = {};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (same && !h.open_ok && now < h.next_try) return false;
+    h.next_try = now + std::chrono::seconds(3);
     h.rate = rate;
     h.channels = channels;
     h.open_ok = cur->open(rate, channels);
