@@ -381,6 +381,7 @@ public:
         uint32_t w = 0, h = 0;
         rend->capture_next_frame(px, &w, &h);
         api.nvnQueuePresentTexture(queue.get(), window.get(), idx);
+        api.nvnQueueFinish(queue.get());   // the render thread presents, and fills *px, on its own time
         return w == width && h == height && !px->empty();
     }
 
@@ -389,6 +390,10 @@ public:
     void shutdown() {
         if (!dev) return;
         if (queue && ok) api.nvnQueueFinish(queue.get());
+        // as a game does: a pool left registered hides a part of a later test's pool at the same address
+        if (ok)
+            for (auto* p : {pool_main.get(), pool_cmd.get(), pool_desc.get()})
+                if (p && p->obj) api.nvnMemoryPoolFinalize(p->obj.get());
         nxrt::nvn::shutdown_backend();
         rend.reset();
         dev.reset();
