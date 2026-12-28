@@ -670,6 +670,43 @@ NXTEST(alpha_test_discards_what_fails) {
     s.check_valid();
 }
 
+// A depth outside the viewport's range: with the depth clamp off the console clamps it to 0..1, with it on to the viewport's range.
+NXTEST(depth_outside_the_range) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "frag_depth.frag"));
+    if (!s.app.dev->features().depth_clamp_zero_one) { nxtest::skip("no VK_KHR_depth_clamp_zero_one on this GPU"); return; }
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH);
+    REQUIRE(t != nullptr);
+    struct { bool clamp; float n, f, depth, want; } cases[] = {
+        {false, 0.0f, 1.0f, 2.0f, 1.0f},     {false, 0.0f, 1.0f, -1.0f, 0.0f},    {false, 0.25f, 0.75f, 0.875f, 0.875f},
+        {false, 0.25f, 0.75f, 0.5f, 0.5f},   {true, 0.25f, 0.75f, 0.875f, 0.75f}, {true, 0.25f, 0.75f, 0.125f, 0.25f},
+        {true, 0.25f, 0.75f, 0.5f, 0.5f},
+    };
+    for (const auto& k : cases) {
+        s.begin();
+        set_target(s.app, s.c, nullptr, t->obj.get(), kW, kH);
+        api.nvnCommandBufferClearDepthStencil(s.c, 0.375f, 1, 0, 0);
+        NVNdepthStencilState ds;
+        api.nvnDepthStencilStateSetDefaults(&ds);
+        api.nvnDepthStencilStateSetDepthTestEnable(&ds, 1);
+        api.nvnDepthStencilStateSetDepthWriteEnable(&ds, 1);
+        api.nvnDepthStencilStateSetDepthFunc(&ds, NVN_DEPTH_FUNC_ALWAYS);
+        api.nvnCommandBufferBindDepthStencilState(s.c, &ds);
+        api.nvnCommandBufferSetDepthRange(s.c, k.n, k.f);
+        api.nvnCommandBufferSetDepthClamp(s.c, k.clamp);
+        s.color(k.depth, 0, 0, 0);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const auto px = s.read(t->obj.get());
+        float got;
+        std::memcpy(&got, &px[4 * (kW * 5 + 7)], 4);
+        std::printf("    clamp %d range %g..%g: %g becomes %g\n", k.clamp, k.n, k.f, k.depth, got);
+        CHECK_EQ(got, k.want);
+    }
+    s.check_valid();
+}
+
 // A shadow pass has no colour target: the test cuts holes into the depth all the same.
 NXTEST(alpha_test_without_a_colour_target) {
     NEED_SYNTH();
