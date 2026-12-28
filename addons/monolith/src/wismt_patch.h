@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace nxrt::svc {
+namespace nxrt::monolith {
 
 // Parsed header summary of a Xenoblade 2 DRSM (.wismt) stream container.
 struct DrsmHeaderInfo {
@@ -78,4 +78,4 @@ bool patch_wimdo_stream_header(std::vector<uint8_t>& wimdo,
                                const uint8_t* patched_wismt_prefix,
                                size_t patched_wismt_prefix_size);
 
-}  // namespace nxrt::svc
+}  // namespace nxrt::monolith

@@ -7,7 +7,7 @@
 #include <set>
 #include <string>
 
-namespace nxrt::svc {
+namespace nxrt::monolith {
 namespace {
 
 constexpr uint32_t kDrsmVersion = 10001u;
@@ -832,4 +832,4 @@ bool patch_wimdo_stream_header(std::vector<uint8_t>& wimdo,
     return true;
 }
 
-}  // namespace nxrt::svc
+}  // namespace nxrt::monolith

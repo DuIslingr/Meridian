@@ -68,6 +68,9 @@ struct Info {
     uint32_t menu_hide = kHideUltrawide | kHidePrompts;
     const char* settings_section = "game";  // the port's own section of nxrt.ini; the shared menu keeps [<this>] ultrawide, native_res and res_class in it
 
+    // Program ids of other editions of the game (the Switch 1 version of a Switch 2 one): mods filed under them are for this game too.
+    const uint64_t* other_editions = nullptr;
+    unsigned other_edition_count = 0;
     // Add-on contents (their data ids) the game's own files already hold, for a dump that has them merged in: never offered to the game.
     const uint64_t* merged_addons = nullptr;
     unsigned merged_addon_count = 0;
