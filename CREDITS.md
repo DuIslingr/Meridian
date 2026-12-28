@@ -89,6 +89,9 @@ Authors: leitoga
 | [AngeloAscheri/mario-tennis-fever-recomp](https://github.com/AngeloAscheri/mario-tennis-fever-recomp) | MIT | 726b880: viewports beyond the GPU's limits (log) |
 | [jaigner-hub/metroid-prime-4-recomp](https://github.com/jaigner-hub/metroid-prime-4-recomp) | MIT | 7a8cf3b7, 66ce880e: depth-stencil texels in buffers (D24S8) |
 | [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | c3375cb189: depth-stencil texels in buffers (D32S8) |
+| [wharlewts/xc2-recomp](https://github.com/wharlewts/xc2-recomp) | MIT | d53cb78c53: a refused present submission no longer stops the picture |
+| [adriadam10/mkw-recomp](https://github.com/adriadam10/mkw-recomp) | MIT | b2cc2e7b9: failed command buffer recordings |
+| [jaigner-hub/metroid-prime-4-recomp](https://github.com/jaigner-hub/metroid-prime-4-recomp) | MIT | e6b5ba7c: pace and wording of swapchain retries |
 
 ## Ideas, without code
 

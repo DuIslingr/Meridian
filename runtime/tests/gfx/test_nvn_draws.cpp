@@ -323,3 +323,31 @@ NXTEST(fault_lists) {
     CHECK_EQ(g_faults_armed.load(), 0u);
     fault_disarm_all();
 }
+
+// A submission whose commands cannot be recorded, or that the driver refuses a few times: the wait for it returns and the next frame is drawn.
+NXTEST(submissions_survive_a_short_of_memory_driver) {
+    using nxrt::gfx::Fault;
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    struct Step { Fault f; uint32_t count; bool drawn; } const steps[] = {
+        {Fault::BeginCommands, 1, true}, {Fault::BeginCommands, 2, false}, {Fault::EndCommands, 1, false}, {Fault::GuestSubmit, 3, true}};
+    int shade = 1;
+    for (const Step& st : steps) {
+        for (const bool fail : {true, false}) {
+            const float v = static_cast<float>(16 * shade++) / 255.0f;
+            s.begin();
+            set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+            s.color(v, v, v, 1);
+            s.app.api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            if (fail) nxrt::gfx::fault_arm(st.f, 1, st.count);
+            const auto px = s.read(t->obj.get());
+            CHECK_EQ(nxrt::gfx::g_faults_armed.load(), 0u);
+            nxrt::gfx::fault_disarm_all();
+            if (!fail || st.drawn) CHECK_EQ(texel(px, 3, 3) & 0xffu, static_cast<uint32_t>(16 * (shade - 1)));
+        }
+    }
+    CHECK(!s.app.dev->device_lost());
+    s.check_valid();
+}

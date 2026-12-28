@@ -16,6 +16,7 @@ constexpr const char* kNames[] = {"descriptor_set", "present_submit", "guest_sub
 static_assert(sizeof kNames / sizeof kNames[0] == static_cast<size_t>(Fault::Count));
 struct Slot {
     uint32_t skip = 0, left = 0;
+    bool told = false;
 };
 std::mutex g_mu;
 Slot g_slots[static_cast<size_t>(Fault::Count)];
@@ -27,13 +28,14 @@ bool fault_take(Fault f) {
     if (s.skip) { --s.skip; return false; }
     if (!s.left) return false;
     if (--s.left == 0) g_faults_armed.fetch_and(~(1u << static_cast<uint32_t>(f)));
-    NXLOG_W("gfx.fault", "%s fails on request (%u more)", kNames[static_cast<size_t>(f)], s.left);
+    if (!s.told) NXLOG_W("gfx.fault", "%s fails on request (%u more)", kNames[static_cast<size_t>(f)], s.left);
+    s.told = true;
     return true;
 }
 
 void fault_arm(Fault f, uint32_t first, uint32_t count) {
     std::lock_guard<std::mutex> lk(g_mu);
-    g_slots[static_cast<size_t>(f)] = {first ? first - 1 : 0, count};
+    g_slots[static_cast<size_t>(f)] = {first ? first - 1 : 0, count, false};
     const uint32_t bit = 1u << static_cast<uint32_t>(f);
     if (count) g_faults_armed.fetch_or(bit);
     else g_faults_armed.fetch_and(~bit);

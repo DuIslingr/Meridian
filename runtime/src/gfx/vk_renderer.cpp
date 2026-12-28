@@ -22,6 +22,8 @@
 #include "extras/hdr_capture.h"
 #include "extras/hdr_math.h"
 #include "extras/win_display.h"
+#include "swapchain_retry.h"
+#include "vk_fault.h"
 #include "vk_gauges.h"
 
 namespace nxrt::gfx {
@@ -192,6 +194,7 @@ struct Renderer::Impl {
     uint32_t cur_slot = 0, cur_image = 0;
     uint64_t frame_number = 0;
     bool in_frame = false;
+    bool recorded = false;     // the open frame's command buffer can be submitted
     FrameInfo info;
 
     std::function<void(const FrameInfo&)> overlay;
@@ -398,8 +401,69 @@ struct Renderer::Impl {
         return wanted;
     }
 
+    SwapchainRetry retry;
+    std::string create_error;           // why the last recreate() failed; empty: it worked, or the window has no area
+    std::vector<VkSemaphore> stuck;     // acquire semaphores nothing will ever wait for (drain_slot)
+
+    // recreate() at the pace of `retry`, with its log lines. The frame is left out while there is no swapchain.
+    bool recreate_paced(uint32_t want_w, uint32_t want_h) {
+        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!retry.due(now)) return false;
+        create_error.clear();
+        if (recreate(want_w, want_h)) { retry.succeeded(); return true; }
+        if (create_error.empty()) return false;
+        switch (retry.failed(now)) {
+            case SwapchainRetry::Say::Nothing: break;
+            case SwapchainRetry::Say::Line: NXLOG_E(kTag, "no swapchain: %s; trying again", create_error.c_str()); break;
+            case SwapchainRetry::Say::Explain:
+                NXLOG_E(kTag, "no swapchain for 10 seconds, nothing can be shown: %s. %s", create_error.c_str(), swapchain_hint().c_str());
+                break;
+        }
+        return false;
+    }
+    std::string swapchain_hint() const {
+        return std::string("The GPU in use is ") + dev->properties().deviceName + " ([gfx] gpu picks another one; [gfx] present_mode is " + present_mode_name(requested) + ")";
+    }
+
+    // The submission of this slot's frame failed. An empty one takes its place: it waits for the acquired image and signals the fence, else the
+    // slot's next turn would wait for ever. When that fails too the objects are replaced.
+    void drain_slot(Slot& slot) {
+        slot.ts_pending = false;
+        dirty = dirty || !headless;      // the acquired image was not presented: only a new swapchain gives it back
+        if (dev->device_lost()) return;
+        VkSemaphoreSubmitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        wait.semaphore = slot.acquire;
+        wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        si.waitSemaphoreInfoCount = headless ? 0u : 1u;
+        si.pWaitSemaphoreInfos = &wait;
+        VkResult r;
+        {
+            std::lock_guard<std::mutex> lk(dev->queue_mutex());
+            r = fault_hit(Fault::PresentSubmit) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit2(dev->queue(), 1, &si, slot.fence);
+        }
+        if (r == VK_SUCCESS || dev->note_device_lost(r, "Renderer::drain_slot(vkQueueSubmit2)")) return;
+        VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
+        VkFence fence = VK_NULL_HANDLE;
+        VkSemaphore acquire = VK_NULL_HANDLE;
+        if (vkCreateFence(vk(), &fi, nullptr, &fence) != VK_SUCCESS || (!headless && !create_semaphore(&acquire))) {
+            if (fence) vkDestroyFence(vk(), fence, nullptr);
+            NXLOG_E(kTag, "the frame slot of a failed submission could not be repaired: no more frames are shown");
+            broken = true;
+            return;
+        }
+        vkDestroyFence(vk(), slot.fence, nullptr);
+        slot.fence = fence;
+        if (!headless) {
+            stuck.push_back(slot.acquire);
+            slot.acquire = acquire;
+        }
+    }
+    bool broken = false;
+
     bool recreate(uint32_t want_w, uint32_t want_h) {
         dev->wait_idle();
+        if (fault_hit(Fault::Swapchain)) { create_error = "made to fail ([gfx] fault_inject)"; return false; }
         built_kind = live_kind();
         const extras::OutputKind wanted = built_kind;
         if (headless) {
@@ -425,7 +489,7 @@ struct Renderer::Impl {
                 Target t;
                 std::string why;
                 if (dev->create_image(id, &t.owned, &why) != VK_SUCCESS) {
-                    NXLOG_E(kTag, "offscreen image: %s", why.c_str());
+                    create_error = "offscreen image: " + why;
                     return false;
                 }
                 t.image = t.owned.image;
@@ -442,7 +506,7 @@ struct Renderer::Impl {
         VkPhysicalDevice pd = dev->physical();
         VkSurfaceKHR surf = dev->surface();
         VkSurfaceCapabilitiesKHR caps;
-        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps) != VK_SUCCESS) return false;
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surf, &caps) != VK_SUCCESS) { create_error = "the surface does not answer"; return false; }
         uint32_t n = 0;
         vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &n, nullptr);
         supported_modes.assign(n, VK_PRESENT_MODE_FIFO_KHR);
@@ -482,7 +546,7 @@ struct Renderer::Impl {
             id.usage = usage;
             std::string why;
             if (!dev->image_supported(id, &why)) {
-                NXLOG_E(kTag, "swapchain format refused: %s", why.c_str());
+                create_error = "swapchain format refused: " + why;
                 return false;
             }
         }
@@ -545,7 +609,7 @@ struct Renderer::Impl {
         }
         swapchain = VK_NULL_HANDLE;
         if (r != VK_SUCCESS) {
-            NXLOG_E(kTag, "vkCreateSwapchainKHR failed (%d)", static_cast<int>(r));
+            create_error = "vkCreateSwapchainKHR failed (" + std::to_string(static_cast<int>(r)) + ")";
             return false;
         }
         swapchain = fresh;
@@ -565,9 +629,9 @@ struct Renderer::Impl {
             vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vi.format = format;
             vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            if (vkCreateImageView(vk(), &vi, nullptr, &t.view) != VK_SUCCESS) return false;
+            if (vkCreateImageView(vk(), &vi, nullptr, &t.view) != VK_SUCCESS) { create_error = "no view of a swapchain image"; return false; }
             vk_gauge_image_views().add(1);
-            if (!create_semaphore(&t.render_done)) return false;
+            if (!create_semaphore(&t.render_done)) { create_error = "no semaphore for a swapchain image"; return false; }
             targets.push_back(t);
         }
         dirty = false;
@@ -638,6 +702,8 @@ struct Renderer::Impl {
         extras::framegen_swapchain_reset();
         if (swapchain) { vkDestroySwapchainKHR(vk(), swapchain, nullptr); vk_gauge_swapchains().sub(1); }
         swapchain = VK_NULL_HANDLE;
+        for (VkSemaphore x : stuck) { vkDestroySemaphore(vk(), x, nullptr); vk_gauge_semaphores().sub(1); }
+        stuck.clear();
     }
 };
 
@@ -679,7 +745,7 @@ std::unique_ptr<Renderer> Renderer::create(Device& dev, const RendererDesc& desc
     if (!s.headless && (pw == 0 || ph == 0)) {
         s.dirty = true;   // created while minimised: the first begin_frame builds the swapchain
     } else if (!s.recreate(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph))) {
-        if (error) *error = "could not create the swapchain";
+        if (error) *error = "could not create the swapchain: " + (s.create_error.empty() ? std::string("the window has no area") : s.create_error) + ". " + s.swapchain_hint();
         return nullptr;
     }
     s.last_px_w = pw;
@@ -697,7 +763,7 @@ Renderer::~Renderer() {
 bool Renderer::begin_frame(FrameInfo* out) {
     Impl& s = *impl_;
     if (s.in_frame) end_frame();   // a forgotten end_frame must not wedge the slot
-    if (s.dev->device_lost()) {
+    if (s.dev->device_lost() || s.broken) {
         s.st.skipped++;
         return false;
     }
@@ -713,7 +779,7 @@ bool Renderer::begin_frame(FrameInfo* out) {
         s.last_px_h = ph;
     }
     if (s.wanted != extras::OutputKind::Sdr8 && s.live_kind() != s.built_kind) s.dirty = true;   // [hdr] mode / format changed (live)
-    if (s.dirty && !s.recreate(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph))) {
+    if (s.dirty && !s.recreate_paced(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph))) {
         s.st.skipped++;
         return false;
     }
@@ -782,7 +848,13 @@ bool Renderer::begin_frame(FrameInfo* out) {
     vkResetCommandPool(s.vk(), slot.pool, 0);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(slot.cmd, &bi);
+    s.recorded = !fault_hit(Fault::BeginCommands) && vkBeginCommandBuffer(slot.cmd, &bi) == VK_SUCCESS;
+    if (!s.recorded) {
+        // no frame without commands: give the slot and the image back
+        s.drain_slot(slot);
+        s.st.skipped++;
+        return false;
+    }
     if (slot.queries) {
         vkCmdResetQueryPool(slot.cmd, slot.queries, 0, 2);
         vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 0);
@@ -851,7 +923,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         slot.ts_pending = true;
     }
     s.dev->cmd_checkpoint(slot.cmd, "present_end");
-    vkEndCommandBuffer(slot.cmd);
+    if (vkEndCommandBuffer(slot.cmd) != VK_SUCCESS) s.recorded = false;
 
     VkSemaphoreSubmitInfo waits[3] = {};
     uint32_t nwaits = 0;
@@ -935,7 +1007,8 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     }
     VkResult submit_r = VK_ERROR_DEVICE_LOST;
     {
-        bool skip_submit = s.dev->device_lost();
+        bool skip_submit = s.dev->device_lost() || !s.recorded;
+        if (!s.recorded && !s.dev->device_lost()) submit_r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
         if (!skip_submit && prefix && prefix->wait) {
             uint64_t tv = 0;
             const VkResult tr = vkGetSemaphoreCounterValue(s.vk(), prefix->wait, &tv);
@@ -944,9 +1017,16 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
                 skip_submit = true;
             }
         }
-        if (!skip_submit) {
-            std::lock_guard<std::mutex> lk(s.dev->queue_mutex());
-            submit_r = vkQueueSubmit2(s.dev->queue(), 1, &si, slot.fence);
+        // Short of memory while the kernel moves buffers: tried again for a second, with the queue free in between.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        for (int tries = 0; !skip_submit; ++tries) {
+            {
+                std::lock_guard<std::mutex> lk(s.dev->queue_mutex());
+                submit_r = fault_hit(Fault::PresentSubmit) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit2(s.dev->queue(), 1, &si, slot.fence);
+            }
+            if (submit_r != VK_ERROR_OUT_OF_DEVICE_MEMORY && submit_r != VK_ERROR_OUT_OF_HOST_MEMORY) break;
+            if (std::chrono::steady_clock::now() >= until) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(1 + tries, 20)));
         }
         if (submit_r != VK_SUCCESS) {
             s.dev->note_device_lost(submit_r, "Renderer::end_frame(vkQueueSubmit2)");
@@ -955,6 +1035,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             if (!told.exchange(true))
                 NXLOG_E(kTag, "vkQueueSubmit2 failed (%d) - further present-path submit failures are not logged",
                         static_cast<int>(submit_r));
+            s.drain_slot(slot);
         }
         else if (probe_value) s.probe_published.store(probe_value);
         if (prefix) prefix->submitted = submit_r == VK_SUCCESS;
@@ -1095,7 +1176,8 @@ bool Renderer::set_present_mode(PresentMode m) {
         s.dirty = true;
         return true;
     }
-    return s.recreate(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph));
+    s.dirty = true;      // until it worked
+    return s.recreate_paced(static_cast<uint32_t>(pw), static_cast<uint32_t>(ph));
 }
 
 PresentMode Renderer::requested_present_mode() const { return impl_->requested; }
