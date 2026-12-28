@@ -280,6 +280,9 @@ enum class PresentMode : uint8_t { Fifo, FifoRelaxed, Mailbox, Immediate };
 const char* present_mode_name(PresentMode m);
 bool parse_present_mode(const char* s, PresentMode* out);          // "fifo", "fifo_relaxed", "mailbox", "immediate"
 VkPresentModeKHR to_vk(PresentMode m);
+// The mode to use where a surface offers only these. Every surface has fifo. A missing mailbox becomes fifo, not immediate: who asks for it
+// wants vsync without its delay, not a torn picture. A missing immediate becomes mailbox where there is one.
+PresentMode present_mode_offered(PresentMode want, const std::vector<VkPresentModeKHR>& offered);
 
 struct RendererDesc {
     PresentMode present_mode = PresentMode::Fifo;   // [gfx] present_mode overrides

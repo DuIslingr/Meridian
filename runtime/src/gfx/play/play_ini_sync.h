@@ -34,9 +34,9 @@ inline const char* spatial_mode_word(extras::UpscaleMode m) {
 // What the overriding keys must become after the player changed `was` to `now`.
 inline std::vector<IniChange> ini_changes(const Settings& was, const Settings& now) {
     std::vector<IniChange> out;
-    // Off is mailbox: it does not wait for the display and does not tear. The page cannot name the other modes; the ini still can.
+    // Off is immediate, as without the key: mailbox becomes vsync on a screen that does not offer it. The page cannot name the other modes.
     if (now.display.vsync != was.display.vsync && ini_sets("gfx", "present_mode"))
-        out.push_back({"gfx", "present_mode", now.display.vsync ? "fifo" : "mailbox"});
+        out.push_back({"gfx", "present_mode", now.display.vsync ? "fifo" : "immediate"});
     if ((now.display.width != was.display.width || now.display.height != was.display.height) && config_get_int("gfx", "window_width", 0) > 0) {
         out.push_back({"gfx", "window_width", std::to_string(now.display.width)});      // 0 x 0 (Auto) removes the override
         out.push_back({"gfx", "window_height", std::to_string(now.display.height)});
