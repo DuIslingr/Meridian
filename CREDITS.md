@@ -87,6 +87,8 @@ Authors: leitoga
 | [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | 5756970ce: no draw without its descriptor sets |
 | [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0-or-later | 39a68b2: order of an occlusion report |
 | [AngeloAscheri/mario-tennis-fever-recomp](https://github.com/AngeloAscheri/mario-tennis-fever-recomp) | MIT | 726b880: viewports beyond the GPU's limits (log) |
+| [jaigner-hub/metroid-prime-4-recomp](https://github.com/jaigner-hub/metroid-prime-4-recomp) | MIT | 7a8cf3b7, 66ce880e: depth-stencil texels in buffers (D24S8) |
+| [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | c3375cb189: depth-stencil texels in buffers (D32S8) |
 
 ## Ideas, without code
 

@@ -44,6 +44,7 @@
 #include "nvn_hudless.h"
 #include "nvn_format.h"
 #include "nvn_mask_clear.h"
+#include "nvn_depth_copy.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_tess_gen.h"
 #include "nvn_viewport_fit.h"
@@ -1528,7 +1529,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     ri.colorAttachmentCount = P.ncolor;
     ri.pColorAttachments = colors;
     if (have_depth) {
-        ri.pDepthAttachment = &depth;
+        if (P.depth_fmt != VK_FORMAT_S8_UINT) ri.pDepthAttachment = &depth;      // a STENCIL8 target has no depth
         if (P.has_stencil) ri.pStencilAttachment = &stencil;
     }
     (void)last;
@@ -4348,7 +4349,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     }
     key.sdr_tone_map = replay_hdr_sdr_tone_map(xfb, fs_stage) ? 1 : 0;
     key.xfb = xfb ? 1 : 0;
-    key.depth_format = P.depth_fmt;
+    key.depth_format = P.depth_fmt != VK_FORMAT_S8_UINT ? P.depth_fmt : VK_FORMAT_UNDEFINED;
     key.stencil_format = P.has_stencil ? P.depth_fmt : VK_FORMAT_UNDEFINED;
     key.samples = P.samples;
     key.topology = static_cast<uint8_t>(topo);
@@ -7607,7 +7608,7 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
     if (!S.depth_tex) return;
     if (!ensure_pass()) return;
     VkClearAttachment ca = {};
-    if (p.depth_mask) ca.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (p.depth_mask && P.depth_fmt != VK_FORMAT_S8_UINT) ca.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
     if (p.stencil_mask && P.has_stencil) ca.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
     if (!ca.aspectMask) return;
     if (p.stencil_mask && p.stencil_mask != 0xff && P.has_stencil && !P.depth_ro) {
@@ -7791,12 +7792,15 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     c.bufferRowLength = static_cast<uint32_t>(stride / bpb * bw);
     c.bufferImageHeight = p.image_stride > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(p.image_stride) / stride * bh) : 0;
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, s.level, s.layer, 1};
-    if (tex_is_depth(t)) c.imageSubresource.aspectMask = tex_aspect(t) & VK_IMAGE_ASPECT_DEPTH_BIT;
+    const bool convert = fi && depth_copy_converts(fi->nvn, tex_vk_format(t));      // texels Vulkan has in another layout, or in two planes
+    if (tex_is_depth(t)) c.imageSubresource.aspectMask = tex_aspect(t);
     c.imageOffset = {r.x, r.y, r.z};
     c.imageExtent = {rw, rh, rd};
     if (t->b.target != NVN_TEXTURE_TARGET_3D && t->layers > 1 && !p.has_view) { c.imageSubresource.layerCount = tex_layers(t); c.imageExtent.depth = 1; }
     if (t->b.target != NVN_TEXTURE_TARGET_3D && rd > 1) { c.imageSubresource.layerCount = rd; c.imageSubresource.baseArrayLayer = s.layer + static_cast<uint32_t>(std::max(0, r.z)); c.imageOffset.z = 0; c.imageExtent.depth = 1; }
-    const uint64_t buf_bytes = stride * ((rh + bh - 1) / bh) * rd;
+    const uint64_t slice_bytes = stride * ((rh + bh - 1) / bh);
+    const uint64_t slice_stride = p.image_stride > 0 ? static_cast<uint64_t>(p.image_stride) : slice_bytes;
+    const uint64_t buf_bytes = slice_stride * (std::max(rd, c.imageSubresource.layerCount) - 1) + slice_bytes;
     if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
     BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_command(p.address, buf_bytes, true);
     c.bufferOffset = br.offset;
@@ -7823,18 +7827,35 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         br.buffer = tmp.buffer;
         c.bufferOffset = 0;
     }
+    bool failed = false;
+    auto copy_converted = [&] {
+        DepthCopy d;
+        d.nvn_format = fi->nvn;
+        d.vk_format = tex_vk_format(t);
+        d.image = tex_image(t);
+        d.region = c;
+        d.buffer = br.buffer;
+        d.offset = c.bufferOffset;
+        d.row_stride = stride;
+        d.image_stride = slice_stride;
+        d.to_image = to_texture;
+        failed = !record_depth_copy(*F, d);
+        if (failed) log_once("depth-copy-failed", "a depth-stencil copy to or from a buffer was left out: no memory for its conversion");
+    };
     if (to_texture) {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         tev(t, "copy_buffer_to_texture", p.address, p.has_view ? 1 : 0);
         for (uint32_t i = 0; i < c.imageSubresource.layerCount; ++i) tex_sparse_before_copy(t, c.imageSubresource.baseArrayLayer + i, s.level);
         tex_mark_gpu_written(t);
-        vkCmdCopyBufferToImage(F->cb, br.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        if (convert) copy_converted();
+        else vkCmdCopyBufferToImage(F->cb, br.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
     } else {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
-        if (tmp.buffer) {
+        if (convert) copy_converted();
+        else vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
+        if (tmp.buffer && !failed) {
             memory_barrier(F->cb);
             for (const auto& copy : copies)
                 vkCmdCopyBuffer(F->cb, tmp.buffer, copy.buffer, 1, &copy.region);
@@ -9357,6 +9378,7 @@ void replay_shutdown() {
     g_rep_scratch = gfx::Buffer();
     g_prims_generated = g_prims_xfb = 0;
     g_mask.shutdown();
+    depth_copy_shutdown();
     g_mask_ready = false;
     flush_sub_counters();
     g_ring_total.store(0, std::memory_order_release);

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "nvn_app.h"
+#include "synth_shader.h"
 NXTEST_GROUP(gfx_nvn_clears)
 
 using namespace nvnapp;
@@ -175,4 +176,73 @@ NXTEST(masked_stencil_clear_of_a_multisampled_depth_only_pass) {
     app.finish();
     CHECK_EQ(app.validation().warnings, 0ull);
     check_validation(app);
+}
+
+// Depth-stencil textures in a buffer: the console's packed texels (stencil in the low byte of a D24S8 word), whatever format the image has.
+NXTEST(depth_stencil_copies_have_the_console_layout) {
+    App app;
+    if (!app.init()) { nxtest::skip(app.error.c_str()); return; }
+    auto& api = app.api;
+    constexpr int W = 37, H = 9;            // odd: the stencil bytes do not fill whole words
+    struct F { int format, bytes; bool stencil; } const formats[] = {{NVN_FORMAT_DEPTH24_STENCIL8, 4, true}, {NVN_FORMAT_DEPTH32F_STENCIL8, 8, true},
+                                                                     {NVN_FORMAT_DEPTH24, 4, false}, {NVN_FORMAT_DEPTH32F, 4, false},
+                                                                     {NVN_FORMAT_DEPTH16, 2, false}, {NVN_FORMAT_STENCIL8, 1, true}};
+    for (const F& f : formats) {
+        const uint64_t stride = 64 * static_cast<uint64_t>(f.bytes);
+        auto t = app.make_texture_2d(f.format, W, H, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+        REQUIRE(t != nullptr);
+        App::Buf in = app.make_buffer(stride * H), out = app.make_buffer(stride * H), cleared = app.make_buffer(stride * H);
+        std::memset(in.ptr, 0, in.size);
+        std::memset(out.ptr, 0xee, out.size);
+        std::memset(cleared.ptr, 0xee, cleared.size);
+        auto word = [&](int x, int y) -> uint64_t {     // a texel of the input, every bit of it meaningful
+            const uint32_t n = static_cast<uint32_t>(y * W + x), d24 = n * 50389u & 0xffffffu, s = (n * 7 + 3) & 0xff;
+            const float z = static_cast<float>(n) / 400.0f;
+            uint32_t zb;
+            std::memcpy(&zb, &z, 4);
+            switch (f.format) {
+                case NVN_FORMAT_DEPTH24_STENCIL8: return d24 << 8 | s;
+                case NVN_FORMAT_DEPTH32F_STENCIL8: return static_cast<uint64_t>(s) << 32 | zb;
+                case NVN_FORMAT_DEPTH24: return d24;
+                case NVN_FORMAT_DEPTH32F: return zb;
+                case NVN_FORMAT_DEPTH16: return n * 197u & 0xffffu;
+                default: return s;
+            }
+        };
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const uint64_t v = word(x, y);
+                std::memcpy(in.ptr + static_cast<uint64_t>(y) * stride + static_cast<uint64_t>(x * f.bytes), &v, static_cast<size_t>(f.bytes));
+            }
+        auto cb = app.make_cmdbuf();
+        NVNcommandBuffer* c = cb->obj.get();
+        api.nvnCommandBufferBeginRecording(c);
+        api.nvnCommandBufferSetCopyRowStride(c, static_cast<ptrdiff_t>(stride));
+        const NVNcopyRegion all{0, 0, 0, W, H, 1};
+        api.nvnCommandBufferCopyBufferToTexture(c, in.address, t->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferCopyTextureToBuffer(c, t->obj.get(), nullptr, &all, out.address, NVN_COPY_FLAGS_NONE);
+        nvnapp::set_target(app, c, nullptr, t->obj.get(), W, H);
+        api.nvnCommandBufferClearDepthStencil(c, 1.0f, true, 0xa5, f.stencil ? 0xff : 0);
+        api.nvnCommandBufferCopyTextureToBuffer(c, t->obj.get(), nullptr, &all, cleared.address, NVN_COPY_FLAGS_NONE);
+        app.end_and_submit(*cb);
+        app.finish();
+        int bad = 0, bad_clear = 0;
+        const uint64_t want_clear = f.format == NVN_FORMAT_DEPTH24_STENCIL8 ? 0xffffffa5u : f.format == NVN_FORMAT_DEPTH32F_STENCIL8 ? 0xa53f800000ull :
+                                    f.format == NVN_FORMAT_DEPTH24 ? 0xffffffu : f.format == NVN_FORMAT_DEPTH32F ? 0x3f800000u : f.format == NVN_FORMAT_DEPTH16 ? 0xffffu : 0xa5u;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                uint64_t got = 0, clr = 0;
+                const uint64_t at = static_cast<uint64_t>(y) * stride + static_cast<uint64_t>(x * f.bytes);
+                std::memcpy(&got, out.ptr + at, static_cast<size_t>(f.bytes));
+                std::memcpy(&clr, cleared.ptr + at, static_cast<size_t>(f.bytes));
+                if (f.format == NVN_FORMAT_DEPTH24) { got &= 0xffffffu; clr &= 0xffffffu; }     // the top byte has no meaning
+                if (got != word(x, y) && !bad++) std::printf("    format %d (%d,%d): %llx, want %llx\n", f.format, x, y, (unsigned long long)got, (unsigned long long)word(x, y));
+                if (clr != want_clear && !bad_clear++) std::printf("    format %d cleared: %llx, want %llx\n", f.format, (unsigned long long)clr, (unsigned long long)want_clear);
+            }
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(bad_clear, 0);
+        CHECK_EQ(out.ptr[static_cast<size_t>(W * f.bytes)], uint8_t{0xee});       // between the rows nothing is written
+    }
+    CHECK_EQ(app.validation().errors, 0ull);
+    if (!app.validation().first_error.empty()) std::printf("    %s\n", app.validation().first_error.c_str());
 }

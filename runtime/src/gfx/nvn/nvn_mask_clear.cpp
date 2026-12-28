@@ -130,7 +130,7 @@ VkPipeline MaskClear::pipeline_for(const VkFormat* color_formats, uint32_t count
     VkPipelineRenderingCreateInfo pri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     pri.colorAttachmentCount = count;
     pri.pColorAttachmentFormats = color_formats;
-    pri.depthAttachmentFormat = depth_format;
+    pri.depthAttachmentFormat = depth_format != VK_FORMAT_S8_UINT ? depth_format : VK_FORMAT_UNDEFINED;
     pri.stencilAttachmentFormat = has_stencil ? depth_format : VK_FORMAT_UNDEFINED;
 
     VkGraphicsPipelineCreateInfo gpi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &pri};
@@ -203,7 +203,7 @@ VkPipeline MaskClear::ds_pipeline_for(const VkFormat* color_formats, uint32_t co
     VkPipelineRenderingCreateInfo pri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     pri.colorAttachmentCount = color_count;
     pri.pColorAttachmentFormats = color_formats;
-    pri.depthAttachmentFormat = depth_format;
+    pri.depthAttachmentFormat = depth_format != VK_FORMAT_S8_UINT ? depth_format : VK_FORMAT_UNDEFINED;
     pri.stencilAttachmentFormat = has_stencil ? depth_format : VK_FORMAT_UNDEFINED;
 
     VkGraphicsPipelineCreateInfo gpi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &pri};
