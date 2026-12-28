@@ -337,6 +337,96 @@ static inline void fcmp(Ctx *c, double a, double b) {
     else set_nzcv(c, 2);
 }
 
+/* The flags of a function in a local (nxrecomp/flags.py). A compare stores its operands; fc_<kind>(&F, cc) computes a condition from them, so a
+   compare and its branch become one compare of the host. F.nz is the packed form (N 8, Z 4, C 2, V 1). After TotK Recomp's runtime/cpu.h
+   (MIT, Copyright (c) 2026 Valiantsin Dzerakh). */
+typedef struct NxFlags { uint64_t a, b; double x, y; uint32_t nz; } NxFlags;
+#define NX_FL static inline __attribute__((always_inline))
+
+NX_FL uint32_t nz_of(const Ctx *c) { return (uint32_t)(c->N << 3 | c->Z << 2 | c->C << 1 | c->V); }
+NX_FL int fc_bits(int cc, int n, int z, int cy, int v) {
+    int r;
+    switch (cc >> 1) {
+    case 0: r = z; break;
+    case 1: r = cy; break;
+    case 2: r = n; break;
+    case 3: r = v; break;
+    case 4: r = cy && !z; break;
+    case 5: r = n == v; break;
+    case 6: r = n == v && !z; break;
+    default: return 1;
+    }
+    return (cc & 1) ? !r : r;
+}
+NX_FL int fc_nz(const NxFlags *f, int cc) { return fc_bits(cc, f->nz >> 3 & 1, f->nz >> 2 & 1, f->nz >> 1 & 1, f->nz & 1); }
+NX_FL uint32_t fnz_nz(const NxFlags *f) { return f->nz; }
+
+#define NX_FLAGS_INT(N, U, S) \
+    NX_FL U fsub##N(NxFlags *f, U a, U b) { f->a = a; f->b = b; return (U)(a - b); } \
+    NX_FL U fadd##N(NxFlags *f, U a, U b) { f->a = a; f->b = b; return (U)(a + b); } \
+    NX_FL U flogic##N(NxFlags *f, U r) { f->a = r; return r; } \
+    NX_FL int fc_sub##N(const NxFlags *f, int cc) { \
+        U a = (U)f->a, b = (U)f->b, r = (U)(a - b); \
+        switch (cc) { \
+        case 0: return a == b; \
+        case 1: return a != b; \
+        case 2: return a >= b; \
+        case 3: return a < b; \
+        case 4: return (S)r < 0; \
+        case 5: return (S)r >= 0; \
+        case 6: return (S)((a ^ b) & (a ^ r)) < 0; \
+        case 7: return (S)((a ^ b) & (a ^ r)) >= 0; \
+        case 8: return a > b; \
+        case 9: return a <= b; \
+        case 10: return (S)a >= (S)b; \
+        case 11: return (S)a < (S)b; \
+        case 12: return (S)a > (S)b; \
+        case 13: return (S)a <= (S)b; \
+        default: return 1; \
+        } \
+    } \
+    NX_FL int fc_add##N(const NxFlags *f, int cc) { \
+        U a = (U)f->a, b = (U)f->b, r = (U)(a + b); \
+        return fc_bits(cc, (S)r < 0, r == 0, r < a, (S)((a ^ r) & (b ^ r)) < 0); \
+    } \
+    NX_FL int fc_logic##N(const NxFlags *f, int cc) { U r = (U)f->a; return fc_bits(cc, (S)r < 0, r == 0, 0, 0); } \
+    NX_FL uint32_t fnz_sub##N(const NxFlags *f) { return (uint32_t)(fc_sub##N(f, 4) << 3 | fc_sub##N(f, 0) << 2 | fc_sub##N(f, 2) << 1 | fc_sub##N(f, 6)); } \
+    NX_FL uint32_t fnz_add##N(const NxFlags *f) { return (uint32_t)(fc_add##N(f, 4) << 3 | fc_add##N(f, 0) << 2 | fc_add##N(f, 2) << 1 | fc_add##N(f, 6)); } \
+    NX_FL uint32_t fnz_logic##N(const NxFlags *f) { return (uint32_t)(fc_logic##N(f, 4) << 3 | fc_logic##N(f, 0) << 2); } \
+    NX_FL U flogic##N##_nz(NxFlags *f, U r) { f->nz = (uint32_t)(((S)r < 0) << 3 | (r == 0) << 2); return r; } \
+    NX_FL U fadc##N(NxFlags *f, U a, U b, uint32_t cin) { \
+        U r = (U)(a + b + cin); \
+        f->nz = (uint32_t)(((S)r < 0) << 3 | (r == 0) << 2 | (r < a || (cin && r == a)) << 1 | ((S)((a ^ r) & (b ^ r)) < 0)); \
+        return r; \
+    }
+NX_FLAGS_INT(64, uint64_t, int64_t)
+NX_FLAGS_INT(32, uint32_t, int32_t)
+#undef NX_FLAGS_INT
+
+NX_FL uint32_t nz_fp(double x, double y) { return x == y ? 6u : x < y ? 8u : x > y ? 2u : 3u; }
+NX_FL void fcmp_f(NxFlags *f, double x, double y) { f->x = x; f->y = y; }
+NX_FL uint32_t fnz_fp(const NxFlags *f) { return nz_fp(f->x, f->y); }
+NX_FL int fc_fp(const NxFlags *f, int cc) {   /* unordered: C and V */
+    double x = f->x, y = f->y;
+    switch (cc) {
+    case 0: return x == y;
+    case 1: return !(x == y);
+    case 2: return !(x < y);
+    case 3: case 4: return x < y;
+    case 5: return !(x < y);
+    case 6: return x != x || y != y;
+    case 7: return !(x != x || y != y);
+    case 8: return !(x <= y);
+    case 9: return x <= y;
+    case 10: return x >= y;
+    case 11: return !(x >= y);
+    case 12: return x > y;
+    case 13: return !(x > y);
+    default: return 1;
+    }
+}
+#undef NX_FL
+
 static inline uint32_t ror32(uint32_t v, unsigned n) { n &= 31; return n ? (v >> n) | (v << (32 - n)) : v; }
 static inline uint64_t ror64(uint64_t v, unsigned n) { n &= 63; return n ? (v >> n) | (v << (64 - n)) : v; }
 static inline uint32_t bswap32(uint32_t v) { return __builtin_bswap32(v); }

@@ -33,7 +33,11 @@ foreach(t "a64_steps.inc a64_ported_cases.h" "a78_steps.inc a78_cases.cpp")
 endforeach()
 add_custom_command(OUTPUT "${_gen}/half_values.inc"
   COMMAND "${NX_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/half_values.py" "${_gen}/half_values.inc" DEPENDS half_values.py VERBATIM)
+add_custom_command(OUTPUT "${_gen}/flag_programs.inc"
+  COMMAND "${NX_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/flag_programs.py" "${_gen}/flag_programs.inc" DEPENDS flag_programs.py ${NX_LIFTER_SOURCES} VERBATIM)
+nx_lifter_test(flag_programs "${_gen}/flag_programs.inc")
 nx_lifter_test(a64_cases "${_gen}/a64_steps.inc")
 nx_lifter_test(a78_cases "${_gen}/a78_steps.inc" "${_gen}/half_values.inc")
 add_test(NAME lifter_nso_lz4 COMMAND "${NX_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/test_nso_lz4.py")
 add_test(NAME lifter_control_flow COMMAND "${NX_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/test_control_flow.py")
+add_test(NAME lifter_module_reader COMMAND "${NX_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/test_module_reader.py")

@@ -144,22 +144,26 @@ class Image:
         """(eh_frame offset, [(function start offset, FDE offset)]) from .eh_frame_hdr's binary-search table."""
         if not self.eh_hdr:
             return 0, []
-        h = self.eh_hdr
+        from .eh import Reader, DW_EH_PE_omit
+        h, rd = self.eh_hdr, Reader(self)
         ver, ptr_enc, cnt_enc, tbl_enc = self.mem[h:h + 4]
-        if ver != 1 or cnt_enc != 0x03 or tbl_enc != 0x3b:
-            raise ValueError('unexpected .eh_frame_hdr encodings %x %x %x %x' % (ver, ptr_enc, cnt_enc, tbl_enc))
-        # eh_frame_ptr: pcrel sdata4 (0x1b) in practice
-        if ptr_enc == 0x1b:
-            frame = h + 4 + struct.unpack_from('<i', self.mem, h + 4)[0]
-        elif ptr_enc == 0x03:
-            frame = self.u32(h + 4)
-        else:
-            frame = 0
-        count = self.u32(h + 8)
+        if ver != 1:
+            # Some linkers have MOD0 point at .eh_frame itself: a CIE, whose id is 0.
+            if self.u32(h) < len(self.mem) - h and self.u32(h + 4) == 0:
+                return h, []
+            raise ValueError('neither .eh_frame_hdr nor .eh_frame at %x' % h)
+        frame, p = rd.enc(h + 4, ptr_enc, h)
+        if cnt_enc == DW_EH_PE_omit or tbl_enc == DW_EH_PE_omit:
+            return frame, []                             # no table: the caller walks .eh_frame
+        count, p = rd.enc(p, cnt_enc, h)
+        if tbl_enc == 0x3b:                              # datarel sdata4, what every linker so far writes
+            row = struct.unpack_from('<%di' % (2 * count), self.mem, p)
+            return frame, [(h + row[i], h + row[i + 1]) for i in range(0, 2 * count, 2)]
         out = []
-        for i in range(count):
-            loc, fde_rel = struct.unpack_from('<ii', self.mem, h + 12 + i * 8)
-            out.append((h + loc, h + fde_rel))
+        for _ in range(count):
+            loc, p = rd.enc(p, tbl_enc, h)
+            fde, p = rd.enc(p, tbl_enc, h)
+            out.append((loc, fde))
         return frame, out
 
     # ---- loaders ------------------------------------------------------------------------------------------
@@ -179,6 +183,12 @@ class Image:
         dyn_off, bss_s, bss_e, eh_off = struct.unpack_from('<iiii', mem, img.mod0 + 4)
         img.bss = (bss_s, bss_e - bss_s)
         dyn = img.mod0 + dyn_off
+        for k in range(dyn, min(dyn + 4096, len(mem) - 7), 8):
+            entry = struct.unpack_from('<II', mem, k)
+            if entry == (11, 16):                        # DT_SYMENT, the size of a 32-bit symbol, in a 32-bit table
+                raise ValueError('%s is a 32-bit program (AArch32): only AArch64 code can be recompiled' % name)
+            if entry == (0, 0):
+                break
         n = 0
         while True:
             t, v = struct.unpack_from('<qQ', mem, dyn + n * 16)

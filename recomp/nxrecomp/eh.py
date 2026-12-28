@@ -55,9 +55,9 @@ class Reader:
                     r -= 1 << s
                 return r, o
 
-    def enc(self, o, e):
+    def enc(self, o, e, data=None):
         """Value of a DW_EH_PE-encoded field at o -> (value as a module-relative offset or plain number, next offset).
-        pcrel is applied (relative to the field's own offset); datarel is not used by .eh_frame."""
+        pcrel is applied (relative to the field's own offset), and datarel in .eh_frame_hdr, whose offset is `data`."""
         if e == DW_EH_PE_omit:
             return 0, o
         f = e & 0x0f
@@ -82,6 +82,8 @@ class Reader:
         app = e & 0x70
         if app == 0x10:                              # pcrel: relative to the field's own address
             v += o
+        elif app == 0x30 and data is not None:
+            v += data
         elif app == 0x00:
             if self.img.abs_is_addr and f in (0x00, 0x04, 0x0c) and v >= self.img.base:
                 v -= self.img.base                   # an absolute address in a static ELF -> module offset
@@ -151,7 +153,7 @@ def parse_fde(rd, off, cies):
 
 def all_fdes(img):
     """Every FDE of the module: [Fde], sorted by start. Uses .eh_frame_hdr's table (NSO and static ELF), falling back
-    to a sequential walk of .eh_frame (static ELF without a header)."""
+    to a sequential walk of .eh_frame (a module without the header or without its table)."""
     rd = Reader(img)
     cies = {}
     out = []
@@ -162,12 +164,12 @@ def all_fdes(img):
             if f.start != loc:
                 raise ValueError('eh_frame_hdr / FDE disagree at %x: %x vs %x' % (fde_off, f.start, loc))
             out.append(f)
-    elif img.eh_frame[1]:
-        o, size = img.eh_frame
+    elif img.eh_frame[1] or frame:
+        o, size = img.eh_frame if img.eh_frame[1] else (frame, len(img.mem) - frame)
         end = o + size
-        while o < end:
+        while o + 8 <= end:
             length = rd.u32(o)
-            if length == 0:
+            if length == 0 or o + 4 + length > end:
                 break
             cie_ptr = rd.u32(o + 4)
             if cie_ptr:

@@ -54,6 +54,9 @@ class GameConfig:
     # time-limit fallback (cmake/nx_cc_launcher.py) lowers it when a file still takes too long
     optnone_insns = 20000
 
+    # the condition flags of a function in a local variable instead of the Ctx (flags.py); off only to compare
+    local_flags = os.environ.get('NXRECOMP_LOCAL_FLAGS', '1') != '0'
+
     # host function names to treat as noreturn-like terminators (none by default)
     noreturn_imports = ()
 
