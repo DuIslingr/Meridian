@@ -447,6 +447,7 @@ NXTEST(fences_events_reports_and_buffer_commands) {
     // ReportValue (value, timestamp) and ReportCounter(TIMESTAMP) (0, timestamp), 16 bytes each, read back after the finish
     App::Buf rep = app.make_buffer(32);
     std::memset(rep.ptr, 0, 32);
+    const uint64_t ns0 = api.nvnDeviceGetCurrentTimestampInNanoseconds(app.device.get());
     auto rc = app.make_cmdbuf();
     REQUIRE(rc != nullptr);
     api.nvnCommandBufferBeginRecording(rc->obj.get());
@@ -465,6 +466,14 @@ NXTEST(fences_events_reports_and_buffer_commands) {
     CHECK(t0 != 0);
     CHECK_EQ(c1, 0ull);
     CHECK(t1 != 0);
+    // The word counts at 614.4 MHz, on the clock of the getters.
+    const uint64_t ns1 = api.nvnDeviceGetCurrentTimestampInNanoseconds(app.device.get());
+    NVNcounterData cd{};
+    cd.timestamp = t1;
+    const uint64_t got = api.nvnDeviceGetTimestampInNanoseconds(app.device.get(), &cd);
+    CHECK(got + 2 >= ns0 && got <= ns1);
+    const double by_hand = static_cast<double>(t1) / 0.6144;
+    CHECK(by_hand + 2.0 >= static_cast<double>(ns0) && by_hand <= static_cast<double>(ns1) + 2.0);
 
     // ClearBuffer fills 16 words with a value; CopyBufferToBuffer copies a pattern
     App::Buf cl = app.make_buffer(64), src = app.make_buffer(64), dst = app.make_buffer(64);

@@ -8900,7 +8900,7 @@ void run_list(const CmdList& list, int depth) {
             case Op::DispatchIndirect: { RsScope rs(kRsDispatch); ++g_rs.dispatches; g_fb_valid.clear(); do_dispatch(0, 0, 0, r.payload<P_DispatchIndirect>().address); break; }
             case Op::ReportCounter: {
                 const auto& p = r.payload<P_Counter>();
-                struct { uint64_t counter, timestamp; } rep = {1, timestamp_ns()};   // counters other than the ones handled below are reported as non-zero
+                struct { uint64_t counter, timestamp; } rep = {1, gpu_ticks_of_ns(timestamp_ns())};   // counters other than the ones handled below are reported as non-zero
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
                     occ_report(r, p.address, rep.timestamp);
                     break;
@@ -8931,7 +8931,7 @@ void run_list(const CmdList& list, int depth) {
             }
             case Op::ReportValue: {
                 const auto& p = r.payload<P_ReportValue>();
-                struct { uint64_t counter, timestamp; } rep = {p.value, timestamp_ns()};
+                struct { uint64_t counter, timestamp; } rep = {p.value, gpu_ticks_of_ns(timestamp_ns())};
                 note_report(p.address, rep.counter);
                 if (p.address) do_write_memory(p.address, &rep, sizeof rep);
                 break;

@@ -75,5 +75,9 @@ void set_window_modes(int origin_mode, int depth_mode);
 
 // ---- device facts for the api files ------------------------------------------------------------------------------------
 uint64_t timestamp_ns();                       // nvnDeviceGetCurrentTimestampInNanoseconds
+// The timestamp word of a counter report is in the console GPU's ticks, 384 in 625 ns (614.4 MHz); a game may divide it itself instead of asking
+// nvnDeviceGetTimestampInNanoseconds. Split so that nothing overflows.
+constexpr uint64_t gpu_ticks_of_ns(uint64_t ns) { return ns / 625 * 384 + ns % 625 * 384 / 625; }
+constexpr uint64_t ns_of_gpu_ticks(uint64_t t) { return t / 384 * 625 + t % 384 * 625 / 384; }
 
 }  // namespace nxrt::nvn::be::gpu

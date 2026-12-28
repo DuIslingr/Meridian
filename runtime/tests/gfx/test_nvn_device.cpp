@@ -223,7 +223,7 @@ NXTEST(device_handles_timestamps_and_debug_domains) {
     NVNcounterData counter{};
     counter.counter = 3;
     counter.timestamp = 12345;
-    CHECK(P<uint64_t(const NVNdevice*, const NVNcounterData*)>("nvnDeviceGetTimestampInNanoseconds")(&dev, &counter) == 12345u);
+    CHECK(P<uint64_t(const NVNdevice*, const NVNcounterData*)>("nvnDeviceGetTimestampInNanoseconds")(&dev, &counter) == 20092u);       // 12345 ticks of 614.4 MHz
     CHECK(P<uint64_t(const NVNdevice*, const NVNcounterData*)>("nvnDeviceGetTimestampInNanoseconds")(&dev, nullptr) == 0u);
 
     auto domain = P<NVNdebugDomainId(const NVNdevice*, const char*)>("nvnDeviceGenerateDebugDomainId");

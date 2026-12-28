@@ -239,7 +239,7 @@ NVNdepthMode nvnDeviceGetDepthMode(const NVNdevice* device) {
 
 uint64_t nvnDeviceGetTimestampInNanoseconds(const NVNdevice* device, const NVNcounterData* counter) {
     if (!be::host_of<be::Device>(device) || !counter) return 0;
-    return counter->timestamp;
+    return be::gpu::ns_of_gpu_ticks(counter->timestamp);
 }
 
 void nvnDeviceApplyDeferredFinalizes(NVNdevice*, int) {}
