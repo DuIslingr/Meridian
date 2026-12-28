@@ -45,6 +45,7 @@
 #include "nvn_format.h"
 #include "nvn_guest_read.h"
 #include "nvn_mask_clear.h"
+#include "nvn_count_sum.h"
 #include "nvn_depth_copy.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_tess_gen.h"
@@ -576,14 +577,22 @@ BufRef aligned_vertex_buffer(const VbLayout& l, uint64_t addr, uint64_t size, ui
 }
 uint32_t g_key_inst_mask = 0;   // bit b set when current pipeline binding b is per-instance (divisor > 0)
 // Occlusion counter (NVN_COUNTER_TYPE_SAMPLES_PASSED): ResetCounter starts a Vulkan occlusion query outside any pass; it stays active across
-// the passes that follow (the console counts continuously); ReportCounter ends it and copies its 64-bit result into the report.
+// the passes that follow; ReportCounter ends it and copies its 64-bit result into the report. The console counts on after a report, and a game may
+// compare two reports without a reset: then a new query follows the report, and the queries since the reset are added up (nvn_count_sum.h).
+// Most games reset before every use, and counting costs a little, so it goes on only where another report comes before the next reset in the same
+// list, or once the game has been seen to do that (g_occ_runs).
 constexpr uint32_t kOccSlots = 4096;
 constexpr uint32_t kOccBlock = 512;
 VkQueryPool g_occ_pool = VK_NULL_HANDLE;
 bool g_occ_tried = false;
 uint32_t g_occ_next = 0;
 uint32_t g_occ_reset_block = UINT32_MAX;
-int32_t g_occ_active = -1, g_occ_last = -1;
+int32_t g_occ_active = -1;
+std::vector<uint32_t> g_occ_parts;     // the ended queries since the last reset that are not in the total yet
+bool g_occ_total = false;              // the total holds what was counted before them
+bool g_occ_fresh = false;              // reset, and not reported since
+bool g_occ_runs = false;
+bool g_occ_resume = false;             // counting at the end of the last submission: goes on in the next one
 gfx::Buffer g_rep_scratch;
 
 bool occ_ready() {
@@ -7581,6 +7590,118 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
     do_write_memory(address + 8, &rep.timestamp, 8);
 }
 
+// ---- samples passed (see g_occ_pool) ---------------------------------------------------------------------------------------------
+// Outside a pass, all of these.
+void forget_bound_pipeline();
+
+void occ_begin() {
+    if (g_occ_active >= 0 || !occ_ready()) return;
+    const uint32_t slot = g_occ_next++ % kOccSlots;
+    const uint32_t block = slot / kOccBlock;
+    if (block != g_occ_reset_block) {
+        const uint32_t bstart = block * kOccBlock;
+        const uint32_t bend = bstart + kOccBlock;
+        for (const PendingReport& pr : g_pending_reports) {
+            if (pr.qp == g_occ_pool && pr.query >= static_cast<int>(bstart) && pr.query < static_cast<int>(bend)) {
+                flush_pending_reports();
+                break;
+            }
+        }
+        vkCmdResetQueryPool(F->cb, g_occ_pool, bstart, kOccBlock);
+        g_occ_reset_block = block;
+    } else if (!g_pending_reports.empty()) {
+        flush_pending_reports_for_query(g_occ_pool, slot);
+    }
+    vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    g_occ_active = static_cast<int32_t>(slot);
+}
+
+// The queries so far go into the total.
+void occ_fold() {
+    if (g_occ_parts.empty()) return;
+    if (count_sum_add(*F, g_occ_pool, g_occ_parts, g_occ_total)) {
+        g_occ_total = true;
+        forget_bound_pipeline();
+    } else {
+        log_once("occ-sum", "samples-passed reports without a reset between them could not be added up: the later ones count from the report before");
+    }
+    g_occ_parts.clear();
+}
+
+void occ_end() {
+    if (g_occ_active < 0) return;
+    vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
+    g_occ_parts.push_back(static_cast<uint32_t>(g_occ_active));
+    g_occ_active = -1;
+}
+
+// Is the next thing that this list does with the counter a report?
+bool occ_reported_again(RecordReader look) {
+    while (look.next()) {
+        const Op op = look.op();
+        if ((op == Op::ReportCounter || op == Op::ResetCounter) && look.payload<P_Counter>().type == NVN_COUNTER_TYPE_SAMPLES_PASSED) return op == Op::ReportCounter;
+    }
+    return false;
+}
+
+void occ_report(const RecordReader& r, uint64_t address, uint64_t timestamp) {
+    end_pass(true);
+    if (!g_occ_fresh) g_occ_runs = true;
+    g_occ_fresh = false;
+    occ_end();
+    if (address && !g_occ_total && g_occ_parts.size() <= 1) {
+        report_from_query(address, timestamp, g_occ_pool, g_occ_parts.empty() ? -1 : static_cast<int>(g_occ_parts[0]), false);
+    } else if (address) {
+        occ_fold();
+        flush_pending_reports_if_overlaps(address, 16);
+        g_reports[address] = kReportUnknown;
+        // As in report_from_query: with a device-local copy of the pool the result goes there too, and the counter arrives before its timestamp.
+        BufRef copy, pool;
+        if (mirror_capture_on()) {
+            const BufRef own = resolve_command(address, 16, true);
+            pool = own.snapped ? BufRef{} : resolve_buffer(address, 16);
+            copy = own.snapped ? own : pool.ok ? mirror_capture_bind(address, 16, true) : BufRef{};
+            if (!copy.ok || copy.buffer == pool.buffer) copy = BufRef{};
+        }
+        if (!copy.ok) pool = resolve_buffer(address, 16);
+        const VkBuffer sum = g_occ_total ? count_sum_buffer() : VK_NULL_HANDLE;
+        const auto put = [&](const BufRef& to) {
+            const VkBufferCopy c = {0, to.offset, 8};
+            if (sum) vkCmdCopyBuffer(F->cb, sum, to.buffer, 1, &c);
+            else vkCmdFillBuffer(F->cb, to.buffer, to.offset, 8, 0);
+        };
+        end_pass();
+        flush_write_mem_barrier();
+        memory_barrier(F->cb);
+        if (copy.ok) {
+            gpu_wrote(address, 16, kWriteUpdate);
+            put(copy);
+            vkCmdUpdateBuffer(F->cb, copy.buffer, copy.offset + 8, 8, &timestamp);
+            memory_barrier(F->cb);
+            if (pool.buffer) {
+                const VkBufferCopy c = {copy.offset, pool.offset, 16};
+                vkCmdCopyBuffer(F->cb, copy.buffer, pool.buffer, 1, &c);
+                memory_barrier(F->cb);
+            }
+        } else if (pool.ok) {
+            put(pool);
+            memory_barrier(F->cb);
+            do_write_memory(address + 8, &timestamp, 8);
+        }
+    }
+    if (!g_occ_runs) g_occ_runs = occ_reported_again(r);
+    if (g_occ_runs) occ_begin();
+}
+
+void occ_reset() {
+    end_pass(true);
+    occ_end();
+    g_occ_parts.clear();
+    g_occ_total = false;
+    g_occ_fresh = true;
+    occ_begin();
+}
+
 bool conditional_render_enabled(uint32_t mode, uint64_t address) {
     uint64_t a = 0, b = 0;
     if (!report_counter(address, &a) || !report_counter(address + 16, &b)) return true;
@@ -8781,13 +8902,7 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_Counter>();
                 struct { uint64_t counter, timestamp; } rep = {1, timestamp_ns()};   // counters other than the ones handled below are reported as non-zero
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true);
-                    if (g_occ_active >= 0) {
-                        vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-                        g_occ_last = g_occ_active;
-                        g_occ_active = -1;
-                    }
-                    if (p.address) report_from_query(p.address, rep.timestamp, g_occ_pool, g_occ_last, false);
+                    occ_report(r, p.address, rep.timestamp);
                     break;
                 }
                 if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
@@ -8824,27 +8939,7 @@ void run_list(const CmdList& list, int depth) {
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready() && !replay_workbench_deep_pick_recording()) {
-                    end_pass(true);
-                    if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-                    const uint32_t slot = g_occ_next++ % kOccSlots;
-                    const uint32_t block = slot / kOccBlock;
-                    if (block != g_occ_reset_block) {
-                        const uint32_t bstart = block * kOccBlock;
-                        const uint32_t bend = bstart + kOccBlock;
-                        for (const PendingReport& pr : g_pending_reports) {
-                            if (pr.qp == g_occ_pool && pr.query >= static_cast<int>(bstart) && pr.query < static_cast<int>(bend)) {
-                                flush_pending_reports();
-                                break;
-                            }
-                        }
-                        vkCmdResetQueryPool(F->cb, g_occ_pool, bstart, kOccBlock);
-                        g_occ_reset_block = block;
-                    } else if (!g_pending_reports.empty()) {
-                        flush_pending_reports_for_query(g_occ_pool, slot);
-                    }
-                    vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-                    g_occ_active = static_cast<int32_t>(slot);
-                    g_occ_last = -1;
+                    occ_reset();
                 } else if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
@@ -9038,6 +9133,10 @@ void replay_begin_submit(Frame& f) {
     F = &f;
     replay_tsr_cache_clear();
     tex_poll_cpu_writes();
+    if (g_occ_resume) {
+        g_occ_resume = false;
+        occ_begin();
+    }
     if (extras::LowLatency* ll = extras::lowlat()) ll->submit_begin();     // RENDERSUBMIT_START of the frame (S14)
     if (g_trace_frame == -2) {
         // [nvn] trace_frame = "6050" or "6050,9300": every listed presented frame is traced (the first one is the main one)
@@ -9364,9 +9463,10 @@ void replay_end_submit(Frame& f) {
             else ++it;
         }
     }
-    if (g_occ_active >= 0) {   // a query cannot outlive its command buffer: the count of an unreported counter is dropped
-        vkCmdEndQuery(f.cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-        g_occ_active = -1;
+    if (g_occ_active >= 0) {   // a query cannot outlive its command buffer: another one goes on in the next submission
+        occ_end();
+        if (g_occ_parts.size() + 1 >= kCountSumMax) occ_fold();
+        g_occ_resume = true;
     }
     for (int k = 0; k < 2; ++k) {
         cw_end_query(g_cw[k], k == 1);
@@ -9391,6 +9491,8 @@ void replay_abort_submit() {
     g_occ_next = (g_occ_next + kOccBlock - 1u) & ~(kOccBlock - 1u);
     g_occ_reset_block = UINT32_MAX;
     g_occ_active = -1;
+    g_occ_parts.clear();
+    g_occ_total = g_occ_resume = false;
     for (int k = 0; k < 2; ++k) g_cw[k].active = -1;
     g_dbg_depth = 0;
     g_fb_use.clear();
@@ -9431,7 +9533,10 @@ void replay_shutdown() {
     g_occ_tried = false;
     g_occ_next = 0;
     g_occ_reset_block = UINT32_MAX;
-    g_occ_active = g_occ_last = -1;
+    g_occ_active = -1;
+    g_occ_parts.clear();
+    g_occ_total = g_occ_fresh = g_occ_runs = g_occ_resume = false;
+    count_sum_shutdown();
     if (g_rep_scratch) device().destroy_buffer(g_rep_scratch);
     g_rep_scratch = gfx::Buffer();
     g_prims_generated = g_prims_xfb = 0;

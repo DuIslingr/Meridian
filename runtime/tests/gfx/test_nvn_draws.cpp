@@ -498,6 +498,73 @@ NXTEST(views_of_other_formats_are_in_the_list) {
     s.check_valid();
 }
 
+// The samples-passed counter goes on after a report, across submissions too, until it is reset; and it runs before the first reset.
+NXTEST(sample_count_goes_on_after_a_report) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf rep = s.app.make_buffer(16 * 16);
+    std::memset(rep.ptr, 0xee, rep.size);
+    constexpr uint64_t kAll = kW * kH;
+    int n = 0;
+    const auto begin = [&] {
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(1, 1, 1, 1);
+    };
+    const auto draw = [&] { api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3); };
+    const auto report = [&] { api.nvnCommandBufferReportCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep.address + 16ull * n++); };
+    const auto reset = [&] { api.nvnCommandBufferResetCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED); };
+    const auto value = [&](int i) {
+        uint64_t v;
+        std::memcpy(&v, rep.ptr + 16 * i, 8);
+        return v;
+    };
+    begin();
+    reset(); draw(); report();                            // 0: the usual pair
+    draw(); report();                                     // 1: goes on
+    report();                                             // 2: nothing drawn since
+    draw(); draw(); report();                             // 3
+    reset(); report();                                    // 4: from zero
+    draw(); report();                                     // 5
+    draw();
+    s.read(t->obj.get());
+    begin();
+    draw(); report();                                     // 6: with the draw of the submission before
+    reset(); draw();
+    s.read(t->obj.get());
+    begin();
+    report();                                             // 7: the reset and the draw were in the one before
+    s.read(t->obj.get());
+    const uint64_t want[8] = {1, 2, 2, 4, 0, 1, 3, 1};
+    for (int i = 0; i < 8; ++i) CHECK_EQ(value(i), want[i] * kAll);
+    s.check_valid();
+}
+
+// A game that never resets the counter and compares two reports around a draw.
+NXTEST(sample_count_without_any_reset) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf rep = s.app.make_buffer(32);
+    for (int frame = 0; frame < 70; ++frame) {            // more submissions than one sum takes queries
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(1, 1, 1, 1);
+        if (frame == 0 || frame == 69) api.nvnCommandBufferReportCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep.address + (frame ? 16 : 0));
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        s.read(t->obj.get());
+    }
+    uint64_t v[4];
+    std::memcpy(v, rep.ptr, sizeof v);
+    CHECK_EQ(v[2] - v[0], uint64_t{69} * kW * kH);
+    s.check_valid();
+}
+
 // Every compare function against a reference below, at and above the alpha the shader writes, with and without a colour target's depth.
 NXTEST(alpha_test_discards_what_fails) {
     NEED_SYNTH();
