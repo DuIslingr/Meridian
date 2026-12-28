@@ -553,6 +553,7 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
         case Sec::Upscale: {
             extras::UpscaleSettings& u = s->extras.upscale;
             if (k == "mode") {
+                if (lower(v) == "auto") return true;   // the launcher's Auto: the factory mode here, [dlss] upscaler of the ini decides
                 int i = 0;
                 if (!pick_word(k, v, kUpscaleReadWords, &i, msg)) return false;
                 u.mode = kUpscaleFromWord[i];

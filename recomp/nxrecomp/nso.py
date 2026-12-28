@@ -8,9 +8,58 @@ import struct
 OFF = 0x1000                                      # file offset of the image in the ELF files nso_to_elf writes
 
 
+def lz4_block(src, size):
+    """One LZ4 block, `size` bytes decompressed. The lz4 package when it is there; it has no ready-made build for Python 3.15 yet and
+    would need a compiler and Python's headers, so without it the block is decoded here (seconds for a game's main)."""
+    try:
+        import lz4.block
+    except ImportError:
+        pass
+    else:
+        return lz4.block.decompress(src, uncompressed_size=size)
+    out = bytearray()
+    i, end = 0, len(src)
+    while i < end:
+        token = src[i]
+        i += 1
+        n = token >> 4
+        if n == 15:
+            while True:
+                b = src[i]
+                i += 1
+                n += b
+                if b != 255:
+                    break
+        if n > end - i:
+            raise ValueError('damaged LZ4 block: literals run past the end')
+        out += src[i:i + n]
+        i += n
+        if i >= end:                              # the last sequence has literals only
+            break
+        off = src[i] | src[i + 1] << 8
+        i += 2
+        n = (token & 15) + 4
+        if n == 19:
+            while True:
+                b = src[i]
+                i += 1
+                n += b
+                if b != 255:
+                    break
+        at = len(out) - off
+        if off == 0 or at < 0 or len(out) + n > size:
+            raise ValueError('damaged LZ4 block: bad match')
+        if off >= n:
+            out += out[at:at + n]
+        else:                                     # the match overlaps what it writes: the last `off` bytes repeat
+            out += (out[at:] * (n // off + 1))[:n]
+    if len(out) != size:
+        raise ValueError(f'damaged LZ4 block: {len(out)} bytes instead of {size}')
+    return bytes(out)
+
+
 def nso_info(d):
     """Segments (decompressed), build id and integrity of an NSO."""
-    import lz4.block
     if d[:4] != b'NSO0':
         raise ValueError('not an NSO executable')
     flags = struct.unpack_from('<I', d, 12)[0]
@@ -20,7 +69,7 @@ def nso_info(d):
         csz = struct.unpack_from('<I', d, cso)[0]
         raw = d[foff:foff + csz]
         if flags & (1 << i):
-            raw = lz4.block.decompress(raw, uncompressed_size=size)
+            raw = lz4_block(raw, size)
         assert len(raw) == size
         ok = hashlib.sha256(raw).digest() == d[0xA0 + i * 0x20:0xC0 + i * 0x20]
         segs.append({'vaddr': moff, 'size': size, 'data': raw, 'sha_ok': ok})

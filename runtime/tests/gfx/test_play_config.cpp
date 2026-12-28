@@ -1889,3 +1889,22 @@ NXTEST(render_quality_tuning_contract) {
     CHECK(t.game_handles_render_quality.load());
     t.game_handles_render_quality.store(prev);
 }
+
+// The launcher's "Auto" upscaler writes mode = auto. Refusing it threw the whole file away: language, FPS counter, window mode and all.
+NXTEST(launcher_auto_upscaler_keeps_the_rest) {
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[tweaks]\nlanguage = French\n[display]\nwindow_mode = windowed\nfps_limit = 90\n[upscale]\nmode = auto\n"
+                               "quality = balanced\nsharpness = 0.40\n[fps]\nshow = 0\nmenu_lang = en\n", &s, &err), err);
+    CHECK(!s.fps.show);
+    CHECK_EQ(s.display.window_mode, std::string("windowed"));
+    CHECK_EQ((int)s.display.fps_cap, 90);
+    Settings plain;
+    REQUIRE_MSG(parse_settings("", &plain, &err), err);
+    CHECK(s.extras.upscale.mode == plain.extras.upscale.mode);
+    Settings again;                                  // and what the game then writes reads back the same
+    REQUIRE_MSG(parse_settings(format_settings(s), &again, &err), err);
+    CHECK(!again.fps.show);
+    CHECK(format_settings(again).find("French") != std::string::npos);
+    REQUIRE(!parse_settings("[upscale]\nmode = nonsense\n", &s, &err));
+}
