@@ -270,4 +270,58 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
     return out;
 }
 
+namespace {
+bool has_depth(int format) {
+    return format == NVN_FORMAT_DEPTH16 || format == NVN_FORMAT_DEPTH24 || format == NVN_FORMAT_DEPTH32F || format == NVN_FORMAT_DEPTH24_STENCIL8 ||
+           format == NVN_FORMAT_DEPTH32F_STENCIL8;
+}
+bool has_stencil(int format) { return format == NVN_FORMAT_STENCIL8 || format == NVN_FORMAT_DEPTH24_STENCIL8 || format == NVN_FORMAT_DEPTH32F_STENCIL8; }
+
+// The page kind the Switch's driver picks: 0 linear, 0xfe block-linear, else one of the depth or compression kinds.
+uint32_t switch1_page_kind(const TextureBuilderInfo& b, const FormatInfo& fmt) {
+    constexpr int kLinear = NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET;
+    if (b.target == NVN_TEXTURE_TARGET_BUFFER || (b.flags & kLinear)) return 0;
+    const bool compressible = (b.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) != 0;
+    const uint32_t step = b.samples >= 8 ? 3 : b.samples >= 4 ? 2 : b.samples >= 2 ? 1 : 0;
+    switch (b.format) {
+        case NVN_FORMAT_STENCIL8: return compressible ? 0x2b : 0x2a;             // the driver's answer with several samples is not known
+        case NVN_FORMAT_DEPTH16: return compressible ? 0x07 + step : 0x01;
+        case NVN_FORMAT_DEPTH24: case NVN_FORMAT_DEPTH24_STENCIL8: return compressible ? 0x51 + step : 0x46;
+        case NVN_FORMAT_DEPTH32F: return compressible ? 0x86 + step : 0x7b;
+        case NVN_FORMAT_DEPTH32F_STENCIL8: return compressible ? 0xce + step : 0xc3;
+        default: break;
+    }
+    if (!compressible || fmt.block_w > 1 || fmt.bytes < 4) return 0xfe;
+    static constexpr uint8_t kColor[3][4] = {{0xdb, 0xcc, 0xe0, 0xe5}, {0xe9, 0xcd, 0xee, 0xf3}, {0xf5, 0xf7, 0xf9, 0xfb}};   // 4, 8, 16 bytes
+    return kColor[fmt.bytes >= 16 ? 2 : fmt.bytes >= 8 ? 1 : 0][step];
+}
+}  // namespace
+
+TexStorage texture_storage(const TextureBuilderInfo& b, const TexLayout& L) {
+    TexStorage s;
+    if (!L.valid) return s;
+    s.size = L.storage_size;
+    s.alignment = L.alignment;
+    if (nxrt::game::info().platform == nxrt::game::Platform::Switch2) {
+        // The Switch 2 driver's rules are not known. ZCull: nothing is ever stored there, but an allocator may not take 0 bytes: 8 bytes for each
+        // 16x16 tile, in whole pages.
+        if (has_depth(b.format)) s.zcull = align_up(div_up(b.width, 16) * div_up(std::max(b.height, 1), 16) * 8, 4096);
+        return s;
+    }
+    const uint32_t kind = switch1_page_kind(b, *L.fmt);
+    s.storage_class = static_cast<int>(0x100 | kind);
+    if (b.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) s.alignment = 0x80;
+    else if (b.flags & NVN_TEXTURE_FLAGS_LINEAR) s.alignment = 0x20;
+    else if (b.target == NVN_TEXTURE_TARGET_BUFFER) s.alignment = L.fmt->bytes == 12 ? 4 : L.fmt->bytes;
+    else if (!(b.flags & NVN_TEXTURE_FLAGS_SPARSE)) s.alignment = 0x200;
+    if (kind && kind != 0xfe) {                                                  // these kinds take the GPU's 64 KiB pages
+        s.alignment = 0x10000;
+        s.size = align_up(s.size, 0x10000);
+    }
+    // 32 bytes for each 32x32 tile of a layer, and the headers
+    if (has_depth(b.format) || (has_stencil(b.format) && (b.flags & NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL)))
+        s.zcull = div_up(b.width, 32) * div_up(std::max(b.height, 1), 32) * std::max(b.depth, 1) * 0x20 + 0xe0;
+    return s;
+}
+
 }  // namespace nxrt::nvn::be

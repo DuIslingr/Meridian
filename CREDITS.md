@@ -138,6 +138,7 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | d77e9ee59: a uniform buffer's size is rounded up to 256 bytes, and a size of 0 unbinds it |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | d7c645110: up to 32 vertex attributes |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | f062e14f0, e6ef55269: a depth outside the range is clamped to 0..1 with the depth clamp off (here through VK_KHR_depth_clamp_zero_one) |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 65ff7298c, 650240033, 7f5123580: storage sizes, alignments, classes and ZCull sizes of textures as the Switch driver answers them |
 
 ## Ideas, without code
 
