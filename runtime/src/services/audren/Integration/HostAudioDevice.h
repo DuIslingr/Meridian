@@ -32,6 +32,7 @@ class HostAudioDevice : public IHardwareDevice {
 
     // The host sink's queue level when the sink has a device clock (XAudio2, paced), else -1.
     int64_t GetQueuedNanoseconds() override;
+    uint64_t GetUnderrunCount() override;
 
   private:
     uint32_t _sampleRate;

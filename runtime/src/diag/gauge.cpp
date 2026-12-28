@@ -373,7 +373,19 @@ void run(double interval_s, double t0) {
         }
         PROCESS_MEMORY_COUNTERS_EX pm{};
         pm.cb = sizeof pm;
+#ifndef _WIN32
+        // The private commit stalls the whole process while it is counted (win_compat_sysinfo.cpp): every 30 s here, the last figure in between.
+        static SIZE_T priv = 0;
+        static double priv_at = -1e9;
+        if (now - priv_at < 30.0) {
+            GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof(PROCESS_MEMORY_COUNTERS));
+            pm.PrivateUsage = pm.PagefileUsage = priv;
+        } else
+#endif
         GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
+#ifndef _WIN32
+        if (now - priv_at >= 30.0) { priv = pm.PrivateUsage; priv_at = now; }
+#endif
         DWORD handles = 0;
         GetProcessHandleCount(GetCurrentProcess(), &handles);
         FILETIME c, e, k, u;

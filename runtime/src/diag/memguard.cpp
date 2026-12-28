@@ -138,6 +138,40 @@ void write_limit_report(uint64_t footprint, uint64_t limit) {
     std::fflush(stderr);
 }
 
+#ifndef _WIN32
+}  // namespace
+}  // namespace nxrt
+uint64_t nxrt_private_commit_bound();   // core/win_compat_sysinfo.cpp: from the kernel's counters, never less than the private commit
+namespace nxrt {
+namespace {
+#endif
+
+// The footprint for one poll. On Linux the exact figure is expensive and stalls the other threads (GetProcessMemoryInfo), so the kernel's
+// counters answer while they are well under the limit: they count a page mapped twice twice and clean file pages too, so never too little.
+uint64_t poll_footprint(uint64_t limit) {
+#ifndef _WIN32
+    const uint64_t bound = nxrt_private_commit_bound();
+    auto fn = g_discount.load();
+    const uint64_t d = fn ? fn() : 0;
+    const uint64_t host = d < bound ? bound - d : 0;
+    if (bound && host < limit / 4 * 3) return host;
+    // The counters are near it: the exact figure, asked for again once they rose by an eighth of what was left then, or after ten seconds
+    // (two when the exact figure is itself past half the limit).
+    static uint64_t exact = 0, host_then = 0;
+    static Clock::time_point at{};
+    const auto now = Clock::now();
+    const uint64_t left = exact < limit ? limit - exact : 0;
+    if (exact && left && host < host_then + left / 8 && now - at < std::chrono::seconds(exact < limit / 2 ? 10 : 2)) return exact;
+    exact = memguard_footprint_host();
+    host_then = host;
+    at = now;
+    return exact;
+#else
+    (void)limit;
+    return memguard_footprint_host();
+#endif
+}
+
 void guard_loop(Settings s) {
     const double limit_gb = static_cast<double>(s.limit) / kBytesPerGb;
     auto next_log = Clock::now() + std::chrono::seconds(30);
@@ -148,7 +182,7 @@ void guard_loop(Settings s) {
         if (g_cv.wait_for(lk, std::chrono::milliseconds(s.poll_ms), [] { return g_stop; })) return;
         lk.unlock();
 
-        const uint64_t f = memguard_footprint_host();
+        const uint64_t f = poll_footprint(s.limit);
         raise_peak(f);
         const double gb = static_cast<double>(f) / kBytesPerGb;
 

@@ -448,7 +448,10 @@ BOOL GetProcessMemoryInfo(HANDLE proc, PROCESS_MEMORY_COUNTERS* counters, DWORD 
     if (f.size() >= 12) {   // f[7]=minflt f[9]=majflt
         counters->PageFaultCount = (DWORD)atol(f[7].c_str()) + (DWORD)atol(f[9].c_str());
     }
-    const uint64_t ws = read_status_kb("VmRSS"), peak_ws = read_status_kb("VmHWM"), priv = private_commit_bytes();
+    const uint64_t ws = read_status_kb("VmRSS"), peak_ws = read_status_kb("VmHWM");
+    // The private commit walks every mapping: tens of milliseconds in this process (hundreds of thousands of mappings), with the address
+    // space's lock held, so an mprotect or a page fault of the render thread waits for it. Only for a caller that asks for PrivateUsage.
+    const uint64_t priv = size >= sizeof(PROCESS_MEMORY_COUNTERS_EX) ? private_commit_bytes() : 0;
     counters->WorkingSetSize = (SIZE_T)ws;
     counters->PeakWorkingSetSize = (SIZE_T)peak_ws;
     counters->PagefileUsage = counters->PeakPagefileUsage = (SIZE_T)priv;
@@ -457,6 +460,15 @@ BOOL GetProcessMemoryInfo(HANDLE proc, PROCESS_MEMORY_COUNTERS* counters, DWORD 
     (void)proc;   // only this process is modelled
     set_errno_win(ERROR_SUCCESS);
     return TRUE;
+}
+
+uint64_t nxrt_private_commit_bound() {
+    std::ifstream in("/proc/self/status");
+    uint64_t total = 0;
+    for (std::string line; std::getline(in, line);)
+        if (line.rfind("RssAnon:", 0) == 0 || line.rfind("RssShmem:", 0) == 0 || line.rfind("RssFile:", 0) == 0 || line.rfind("VmSwap:", 0) == 0)
+            total += (uint64_t)atoll(line.c_str() + line.find(':') + 1) * 1024ull;
+    return total;
 }
 
 BOOL GetProcessHandleCount(HANDLE proc, DWORD* count) {

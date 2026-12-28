@@ -663,7 +663,7 @@ std::shared_ptr<ipc::Service> make_static(const char* name, uint32_t perm) {
                 rsp.push<int64_t>(span_ns(a.steady_time_point, b.steady_time_point));
                 return 0;
             }
-            if (!a.network_time || !b.network_time) return res(116, 102);   // TimeMismatch
+            if (!a.network_time || !b.network_time) return res(116, 200);   // TimeNotFound
             rsp.push<int64_t>(span_ns(a.network_time, b.network_time));
             return 0;
         });
