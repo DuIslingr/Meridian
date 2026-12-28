@@ -206,7 +206,7 @@ std::string fo_key(const GraphicsKey& key) {
         k.color_format[i] = key.color_format[i];
         k.blend_enable[i] = key.blend_enable[i]; k.blend_src_rgb[i] = key.blend_src_rgb[i]; k.blend_dst_rgb[i] = key.blend_dst_rgb[i];
         k.blend_src_a[i] = key.blend_src_a[i]; k.blend_dst_a[i] = key.blend_dst_a[i]; k.blend_op_rgb[i] = key.blend_op_rgb[i];
-        k.blend_op_a[i] = key.blend_op_a[i]; k.write_mask[i] = key.write_mask[i];
+        k.blend_op_a[i] = key.blend_op_a[i]; k.write_mask[i] = pipeline_write_mask(key, i);
     }
     k.depth_format = key.depth_format; k.stencil_format = key.stencil_format; k.samples = key.samples ? key.samples : 1;
     k.logic_op_enable = key.logic_op_enable; k.logic_op = key.logic_op; k.alpha_to_coverage = key.alpha_to_coverage;
@@ -318,7 +318,7 @@ VkPipeline build_fo(const GraphicsKey& key) {
         cba[i].srcAlphaBlendFactor = static_cast<VkBlendFactor>(key.blend_src_a[i]);
         cba[i].dstAlphaBlendFactor = static_cast<VkBlendFactor>(key.blend_dst_a[i]);
         cba[i].alphaBlendOp = static_cast<VkBlendOp>(key.blend_op_a[i]);
-        cba[i].colorWriteMask = key.write_mask[i];
+        cba[i].colorWriteMask = pipeline_write_mask(key, i);
         cf[i] = static_cast<VkFormat>(key.color_format[i]);
     }
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};

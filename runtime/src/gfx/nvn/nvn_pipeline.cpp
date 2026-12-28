@@ -1259,6 +1259,15 @@ void configure_guest_subgroup(VkPipelineShaderStageCreateInfo& stage,
     }
 }
 
+uint8_t pipeline_write_mask(const GraphicsKey& key, uint32_t i) {
+    static const bool on = nxrt::config_get_bool("nvn", "out_components", true);
+    const ShaderInfo* fs = key.stage[1];
+    // Dual-source: output 1 is output 0's second colour, whose components the blend factors read. A generated output (the material id in
+    // slot 7) is not in the shader's own reflection, so its Location counts as written.
+    if (!on || !fs || key.dual_src || key.no_out || i >= 8) return key.write_mask[i & 7];
+    return key.write_mask[i] & static_cast<uint8_t>((fs->refl.out_components >> (4 * i)) & 0xfu);
+}
+
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     ensure_cache();
     const auto t0 = std::chrono::steady_clock::now();
@@ -1321,7 +1330,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
         cba[i].srcAlphaBlendFactor = static_cast<VkBlendFactor>(key.blend_src_a[i]);
         cba[i].dstAlphaBlendFactor = static_cast<VkBlendFactor>(key.blend_dst_a[i]);
         cba[i].alphaBlendOp = static_cast<VkBlendOp>(key.blend_op_a[i]);
-        cba[i].colorWriteMask = key.write_mask[i];
+        cba[i].colorWriteMask = pipeline_write_mask(key, i);
     }
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.logicOpEnable = key.logic_op_enable ? VK_TRUE : VK_FALSE;

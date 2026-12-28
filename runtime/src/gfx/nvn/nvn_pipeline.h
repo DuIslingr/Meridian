@@ -124,6 +124,9 @@ struct GraphicsKey {
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, bool must = false);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
+// The colour write mask attachment `i` of the key's pipeline gets: the game's mask without the components its fragment shader never stores
+// ([nvn] out_components, default true). Worked out where the pipeline is built, so keys and the recorded key file stay as the game set them.
+uint8_t pipeline_write_mask(const GraphicsKey& key, uint32_t i);
 
 // The fragment shader with its Location outputs declared as unsigned integers and the stored values bitcast (nvn_spirv_patch.h):
 // for a draw whose colour target has an integer format and whose state asks for a logic op. Null when the shader cannot be rewritten.

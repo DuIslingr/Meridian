@@ -84,6 +84,13 @@ bool spirv_gs_passthrough(const std::vector<uint32_t>& in, const std::vector<Spv
 // untouched) if the module is not a geometry shader or already matches `vk_topology`.
 bool spirv_gs_input_topology(const std::vector<uint32_t>& in, uint32_t vk_topology, std::vector<uint32_t>& out);
 
+// The components of colour outputs 0-7 a fragment module may store to: four bits per Location, bit c of nibble l set when component c of
+// the Output variable at Location l may be written. It errs towards "written": all bits stay set for a Location without a variable, for a
+// variable used in a way the scan does not follow (anything but OpStore to it or to an access chain with one constant index) and for a
+// module it cannot read. A clear bit means no instruction stores that component; Vulkan leaves its value undefined and the driver writes
+// whatever its register holds, so the pipeline masks it out (pipeline_write_mask). After spirv_out_components.c of dkb-pc-recomp (MIT).
+uint32_t spirv_output_components(const uint32_t* words, size_t count);
+
 // Moves the fragment output at Location 1 to Location 0, Index 1. False (out untouched) when the module has no such output.
 bool spirv_dual_source_output(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 

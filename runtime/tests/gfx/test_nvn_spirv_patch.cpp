@@ -860,3 +860,89 @@ NXTEST(switch_fallthrough_patches_case0_overwrite_and_validates) {
         CHECK_MSG(run_spirv_val(out, "switch_fallthrough_test", log) == 0, log);
     }
 }
+
+namespace {
+
+// A fragment module with vec4 outputs at Location 0 (%30) and 1 (%31); `body` is the code of main. Constants: %20..%23 = int 0..3,
+// %24 = 1.0, %25 = vec4(1). %40.. are free.
+std::vector<uint32_t> two_output_module(std::initializer_list<uint32_t> body, bool component_decoration = false) {
+    std::vector<uint32_t> w = {0x07230203u, 0x00010000u, 0u, 60u, 0u};
+    auto push = [&](std::initializer_list<uint32_t> ws) { w.insert(w.end(), ws.begin(), ws.end()); };
+    push({(2u << 16) | 17u, 1u});                                // OpCapability Shader
+    push({(3u << 16) | 14u, 0u, 1u});                            // OpMemoryModel Logical GLSL450
+    push({(7u << 16) | 15u, 4u, 1u, 0x6e69616du, 0u, 30u, 31u}); // OpEntryPoint Fragment %1 "main" %30 %31
+    push({(3u << 16) | 16u, 1u, 7u});                            // OpExecutionMode %1 OriginUpperLeft
+    push({(4u << 16) | 71u, 30u, 30u, 0u});                      // OpDecorate %30 Location 0
+    push({(4u << 16) | 71u, 31u, 30u, 1u});                      // OpDecorate %31 Location 1
+    if (component_decoration) push({(4u << 16) | 71u, 31u, 31u, 0u});   // OpDecorate %31 Component 0
+    push({(2u << 16) | 19u, 2u});                                // void
+    push({(3u << 16) | 33u, 3u, 2u});                            // void()
+    push({(4u << 16) | 21u, 5u, 32u, 1u});                       // int
+    push({(3u << 16) | 22u, 6u, 32u});                           // float
+    push({(4u << 16) | 23u, 7u, 6u, 4u});                        // vec4
+    push({(4u << 16) | 32u, 8u, 3u, 7u});                        // Output vec4*
+    push({(4u << 16) | 32u, 9u, 3u, 6u});                        // Output float*
+    for (uint32_t i = 0; i < 4; ++i) push({(4u << 16) | 43u, 5u, 20u + i, i});
+    push({(4u << 16) | 43u, 6u, 24u, 0x3f800000u});
+    push({(7u << 16) | 44u, 7u, 25u, 24u, 24u, 24u, 24u});
+    push({(4u << 16) | 59u, 8u, 30u, 3u});
+    push({(4u << 16) | 59u, 8u, 31u, 3u});
+    push({(5u << 16) | 54u, 2u, 1u, 0u, 3u});
+    push({(2u << 16) | 248u, 10u});
+    push(body);
+    push({(1u << 16) | 253u});
+    push({(1u << 16) | 56u});
+    return w;
+}
+constexpr uint32_t op_word(uint32_t len, uint32_t op) { return (len << 16) | op; }
+
+}  // namespace
+
+NXTEST(output_components_reports_what_is_stored) {
+    auto comps = [](const std::vector<uint32_t>& w) { return gpu::spirv_output_components(w.data(), w.size()); };
+    const uint32_t kStore = op_word(3, 62), kChain = op_word(5, 65);
+    // all of output 0 at once, components 1 and 2 of output 1
+    const std::vector<uint32_t> frost = two_output_module(
+        {kStore, 30u, 25u, kChain, 9u, 40u, 31u, 21u, kStore, 40u, 24u, kChain, 9u, 41u, 31u, 22u, kStore, 41u, 24u});
+    CHECK_EQ(comps(frost), 0xffffff6fu);
+    std::error_code ec;
+    if (fs::exists(kSpirvVal, ec)) {
+        std::string log;
+        CHECK_MSG(run_spirv_val(frost, "out_components_test", log) == 0, log);
+    }
+    // a declared output that is never stored; reading it back is not a store
+    CHECK_EQ(comps(two_output_module({kStore, 30u, 25u})), 0xffffff0fu);
+    CHECK_EQ(comps(two_output_module({kStore, 30u, 25u, op_word(4, 61), 7u, 40u, 31u})), 0xffffff0fu);
+    // a chain nobody stores through
+    CHECK_EQ(comps(two_output_module({kStore, 30u, 25u, kChain, 9u, 40u, 31u, 20u})), 0xffffff0fu);
+}
+
+NXTEST(output_components_errs_towards_written) {
+    auto comps = [](const std::vector<uint32_t>& w) { return gpu::spirv_output_components(w.data(), w.size()); };
+    const uint32_t kStore = op_word(3, 62), kChain = op_word(5, 65);
+    CHECK_EQ(comps(two_output_module({kChain, 9u, 40u, 31u, 45u, kStore, 40u, 24u, kStore, 30u, 25u})), 0xffffffffu);   // index not a constant
+    CHECK_EQ(comps(two_output_module({kStore, 30u, 25u, op_word(4, 57), 2u, 40u, 31u})), 0xffffffffu);                  // passed to a function
+    CHECK_EQ(comps(two_output_module({kStore, 30u, 25u}, true)), 0xffffffffu);                                          // Component decoration
+    std::vector<uint32_t> cut = two_output_module({kStore, 30u, 25u});
+    cut.pop_back();
+    cut.back() = op_word(9, 253);
+    CHECK_EQ(comps(cut), 0xffffffffu);   // malformed
+    CHECK_EQ(gpu::spirv_output_components(nullptr, 0), 0xffffffffu);
+}
+
+NXTEST(pipeline_write_mask_drops_unstored_components) {
+    ShaderInfo info;
+    info.refl.out_components = 0xffffff6fu;
+    gpu::GraphicsKey key;
+    key.stage[1] = &info;
+    key.color_count = 2;
+    key.write_mask[0] = 0xf;
+    key.write_mask[1] = 0xc;
+    CHECK_EQ(int(gpu::pipeline_write_mask(key, 0)), 0xf);
+    CHECK_EQ(int(gpu::pipeline_write_mask(key, 1)), 0x4);
+    key.dual_src = 1;
+    CHECK_EQ(int(gpu::pipeline_write_mask(key, 1)), 0xc);
+    key.dual_src = 0;
+    key.stage[1] = nullptr;
+    CHECK_EQ(int(gpu::pipeline_write_mask(key, 1)), 0xc);
+}

@@ -10,6 +10,8 @@ their path; components fetched at build time by CMake (`FetchContent`, see
 |---|---|---|
 | fefw-recomp runtime (fork of Goldoire/fefw-recomp) | `third_party/fefw-recomp` | **GPL-3.0** (see its `LICENSE` and `MODIFICATIONS.md`) |
 | Runtime and game fixes from [Aionios Native](https://github.com/Puddz/Aionios-Native), [fefw-recomp](https://github.com/metrist38/fefw-recomp) (metrist38), [ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber), [xc3-ns2-recomp](https://github.com/oakosb/xc3-ns2-recomp) (oakosb) | `runtime-src`, `recomp/include`, `src` | GPL-3.0-or-later (the commit that brought each one names its source) |
+| Fixes adapted from related recompilations: pixel shader outputs (`nvn_spirv_patch.cpp`, from [dkb-pc-recomp](https://github.com/Lucas-blip-png/dkb-pc-recomp)), zlib on the host (`zlib_fast.cpp`, idea from [AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp)), the end of events (`src/xc3_event_end.h`, from [jmars125/xc3-recomp](https://github.com/jmars125/xc3-recomp), found by imforever89-create) | `runtime-src`, `src` | **MIT**, Copyright (c) 2026 Valiantsin Dzerakh (see `licenses/LICENSE.related-recomps.MIT`) |
+| zlib 1.3.1, `inffast.c`, altered | `runtime-src/src/core/zlib_fast.cpp` | Zlib, Copyright (C) 1995-2017 Mark Adler (the text is in the file) |
 | AMD FidelityFX API headers | `third_party/fefw-recomp/runtime/third_party/amd_ffx_api` | MIT (see its `LICENSE.txt`) |
 | AMD FidelityFX API, frame generation | `third_party/fefw-recomp/runtime/third_party/amd_ffx_api_fg` | MIT (see its `LICENSE.txt`) |
 | AMD FidelityFX FSR 1 | `third_party/fefw-recomp/runtime/third_party/ffx_fsr1` | MIT (see its `LICENSE.txt`) |
@@ -56,12 +58,6 @@ The tools under `third_party/fefw-recomp/tools/` keep their licence copies next 
 |---|---|---|
 | fefw-recomp 0.2.0 reference snapshot | `work/ref/fefw-recomp-ref-0.2.0` (git-ignored; 558 files kept because upstream may be deleted — see `UPSTREAM.md`) | **GPL-3.0** |
 | Ryujinx shader translator (`Spv.Generator`, `Ryujinx.Graphics.Shader`) | staged by `third_party/fefw-recomp/tools/shaders/scripts/setup_ryujinx.ps1`, not checked in | **MIT** |
-
-## Read for reference only, no code copied
-
-| project | what |
-|---|---|
-| [AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp) | the Switch 1 recompilation, read to cross-check findings | **MIT** |
 
 ## Fetched at build time
 

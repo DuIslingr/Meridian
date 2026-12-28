@@ -2284,3 +2284,122 @@ bool spirv_gather_weights_real_size(const std::vector<uint32_t>& in, std::vector
 }
 
 }  // namespace nxrt::nvn::be::gpu
+
+// ---- spirv_output_components ------------------------------------------------------------------------------------------------------
+// After runtime/spirv_out_components.c of dkb-pc-recomp (see THIRD_PARTY_NOTICES.md), rewritten for this runtime.
+namespace nxrt::nvn::be::gpu {
+namespace {
+
+// How many leading operands of an instruction inside a function are ids, where the rest are literal numbers (indexes, masks, weights).
+// A literal that equals a tracked id would only make that variable count as written; with small ids that would switch the scan off for
+// real shaders, so the common ones are listed.
+uint32_t id_operand_count(uint32_t op) {
+    switch (op) {
+        case 8: case 54: case 59: case 246: case 247: return 0;   // Line, Function, Variable, LoopMerge, SelectionMerge
+        case 79: return 4;    // VectorShuffle: type, result, two vectors
+        case 81: return 3;    // CompositeExtract: type, result, composite
+        case 82: return 4;    // CompositeInsert: type, result, object, composite
+        case 250: return 3;   // BranchConditional: condition, two labels
+        case 251: return 2;   // Switch: selector, default
+        default: break;
+    }
+    if (op >= 87 && op <= 99) return 0;   // image samples, reads and writes take values, never a pointer to an output
+    return UINT32_MAX;
+}
+
+struct OutId {
+    uint8_t comps = 0;      // types: components of a 32-bit scalar (1) or a vector of them (2-4)
+    bool is_int = false;    // types: a 32-bit integer scalar
+    uint8_t loc = 0;        // variables: Location + 1 when below 8
+    bool odd = false;       // variables: decorated with Component or Index
+    uint8_t slot = 0;       // tracked variables and chains into them: Location + 1
+    uint8_t chain = 0;      // chains: the constant index + 1
+    uint8_t index = 0;      // integer constants below 4: value + 1
+    uint32_t pointee = 0;   // Output pointers: the type pointed to
+};
+
+}  // namespace
+
+uint32_t spirv_output_components(const uint32_t* w, size_t n) {
+    constexpr uint32_t kAll = 0xffffffffu;
+    if (!w || n < 5 || w[0] != 0x07230203u) return kAll;
+    const uint32_t bound = w[3];
+    if (!bound || bound > (1u << 20)) return kAll;
+    std::vector<OutId> id(bound);
+    uint8_t n_vars[8] = {}, width[8] = {}, written[8] = {};
+    bool all[8] = {};   // the scan gave up on this Location
+    // Types, constants, decorations and variables: decorations come before what they name, so one pass sees them in time.
+    for (size_t i = 5; i < n;) {
+        const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > n) return kAll;
+        const uint32_t* a = w + i + 1;
+        i += len;
+        if (op == 71 && len >= 3 && a[0] < bound) {                                          // Decorate
+            if (a[1] == 30 && len >= 4) id[a[0]].loc = a[2] < 8 ? static_cast<uint8_t>(a[2] + 1) : 0;
+            else if (a[1] == 31 || a[1] == 32) id[a[0]].odd = true;
+        } else if (((op == 21 && len >= 4) || (op == 22 && len >= 3)) && a[0] < bound && a[1] == 32) {   // TypeInt, TypeFloat
+            id[a[0]].comps = 1;
+            id[a[0]].is_int = op == 21;
+        } else if (op == 23 && len >= 4 && a[0] < bound && a[1] < bound) {                   // TypeVector
+            if (id[a[1]].comps == 1 && a[2] >= 2 && a[2] <= 4) id[a[0]].comps = static_cast<uint8_t>(a[2]);
+        } else if (op == 32 && len >= 4 && a[0] < bound && a[1] == 3) {                      // TypePointer Output
+            id[a[0]].pointee = a[2];
+        } else if (op == 43 && len == 4 && a[0] < bound && a[1] < bound) {                   // Constant
+            if (id[a[0]].is_int && a[2] < 4) id[a[1]].index = static_cast<uint8_t>(a[2] + 1);
+        } else if (op == 59 && len >= 4 && a[0] < bound && a[1] < bound && a[2] == 3) {      // Variable Output
+            OutId& v = id[a[1]];
+            if (!v.loc) continue;   // a built-in, or past the eight colour targets
+            const uint32_t l = v.loc - 1u, type = id[a[0]].pointee < bound ? id[a[0]].pointee : 0;
+            if (n_vars[l] < 2) ++n_vars[l];
+            // an initializer defines every component; the others are layouts the scan does not follow
+            if (len > 4 || !id[type].comps || v.odd || n_vars[l] > 1) all[l] = true;
+            else { v.slot = v.loc; width[l] = id[type].comps; }
+        }
+    }
+    // Every use of a tracked variable, or of a chain into it, inside the functions.
+    bool in_function = false;
+    for (size_t i = 5; i < n;) {
+        const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        const uint32_t* a = w + i + 1;
+        i += len;
+        if (op == 54) in_function = true;
+        else if (op == 56) in_function = false;
+        if (!in_function) continue;
+        uint32_t first = 0, last = len - 1;   // operands [first, last) are checked for a use the scan does not follow
+        if (op == 61 && len >= 4) {           // Load: a read
+            last = 0;
+        } else if (op == 62 && len >= 3) {    // Store
+            if (a[0] < bound && id[a[0]].slot) {
+                const OutId& p = id[a[0]];
+                written[p.slot - 1] |= p.chain ? static_cast<uint8_t>(1u << (p.chain - 1)) : uint8_t{0xf};
+            }
+            first = 1;
+            last = 2;                         // the stored object; memory-access literals may follow
+        } else if ((op == 65 || op == 66) && len >= 4) {   // AccessChain, InBoundsAccessChain
+            const uint32_t base = a[2] < bound ? a[2] : 0;
+            if (id[base].slot && !id[base].chain && a[1] < bound && !id[a[1]].slot) {
+                const uint8_t slot = id[base].slot, c = len == 5 && a[3] < bound ? id[a[3]].index : uint8_t{0};
+                if (c && c <= width[slot - 1]) { id[a[1]].slot = slot; id[a[1]].chain = c; }
+                else all[slot - 1] = true;    // a variable index, more than one, or one past the vector
+                last = 0;
+            } else {
+                first = 2;
+            }
+        } else if (op == 12 && len >= 5) {    // ExtInst: past type, result, set and number (Modf and Frexp write through a pointer)
+            first = 4;
+        } else {
+            last = std::min(last, id_operand_count(op));
+        }
+        for (uint32_t k = first; k < last; ++k)
+            if (a[k] < bound && id[a[k]].slot) all[id[a[k]].slot - 1] = true;
+    }
+    uint32_t out = kAll;
+    for (uint32_t l = 0; l < 8; ++l) {
+        if (!n_vars[l] || all[l] || !width[l]) continue;
+        const uint32_t beyond = 0xfu & ~((1u << width[l]) - 1u);   // components the type does not have stay set
+        out &= ~(0xfu << (4 * l)) | ((written[l] | beyond) << (4 * l));
+    }
+    return out;
+}
+
+}  // namespace nxrt::nvn::be::gpu

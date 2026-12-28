@@ -14,6 +14,7 @@
 #include "nvn_spirv_dither.h"
 #include "nvn_spirv_exact_depth.h"
 #include "nvn_spirv_menu_blur.h"
+#include "nvn_spirv_patch.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -687,6 +688,7 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
     };
     std::sort(out.inputs.begin(), out.inputs.end(), by_location);
     std::sort(out.outputs.begin(), out.outputs.end(), by_location);
+    if (out.stage == ShaderStage::Fragment) out.out_components = gpu::spirv_output_components(words, count);
     return true;
 }
 
