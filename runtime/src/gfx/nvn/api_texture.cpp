@@ -440,9 +440,18 @@ void nvnTextureSetDebugLabel(NVNtexture* texture, const char* label) {
     (void)label;   // be::Texture has no label field; the label is dropped
 }
 
+// Nothing is ever stored there (the host GPU culls by itself), but games allocate this much for a depth target, and an allocator may not take 0.
+// 8 bytes for each 16x16 tile in whole pages: enough to look like the console's.
+size_t zcull_storage_size(int format, int width, int height) {
+    const FormatInfo* f = format_info(format);
+    if (!f || (f->aspect != kAspectDepth && f->aspect != kAspectDepthStencil)) return 0;
+    const size_t tiles = (static_cast<size_t>(std::max(width, 1)) + 15) / 16 * ((static_cast<size_t>(std::max(height, 1)) + 15) / 16);
+    return (tiles * 8 + 4095) & ~size_t{4095};
+}
+
 size_t nvnTextureGetZCullStorageSize(const NVNtexture* texture) {
-    (void)texture;
-    return 0;   // no ZCull storage in this back end
+    const be::Texture* t = be::host_of<be::Texture>(texture);
+    return t ? zcull_storage_size(t->b.format, t->b.width, t->b.height) : 0;
 }
 
 NVNstorageClass nvnTextureGetStorageClass(const NVNtexture* texture) {
@@ -695,8 +704,9 @@ void nvnTextureBuilderGetSparseTileLayout(const NVNtextureBuilder* builder, NVNt
 }
 
 size_t nvnTextureBuilderGetZCullStorageSize(const NVNtextureBuilder* builder) {
-    (void)builder;
-    return 0;
+    if (!builder) return 0;
+    const TextureBuilderInfo b = decode(builder);
+    return zcull_storage_size(b.format, b.width, b.height);
 }
 
 }  // namespace

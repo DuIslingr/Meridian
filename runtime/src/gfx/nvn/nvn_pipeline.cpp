@@ -3,6 +3,8 @@
 // background while frames flow ([nvn] async_pipelines); a
 // VkPipelineCache persists between runs ([nvn] pipeline_cache, default "pipeline_cache.bin").
 #include "nvn_pipeline.h"
+#include "nvn_pipe_journal.h"
+#include "vk_fault.h"
 
 #include <algorithm>
 #include <atomic>
@@ -136,6 +138,12 @@ std::string trim_lower(std::string s) {
 bool is_explicit_save_on(const std::string& m) { return m == "1" || m == "true" || m == "on" || m == "yes"; }
 bool is_explicit_save_off(const std::string& m) { return m == "0" || m == "false" || m == "off" || m == "no"; }
 
+// The largest pipeline cache that is loaded or saved.
+uint64_t cache_max_bytes() {
+    static const uint64_t v = static_cast<uint64_t>(std::max<int64_t>(16, config_get_int("nvn", "pipeline_cache_max_mb", 1024))) << 20;
+    return v;
+}
+
 void ensure_cache() {
     if (g_cache_ready.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(g_cache_mu);       // the prewarm workers and the render thread may get here together
@@ -161,7 +169,9 @@ void ensure_cache() {
             std::fseek(f, 0, SEEK_END);
             const long len = std::ftell(f);
             std::fseek(f, 0, SEEK_SET);
-            if (len > 0) {
+            if (len > 0 && static_cast<uint64_t>(len) > cache_max_bytes()) {
+                NXLOG_W(kTag, "%s is above [nvn] pipeline_cache_max_mb (%ld bytes): not loaded, a new one is started", g_cache_path.c_str(), len);
+            } else if (len > 0) {
                 data.resize(static_cast<size_t>(len));
                 if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
             }
@@ -179,6 +189,7 @@ void ensure_cache() {
     } else if (!data.empty()) {
         NXLOG_I(kTag, "pipeline cache loaded: %zu bytes from %s", data.size(), g_cache_path.c_str());
     }
+    if (!g_cache_path.empty() && config_get_bool("nvn", "pipeline_quarantine", true)) pipe_journal().open(g_cache_path);
     g_cache_ready.store(true, std::memory_order_release);
 }
 
@@ -217,9 +228,17 @@ void save_cache(int wait_ms = 300) {
         if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed) || device().device_lost()) return;
         g_cache_dirty.store(false);
         g_new_since_save.store(0);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return;
-        data.resize(n);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, data.data()) != VK_SUCCESS || !n) return;
+        const CacheRead got = read_pipeline_cache([](size_t* size, void* to) { return vkGetPipelineCacheData(vkdev(), g_cache, size, to); }, cache_max_bytes(), &data);
+        if (got == CacheRead::TooBig) {
+            g_cache_save_on.store(false, std::memory_order_relaxed);
+            NXLOG_W(kTag, "the pipeline cache is above %llu MiB ([nvn] pipeline_cache_max_mb): it is not saved any more in this run", static_cast<unsigned long long>(cache_max_bytes() >> 20));
+        } else if (got == CacheRead::NoMemory) {
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true)) NXLOG_W(kTag, "no memory to save the pipeline cache: left for a later save");
+            g_cache_dirty.store(true);
+        }
+        if (got != CacheRead::Ok) return;
+        n = data.size();
         path = g_cache_path;
     }
     std::lock_guard<std::mutex> save_lk(g_save_mu);
@@ -252,6 +271,20 @@ void save_cache(int wait_ms = 300) {
 }
 
 }  // namespace
+
+CacheRead read_pipeline_cache(const std::function<VkResult(size_t*, void*)>& get, uint64_t max_bytes, std::vector<char>* out) {
+    size_t n = 0;
+    if (get(&n, nullptr) != VK_SUCCESS || !n) return CacheRead::Failed;
+    if (n > max_bytes) return CacheRead::TooBig;
+    try {
+        out->resize(n);
+    } catch (const std::exception&) {         // bad_alloc, or a size no vector can have
+        return CacheRead::NoMemory;
+    }
+    if (get(&n, out->data()) != VK_SUCCESS || !n) return CacheRead::Failed;
+    out->resize(n);
+    return CacheRead::Ok;
+}
 
 bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id) {
     const std::string m = trim_lower(mode);
@@ -786,7 +819,9 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
                 d.nvn_stage = st;
                 index[k] = pl.bindings.size();
                 pl.has_sampler |= d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                pl.has_storage_writes |= (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && (d.stages == VK_SHADER_STAGE_COMPUTE_BIT || b.written)) || d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                const bool may_write = d.stages == VK_SHADER_STAGE_COMPUTE_BIT || b.written;
+                pl.has_storage_writes |= (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) && may_write;
+                pl.has_image_reads |= d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !may_write;
                 pl.bindings.push_back(d);
             } else {
                 pl.bindings[f->second].stages |= stage_bit(s->stage);   // shared binding (the support buffer)
@@ -997,6 +1032,7 @@ uint32_t components32(VkFormat f) {
 
 void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d) {
     d.nvb = d.nva = 0;
+    d.divisors = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT, nullptr, 0, d.div};
     bool seen[16] = {};
     for (uint32_t i = 0; i < key.attr_count && i < 16; ++i) {
         const KeyAttr& a = key.attr[i];
@@ -1008,6 +1044,7 @@ void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d) {
         if (!seen[a.binding]) {
             seen[a.binding] = true;
             d.vb[d.nvb++] = {a.binding, 0, key.binding_instance[a.binding] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+            if (key.binding_instance[a.binding] > 1 && device().features().vertex_attribute_divisor) d.div[d.divisors.vertexBindingDivisorCount++] = {a.binding, key.binding_instance[a.binding]};
         }
     }
 }
@@ -1068,7 +1105,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
                             fs_has_unattached_outputs(fs, keep_mask);
     const bool want_uint_smp = key.uint_samplers != 0;
 
-    if (!want_prune && !want_uint_smp) {
+    if (!want_prune && !want_uint_smp && !key.alpha_func) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
@@ -1090,6 +1127,10 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
             id.push_back(0x20000000u | ((b.set & 0xffu) << 16) | (b.binding & 0xffffu));
         }
     }
+    if (key.alpha_func) {
+        id.push_back(0x60000000u | key.alpha_func);
+        id.push_back(key.alpha_ref);
+    }
     if (id.empty()) return shader_module(fs);
 
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
@@ -1098,6 +1139,10 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     std::vector<uint32_t> cur = fs->spirv;
     std::vector<uint32_t> tmp;
     bool changed = false;
+    if (key.alpha_func) {       // first: the patches below may turn the output it reads into something else
+        if (spirv_alpha_test(cur, key.alpha_func, key.alpha_ref, tmp)) { cur = std::move(tmp); changed = true; }
+        else NXLOG_W(kTag, "alpha test: fragment shader %s has no float output at Location 0 it could test: drawn without", fs->hash.c_str());
+    }
     if (key.no_out) {
         if (spirv_outputs_to_private(cur, tmp, 0)) { cur = std::move(tmp); changed = true; }
     } else if (want_prune) {
@@ -1177,19 +1222,25 @@ const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state() {
 
 // A constant bank read past its bound size gives zero on the console; translated shaders index banks with values read from them (the
 // light loops of the game's lighting compute shaders run past their 896-byte block), and without robust access those reads go anywhere.
-const void* ubo_robustness() {
-    auto make = [](VkPipelineRobustnessBufferBehaviorEXT ubo) {
-        VkPipelineRobustnessCreateInfoEXT r = {VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT};
-        r.storageBuffers = r.vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
-        r.uniformBuffers = ubo;
+//
+// A vertex stream read past its end gives zero there too ([nvn] robust_vertex): the fetch hardware checks the bound size anyway. Storage buffers
+// ([nvn] robust_ssbo) are off: the check costs time in shaders that work on large buffers.
+const void* stage_robustness() {
+    static const VkPipelineRobustnessCreateInfoEXT* const info = []() -> const VkPipelineRobustnessCreateInfoEXT* {
+        static VkPipelineRobustnessCreateInfoEXT r = {VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT};
+        const int level = device().features().ubo_robustness;
+        if (!level) return nullptr;
+        const auto pick = [&](const char* key, bool def) {
+            if (!nxrt::config_get_bool("nvn", key, def)) return VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
+            return level == 2 ? VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+        };
+        r.uniformBuffers = pick("robust_ubo", true);
+        r.vertexInputs = pick("robust_vertex", true);
+        r.storageBuffers = pick("robust_ssbo", false);
         r.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
-        return r;
-    };
-    static const VkPipelineRobustnessCreateInfoEXT v1 = make(VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT),
-                                                   v2 = make(VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT);
-    static const bool on = nxrt::config_get_bool("nvn", "robust_ubo", true);
-    const int level = on ? device().features().ubo_robustness : 0;
-    return level == 2 ? &v2 : level == 1 ? &v1 : nullptr;
+        return &r;
+    }();
+    return info;
 }
 
 VkPipelineCache pipeline_cache_handle() {
@@ -1212,6 +1263,68 @@ void note_pipeline_created(double ms, const char* what, bool persisted) {
     NXLOG_D(kTag, "%s created in %.1f ms", what, ms);
 }
 
+namespace {
+struct IdHash {
+    uint64_t v = 1469598103934665603ull;
+    void add(uint64_t x) { v = (v ^ x) * 1099511628211ull; }
+    void bytes(const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) add(b[i]);
+    }
+    void stage(const VkPipelineShaderStageCreateInfo& s) {
+        add(s.stage);
+        add(module_content_id(s.module));
+        if (s.pSpecializationInfo) bytes(s.pSpecializationInfo->pData, s.pSpecializationInfo->dataSize);
+    }
+};
+std::mutex g_part_id_mu;
+std::unordered_map<VkPipeline, uint64_t> g_part_ids;       // pipeline library parts: what a link of them is made of
+
+// A name for the pipeline that is the same in every run: its shaders and the state a compiler looks at. 0: made of parts that have none.
+uint64_t pipeline_id(const VkGraphicsPipelineCreateInfo& gi) {
+    IdHash h;
+    h.add(gi.flags);
+    for (uint32_t i = 0; i < gi.stageCount; ++i) h.stage(gi.pStages[i]);
+    if (gi.pInputAssemblyState) h.add(gi.pInputAssemblyState->topology);
+    if (gi.pMultisampleState) h.add(gi.pMultisampleState->rasterizationSamples);
+    if (const auto* cb = gi.pColorBlendState; cb && cb->pAttachments) h.bytes(cb->pAttachments, cb->attachmentCount * sizeof *cb->pAttachments);
+    for (auto* n = static_cast<const VkBaseInStructure*>(gi.pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+            const auto& ri = *reinterpret_cast<const VkPipelineRenderingCreateInfo*>(n);
+            for (uint32_t i = 0; ri.pColorAttachmentFormats && i < ri.colorAttachmentCount; ++i) h.add(ri.pColorAttachmentFormats[i]);
+            h.add(ri.depthAttachmentFormat);
+        } else if (n->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
+            h.add(reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(n)->flags);
+        } else if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+            const auto& li = *reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(n);
+            std::lock_guard<std::mutex> lk(g_part_id_mu);
+            for (uint32_t i = 0; i < li.libraryCount; ++i) {
+                const auto it = g_part_ids.find(li.pLibraries[i]);
+                if (it == g_part_ids.end()) return 0;
+                h.add(it->second);
+            }
+        }
+    }
+    return h.v ? h.v : 1;
+}
+
+// Around the driver's compile: the journal, and what the strikes of an earlier crash ask for.
+template <class Info, class Create> VkResult journaled(uint64_t id, bool compute, Info& info, Create create) {
+    PipeJournal& j = pipe_journal();
+    const int strikes = j.strikes(id);
+    if (strikes >= 2) return VK_ERROR_UNKNOWN;
+    if (strikes == 1) info.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    const int slot = j.begin(id, compute);
+    if (slot >= 0 && gfx::fault_hit(gfx::Fault::CompileCrash)) {
+        NXLOG_W(kTag, "%s", j.crashed().c_str());      // and no end(): so the file looks after a crash
+        return VK_ERROR_UNKNOWN;
+    }
+    const VkResult r = create();
+    j.end(slot);
+    return r;
+}
+}  // namespace
+
 VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* gi, VkPipeline* out) {
     compiles_in_flight().fetch_add(1, std::memory_order_relaxed);
     const uint64_t t0 = nxrt::hitch_ticks();
@@ -1224,7 +1337,12 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
     info.pStages = stages.data();
     std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
     if (cache != VK_NULL_HANDLE) cache_lk.lock();
-    const VkResult r = vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out);
+    const uint64_t id = pipe_journal().is_open() ? pipeline_id(*gi) : 0;
+    const VkResult r = journaled(id, false, info, [&] { return vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out); });
+    if (r == VK_SUCCESS && id && (gi->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) {
+        std::lock_guard<std::mutex> lk(g_part_id_mu);
+        g_part_ids[*out] = id;
+    }
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
     return r;
@@ -1235,7 +1353,10 @@ VkResult create_compute_pipeline_tracked(VkDevice dev, VkPipelineCache cache, co
     const uint64_t t0 = nxrt::hitch_ticks();
     std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
     if (cache != VK_NULL_HANDLE) cache_lk.lock();
-    const VkResult r = vkCreateComputePipelines(dev, cache, 1, ci, nullptr, out);
+    VkComputePipelineCreateInfo info = *ci;
+    IdHash h;
+    h.stage(ci->stage);
+    const VkResult r = journaled(h.v, true, info, [&] { return vkCreateComputePipelines(dev, cache, 1, &info, nullptr, out); });
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
     return r;
@@ -1280,7 +1401,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     if (!resolve_stage_modules(key, &sm)) return VK_NULL_HANDLE;
     for (int i = 0; i < 5; ++i) {
         if (!sm.m[i]) continue;
-        stages[ns] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
+        stages[ns] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stage_robustness()};
         stages[ns].stage = bits[i];
         stages[ns].module = sm.m[i];
         stages[ns].pName = "main";
@@ -1291,6 +1412,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     VertexInputDesc in;
     key_vertex_input(key, in);
     VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.pNext = in.next();
     vi.vertexBindingDescriptionCount = in.nvb;
     vi.pVertexBindingDescriptions = in.vb;
     vi.vertexAttributeDescriptionCount = in.nva;
@@ -1346,6 +1468,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     ri.depthAttachmentFormat = static_cast<VkFormat>(key.depth_format);
     ri.stencilAttachmentFormat = static_cast<VkFormat>(key.stencil_format);
 
+    ri.pNext = stage_robustness();
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
     if (device().features().attachment_feedback_loop_layout)
         gi.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
@@ -1509,8 +1632,8 @@ void async_stop() {
 VkPipeline build_compute_pipeline(const ShaderInfo* cs, VkPipelineLayout layout) {
     VkShaderModule m = shader_module(cs);
     if (!m) return VK_NULL_HANDLE;
-    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, ubo_robustness()};
-    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, stage_robustness()};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stage_robustness()};
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.module = m;
     ci.stage.pName = "main";
@@ -2391,6 +2514,10 @@ static void clear_all_shader_modules_locked(VkDevice d) {
     std::lock_guard<std::mutex> lk2(g_module_id_mu);
     g_module_ids.clear();
     g_module_subgroups.clear();
+    {
+        std::lock_guard<std::mutex> lk3(g_part_id_mu);
+        g_part_ids.clear();
+    }
 }
 
 void module_cache_clear() {
@@ -2571,6 +2698,7 @@ void pipeline_shutdown() {
         g_new_since_save.store(0);
         g_cache_path.clear();
     }
+    pipe_journal().close();
     g_pipeline_count.sub(g_pipeline_count.get());
 }
 

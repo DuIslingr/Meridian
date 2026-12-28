@@ -5,6 +5,7 @@
 // the checks and the GPU rule are written from scratch, see docs/S4b.md.
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -27,6 +28,8 @@
 #include "nxrt/log.h"
 #include "nxrt/platform.h"
 #include "vk_gauges.h"
+#include "vk_fault.h"
+#include "vk_memory.h"
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
@@ -327,6 +330,8 @@ struct Device::Impl {
 
     // sticky device-lost latch + cached VK_EXT_device_fault string + interned NV checkpoint tags
     std::atomic<bool> device_lost{false};
+    std::atomic<Device::MemoryRelief> memory_relief{nullptr};
+    mutable std::atomic<uint32_t> budget_reads{0};
     std::mutex fault_mu;
     std::string fault_text;
     bool fault_queried = false;
@@ -523,6 +528,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 #endif
     const bool want_validation = desc.validation >= 0 ? desc.validation != 0 : config_get_bool("gfx", "validation", kDebugBuild);
     const bool headless = desc.headless >= 0 ? desc.headless != 0 : config_get_bool("gfx", "headless", false);
+    if (const std::string faults = config_get_str("gfx", "fault_inject", ""); !faults.empty() && !fault_arm_text(faults))
+        NXLOG_W(kTag, "[gfx] fault_inject = %s: not understood (name@first or name@firstxcount, comma-separated)", faults.c_str());
     std::string gpu_want = !desc.gpu.empty() ? desc.gpu : config_get_str("gfx", "gpu", "");
 
     // FSR through ffx-vk-linux (Linux): RADV reads radv_disable_dcc_stores when the instance is created, so it is set before
@@ -592,7 +599,14 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkValidationFeaturesEXT vfeat = {VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
     vfeat.enabledValidationFeatureCount = 1;
     vfeat.pEnabledValidationFeatures = enables;
-    const bool vfeat_ok = validation_ && has_iext(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+    bool vfeat_ok = false;
+    if (validation_) {   // the layer's own extension: the list without a layer name does not have it
+        uint32_t cnt = 0;
+        vkEnumerateInstanceExtensionProperties(kValidationLayer, &cnt, nullptr);
+        std::vector<VkExtensionProperties> lexts(cnt);
+        vkEnumerateInstanceExtensionProperties(kValidationLayer, &cnt, lexts.data());
+        for (const auto& e : lexts) vfeat_ok |= !std::strcmp(e.extensionName, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+    }
     if (vfeat_ok) inst_exts.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
     std::vector<std::string> ngx_iexts;
 #ifndef _WIN32
@@ -816,6 +830,13 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_dbc = want_dbc && add_ext(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME, &adbc);
     const bool x_cbc = add_ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, &acbc);
     const bool x_eds3 = add_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, &aeds3);
+    // Every pipeline has the states of the first extension dynamic. They are core in 1.3, but newer Mesa versions crash in RADV's shader part
+    // cache when the extension's own feature is not enabled next to the third one's.
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT aeds = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    const bool x_eds = add_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, &aeds);
+    // instanced vertex streams that move on every n-th instance (the KHR and the EXT extension share the feature struct)
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT advd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
+    const bool x_vad = add_ext("VK_KHR_vertex_attribute_divisor", &advd) || add_ext(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, &advd);
     const bool x_vids = add_ext(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, &avids);
     const bool x_drua = add_ext(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME, &adrua);
     const bool x_tfb = add_ext(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, &atfb);
@@ -837,6 +858,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_pid = !headless && add_ext(VK_KHR_PRESENT_ID_EXTENSION_NAME, &apid);
     const bool x_ll2 = x_pid && has_dext(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
     if (x_ll2) dev_exts.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+    for (const VkExtensionProperties& e : dexts)
+        if (x_ll2 && !std::strcmp(e.extensionName, VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) features_.low_latency2_timings = reflex_has_timings(e.specVersion);
     const bool x_aal = !headless && add_ext(VK_AMD_ANTI_LAG_EXTENSION_NAME, &aal);
     VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD aeal = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_AMD};
@@ -940,6 +963,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.depth_bias_control_force_unorm = x_dbc && adbc.depthBiasControl && adbc.leastRepresentableValueForceUnormRepresentation;
     features_.custom_border_color = x_cbc && acbc.customBorderColors && acbc.customBorderColorWithoutFormat;
     features_.extended_dynamic_state3 = x_eds3;
+    features_.extended_dynamic_state = x_eds && aeds.extendedDynamicState;
+    features_.vertex_attribute_divisor = x_vad && advd.vertexAttributeInstanceRateDivisor;
     features_.vertex_input_dynamic_state = x_vids && avids.vertexInputDynamicState;
     features_.dynamic_rendering_unused_attachments = x_drua && adrua.dynamicRenderingUnusedAttachments;
     features_.transform_feedback = x_tfb && atfb.transformFeedback;
@@ -965,6 +990,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.anti_lag = x_aal && aal.antiLag;
     features_.device_fault = adf.deviceFault == VK_TRUE;
     features_.ubo_robustness = (x_prb && aprb.pipelineRobustness) ? (rba2 ? 2 : 1) : 0;   // robustBufferAccess itself is a required feature
+    NXLOG_I(kTag, "dynamic state: 1.3 %d, extension 3 %d; vertex divisor %d", features_.extended_dynamic_state, features_.extended_dynamic_state3,
+            features_.vertex_attribute_divisor);
     NXLOG_I(kTag, "texture compression on this GPU: BC %s, ASTC-LDR %s, ETC2 %s", features_.bc ? "yes" : "no",
             features_.astc_ldr ? "yes" : "no", features_.etc2 ? "yes" : "no");
     NXLOG_I(kTag, "features: geometry %d float64 %d int64 %d dualSrc %d logicOp %d multiViewport %d drawParams %d descIndexing %d interlock %d depthClipControl %d depthBiasForceUnorm %d customBorder %d hostMemImport %d pushDesc %d uboRobustness %d deviceFault %d diagCheckpoints %d",
@@ -1013,17 +1040,23 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 #endif
     // [dlss] frame_gen = fsr3: the FSR 3 swapchain presents and acquires on queues of its own (extras/framegen_ffx.h)
     uint32_t fg_queues = 0;
+    bool present_queue = false;
     if (!headless) {
         uint32_t nfam = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nfam, nullptr);
         std::vector<VkQueueFamilyProperties> fams(nfam);
         vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nfam, fams.data());
         if (queue_family_ < nfam) fg_queues = extras::ffx_fg_extra_queues(fams[queue_family_].queueCount);
+        // [gfx] present_queue. Frame generation and Streamline bring presents of their own.
+        if (nxrt::config_get_bool("gfx", "present_queue", false)) {
+            present_queue = !fg_queues && !sl_gipa && queue_family_ < nfam && fams[queue_family_].queueCount >= 2;
+            NXLOG_I(kTag, "present_queue: %s", present_queue ? "presents have a queue of their own" : fg_queues || sl_gipa ? "not with frame generation or Streamline" : "this GPU has one graphics queue");
+        }
     }
     const float prio[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = queue_family_;
-    qci.queueCount = 1 + fg_queues;
+    qci.queueCount = 1 + fg_queues + (present_queue ? 1 : 0);
     qci.pQueuePriorities = prio;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en};
     dci.queueCreateInfoCount = 1;
@@ -1042,6 +1075,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     volkLoadDevice(device_);
     count_view_destroys();
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+    if (present_queue) vkGetDeviceQueue(device_, queue_family_, 1, &present_queue_);
     if (fg_queues) extras::ffx_fg_install(*this, fg_queues);
 
     uint32_t nq = 0;
@@ -1069,6 +1103,18 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     // [gfx] vma_block_mb (default 64): the size of the memory blocks VMA gets from the driver. Its own default is 256 MiB; on an RX 9070 XT one of
     // those took up to 150 ms now and then, and the render thread waited for it even when another thread asked. 0: VMA's default.
     if (const int64_t mb = config_get_int("gfx", "vma_block_mb", 64); mb > 0) aci.preferredLargeHeapBlockSize = static_cast<VkDeviceSize>(std::clamp<int64_t>(mb, 16, 1024)) << 20;
+    if (features_.memory_budget) aci.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+    // [gfx] vram_limit_mb (tests, and to see how a game does on a small card): no more than this from each device-local heap.
+    VkPhysicalDeviceMemoryProperties heaps = {};
+    vkGetPhysicalDeviceMemoryProperties(physical_, &heaps);
+    std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heap_limit;
+    heap_limit.fill(VK_WHOLE_SIZE);
+    if (const int64_t mb = config_get_int("gfx", "vram_limit_mb", 0); mb > 0) {
+        for (uint32_t i = 0; i < heaps.memoryHeapCount; ++i)
+            if (heaps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) heap_limit[i] = static_cast<VkDeviceSize>(mb) << 20;
+        aci.pHeapSizeLimit = heap_limit.data();
+        NXLOG_W(kTag, "video memory held to %lld MiB ([gfx] vram_limit_mb)", static_cast<long long>(mb));
+    }
     r = vmaCreateAllocator(&aci, &vma_);
     if (r != VK_SUCCESS) return fail("vmaCreateAllocator failed (" + std::to_string(r) + ")");
     register_vma_gauges(vma_, props_.deviceType);
@@ -1238,6 +1284,45 @@ const char* image_trace_describe(uint64_t handle) {
     return buf;
 }
 
+namespace {
+bool out_of_memory(VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; }
+
+// Runs `make` (VkResult(const VmaAllocationCreateInfo&)) for device-local memory, then after each step of relief, then for any memory the resource
+// can use: slower for the GPU, but the picture is whole.
+template <class Make> VkResult make_device_local(VmaAllocationCreateInfo ai, Device::MemoryRelief relief, const char* name, Make&& make) {
+    const VmaAllocationCreateInfo any = ai;
+    ai.requiredFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const auto attempt = [&](const VmaAllocationCreateInfo& a) { return fault_hit(Fault::DeviceMemory) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : make(a); };
+    VkResult r = attempt(ai);
+    for (int step = 0; step < 2 && out_of_memory(r) && relief; ++step)
+        if (relief(step)) r = attempt(ai);
+    if (r == VK_SUCCESS) return r;
+    const bool short_of = out_of_memory(r);
+    r = attempt(any);
+    static std::atomic<int> logged{0};
+    if (short_of && r == VK_SUCCESS && logged.fetch_add(1) < 20) NXLOG_W(kTag, "'%s' is in system memory: no video memory is left", name ? name : "?");
+    return r;
+}
+}  // namespace
+
+void Device::set_memory_relief(MemoryRelief fn) { impl_->memory_relief.store(fn, std::memory_order_release); }
+
+bool Device::vram_usage(uint64_t* used, uint64_t* budget) const {
+    if (!vma_ || !features_.memory_budget) return false;
+    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+    vmaGetMemoryProperties(vma_, &mp);
+    int heap = -1;
+    for (uint32_t i = 0; i < mp->memoryHeapCount; ++i)
+        if ((mp->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && (heap < 0 || mp->memoryHeaps[i].size > mp->memoryHeaps[heap].size)) heap = static_cast<int>(i);
+    if (heap < 0) return false;
+    vmaSetCurrentFrameIndex(vma_, impl_->budget_reads.fetch_add(1) + 1);     // this is what makes VMA ask the driver
+    VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
+    vmaGetHeapBudgets(vma_, b);
+    *used = b[heap].usage;
+    *budget = std::min<uint64_t>(b[heap].budget, mp->memoryHeaps[heap].size);
+    return true;
+}
+
 VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) {
     std::string reason;
     if (!image_supported(d, &reason)) {
@@ -1247,6 +1332,12 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    VkImageFormatListCreateInfo list = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    if (d.view_format_count && (d.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+        list.viewFormatCount = d.view_format_count;
+        list.pViewFormats = d.view_formats;
+        ci.pNext = &list;
+    }
     ci.flags = d.flags;
     ci.imageType = d.type;
     ci.format = d.format;
@@ -1264,7 +1355,8 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     Image img;
     VkImage handle = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
-    VkResult r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (ai.pool && !fault_hit(Fault::DeviceMemory)) r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
     if (r != VK_SUCCESS && ai.pool) {
         // The dedicated pool is an optimisation and must never be why a texture fails: its memory type need not cover
         // every image's requirements, and an image larger than one 64 MiB block does not fit it at all. Both cases fall
@@ -1272,8 +1364,10 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
         NXLOG_D(kTag, "image '%s' (%ux%u, format %d) does not fit the streaming texture pool: using the default pools",
                 d.name ? d.name : "?", d.width, d.height, static_cast<int>(d.format));
         ai.pool = nullptr;
-        r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
     }
+    if (r != VK_SUCCESS)
+        r = make_device_local(ai, impl_->memory_relief.load(std::memory_order_acquire), d.name,
+                              [&](const VmaAllocationCreateInfo& a) { return vmaCreateImage(vma_, &ci, &a, &handle, &alloc, nullptr); });
     if (r != VK_SUCCESS) {
         if (why) *why = "vmaCreateImage failed (" + std::to_string(r) + ")";
         return r;
@@ -1346,19 +1440,32 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     // [gfx] upload_memory = system: upload buffers go to system memory instead of device-local host-visible memory (video
     // memory mapped through the resizable BAR), so the CPU's writes stay off the PCIe link and the GPU fetches the bytes itself.
     static const bool upload_system = config_get_str("gfx", "upload_memory", "auto") == "system";
-    if (upload_system && use == MemoryUse::Upload) {
+    const bool mapped = use == MemoryUse::Upload || use == MemoryUse::Readback;
+    if (mapped) {
         const VkPhysicalDeviceMemoryProperties* mp = nullptr;
         vmaGetMemoryProperties(vma_, &mp);
-        uint32_t bits = 0;
-        for (uint32_t i = 0; mp && i < mp->memoryTypeCount; ++i) {
-            const VkMemoryPropertyFlags f = mp->memoryTypes[i].propertyFlags;
-            if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) bits |= 1u << i;
-        }
-        if (bits) ai.memoryTypeBits = bits;
+        VmaBudget hb[VK_MAX_MEMORY_HEAPS] = {};
+        vmaGetHeapBudgets(vma_, hb);
+        uint64_t used[VK_MAX_MEMORY_HEAPS], budget[VK_MAX_MEMORY_HEAPS];
+        for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; ++i) used[i] = hb[i].usage, budget[i] = hb[i].budget;
+        ai.memoryTypeBits = mapped_buffer_types(*mp, used, budget, size, upload_system && use == MemoryUse::Upload);
     }
     VmaAllocationInfo info = {};
     Buffer b;
-    VkResult r = vmaCreateBuffer(vma_, &bi, &ai, &b.buffer, &b.allocation, &info);
+    const auto make = [&](const VmaAllocationCreateInfo& a) { return vmaCreateBuffer(vma_, &bi, &a, &b.buffer, &b.allocation, &info); };
+    VkResult r;
+    if (use == MemoryUse::GpuOnly) {
+        r = make_device_local(ai, impl_->memory_relief.load(std::memory_order_acquire), name, make);
+    } else if (use == MemoryUse::GpuOnlyDedicated) {      // a copy that is only worth having in video memory: its maker does without
+        ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        r = fault_hit(Fault::DeviceMemory) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : make(ai);
+    } else {
+        r = make(ai);
+        if (r != VK_SUCCESS && ai.memoryTypeBits) {       // the types left out are better than no buffer
+            ai.memoryTypeBits = 0;
+            r = make(ai);
+        }
+    }
     if (r != VK_SUCCESS) return r;
     vk_gauge_buffers().add(1);
     if (use == MemoryUse::Upload || use == MemoryUse::Readback) {      // S34: where host-visible buffers live (device-local host-visible = resizable BAR, else system memory)
@@ -1442,7 +1549,7 @@ void Device::wait_idle() {
     if (!device_ || device_lost()) return;
     VkResult r = VK_SUCCESS;
     {
-        std::lock_guard<std::mutex> ql(queue_mutex_);
+        std::scoped_lock ql(queue_mutex_, present_queue_mutex_);     // it uses every queue
         r = vkDeviceWaitIdle(device_);
     }
     note_device_lost(r, "Device::wait_idle");

@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Clears through the NVN entry points, read back with CopyTextureToBuffer: rectangles, channel masks and layers of ClearTexture, clears that
+// follow each other without a barrier of the game's, and masked clears in passes whose attachments differ. No shaders are needed. Validation
+// (with synchronisation validation) must report nothing.
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <vector>
+
+#include "../../src/gfx/vk_fault.h"
+#include "nvn_app.h"
+#include "synth_shader.h"
+NXTEST_GROUP(gfx_nvn_clears)
+
+using namespace nvnapp;
+
+namespace {
+
+constexpr int kW = 32, kH = 16;
+
+void check_validation(App& app) {
+    const auto v = app.validation();
+    CHECK_EQ(v.errors, 0ull);
+    if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());
+}
+
+bool inside(const NVNcopyRegion& r, int x, int y) { return x >= r.xoffset && x < r.xoffset + r.width && y >= r.yoffset && y < r.yoffset + r.height; }
+
+// Records with `rec`, copies level 0 of layer `layer` to a buffer and returns its 32-bit texels.
+std::vector<uint32_t> run(App& app, NVNtexture* tex, int layer, const std::function<void(NVNcommandBuffer*)>& rec) {
+    const App::Buf out = app.make_buffer(kW * kH * 4);
+    auto cb = app.make_cmdbuf();
+    NVNcommandBuffer* c = cb->obj.get();
+    app.api.nvnCommandBufferBeginRecording(c);
+    rec(c);
+    app.api.nvnCommandBufferBarrier(c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+    NVNtextureView v;
+    app.api.nvnTextureViewSetDefaults(&v);
+    app.api.nvnTextureViewSetLayers(&v, layer, 1);
+    const NVNcopyRegion all{0, 0, 0, kW, kH, 1};
+    app.api.nvnCommandBufferCopyTextureToBuffer(c, tex, &v, &all, out.address, NVN_COPY_FLAGS_NONE);
+    app.end_and_submit(*cb);
+    app.finish();
+    std::vector<uint32_t> px(kW * kH);
+    std::memcpy(px.data(), out.ptr, px.size() * 4);
+    return px;
+}
+
+size_t wrong_texels(const std::vector<uint32_t>& px, const std::function<uint32_t(int, int)>& want) {
+    size_t n = 0;
+    for (int y = 0; y < kH; ++y)
+        for (int x = 0; x < kW; ++x) {
+            const uint32_t got = px[static_cast<size_t>(y) * kW + x], w = want(x, y);
+            if (got != w && !n++) std::printf("    texel %d,%d: got %08x, want %08x\n", x, y, got, w);
+        }
+    return n;
+}
+
+const float kRed[4] = {1, 0, 0, 1}, kBlue[4] = {0, 0, 1, 0}, kWhite[4] = {1, 1, 1, 1};
+constexpr uint32_t kRedPx = 0xff0000ffu, kBluePx = 0x00ff0000u;
+constexpr NVNcopyRegion kPart{5, 3, 0, 11, 7, 1};
+
+}  // namespace
+
+NXTEST(clear_texture_keeps_to_its_region_and_mask) {
+    App app;
+    REQUIRE(app.init());
+    auto t = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    REQUIRE(t != nullptr);
+    auto& api = app.api;
+    NVNtexture* tex = t->obj.get();
+    auto px = run(app, tex, 0, [&](NVNcommandBuffer* c) {
+        api.nvnCommandBufferClearTexture(c, tex, nullptr, nullptr, kRed, NVN_CLEAR_COLOR_MASK_RGBA);
+        api.nvnCommandBufferClearTexture(c, tex, nullptr, &kPart, kBlue, NVN_CLEAR_COLOR_MASK_RGBA);
+    });
+    CHECK_EQ(wrong_texels(px, [](int x, int y) { return inside(kPart, x, y) ? kBluePx : kRedPx; }), size_t(0));
+    // one channel of the whole texture, then two of a part
+    px = run(app, tex, 0, [&](NVNcommandBuffer* c) {
+        api.nvnCommandBufferClearTexture(c, tex, nullptr, nullptr, kRed, NVN_CLEAR_COLOR_MASK_RGBA);
+        api.nvnCommandBufferClearTexture(c, tex, nullptr, nullptr, kWhite, 0x2);
+        api.nvnCommandBufferClearTexture(c, tex, nullptr, &kPart, kBlue, 0x1 | 0x4);
+    });
+    CHECK_EQ(wrong_texels(px, [](int x, int y) { return inside(kPart, x, y) ? 0xffffff00u : 0xff00ffffu; }), size_t(0));
+    check_validation(app);
+}
+
+NXTEST(clear_texture_of_a_part_of_a_depth_target) {
+    App app;
+    REQUIRE(app.init());
+    auto t = app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH);
+    REQUIRE(t != nullptr);
+    auto& api = app.api;
+    NVNtexture* tex = t->obj.get();
+    const float half[4] = {0.5f, 0, 0, 0};
+    const auto px = run(app, tex, 0, [&](NVNcommandBuffer* c) {
+        api.nvnCommandBufferClearTexture(c, tex, nullptr, nullptr, kWhite, NVN_CLEAR_COLOR_MASK_RGBA);
+        api.nvnCommandBufferClearTexture(c, tex, nullptr, &kPart, half, NVN_CLEAR_COLOR_MASK_RGBA);
+    });
+    CHECK_EQ(wrong_texels(px, [](int x, int y) { return inside(kPart, x, y) ? 0x3f000000u : 0x3f800000u; }), size_t(0));
+    check_validation(app);
+}
+
+NXTEST(clear_texture_region_picks_layers_of_an_array) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    auto obj = std::make_unique<NVNtexture>();
+    std::memset(obj.get(), 0, sizeof(NVNtexture));
+    NVNtextureBuilder b;
+    api.nvnTextureBuilderSetDevice(&b, app.device.get());
+    api.nvnTextureBuilderSetDefaults(&b);
+    api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_2D_ARRAY);
+    api.nvnTextureBuilderSetSize3D(&b, kW, kH, 4);
+    api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+    const size_t off = app.pool_main->take(api.nvnTextureBuilderGetStorageSize(&b), api.nvnTextureBuilderGetStorageAlignment(&b));
+    api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), static_cast<ptrdiff_t>(off));
+    REQUIRE(api.nvnTextureInitialize(obj.get(), &b));
+    NVNcopyRegion two = kPart;
+    two.zoffset = 1;
+    two.depth = 2;
+    for (int layer = 0; layer < 4; ++layer) {
+        const auto px = run(app, obj.get(), layer, [&](NVNcommandBuffer* c) {
+            api.nvnCommandBufferClearTexture(c, obj.get(), nullptr, nullptr, kRed, NVN_CLEAR_COLOR_MASK_RGBA);
+            api.nvnCommandBufferClearTexture(c, obj.get(), nullptr, &two, kBlue, NVN_CLEAR_COLOR_MASK_RGBA);
+        });
+        const bool hit = layer == 1 || layer == 2;
+        CHECK_EQ(wrong_texels(px, [hit](int x, int y) { return hit && inside(kPart, x, y) ? kBluePx : kRedPx; }), size_t(0));
+    }
+    check_validation(app);
+}
+
+// Two whole clears and a copy with no barrier between them: the back end orders them itself.
+NXTEST(clears_in_a_row_are_ordered) {
+    App app;
+    REQUIRE(app.init());
+    auto t = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH), u = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    REQUIRE(t != nullptr && u != nullptr);
+    auto& api = app.api;
+    const NVNcopyRegion all{0, 0, 0, kW, kH, 1};
+    const auto px = run(app, u->obj.get(), 0, [&](NVNcommandBuffer* c) {
+        for (NVNtexture* x : {t->obj.get(), u->obj.get(), t->obj.get(), u->obj.get()})
+            api.nvnCommandBufferClearTexture(c, x, nullptr, nullptr, kRed, NVN_CLEAR_COLOR_MASK_RGBA);
+        api.nvnCommandBufferClearTexture(c, t->obj.get(), nullptr, nullptr, kBlue, NVN_CLEAR_COLOR_MASK_RGBA);
+        api.nvnCommandBufferCopyTextureToTexture(c, t->obj.get(), nullptr, &all, u->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+    });
+    CHECK_EQ(wrong_texels(px, [](int, int) { return kBluePx; }), size_t(0));
+    check_validation(app);
+}
+
+// A pass with a multisampled depth-stencil target and no colour target: the pipeline of a masked stencil clear has its sample count.
+NXTEST(masked_stencil_clear_of_a_multisampled_depth_only_pass) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    auto obj = std::make_unique<NVNtexture>();
+    std::memset(obj.get(), 0, sizeof(NVNtexture));
+    NVNtextureBuilder b;
+    api.nvnTextureBuilderSetDevice(&b, app.device.get());
+    api.nvnTextureBuilderSetDefaults(&b);
+    api.nvnTextureBuilderSetFlags(&b, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_2D_MULTISAMPLE);
+    api.nvnTextureBuilderSetSize2D(&b, kW, kH);
+    api.nvnTextureBuilderSetSamples(&b, 4);
+    api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_DEPTH32F_STENCIL8);
+    const size_t off = app.pool_main->take(api.nvnTextureBuilderGetStorageSize(&b), api.nvnTextureBuilderGetStorageAlignment(&b));
+    api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), static_cast<ptrdiff_t>(off));
+    REQUIRE(api.nvnTextureInitialize(obj.get(), &b));
+    auto cb = app.make_cmdbuf();
+    NVNcommandBuffer* c = cb->obj.get();
+    api.nvnCommandBufferBeginRecording(c);
+    api.nvnCommandBufferSetRenderTargets(c, 0, nullptr, nullptr, obj.get(), nullptr);
+    api.nvnCommandBufferSetViewport(c, 0, 0, kW, kH);
+    api.nvnCommandBufferSetScissor(c, 0, 0, kW, kH);
+    api.nvnCommandBufferClearDepthStencil(c, 1.0f, 1, 0, 0xff);
+    api.nvnCommandBufferClearDepthStencil(c, 0.5f, 1, 0x0f, 0x0f);
+    app.end_and_submit(*cb);
+    app.finish();
+    CHECK_EQ(app.validation().warnings, 0ull);
+    check_validation(app);
+}
+
+// Depth-stencil textures in a buffer: the console's packed texels (stencil in the low byte of a D24S8 word), whatever format the image has.
+NXTEST(depth_stencil_copies_have_the_console_layout) {
+    App app;
+    if (!app.init()) { nxtest::skip(app.error.c_str()); return; }
+    auto& api = app.api;
+    constexpr int W = 37, H = 9;            // odd: the stencil bytes do not fill whole words
+    struct F { int format, bytes; bool stencil; } const formats[] = {{NVN_FORMAT_DEPTH24_STENCIL8, 4, true}, {NVN_FORMAT_DEPTH32F_STENCIL8, 8, true},
+                                                                     {NVN_FORMAT_DEPTH24, 4, false}, {NVN_FORMAT_DEPTH32F, 4, false},
+                                                                     {NVN_FORMAT_DEPTH16, 2, false}, {NVN_FORMAT_STENCIL8, 1, true}};
+    for (const F& f : formats) {
+        const uint64_t stride = 64 * static_cast<uint64_t>(f.bytes);
+        auto t = app.make_texture_2d(f.format, W, H, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+        REQUIRE(t != nullptr);
+        App::Buf in = app.make_buffer(stride * H), out = app.make_buffer(stride * H), cleared = app.make_buffer(stride * H);
+        std::memset(in.ptr, 0, in.size);
+        std::memset(out.ptr, 0xee, out.size);
+        std::memset(cleared.ptr, 0xee, cleared.size);
+        auto word = [&](int x, int y) -> uint64_t {     // a texel of the input, every bit of it meaningful
+            const uint32_t n = static_cast<uint32_t>(y * W + x), d24 = n * 50389u & 0xffffffu, s = (n * 7 + 3) & 0xff;
+            const float z = static_cast<float>(n) / 400.0f;
+            uint32_t zb;
+            std::memcpy(&zb, &z, 4);
+            switch (f.format) {
+                case NVN_FORMAT_DEPTH24_STENCIL8: return d24 << 8 | s;
+                case NVN_FORMAT_DEPTH32F_STENCIL8: return static_cast<uint64_t>(s) << 32 | zb;
+                case NVN_FORMAT_DEPTH24: return d24;
+                case NVN_FORMAT_DEPTH32F: return zb;
+                case NVN_FORMAT_DEPTH16: return n * 197u & 0xffffu;
+                default: return s;
+            }
+        };
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const uint64_t v = word(x, y);
+                std::memcpy(in.ptr + static_cast<uint64_t>(y) * stride + static_cast<uint64_t>(x * f.bytes), &v, static_cast<size_t>(f.bytes));
+            }
+        auto cb = app.make_cmdbuf();
+        NVNcommandBuffer* c = cb->obj.get();
+        api.nvnCommandBufferBeginRecording(c);
+        api.nvnCommandBufferSetCopyRowStride(c, static_cast<ptrdiff_t>(stride));
+        const NVNcopyRegion all{0, 0, 0, W, H, 1};
+        api.nvnCommandBufferCopyBufferToTexture(c, in.address, t->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferCopyTextureToBuffer(c, t->obj.get(), nullptr, &all, out.address, NVN_COPY_FLAGS_NONE);
+        nvnapp::set_target(app, c, nullptr, t->obj.get(), W, H);
+        api.nvnCommandBufferClearDepthStencil(c, 1.0f, true, 0xa5, f.stencil ? 0xff : 0);
+        api.nvnCommandBufferCopyTextureToBuffer(c, t->obj.get(), nullptr, &all, cleared.address, NVN_COPY_FLAGS_NONE);
+        app.end_and_submit(*cb);
+        app.finish();
+        int bad = 0, bad_clear = 0;
+        const uint64_t want_clear = f.format == NVN_FORMAT_DEPTH24_STENCIL8 ? 0xffffffa5u : f.format == NVN_FORMAT_DEPTH32F_STENCIL8 ? 0xa53f800000ull :
+                                    f.format == NVN_FORMAT_DEPTH24 ? 0xffffffu : f.format == NVN_FORMAT_DEPTH32F ? 0x3f800000u : f.format == NVN_FORMAT_DEPTH16 ? 0xffffu : 0xa5u;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                uint64_t got = 0, clr = 0;
+                const uint64_t at = static_cast<uint64_t>(y) * stride + static_cast<uint64_t>(x * f.bytes);
+                std::memcpy(&got, out.ptr + at, static_cast<size_t>(f.bytes));
+                std::memcpy(&clr, cleared.ptr + at, static_cast<size_t>(f.bytes));
+                if (f.format == NVN_FORMAT_DEPTH24) { got &= 0xffffffu; clr &= 0xffffffu; }     // the top byte has no meaning
+                if (got != word(x, y) && !bad++) std::printf("    format %d (%d,%d): %llx, want %llx\n", f.format, x, y, (unsigned long long)got, (unsigned long long)word(x, y));
+                if (clr != want_clear && !bad_clear++) std::printf("    format %d cleared: %llx, want %llx\n", f.format, (unsigned long long)clr, (unsigned long long)want_clear);
+            }
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(bad_clear, 0);
+        CHECK_EQ(out.ptr[static_cast<size_t>(W * f.bytes)], uint8_t{0xee});       // between the rows nothing is written
+    }
+    CHECK_EQ(app.validation().errors, 0ull);
+    if (!app.validation().first_error.empty()) std::printf("    %s\n", app.validation().first_error.c_str());
+}
+
+NXTEST(texture_without_memory_gets_its_image_later) {
+    App app;
+    REQUIRE(app.init());
+    auto t = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    REQUIRE(t != nullptr);
+    NVNtexture* tex = t->obj.get();
+    const auto red = [&](NVNcommandBuffer* c) { app.api.nvnCommandBufferClearTexture(c, tex, nullptr, nullptr, kRed, NVN_CLEAR_COLOR_MASK_RGBA); };
+    const auto want = [](int, int) { return kRedPx; };
+    app.present_and_capture(app.acquire(), nullptr);              // the window's own textures exist
+    nxrt::gfx::fault_arm(nxrt::gfx::Fault::DeviceMemory, 1, 1000);
+    CHECK(wrong_texels(run(app, tex, 0, red), want) != 0);         // no memory anywhere
+    nxrt::gfx::fault_disarm_all();
+    for (int i = 0; i < 61; ++i) app.present_and_capture(app.acquire(), nullptr);
+    CHECK_EQ(wrong_texels(run(app, tex, 0, red), want), size_t(0));
+    check_validation(app);
+}

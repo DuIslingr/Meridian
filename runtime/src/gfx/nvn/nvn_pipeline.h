@@ -52,7 +52,8 @@ struct ProgLayout {
     std::vector<uint32_t> prep_tex_idx;         // indices into `bindings` for STORAGE_IMAGE + COMBINED_IMAGE_SAMPLER (fast prepare_textures)
     bool has_sampler = false;                   // some binding is a combined image sampler (feedback_prepare can skip the others)
     bool has_sampler_3d = false;                // some binding is a 3D combined image sampler (vol3d_prepare skips all others in O(1))
-    bool has_storage_writes = false;            // some binding is a storage buffer or storage image
+    bool has_storage_writes = false;            // some binding is a storage buffer or storage image the program may write
+    bool has_image_reads = false;               // some binding is a storage image a graphics shader only reads
     bool uses_support_buffer = false;           // some binding uses NvnSource::SupportBuffer
     bool has_set[5] = {};
     VkShaderStageFlags push_stages = 0;         // push constant range [0, push_bytes) of generated stages (ShaderInfo::push_bytes); 0 = none
@@ -92,7 +93,7 @@ struct GraphicsKey {
     uint32_t samples = 1;
     uint32_t attr_count = 0;
     KeyAttr attr[16] = {};
-    uint8_t binding_instance[16] = {};          // 1 = per-instance rate
+    uint8_t binding_instance[16] = {};          // 0 = per vertex, n = moves on every n-th instance
     // blend, per colour slot
     uint8_t blend_enable[8] = {};
     uint8_t blend_src_rgb[8] = {}, blend_dst_rgb[8] = {}, blend_src_a[8] = {}, blend_dst_a[8] = {};   // VkBlendFactor
@@ -114,6 +115,8 @@ struct GraphicsKey {
     // Fragment refl.bindings bitmask (indices < 64) declared Float but fed with unsigned integer colour textures (R8_UINT/R16_UINT/R32_UINT).
     // Kept after tess[] so nvn_prewarm's kRestBytes record layout stays unchanged.
     uint64_t uint_samplers = 0;
+    // Alpha test: NVNalphaFunc (0: none) and the reference's float bits; the fragment shader discards what fails it (spirv_alpha_test).
+    uint32_t alpha_func = 0, alpha_ref = 0;
     bool operator==(const GraphicsKey& o) const;
     uint64_t hash() const;
 };
@@ -145,6 +148,7 @@ inline void key_without_colour_state(GraphicsKey& key) {
     }
     key.logic_op_enable = key.logic_op = 0;
     key.alpha_to_coverage = key.dual_src = key.no_out = key.sdr_tone_map = 0;
+    key.alpha_func = key.alpha_ref = 0;
 }
 struct StageModules { VkShaderModule m[5] = {}; };
 bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);
@@ -155,18 +159,29 @@ struct VertexInputDesc {
     VkVertexInputBindingDescription vb[16];
     VkVertexInputAttributeDescription va[32];
     uint32_t nvb = 0, nva = 0;
+    VkVertexInputBindingDivisorDescriptionEXT div[16];        // of the bindings whose divisor is above 1
+    VkPipelineVertexInputDivisorStateCreateInfoEXT divisors;
+    const void* next() const { return divisors.vertexBindingDivisorCount ? &divisors : nullptr; }   // for VkPipelineVertexInputStateCreateInfo::pNext
+    VertexInputDesc() = default;
+    VertexInputDesc(const VertexInputDesc&) = delete;         // `divisors` points into the object
+    VertexInputDesc& operator=(const VertexInputDesc&) = delete;
 };
 void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d);
 // Components of a format made of 32-bit components, 0 for every other format.
 uint32_t components32(VkFormat f);
 // The dynamic state list every graphics pipeline and pipeline library uses.
 const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state();
-// The pNext of every translated shader stage: robust uniform buffer access ([nvn] robust_ubo), or null when off or not supported.
-const void* ubo_robustness();
+// The pNext of every translated shader stage and of the vertex input: which reads past a buffer's end give zero ([nvn] robust_ubo, robust_vertex,
+// robust_ssbo). Null: the device cannot.
+const void* stage_robustness();
 VkPipelineCache pipeline_cache_handle();
 VkPipelineCache pipeline_library_cache_handle();
 void note_pipeline_created(double ms, const char* what, bool persisted = true);   // counters and the dirty flag of the cache file
 bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id);
+// Reads a pipeline cache with `get`, called as vkGetPipelineCacheData is (size and null, then size and memory). Nothing above max_bytes, and no
+// exception when there is no memory for it: drivers have grown caches of several gigabytes, and the saving thread must not end the process.
+enum class CacheRead { Ok, Failed, TooBig, NoMemory };
+CacheRead read_pipeline_cache(const std::function<VkResult(size_t*, void*)>& get, uint64_t max_bytes, std::vector<char>* out);
 
 // Pipeline cache on disk ([nvn] pipeline_cache): written by a background thread while new pipelines appear and at shutdown.
 bool pipeline_cache_dirty();

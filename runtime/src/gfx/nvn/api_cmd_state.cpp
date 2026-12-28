@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstring>
 
+#include "nxrt/log.h"
 #include "nvn_cmd.h"
 #include "nvn_gpu.h"
 #include "nvn_impl.h"
@@ -343,11 +344,17 @@ void nvnCommandBufferSetShaderScratchMemory(NVNcommandBuffer*, const NVNmemoryPo
 void nvnCommandBufferSetProgramSubroutines(NVNcommandBuffer*, NVNprogram*, NVNshaderStage, const int, const int, const int*) {}
 void nvnCommandBufferSetTiledCacheAction(NVNcommandBuffer*, NVNtiledCacheAction) {}
 void nvnCommandBufferSetTiledCacheTileSize(NVNcommandBuffer*, int, int) {}
-// Separate texture and sampler handles: the thunk layer takes the 8-byte structs; nothing is recorded yet.
-void nvnCommandBufferBindSeparateTexture(NVNcommandBuffer*, NVNshaderStage, int, NVNseparateTextureHandle) {}
-void nvnCommandBufferBindSeparateSampler(NVNcommandBuffer*, NVNshaderStage, int, NVNseparateSamplerHandle) {}
-void nvnCommandBufferBindSeparateTextures(NVNcommandBuffer*, NVNshaderStage, int, int, const NVNseparateTextureHandle*) {}
-void nvnCommandBufferBindSeparateSamplers(NVNcommandBuffer*, NVNshaderStage, int, int, const NVNseparateSamplerHandle*) {}
+// Separate texture and sampler handles are not recorded: where the console's driver puts them in the constants the shaders read (c[2]) is not
+// known, so a shader's pair of handles cannot be told from its bindings. Said once, since such a draw samples nothing.
+void note_separate_bind(int stage, int slot, int count) {
+    static std::atomic<bool> said{false};
+    if (count > 0 && !said.exchange(true))
+        NXLOG_W("nvn", "the game binds separate textures and samplers (stage %d, slot %d, %d of them): not supported, its shaders sample nothing there", stage, slot, count);
+}
+void nvnCommandBufferBindSeparateTexture(NVNcommandBuffer*, NVNshaderStage stage, int slot, NVNseparateTextureHandle) { note_separate_bind(stage, slot, 1); }
+void nvnCommandBufferBindSeparateSampler(NVNcommandBuffer*, NVNshaderStage stage, int slot, NVNseparateSamplerHandle) { note_separate_bind(stage, slot, 1); }
+void nvnCommandBufferBindSeparateTextures(NVNcommandBuffer*, NVNshaderStage stage, int first, int count, const NVNseparateTextureHandle*) { note_separate_bind(stage, first, count); }
+void nvnCommandBufferBindSeparateSamplers(NVNcommandBuffer*, NVNshaderStage stage, int first, int count, const NVNseparateSamplerHandle*) { note_separate_bind(stage, first, count); }
 
 }  // namespace
 

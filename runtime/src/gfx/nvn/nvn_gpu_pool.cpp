@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "../vk_memory.h"
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/log.h"
@@ -1319,7 +1320,7 @@ void reserve_main() {
             continue;
         }
         const uint64_t live = static_cast<uint64_t>(std::max<int64_t>(0, g_st_live_bytes.load(std::memory_order_relaxed)));
-        if (live + (g_rs_ready.size() + 1) * g_rs_bytes > g_rs_cap) {      // nothing more fits: wait until a copy goes or one is taken
+        if (vram_is_tight() || live + (g_rs_ready.size() + 1) * g_rs_bytes > g_rs_cap) {      // nothing more fits: wait until a copy goes or one is taken
             g_rs_cv.wait_for(lk, std::chrono::seconds(2));
             continue;
         }
@@ -1389,6 +1390,43 @@ void reserve_shutdown() {
 }
 }  // namespace
 
+std::atomic<bool> g_vram_tight{false};
+bool vram_is_tight() { return g_vram_tight.load(std::memory_order_relaxed); }
+
+// When the driver's budget is nearly used up it starts moving memory to system RAM by its own choice, render targets included. So the copies, which
+// only make reads faster, stop growing first and the chunks made ahead go back. Copies already made stay: they can hold the GPU's results.
+void vram_sample() {
+    static const bool on = config_get_bool("nvn", "vram_step_down", true);
+    static std::atomic<int64_t> next_ns{0};
+    if (!on || !counters_if()) return;
+    const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+    int64_t due = next_ns.load(std::memory_order_relaxed);
+    if (now < due || !next_ns.compare_exchange_strong(due, now + std::chrono::steady_clock::duration(std::chrono::milliseconds(500)).count())) return;
+    uint64_t used = 0, budget = 0;
+    if (!device().vram_usage(&used, &budget)) return;
+    const bool was = vram_is_tight(), tight = gfx::vram_tight(used, budget, was);
+    if (tight == was) return;
+    g_vram_tight.store(tight, std::memory_order_relaxed);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 20)
+        NXLOG_I(kTag, "video memory: %llu of %llu MiB used: pool copies %s", static_cast<unsigned long long>(used >> 20), static_cast<unsigned long long>(budget >> 20),
+                tight ? "stop growing" : "may grow again");
+    if (tight) reserve_drop();
+}
+
+bool reserve_drop() {
+    std::lock_guard<std::mutex> lk(g_rs_mu);
+    if (g_rs_ready.empty()) return false;
+    for (gfx::Buffer& b : g_rs_ready) device().destroy_buffer(b);
+    g_rs_ready.clear();
+    return true;
+}
+
+uint64_t mirror_room() {
+    const uint64_t cap = mirror_cap_bytes();
+    return vram_is_tight() || g_mirror_bytes >= cap ? 0 : cap - g_mirror_bytes;
+}
+
 
 
 void mirror_chunk_bounds(const Mirror& m, size_t ci, uint64_t* lo, uint64_t* hi) {
@@ -1442,7 +1480,7 @@ const CapSpan* mirror_make_span(Mirror& m, uint64_t a, uint64_t b) {
             }
     }
     const uint64_t bytes = s.hi - s.lo;
-    if (m.spans.size() >= kMaxCapSpans || bytes > kMaxCapSpanBytes || g_mirror_bytes + bytes > mirror_cap_bytes()) return nullptr;
+    if (m.spans.size() >= kMaxCapSpans || bytes > kMaxCapSpanBytes || bytes > mirror_room()) return nullptr;
     const VkCommandBuffer pc = g_cur_frame ? g_cur_frame->prologue() : VK_NULL_HANDLE;
     if (!pc) return nullptr;
     const VkBufferUsageFlags usage = mirror_usage();
@@ -1496,15 +1534,14 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
     if (ci >= m.chunks.size()) return VK_NULL_HANDLE;
     gfx::Buffer& c = m.chunks[ci];
     if (c.buffer) return c.buffer;
-    const uint64_t budget = mirror_cap_bytes();
     uint64_t c_lo = 0, c_hi = 0;
     mirror_chunk_bounds(m, ci, &c_lo, &c_hi);
     const uint64_t bytes = c_hi - c_lo;
     bool use_host = false;
-    if (g_mirror_bytes + bytes > budget) {
+    if (bytes > mirror_room()) {
         if (!mirror_capture_on()) {
             static bool logged = false;
-            if (!logged) { logged = true; NXLOG_I(kTag, "pool copies: the budget is used up (%llu MiB): further chunks stay in the pools", static_cast<unsigned long long>(g_mirror_bytes >> 20)); }
+            if (!logged) { logged = true; NXLOG_I(kTag, "pool copies: no more video memory for them (%llu MiB taken): further chunks stay in the pools", static_cast<unsigned long long>(g_mirror_bytes >> 20)); }
             return VK_NULL_HANDLE;
         }
         use_host = true;

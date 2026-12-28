@@ -7,6 +7,8 @@
 
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
+#include "../../src/gfx/vk_fault.h"
+#include "../../src/gfx/vk_memory.h"
 #include "test_framework.h"
 #ifndef _WIN32
 #include "nxrt/win_compat.h"   // _putenv_s, _aligned_malloc
@@ -382,4 +384,76 @@ NXTEST(repeated_device_create_and_destroy) {
         REQUIRE(dev != nullptr);
         CHECK_EQ(dev->validation_stats().errors, 0ull);
     }
+}
+
+NXTEST(mapped_buffers_leave_a_full_small_bar_heap_alone) {
+    constexpr uint64_t MB = 1ull << 20;
+    VkPhysicalDeviceMemoryProperties mp = {};
+    mp.memoryHeapCount = 3;
+    mp.memoryHeaps[0] = {8192 * MB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    mp.memoryHeaps[1] = {16384 * MB, 0};
+    mp.memoryHeaps[2] = {214 * MB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+    mp.memoryTypeCount = 3;
+    mp.memoryTypes[0] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0};
+    mp.memoryTypes[1] = {VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1};
+    mp.memoryTypes[2] = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 2};
+    uint64_t used[3] = {0, 0, 0}, budget[3] = {8000 * MB, 12000 * MB, 210 * MB};
+    CHECK_EQ(mapped_buffer_types(mp, used, budget, 16 * MB, false), 0u);        // room: the device's own order
+    CHECK_EQ(mapped_buffer_types(mp, used, budget, 16 * MB, true), 2u);         // [gfx] upload_memory = system
+    used[2] = 208 * MB;
+    CHECK_EQ(mapped_buffer_types(mp, used, budget, 64 << 10, false), 2u);
+    used[2] = 220 * MB;                                                          // over the budget
+    CHECK_EQ(mapped_buffer_types(mp, used, budget, 64 << 10, false), 2u);
+    mp.memoryHeaps[2].size = 8192 * MB;                                          // resizable BAR: the whole video memory, VMA decides
+    CHECK_EQ(mapped_buffer_types(mp, used, budget, 64 << 10, false), 0u);
+    mp.memoryHeaps[2].size = 214 * MB;
+    mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;       // nothing else is mapped: no restriction
+    CHECK_EQ(mapped_buffer_types(mp, used, budget, 64 << 10, false), 0u);
+
+    CHECK(!vram_tight(7000 * MB, 8000 * MB, false));
+    CHECK(vram_tight(7600 * MB, 8000 * MB, false));
+    CHECK(vram_tight(7100 * MB, 8000 * MB, true));                               // stays until there is room again
+    CHECK(!vram_tight(6900 * MB, 8000 * MB, true));
+    CHECK(vram_tight(9000 * MB, 8000 * MB, false));
+    CHECK(!vram_tight(100 * MB, 0, true));                                       // no budget known
+}
+
+namespace {
+int g_relief_calls = 0, g_relief_last = -1;
+bool relief(int step) {
+    ++g_relief_calls;
+    g_relief_last = step;
+    return true;
+}
+}  // namespace
+
+NXTEST(no_video_memory_asks_for_relief_then_takes_system_memory) {
+    EnvOverride limit("NXRT_GFX_VRAM_LIMIT_MB", "64");
+    auto dev = make_device();
+    REQUIRE(dev != nullptr);
+    dev->set_memory_relief(&relief);
+    ImageDesc d;
+    d.format = VK_FORMAT_R8G8B8A8_UNORM;
+    d.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    d.width = d.height = 256;
+    d.name = "target";
+    Image img;
+    fault_arm(Fault::DeviceMemory, 1);                    // the first attempt only
+    CHECK_EQ(static_cast<int>(dev->create_image(d, &img)), static_cast<int>(VK_SUCCESS));
+    CHECK_EQ(g_relief_calls, 1);
+    dev->destroy_image(img);
+    fault_disarm_all();
+
+    g_relief_calls = 0;
+    d.width = d.height = 8192;                             // 256 MiB: over the limit for real
+    std::string why;
+    const VkResult r = dev->create_image(d, &img, &why);
+    CHECK_EQ(g_relief_calls, 2);
+    CHECK_EQ(g_relief_last, 1);
+    if (r == VK_SUCCESS) dev->destroy_image(img);          // a device whose images can be in system memory has it there
+    else CHECK_EQ(static_cast<int>(r), static_cast<int>(VK_ERROR_OUT_OF_DEVICE_MEMORY));
+    Buffer copy;                                           // a device-local copy is not made in system memory
+    CHECK(dev->create_buffer(256ull << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, MemoryUse::GpuOnlyDedicated, &copy, "copy") != VK_SUCCESS);
+    CHECK_EQ(dev->memory_stats().allocations, 0u);
+    CHECK_EQ(dev->validation_stats().errors, 0ull);
 }

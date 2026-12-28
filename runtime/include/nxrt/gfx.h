@@ -83,6 +83,9 @@ struct ImageDesc {
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VkImageCreateFlags flags = 0;
+    // Every format a view of a mutable image will have, its own included (count 0: not known). With the list the driver may keep the image compressed.
+    VkFormat view_formats[6] = {};
+    uint32_t view_format_count = 0;
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
     bool create_view = true;              // a view of the whole image (2D / 2D array / 3D / cube by flags and layer count)
     const char* name = nullptr;           // debug name
@@ -112,6 +115,9 @@ struct FormatCheckStats {
     uint64_t rejected = 0;                // image creations refused before vkCreateImage
 };
 
+// vkGetLatencyTimingsNV has another signature in revision 1 of VK_NV_low_latency2 (Windows drivers up to 546.31): it must not be called there.
+constexpr bool reflex_has_timings(uint32_t extension_revision) { return extension_revision >= 2; }
+
 struct DeviceFeatures {
     bool subgroup_size_control = false, compute_full_subgroups = false;
     bool bc = false, astc_ldr = false, etc2 = false;          // textureCompression*: enabled on the device
@@ -126,7 +132,8 @@ struct DeviceFeatures {
     bool depth_bias_control_force_unorm = false;   // VK_EXT_depth_bias_control (depthBiasControl + leastRepresentableValueForceUnormRepresentation)
     bool early_and_late_fragment_tests_amd = false;
     bool attachment_feedback_loop_layout = false;
-    bool extended_dynamic_state3 = false, vertex_input_dynamic_state = false;
+    bool extended_dynamic_state = false, extended_dynamic_state3 = false, vertex_input_dynamic_state = false;
+    bool vertex_attribute_divisor = false;    // VK_KHR/EXT_vertex_attribute_divisor
     bool graphics_pipeline_library = false;   // VK_EXT_graphics_pipeline_library (pipelines linked from separately compiled parts, S24)
     bool external_memory_host = false, push_descriptor = false;
     bool full_screen_exclusive = false;       // VK_EXT_full_screen_exclusive (Windows): swapchains say exclusive mode is not allowed
@@ -144,6 +151,7 @@ struct DeviceFeatures {
     bool hdr_metadata = false;            // VK_EXT_hdr_metadata
     bool present_id = false;              // VK_KHR_present_id (feature presentId)
     bool low_latency2 = false;            // VK_NV_low_latency2 (NVIDIA Reflex)
+    bool low_latency2_timings = false;    // its vkGetLatencyTimingsNV can be called (reflex_has_timings)
     bool anti_lag = false;                // VK_AMD_anti_lag (AMD Anti-Lag 2)
     bool memory_budget = false;           // VK_EXT_memory_budget
     bool device_fault = false;            // VK_EXT_device_fault
@@ -176,6 +184,9 @@ public:
     VkQueue queue() const { return queue_; }
     uint32_t queue_family() const { return queue_family_; }
     std::mutex& queue_mutex() { return queue_mutex_; }              // hold while calling vkQueueSubmit / vkQueuePresentKHR
+    // [gfx] present_queue: a queue of its own for vkQueuePresentKHR, with its own lock; else null (presents go to queue()).
+    VkQueue present_queue() const { return present_queue_; }
+    std::mutex& present_queue_mutex() { return present_queue_mutex_; }
     VmaAllocator allocator() const { return vma_; }
     VkSurfaceKHR surface() const { return surface_; }              // null when headless
     bool headless() const { return surface_ == VK_NULL_HANDLE; }
@@ -212,6 +223,12 @@ public:
 
     // Sticky device-lost state shared across NVN and Renderer. The first VK_ERROR_DEVICE_LOST logs fault info (if VK_EXT_device_fault is enabled).
     bool device_lost() const;
+    // Asked when no video memory is left for an image or a buffer, before system memory is used: step 0 frees what is no longer needed, step 1 also
+    // waits for the GPU. True when it is worth another try. Called on the thread that wanted the memory; null: nobody to ask.
+    using MemoryRelief = bool (*)(int step);
+    void set_memory_relief(MemoryRelief fn);
+    // Use and budget of the largest device-local heap, read from the driver now. False without a budget to read.
+    bool vram_usage(uint64_t* used, uint64_t* budget) const;
     bool note_device_lost(VkResult r, const char* where);
     std::string query_device_fault() const;
     void cmd_checkpoint(VkCommandBuffer cb, const char* tag) const;
@@ -242,6 +259,8 @@ private:
     uint32_t queue_family_ = 0;
     uint32_t timestamp_valid_bits_ = 0;
     mutable std::mutex queue_mutex_;
+    std::mutex present_queue_mutex_;                                // lock order: queue_mutex_ first
+    VkQueue present_queue_ = VK_NULL_HANDLE;
     VmaAllocator vma_ = nullptr;
     VmaPool stream_tex_pool_ = nullptr;   // [gfx] vma_tex_pool; null when off or unsupported
     VkPhysicalDeviceProperties props_ = {};
@@ -301,13 +320,15 @@ class Renderer {
 public:
     static std::unique_ptr<Renderer> create(Device& dev, const RendererDesc& desc, std::string* error = nullptr);
     ~Renderer();
+    Device& device() const;
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
     // Starts a frame: waits for the frame slot, picks up a window resize (recreates the swapchain), acquires an image, starts
     // the command buffer (GPU timestamp 0) and puts the image in COLOR_ATTACHMENT_OPTIMAL. Returns false when there is nothing
     // to draw (window minimised / zero extent, swapchain being recreated): the caller waits for events and tries again.
-    bool begin_frame(FrameInfo* out);
+    // before_wait: called at most once, when this call is about to wait for the GPU or the display (work the caller holds back can go out first).
+    bool begin_frame(FrameInfo* out, void (*before_wait)() = nullptr);
     // Command buffers that go to the GPU in end_frame's own vkQueueSubmit2, before the frame's command buffer, and a timeline value
     // that submission signals: one kernel submission for a frame's work and its present. They wait for the swapchain image with the rest.
     struct SubmitPrefix {

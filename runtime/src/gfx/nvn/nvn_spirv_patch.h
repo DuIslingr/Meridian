@@ -94,6 +94,10 @@ uint32_t spirv_output_components(const uint32_t* words, size_t count);
 // Moves the fragment output at Location 1 to Location 0, Index 1. False (out untouched) when the module has no such output.
 bool spirv_dual_source_output(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 
+// The alpha test, which Vulkan does not have: before the entry point returns, the fragment is discarded unless `alpha FUNC ref` holds for the
+// fourth component of the output at Location 0 (func: NVNalphaFunc, 1 never .. 7 greater or equal). False (out untouched) without such an output.
+bool spirv_alpha_test(const std::vector<uint32_t>& in, uint32_t func, uint32_t ref_bits, std::vector<uint32_t>& out);
+
 // A fragment shader of a pass without colour attachments (keep_mask == 0), or with fewer bound colour attachments than declared:
 // every Location output whose bit is not in `keep_mask` becomes a private variable (the Location/Index/Component decorations go, and
 // the entry point's interface loses it before SPIR-V 1.4). Built-in outputs (FragDepth, SampleMask) are preserved.

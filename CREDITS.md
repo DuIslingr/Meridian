@@ -91,6 +91,42 @@ Authors: leitoga
 | [kuraeow/ultratears](https://github.com/kuraeow/ultratears), exclusive monitor | GPL-3.0-or-later | 03bced5 |
 | [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp), code caves | GPL-3.0-or-later | a741325 by KazimeirzOdnowiciel |
 | [seedds/nxnative](https://github.com/seedds/nxnative) | MIT | Opus handling, used by the Xenoblade game modules |
+| [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp) | GPL-3.0-or-later | 30674ac9e: masked clears built for the pass's real formats |
+| [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0-or-later | 4085c9a: sample count of passes without a first colour target |
+| [OpenSmash-Ultimate/ssbu-recomp](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | GPL-3.0-or-later | edb7f65c: order between a texture clear and what follows |
+| [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 04a8bc894f: ClearTexture keeps to its region and channel mask |
+| [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | 67713f642: vertex strides set again after a pipeline of the back end's own |
+| [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp) | GPL-3.0-or-later | 30674ac9e: alpha of RGBX targets in blending |
+| [didslima/PokeV-Recomp](https://github.com/didslima/PokeV-Recomp) | MIT | vertex divisors above 1 |
+| [CheezerWheezer/CheezyEmu](https://github.com/CheezerWheezer/CheezyEmu) | GPL-3.0-or-later | 45d3b1b84b: comparing samplers in plain samples |
+| [Revivedx/SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) | MIT | 5c5eea3c57: the feature behind the dynamic states, for RADV |
+| [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | 5756970ce: no draw without its descriptor sets |
+| [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0-or-later | 39a68b2: order of an occlusion report |
+| [AngeloAscheri/mario-tennis-fever-recomp](https://github.com/AngeloAscheri/mario-tennis-fever-recomp) | MIT | 726b880: viewports beyond the GPU's limits (log) |
+| [jaigner-hub/metroid-prime-4-recomp](https://github.com/jaigner-hub/metroid-prime-4-recomp) | MIT | 7a8cf3b7, 66ce880e: depth-stencil texels in buffers (D24S8) |
+| [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | c3375cb189: depth-stencil texels in buffers (D32S8) |
+| [wharlewts/xc2-recomp](https://github.com/wharlewts/xc2-recomp) | MIT | d53cb78c53: a refused present submission no longer stops the picture |
+| [adriadam10/mkw-recomp](https://github.com/adriadam10/mkw-recomp) | MIT | b2cc2e7b9: failed command buffer recordings |
+| [jaigner-hub/metroid-prime-4-recomp](https://github.com/jaigner-hub/metroid-prime-4-recomp) | MIT | e6b5ba7c: pace and wording of swapchain retries |
+| [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | 5756970ce: saving a very large pipeline cache |
+| [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | MIT | 8dc6d0c59: Reflex timings on old NVIDIA drivers |
+| [sostenesfreitas/ocarina-recomp](https://github.com/sostenesfreitas/ocarina-recomp) | GPL-3.0-or-later | da26a8726: quarantine of pipelines that crash the driver's compiler |
+| [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | 6918a9e05: a lost GPU reported to the game (as a setting) |
+| [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | a5a89cd3e, 2adc9521f: memory budget in the allocator, a nearly full small BAR heap is passed over |
+| [Ivanprestef2/Monado-Reborn](https://github.com/Ivanprestef2/Monado-Reborn) | MIT | 4f6de8f911, c42ab26d4b: caches step down before video memory runs out |
+| [gminustwo/primerecomp](https://github.com/gminustwo/primerecomp) | MIT | b87fa950, 0072a9bd: free, wait and retry when an image finds no video memory; textures without one are tried again |
+| [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | 78c482845e: alpha test as a discard in the fragment shader |
+| [fedebuonco/nxrt](https://github.com/fedebuonco/nxrt) | Unlicense | b9092ee9b2 (values from nxnative, MIT): NVN version by the game's SDK; dd3a259e65: ZCull storage size is not 0 |
+| [Revivedx/SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) | MIT | 4afca846b2: the view formats of an image in a list |
+| [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | d8528dcaa3: the same for colour targets |
+| [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) | no licence: idea only | ef897891d: held submissions go out before a present that waits or is left out |
+| [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | no licence: idea only | 815865fc9: the render thread sends its own batch before waiting for it |
+| [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | edcb13d044: game barriers that order nothing in Vulkan |
+| [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp) | GPL-3.0-or-later | 3732d6b25: storage images that are only read do not count as written |
+| [BluetufieBugado/SuperMarioWonderRecomp](https://github.com/BluetufieBugado/SuperMarioWonderRecomp) | MIT | 4a992630: zeros past the end of a vertex stream |
+| [CheezerWheezer/CheezyEmu](https://github.com/CheezerWheezer/CheezyEmu) | GPL-3.0-or-later | c08bd7432b: robust storage reads (as a setting) |
+| [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | b1f1bb3b0: small dispatches work in the pool |
+| [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | 1da87a642d: presents on a queue of their own (as a setting) |
 
 ## Ideas, without code
 

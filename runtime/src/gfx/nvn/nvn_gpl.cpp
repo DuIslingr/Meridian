@@ -237,7 +237,7 @@ VkPipeline build_pre(VkShaderModule vs, VkShaderModule gs, const ProgLayout& pl,
     uint32_t n = 0;
     auto add = [&](VkShaderStageFlagBits bit, VkShaderModule m) {
         if (!m) return;
-        st[n] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
+        st[n] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stage_robustness()};
         st[n].stage = bit;
         st[n].module = m;
         st[n].pName = "main";
@@ -269,7 +269,7 @@ VkPipeline build_pre(VkShaderModule vs, VkShaderModule gs, const ProgLayout& pl,
 }
 
 VkPipeline build_fs(VkShaderModule fs, const ProgLayout& pl) {
-    VkPipelineShaderStageCreateInfo st = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
+    VkPipelineShaderStageCreateInfo st = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stage_robustness()};
     st.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     st.module = fs;
     st.pName = "main";
@@ -291,13 +291,14 @@ VkPipeline build_vi(const GraphicsKey& key) {
     VertexInputDesc in;
     key_vertex_input(key, in);
     VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.pNext = in.next();
     vi.vertexBindingDescriptionCount = in.nvb;
     vi.pVertexBindingDescriptions = in.vb;
     vi.vertexAttributeDescriptionCount = in.nva;
     vi.pVertexAttributeDescriptions = in.va;
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = static_cast<VkPrimitiveTopology>(key.topology);
-    VkGraphicsPipelineLibraryCreateInfoEXT li = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, nullptr,
+    VkGraphicsPipelineLibraryCreateInfoEXT li = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, stage_robustness(),
                                                  VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT};
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &li};
     gi.pVertexInputState = &vi;

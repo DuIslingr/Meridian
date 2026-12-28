@@ -231,7 +231,8 @@ bool run_case(Device& dev, MaskClear& mc, int f, uint32_t total, uint32_t attach
         ri.colorAttachmentCount = total;
         ri.pColorAttachments = atts;
         vkCmdBeginRendering(cb, &ri);
-        recorded = mc.record(cb, fi.format, total, attachment, mask, fi.kind, value, rect, 1);
+        const std::vector<VkFormat> fmts(total, fi.format);
+        recorded = mc.record(cb, fmts.data(), total, VK_FORMAT_UNDEFINED, false, attachment, mask, fi.kind, value, rect, 1);
         vkCmdEndRendering(cb);
 
         bars.clear();
@@ -330,18 +331,116 @@ NXTEST(masked_clear_changes_only_masked_channels_inside_rect_on_one_attachment) 
     teardown(r);
 }
 
+// A pass with different colour formats, a slot without an image and a depth-stencil target: the pipeline has to name exactly those.
+NXTEST(masked_clear_in_a_pass_of_mixed_formats_with_depth) {
+    Rig r;
+    REQUIRE(make_rig(r));
+    const VkFormat fmts[4] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_UINT, VK_FORMAT_UNDEFINED, VK_FORMAT_R16G16B16A16_SFLOAT};
+    const VkFormat depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const uint32_t bpp[4] = {4, 4, 0, 8};
+    Image imgs[5];   // the colour slots, then depth
+    for (int i = 0; i < 5; ++i) {
+        ImageDesc id;
+        id.format = i == 4 ? depth_fmt : fmts[i];
+        if (id.format == VK_FORMAT_UNDEFINED) continue;
+        id.width = kW;
+        id.height = kH;
+        id.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (i == 4 ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        id.name = "mask clear mixed target";
+        REQUIRE(r.dev->create_image(id, &imgs[i]) == VK_SUCCESS);
+    }
+    Buffer rb;
+    const size_t slot = static_cast<size_t>(kW) * kH * 8;
+    REQUIRE(r.dev->create_buffer(slot * 5, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUse::Readback, &rb, "mask clear readback") == VK_SUCCESS);
+    const float one[4] = {1, 1, 1, 1};
+    const uint32_t word[4] = {77, 0, 0, 0};
+    bool recorded = false;
+    REQUIRE(r.dev->submit_once([&](VkCommandBuffer cb) {
+        auto move_all = [&](bool to_read) {
+            std::vector<VkImageMemoryBarrier2> bars;
+            for (int i = 0; i < 5; ++i) {
+                if (!imgs[i]) continue;
+                const VkImageLayout att = i == 4 ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+                b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                b.oldLayout = to_read ? att : VK_IMAGE_LAYOUT_UNDEFINED;
+                b.newLayout = to_read ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : att;
+                b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = imgs[i].image;
+                b.subresourceRange = {i == 4 ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, 1};
+                bars.push_back(b);
+            }
+            barriers(cb, bars);
+        };
+        move_all(false);
+        VkRenderingAttachmentInfo atts[5] = {};
+        for (int i = 0; i < 5; ++i) {
+            atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            atts[i].imageView = imgs[i].view;
+            atts[i].imageLayout = i == 4 ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
+        atts[4].clearValue.depthStencil = {0.25f, 9};
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 4;
+        ri.pColorAttachments = atts;
+        ri.pDepthAttachment = ri.pStencilAttachment = &atts[4];
+        vkCmdBeginRendering(cb, &ri);
+        uint32_t v[4];
+        std::memcpy(v, one, sizeof v);
+        recorded = r.mc.record(cb, fmts, 4, depth_fmt, true, 0, 0x2, 0, v, kFull, 1) &&     // green of the 8-bit target
+                   r.mc.record(cb, fmts, 4, depth_fmt, true, 1, 0x1, 2, word, kFull, 1) &&   // the integer target
+                   r.mc.record(cb, fmts, 4, depth_fmt, true, 3, 0x9, 0, v, kFull, 1);        // red and alpha of the float target
+        vkCmdEndRendering(cb);
+        move_all(true);
+        for (int i = 0; i < 5; ++i) {
+            if (!imgs[i]) continue;
+            VkBufferImageCopy region = {};
+            region.bufferOffset = i * slot;
+            region.imageSubresource = {i == 4 ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, 1};
+            region.imageExtent = {kW, kH, 1};
+            vkCmdCopyImageToBuffer(cb, imgs[i].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &region);
+        }
+    }));
+    CHECK(recorded);
+    r.dev->invalidate_buffer(rb);
+    const uint8_t* base = static_cast<const uint8_t*>(rb.mapped);
+    const uint8_t want0[4] = {0, 255, 0, 0};
+    const uint32_t want1 = 77;
+    const uint16_t want3[4] = {0x3C00, 0, 0, 0x3C00};
+    const float want4 = 0.25f;
+    const void* want[5] = {want0, &want1, nullptr, want3, &want4};
+    for (int i = 0; i < 5; ++i) {
+        if (!imgs[i]) continue;
+        const size_t n = i == 4 ? 4 : bpp[i];
+        uint32_t wrong = 0;
+        for (size_t p = 0; p < static_cast<size_t>(kW) * kH; ++p) wrong += std::memcmp(base + i * slot + p * n, want[i], n) != 0;
+        CHECK_EQ(wrong, 0u);
+    }
+    r.dev->destroy_buffer(rb);
+    for (Image& im : imgs)
+        if (im) r.dev->destroy_image(im);
+    teardown(r);
+}
+
 NXTEST(rejects_bad_arguments_and_draws_nothing_for_empty_masks_or_rects) {
     // No command buffer is needed: these calls return before anything is recorded.
     Rig r;
     REQUIRE(make_rig(r));
     const uint32_t v[4] = {1, 2, 3, 4};
-    const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
-    CHECK(!r.mc.record(VK_NULL_HANDLE, fmt, 0, 0, 0xF, 0, v, kFull, 1));          // no attachments
-    CHECK(!r.mc.record(VK_NULL_HANDLE, fmt, 9, 0, 0xF, 0, v, kFull, 1));          // more than eight
-    CHECK(!r.mc.record(VK_NULL_HANDLE, fmt, 1, 1, 0xF, 0, v, kFull, 1));          // attachment out of range
-    CHECK(!r.mc.record(VK_NULL_HANDLE, fmt, 1, 0, 0xF, 3, v, kFull, 1));          // unknown kind
-    CHECK(!r.mc.record(VK_NULL_HANDLE, fmt, 1, 0, 0xF, 0, v, kFull, 3));          // sample count not a power of two
-    CHECK(r.mc.record(VK_NULL_HANDLE, fmt, 1, 0, 0, 0, v, kFull, 1));             // mask 0: nothing to draw
-    CHECK(r.mc.record(VK_NULL_HANDLE, fmt, 1, 0, 0xF, 0, v, VkRect2D{{0, 0}, {0, 5}}, 1));   // empty rectangle
+    const std::vector<VkFormat> nine(9, VK_FORMAT_R8G8B8A8_UNORM);
+    const VkFormat* fmts = nine.data();
+    CHECK(!r.mc.record(VK_NULL_HANDLE, fmts, 0, VK_FORMAT_UNDEFINED, false, 0, 0xF, 0, v, kFull, 1));          // no attachments
+    CHECK(!r.mc.record(VK_NULL_HANDLE, fmts, 9, VK_FORMAT_UNDEFINED, false, 0, 0xF, 0, v, kFull, 1));          // more than eight
+    CHECK(!r.mc.record(VK_NULL_HANDLE, fmts, 1, VK_FORMAT_UNDEFINED, false, 1, 0xF, 0, v, kFull, 1));          // attachment out of range
+    CHECK(!r.mc.record(VK_NULL_HANDLE, fmts, 1, VK_FORMAT_UNDEFINED, false, 0, 0xF, 3, v, kFull, 1));          // unknown kind
+    CHECK(!r.mc.record(VK_NULL_HANDLE, fmts, 1, VK_FORMAT_UNDEFINED, false, 0, 0xF, 0, v, kFull, 3));          // sample count not a power of two
+    CHECK(r.mc.record(VK_NULL_HANDLE, fmts, 1, VK_FORMAT_UNDEFINED, false, 0, 0, 0, v, kFull, 1));             // mask 0: nothing to draw
+    CHECK(r.mc.record(VK_NULL_HANDLE, fmts, 1, VK_FORMAT_UNDEFINED, false, 0, 0xF, 0, v, VkRect2D{{0, 0}, {0, 5}}, 1));   // empty rectangle
     teardown(r);
 }

@@ -38,6 +38,7 @@
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
 #include "vk_gauges.h"
+#include "vk_fault.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
@@ -82,6 +83,12 @@ struct Slot {
     std::vector<VkCommandBuffer> pros;
     size_t pro_next = 0;
     VkCommandBuffer pro_cur = VK_NULL_HANDLE, pro_final = VK_NULL_HANDLE;
+    bool no_cb = false;                   // `cb` could not be recorded: the submission signals its serial without it
+    // Calls add(command buffer) for what the slot's submission runs, in order.
+    template <class Fn> void commands(Fn add) const {
+        if (pro_final) add(pro_final);
+        if (!no_cb) add(cb);
+    }
 };
 
 enum class Timeline { Render, Present };
@@ -296,7 +303,7 @@ void retire(int64_t budget_ns = 0) {
     }
     // Reclaim completed slots' upload_overflow and extra staging buffers immediately (~2 frames) instead of waiting 72 slots (~2s)
     // for the ring to wrap, preventing multi-GB host-visible memory accumulation during map switches.
-    constexpr size_t kUploadPoolMax = 8;
+    const size_t kUploadPoolMax = vram_is_tight() ? 1 : 8;
     for (Slot& s : g->slots) {
         if (!s.serial || s.serial > done) continue;
         if (!s.upload_overflow.empty()) {
@@ -482,7 +489,8 @@ VkResult queue_submit(const VkSubmitInfo2& si, const char* where) {
             const uint64_t tl = nxrt::hitch_ticks();
             std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
             nxrt::hitch_phase_add(nxrt::kHpRenderLockWait, nxrt::hitch_ticks() - tl);
-            r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
+            r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST
+                : gfx::fault_hit(gfx::Fault::GuestSubmit) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
         }
         const bool memory = r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY;
         if (memory && std::chrono::steady_clock::now() < until) {
@@ -506,29 +514,14 @@ void flush_batch() {
     uint32_t cbi_n = 0;
     const size_t max_cbs = g->batch.size() * 2;
     if (max_cbs > 32) {
-        cbi_heap.reserve(max_cbs);
-        for (size_t i = 0; i < g->batch.size(); i++) {
-            if (g->batch[i]->pro_final) {
-                VkCommandBufferSubmitInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-                info.commandBuffer = g->batch[i]->pro_final;
-                cbi_heap.push_back(info);
-            }
-            VkCommandBufferSubmitInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-            info.commandBuffer = g->batch[i]->cb;
-            cbi_heap.push_back(info);
-        }
+        cbi_heap.resize(max_cbs);
         cbi_ptr = cbi_heap.data();
-        cbi_n = static_cast<uint32_t>(cbi_heap.size());
-    } else {
-        for (size_t i = 0; i < g->batch.size(); i++) {
-            if (g->batch[i]->pro_final) {
-                cbi_stack[cbi_n] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-                cbi_stack[cbi_n++].commandBuffer = g->batch[i]->pro_final;
-            }
-            cbi_stack[cbi_n] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-            cbi_stack[cbi_n++].commandBuffer = g->batch[i]->cb;
-        }
     }
+    for (const Slot* s : g->batch)
+        s->commands([&](VkCommandBuffer c) {
+            cbi_ptr[cbi_n] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+            cbi_ptr[cbi_n++].commandBuffer = c;
+        });
     const uint64_t serial = g->batch.back()->serial;
     VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     sig.semaphore = g->timeline;
@@ -672,6 +665,7 @@ Slot& acquire_slot() {
     s.gp_labels.clear();
     retire(1500000);   // 1.5 ms per-frame teardown budget: spreads scene-switch resource frees smoothly across frames
     vkResetCommandPool(g->dev->device(), s.pool, 0);
+    s.no_cb = false;
     s.pro_next = 0;
     s.pro_cur = s.pro_final = VK_NULL_HANDLE;
     for (VkDescriptorPool p : s.dpools) vkResetDescriptorPool(g->dev->device(), p, 0);
@@ -869,7 +863,7 @@ void Frame::defer(std::function<void()> fn) {
 }
 
 VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
-    if (g->dev->device_lost()) return VK_NULL_HANDLE;
+    if (g->dev->device_lost() || gfx::fault_hit(gfx::Fault::DescriptorSet)) return VK_NULL_HANDLE;
     Slot& s = *static_cast<Slot*>(slot);
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (s.dpool_cur >= s.dpools.size()) {
@@ -903,6 +897,23 @@ VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
 
 // ---- general helpers ---------------------------------------------------------------------------------------------------
 bool on_render_thread() { return g && t_render_thread; }
+// Device::set_memory_relief. Off the render thread nothing can be freed: the command buffers and the deferred releases are the render thread's.
+bool relieve_memory(int step) {
+    if (!g || !on_render_thread()) return false;
+    if (step == 1) {
+        // The wait is a hitch, and what the GPU can free is freed by the first: at most one a second.
+        static std::chrono::steady_clock::time_point next{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next || g->dev->device_lost()) return false;
+        next = now + std::chrono::seconds(1);
+        wait_serial_blocking(g->flushed);
+    }
+    reserve_drop();
+    retire();
+    for (auto& b : g->upload_pool) g->dev->destroy_buffer(b);
+    g->upload_pool.clear();
+    return true;
+}
 gfx::Device& device() { return *g->dev; }
 VkDevice vkdev() { return g->dev->device(); }
 Counters& counters() { return g->ctr; }
@@ -1143,6 +1154,60 @@ VkCommandBuffer end_prologue(Slot& s) {
     return vkEndCommandBuffer(c) == VK_SUCCESS ? c : VK_NULL_HANDLE;
 }
 
+// Opens the slot's command buffer; with memory short, once more after a pause.
+bool begin_commands(Slot& s) {
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    for (int tries = 0; tries < 2; ++tries) {
+        if (!gfx::fault_hit(gfx::Fault::BeginCommands) && vkBeginCommandBuffer(s.cb, &bi) == VK_SUCCESS) return true;
+        vkResetCommandPool(g->dev->device(), s.pool, VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
+// The slot's command buffer cannot be submitted: its commands are lost, and the submission signals its serial without it, so every wait for the
+// serial (fences, the game's syncs, the slot's next use) returns.
+void drop_commands(Slot& s) {
+    s.no_cb = true;
+    s.timed = false;
+    s.gp_n = 0;
+    s.gp_labels.clear();
+}
+
+// Queues what the slot recorded for the next batch (or, unsignalled, submits it on its own).
+uint64_t finish_recording(Slot& s, uint64_t serial, bool unsignalled, std::chrono::steady_clock::time_point t0) {
+    if (!unsignalled) {
+        s.serial = serial;
+        g->submitted = serial;
+        g->last_submitted.store(serial);
+        g->recording = 0;
+        g->batch.push_back(&s);
+        if (g->batch.size() >= g->batch_max) flush_batch();
+        g->ctr.submit_replay_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+        return serial;
+    }
+    flush_batch();      // debug path: submitted on its own, after everything recorded before it, signalling nothing
+    VkCommandBufferSubmitInfo cbi[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
+    uint32_t ncb = 0;
+    s.commands([&](VkCommandBuffer c) { cbi[ncb++].commandBuffer = c; });
+    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.commandBufferInfoCount = ncb;
+    si.pCommandBufferInfos = cbi;
+    VkResult r;
+    {
+        nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
+        r = queue_submit(si, "nvn sync submit(vkQueueSubmit2)");
+        if (r == VK_SUCCESS) {                                   // nothing else tells when it is done
+            std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
+            vkQueueWaitIdle(g->dev->queue());
+        }
+    }
+    g->recording = 0;
+    s.serial = 0;
+    return serial;
+}
+
 uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint64_t serial = 0) {
     if (g->dev->device_lost()) {
         if (!serial) {
@@ -1179,9 +1244,12 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     f.cb = s.cb;
     f.serial = serial;
     f.slot = &s;
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(s.cb, &bi);
+    static std::atomic<int> told{0};
+    if (!begin_commands(s)) {
+        if (told++ < 10) NXLOG_E(kTag, "submission %llu: no command buffer (out of memory): its commands are dropped", static_cast<unsigned long long>(serial));
+        drop_commands(s);
+        return finish_recording(s, serial, unsignalled, t0);
+    }
     const uint32_t qi = static_cast<uint32_t>(&s - g->slots) * 2;
     if (g->gpool) {
         vkCmdResetQueryPool(s.cb, g->gpool, static_cast<uint32_t>(&s - g->slots) * kGpMax, kGpMax);
@@ -1200,53 +1268,23 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         test_throw(g_test_records);
         record(f);
     } catch (const std::exception& e) {
-        // An empty command buffer still signals the serial, so every wait for it (fences, the game's syncs, slot reuse) returns.
         NXLOG_E(kTag, "submission %llu: recording threw (%s): its commands are dropped, an empty submission signals it",
                 static_cast<unsigned long long>(serial), e.what());
         replay_abort_submit();
-        vkResetCommandPool(g->dev->device(), s.pool, 0);
-        s.pro_next = 0;
-        s.pro_cur = s.pro_final = VK_NULL_HANDLE;
-        vkBeginCommandBuffer(s.cb, &bi);
-        s.timed = false;
-        s.gp_n = 0;
-        s.gp_labels.clear();
+        s.pro_cur = VK_NULL_HANDLE;      // left as it is until the slot's pool is reset
+        drop_commands(s);
         aborted = true;
     }
     if (g->gpool && !aborted) gpass_stamp(f, "tail", 0);
     if (g->qpool && !aborted) vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qpool, qi + 1);
-    vkEndCommandBuffer(s.cb);
+    if (!aborted && (gfx::fault_hit(gfx::Fault::EndCommands) || vkEndCommandBuffer(s.cb) != VK_SUCCESS)) {
+        // out of memory somewhere in the recording
+        if (told++ < 10) NXLOG_E(kTag, "submission %llu: its commands could not be recorded (out of memory) and are dropped", static_cast<unsigned long long>(serial));
+        replay_abort_submit();
+        drop_commands(s);
+    }
     s.pro_final = end_prologue(s);
-    if (!unsignalled) {
-        s.serial = serial;
-        g->submitted = serial;
-        g->last_submitted.store(serial);
-        g->recording = 0;
-        g->batch.push_back(&s);
-        if (g->batch.size() >= g->batch_max) flush_batch();
-        g->ctr.submit_replay_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
-        return serial;
-    }
-    flush_batch();      // debug path: submitted on its own, after everything recorded before it, signalling nothing
-    VkCommandBufferSubmitInfo cbi[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
-    uint32_t ncb = 0;
-    if (s.pro_final) cbi[ncb++].commandBuffer = s.pro_final;
-    cbi[ncb++].commandBuffer = s.cb;
-    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.commandBufferInfoCount = ncb;
-    si.pCommandBufferInfos = cbi;
-    VkResult r;
-    {
-        nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
-        r = queue_submit(si, "nvn sync submit(vkQueueSubmit2)");
-        if (r == VK_SUCCESS) {                                   // nothing else tells when it is done
-            std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
-            vkQueueWaitIdle(g->dev->queue());
-        }
-    }
-    g->recording = 0;
-    s.serial = 0;
-    return serial;
+    return finish_recording(s, serial, unsignalled, t0);
 }
 
 }  // namespace
@@ -1324,10 +1362,7 @@ bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::S
         if (g) { p->wait = g->timeline; p->wait_value = g->flushed; }
     } else {
         cmds->clear();
-        for (Slot* s : g->batch) {
-            if (s->pro_final) cmds->push_back(s->pro_final);
-            cmds->push_back(s->cb);
-        }
+        for (const Slot* s : g->batch) s->commands([&](VkCommandBuffer c) { cmds->push_back(c); });
         p->cmds = cmds->data();
         p->count = static_cast<uint32_t>(cmds->size());
         p->timeline = g->timeline;
@@ -1459,6 +1494,12 @@ void finish() {
     });
 }
 
+bool lost_for_game(uint64_t serial) {
+    if (!g || !g->dev->device_lost() || g->completed.load() >= serial) return false;
+    static const bool report = nxrt::config_get_str("nvn", "gpu_lost", "hide") == "report";
+    return report;
+}
+
 bool serial_done(uint64_t serial) {
     if (!g || !serial) return true;
     if (g->dev->device_lost()) return true;
@@ -1519,7 +1560,9 @@ int presents_since(uint64_t serial);   // below, beside the frame history
 bool wait_serial(uint64_t serial, uint64_t timeout_ns) {
     if (!g || !serial || g->dev->device_lost() || serial_done(serial)) return true;
     if (timeout_ns == 0) return false;
-    want_flush(serial);
+    // The render thread flushes at the request of others; its own wait would be for work it still holds.
+    if (!on_render_thread()) want_flush(serial);
+    else if (serial > g->flushed) flush_batch();
     NXFT("sync.wait");
     nxrt::HitchTimer ht(nxrt::kHpGameSyncWait);
     g_wait_serial.store(serial);
@@ -1594,6 +1637,7 @@ void present(Window* window, int index) {
     NXFT("present.call");
     nxrt::hitch_note_game_present();
     gpu::vram_log_periodic();
+    gpu::vram_sample();
     {
         std::lock_guard<std::mutex> lk(g->pmu);
         g->last_window = Ref<Window>::share(window);
@@ -1742,6 +1786,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     if (g) return g->dev == &dev;
     auto* gp = new Gpu();
     gp->dev = &dev;
+    dev.set_memory_relief(&relieve_memory);
     gp->rend = rend;
     gp->limiter = limiter;
     gp->keep_aspect.store(keep_aspect, std::memory_order_relaxed);

@@ -161,9 +161,9 @@ std::string io_text(const ShaderInfo* s) {
     return o;
 }
 
-// The record of a key; false when it cannot be recorded (tessellation or no shader hash).
+// The record of a key; false when it cannot be recorded (tessellation, an alpha test, or no shader hash).
 bool rec_of(const GraphicsKey& key, Rec* r) {
-    if (key.tess[0] || key.tess[1]) return false;
+    if (key.tess[0] || key.tess[1] || key.alpha_func) return false;
     std::memset(r, 0, sizeof *r);
     for (int i = 0; i < 3; ++i) r->h[i] = key.stage[i] ? parse_hash(key.stage[i]->hash) : 0;
     if (!r->h[0]) return false;

@@ -32,8 +32,11 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/extras.h"
 #include "nxrt/game.h"
+#include "nxrt/memory.h"
+#include "nxrt/module.h"
 #include "nxrt/movie_vdec.h"
 #include "nvn_abi.h"
+#include "nvn_api_version.h"
 #include "nvn_cmd.h"
 #include "nvn_gpu.h"
 #include "nvn_gpu_internal.h"
@@ -113,6 +116,23 @@ constexpr int kNvn2InfoFrom0x62[] = {
 };
 static_assert(sizeof kNvn2InfoFrom0x62 / sizeof(int) == 0xAA - 0x62);
 
+// [nvn] api_version, else by the SDK the game was built with (its sdk module names it).
+const ApiVersion& switch1_api_version() {
+    static const ApiVersion v = [] {
+        int sdk = 0;
+        for (const Module* m : modules()) {
+            const std::string& name = m->name();       // "sdk", "nnSdk"; not "subsdk0"
+            if ((name.find("sdk") == std::string::npos && name.find("Sdk") == std::string::npos) || name.find("subsdk") != std::string::npos) continue;
+            if (m->size() && mem::is_mapped(m->base(), m->size())) sdk = sdk_major_in({reinterpret_cast<const char*>(m->base()), static_cast<size_t>(m->size())});
+            if (sdk) break;
+        }
+        const ApiVersion a = api_version_for(sdk, config_get_str("nvn", "api_version", "auto"));
+        NXLOG_I(kTag, "NVN API version %d.%d (the game's SDK: %d)", a.major, a.minor, sdk);
+        return a;
+    }();
+    return v;
+}
+
 void nvnDeviceGetInteger(const NVNdevice* device, NVNdeviceInfo info, int* out) {
     if (!out) return;
     (void)device;   // the values do not depend on the device (the game asks before and after nvnDeviceInitialize)
@@ -141,6 +161,10 @@ void nvnDeviceGetInteger(const NVNdevice* device, NVNdeviceInfo info, int* out) 
             *out = minor >= 40 ? kNvn2InfoFrom0x62[i - 0x62] : 0;
             return;
         }
+    } else if (info == NVN_DEVICE_INFO_API_MAJOR_VERSION || info == NVN_DEVICE_INFO_API_MINOR_VERSION) {
+        const ApiVersion& v = switch1_api_version();
+        *out = info == NVN_DEVICE_INFO_API_MAJOR_VERSION ? v.major : v.minor;
+        return;
     }
     *out = device_info_value(static_cast<int>(info));
 }
@@ -351,6 +375,7 @@ NVNwindowAcquireTextureResult acquire_texture(be::Window* w, NVNsync* sync, int*
         return on;
     }();
     if (slot_serial && wait_on) be::gpu::wait_serial(slot_serial, UINT64_MAX);
+    if (be::gpu::lost_for_game()) return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR;
     if (index) *index = slot;
     if (be::Sync* s = be::host_of<be::Sync>(sync)) {
         const uint64_t ser = nvn2_sync_scope() ? slot_serial : be::gpu::last_serial();
@@ -412,7 +437,7 @@ NVNqueueAcquireTextureResult nvnQueueAcquireTexture(NVNqueue* queue, NVNwindow* 
 }
 
 NVNqueueGetErrorResult nvnQueueGetError(NVNqueue*, NVNqueueErrorInfo*) {
-    return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
+    return be::gpu::lost_for_game() ? NVN_QUEUE_GET_ERROR_RESULT_GPU_ERROR_UNKNOWN : NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
 }
 
 size_t nvnQueueGetTotalCommandMemoryUsed(NVNqueue*) { return 0; }
@@ -464,11 +489,13 @@ NVNsyncWaitResult nvnSyncWait(const NVNsync* sync, uint64_t timeout_ns) {
     const be::Sync* s = be::host_of<be::Sync>(sync);
     if (!s || !s->armed.load()) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     const uint64_t serial = s->serial.load();
+    if (serial && be::gpu::lost_for_game(serial)) return NVN_SYNC_WAIT_RESULT_FAILED;
     if (serial == 0 || be::gpu::serial_done(serial)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     const auto t0 = GuestNvnProf::clk::now();
     const bool ok = be::gpu::wait_serial(serial, timeout_ns);
     t_gprof.sync_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(GuestNvnProf::clk::now() - t0).count();
     ++t_gprof.syncs;
+    if (be::gpu::lost_for_game(serial)) return NVN_SYNC_WAIT_RESULT_FAILED;      // lost while it waited
     return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
 }
 

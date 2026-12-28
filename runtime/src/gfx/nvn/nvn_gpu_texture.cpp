@@ -261,14 +261,26 @@ bool can_bind_integer_view(VkFormat f) {
     }
 }
 
-// Same image family: the format itself, its sRGB / UNORM partner, or a raw-bit alias of the same size, on a mutable image.
-bool format_view_ok(const TexGpu& g, VkFormat fmt) {
-    if (fmt == g.format) return true;
-    if (!g.mutable_fmt) return false;
-    if (srgb_partner(g.format) == fmt) return true;
-    if (view_reinterpret_on() && unorm_alias(g.format) == fmt) return true;
-    return bit_alias_class(g.format) && (fmt == float_alias(g.format) || fmt == uint_alias(g.format) || fmt == sint_alias(g.format));
+// The formats a colour image of format f is viewed as: its own, its sRGB / UNORM partner, the raw-bit aliases of the same size. Views are only
+// made of these (format_view_ok) and the image is created with exactly this list (make_desc), so the two cannot differ.
+struct ViewFormats {
+    VkFormat f[6] = {};
+    uint32_t n = 0;
+    bool has(VkFormat x) const { return std::find(f, f + n, x) != f + n; }
+    void add(VkFormat x) { if (x != VK_FORMAT_UNDEFINED && !has(x)) f[n++] = x; }
+};
+ViewFormats view_formats_of(VkFormat f) {
+    ViewFormats v;
+    v.add(f);
+    v.add(srgb_partner(f));
+    v.add(float_alias(f));
+    v.add(uint_alias(f));
+    v.add(sint_alias(f));
+    if (view_reinterpret_on()) v.add(unorm_alias(f));
+    return v;
 }
+
+bool format_view_ok(const TexGpu& g, VkFormat fmt) { return fmt == g.format || (g.mutable_fmt && view_formats_of(g.format).has(fmt)); }
 
 // A promoted image answers the 8-bit RGBA formats the game asks for (its sRGB and UNORM views) with its own format: the values are linear floats.
 VkFormat promoted_view_format(const TexGpu& g, VkFormat f) {
@@ -359,6 +371,14 @@ gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, 
     d.samples = static_cast<VkSampleCountFlagBits>(s.samples);
     d.create_view = false;
     d.name = "nvn texture";
+    // [nvn] image_format_list (default on): a mutable image without the list loses its colour compression on AMD (before RDNA 3) and Intel. Not for
+    // depth-stencil images: the format of their stencil view may not stand in a list with the image's own.
+    static const bool list = nxrt::config_get_bool("nvn", "image_format_list", true);
+    if (list && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && fmt != VK_FORMAT_D24_UNORM_S8_UINT && fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) {
+        const ViewFormats v = view_formats_of(fmt);
+        std::copy(v.f, v.f + v.n, d.view_formats);
+        d.view_format_count = v.n;
+    }
     return d;
 }
 
@@ -577,6 +597,8 @@ bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* w
 
 
 // ---- creation -------------------------------------------------------------------------------------------------------------
+std::vector<Ref<Texture>> g_no_memory;          // textures whose image found no memory (render thread; tex_retry_failed)
+
 // Makes the image of t (or the failed marker when no format works). Stores the result in t->gpu, which is never null afterwards.
 TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     auto* g = new TexGpu();
@@ -720,8 +742,13 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         }
     }
     std::string why2;
-    if (device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2) != VK_SUCCESS) {
+    if (const VkResult r = device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2); r != VK_SUCCESS) {
         g->scale = 1.0f;
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            g_no_memory.push_back(Ref<Texture>::share(t));
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) >= 20) { g->failed = true; return g; }      // the same textures come back once a second
+        }
         return fail("create_image: " + why2);
     }
     if (g->scale != 1.0f) g_scaled_tex_count.fetch_add(1, std::memory_order_relaxed);
@@ -1809,6 +1836,7 @@ static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gf
                                     : VK_FILTER_NEAREST;
         vkCmdBlitImage(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ni.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()),
                        regions.data(), filter);
+        memory_barrier(f.cb);      // the image stays in the layout of the blit: a copy or clear that follows needs no layout change
         nl = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     }
     gfx::Image old = g->img;
@@ -2552,6 +2580,11 @@ VkFormat tex_attachment_format(Texture* t, VkFormat view_format, bool keep_forma
     return g ? attachment_format_of(*g, promoted_view_format(*g, view_format), keep_format) : VK_FORMAT_UNDEFINED;
 }
 
+bool tex_is_attachment(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    return g && (g->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+}
+
 bool tex_has_storage(Texture* t) {
     TexGpu* g = tex_or_null(t);
     return g && (g->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
@@ -2751,6 +2784,22 @@ void tex_release(Texture* t) {
     }
 }
 
+// Once per presented frame, between submissions. Memory runs short for a while (an area change holds the old and the new one), so once a second the
+// textures that got none lose their failed marker, and the next use makes the image.
+void tex_retry_failed() {
+    static uint32_t frames = 0;
+    if (g_no_memory.empty() || ++frames % 60 != 0) return;
+    std::vector<Ref<Texture>> list;
+    list.swap(g_no_memory);
+    for (const Ref<Texture>& t : list) {
+        TexGpu* g = t->gpu;
+        if (!g || !g->failed || t->destroyed.load()) continue;
+        t->gpu = nullptr;
+        tex_destroy(g);
+        pool_texture_remade(t.get());
+    }
+}
+
 void tex_destroy(TexGpu* g) {
     if (!g) return;
     if (--g->refs > 0) return;   // another texture object over the same storage still uses the image
@@ -2789,6 +2838,7 @@ TexStats tex_stats() {
 void tex_shutdown() {
     texup::shutdown();                // the cache upgrade threads stop (their work is dropped, never half written)
     texprep::release_staging();       // upload buffers of finished background results belong to the device that is going away
+    g_no_memory.clear();
     std::vector<TexGpu*> left;
     {
         std::lock_guard<std::mutex> lk(g_live_mu);

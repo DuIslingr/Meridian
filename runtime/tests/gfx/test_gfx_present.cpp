@@ -3,7 +3,13 @@
 // Reference image: tests/data/gfx/test_scene_640x360_f60.png, made by the screenshot test with NXRT_GFX_UPDATE_REF=1 on the RTX 3080.
 #include <SDL3/SDL.h>
 
+#include <chrono>
+#include <thread>
+
 #include "gfx_test_util.h"
+#include "nxrt/config.h"
+#include "swapchain_retry.h"
+#include "vk_fault.h"
 NXTEST_GROUP(gfx_present)
 
 using namespace gfxtest;
@@ -171,3 +177,125 @@ NXTEST(fullscreen_toggle_recreates_the_swapchain) {
     CHECK(r.renderer.swapchain_creates >= 3);
 }
 
+
+// A presented frame whose submission the driver refuses: the frame is left out and the picture goes on, instead of waiting for ever for a fence
+// nothing signals.
+NXTEST(presents_go_on_after_a_refused_submission) {
+    for (const bool window : {false, true}) {
+        SceneRunDesc d = base_desc();
+        d.headless = !window;
+        d.width = 320;
+        d.height = 180;
+        d.frames = 60;
+        d.per_frame = [last = ~0ull](uint64_t frame, Renderer&) mutable {
+            using nxrt::gfx::Fault;
+            if (frame == last) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); return; }      // the frame before was left out: again
+            last = frame;
+            // the retry succeeds; the frame is given up but its slot is drained; the drain fails too; no command buffer
+            if (frame == 10) nxrt::gfx::fault_arm(Fault::PresentSubmit, 1, 2);
+            if (frame == 20 || frame == 30) nxrt::gfx::fault_arm(Fault::PresentSubmit, 1, 1000000);
+            if (frame == 21 || frame == 31) nxrt::gfx::fault_disarm_all();
+            if (frame == 40) nxrt::gfx::fault_arm(Fault::BeginCommands, 1);
+        };
+        const SceneRunResult r = run_scene(d);
+        nxrt::gfx::fault_disarm_all();
+        print_result(window ? "refused submissions, window" : "refused submissions, headless", r);
+        REQUIRE(r.ok);
+        CHECK_EQ(r.frames, 60ull);
+        CHECK_EQ(r.validation.errors, 0ull);
+        CHECK_EQ(r.memory_end.allocations, 0ull);
+    }
+}
+
+NXTEST(swapchain_that_fails_a_few_times) {
+    SceneRunDesc d = base_desc();
+    d.width = 320;
+    d.height = 180;
+    d.frames = 30;
+    d.per_frame = [last = ~0ull](uint64_t frame, Renderer& r) mutable {
+        if (frame == last) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); return; }
+        last = frame;
+        if (frame == 10 && r.resize_headless(200, 100)) nxrt::gfx::fault_arm(nxrt::gfx::Fault::Swapchain, 1, 2);
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    const SceneRunResult r = run_scene(d);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    nxrt::gfx::fault_disarm_all();
+    REQUIRE(r.ok);
+    CHECK_EQ(r.frames, 30ull);
+    CHECK_EQ(r.validation.errors, 0ull);
+    CHECK(s >= 1.0);                       // two pauses of half a second
+}
+
+NXTEST(swapchain_retry_pace) {
+    using Say = SwapchainRetry::Say;
+    SwapchainRetry r;
+    CHECK(r.due(5000));
+    CHECK(r.failed(5000) == Say::Line);
+    CHECK(!r.due(5499));
+    CHECK(r.due(5500));
+    int lines = 0, explained = 0;
+    for (int64_t t = 5500; t <= 30000; t += 500) {
+        const Say s = r.failed(t);
+        lines += s == Say::Line;
+        explained += s == Say::Explain;
+        if (s == Say::Explain) CHECK_EQ(t, int64_t{15000});
+    }
+    CHECK_EQ(explained, 1);
+    CHECK_EQ(lines, 1);
+    r.succeeded();
+    CHECK(r.due(30001));
+    CHECK(r.failed(30001) == Say::Line);
+}
+
+namespace {
+Device* g_present_dev = nullptr;
+PFN_vkQueuePresentKHR g_real_present = nullptr;
+int g_presents = 0, g_presents_apart = 0, g_queue_free = 0;
+VkResult VKAPI_PTR watched_present(VkQueue q, const VkPresentInfoKHR* pi) {
+    ++g_presents;
+    g_presents_apart += q != g_present_dev->queue();
+    std::thread([] {                                     // could another thread submit now?
+        if (g_present_dev->queue_mutex().try_lock()) {
+            ++g_queue_free;
+            g_present_dev->queue_mutex().unlock();
+        }
+    }).join();
+    return g_real_present(q, pi);
+}
+}  // namespace
+
+// [gfx] present_queue: submissions do not wait for a present. A GPU with one graphics queue presents on it as before.
+NXTEST(presents_on_a_queue_of_their_own) {
+    nxrt::config_set("gfx", "present_queue", "true");
+    SceneRunDesc d = base_desc();
+    d.headless = false;
+    d.width = 320;
+    d.height = 180;
+    d.frames = 40;
+    bool apart = false;
+    g_presents = g_presents_apart = g_queue_free = 0;
+    d.per_frame = [&](uint64_t frame, Renderer& r) {
+        if (frame == 1 && !g_real_present) {
+            g_present_dev = &r.device();
+            apart = r.device().present_queue() != VK_NULL_HANDLE;
+            g_real_present = vkQueuePresentKHR;
+            vkQueuePresentKHR = &watched_present;
+        }
+        if (frame == 20) platform::set_window_size(400, 200);        // a rebuilt swapchain waits for both queues
+        if (frame == 39 && g_real_present) {
+            vkQueuePresentKHR = g_real_present;
+            g_real_present = nullptr;
+        }
+    };
+    const SceneRunResult r = run_scene(d);
+    nxrt::config_set("gfx", "present_queue", "false");
+    std::printf("    a queue of its own: %s; %d presents, %d on it, %d with the submission queue free\n", apart ? "yes" : "no (one graphics queue)", g_presents,
+                g_presents_apart, g_queue_free);
+    REQUIRE(r.ok);
+    CHECK_EQ(r.frames, 40ull);
+    CHECK_EQ(r.validation.errors, 0ull);
+    CHECK(g_presents > 30);
+    CHECK_EQ(g_presents_apart, apart ? g_presents : 0);
+    CHECK_EQ(g_queue_free, apart ? g_presents : 0);
+}

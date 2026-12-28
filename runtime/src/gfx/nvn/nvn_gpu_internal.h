@@ -49,6 +49,14 @@ Counters* counters_if();   // null before the GPU is up
 void note_unsupported(const char* what);
 std::string unsupported_report();
 
+// Whether Vulkan accepts the viewport on a GPU with these limits.
+inline bool viewport_in_limits(const VkViewport& v, const VkPhysicalDeviceLimits& l) {
+    const float lo = l.viewportBoundsRange[0], hi = l.viewportBoundsRange[1];
+    const float h = v.height < 0 ? -v.height : v.height;     // a negative height turns the picture upside down
+    const float y0 = v.height < 0 ? v.y + v.height : v.y;
+    return v.width > 0 && v.width <= static_cast<float>(l.maxViewportDimensions[0]) && h <= static_cast<float>(l.maxViewportDimensions[1]) &&
+           v.x >= lo && v.x + v.width <= hi && y0 >= lo && y0 + h <= hi;
+}
 // Hands the submissions recorded so far to the GPU ([nvn] submit_batch keeps them back). Call before a queue operation that must come after
 // them: the present, sparse binds.
 void submit_recorded();
@@ -205,6 +213,10 @@ std::shared_ptr<void> mirror_capture_take();          // game thread, in the sub
 void mirror_capture_set(std::shared_ptr<void> cap);   // render thread: the capture of the submission about to start
 void mirror_capture_end(VkCommandBuffer cb);
 uint64_t mirror_capture_no_chunk_escapes();           // render thread: cumulative kEscNoChunk escape counter
+bool vram_is_tight();                                 // the video memory is nearly used up, as of the last sample ([nvn] vram_step_down)
+void vram_sample();                                   // thread-safe: reads the budget, at most twice a second
+bool reserve_drop();                                  // frees the pool copies' chunks made ahead; true when there were some
+uint64_t mirror_room();                               // bytes the pool copies may still take
 void vram_log_periodic();                             // thread-safe: periodic VRAM + pool copy usage log line
 uint64_t staging_overflow_count();                    // render thread: upload overflow allocations since start
 
@@ -341,6 +353,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req);
 VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint32_t layer_count, VkFormat view_format, bool keep_format = false);
 // The format colour attachments of this texture are rendered through (integer 32-bit formats as their float alias).
 VkFormat tex_attachment_format(Texture* t, VkFormat view_format, bool keep_format = false);
+bool tex_is_attachment(Texture* t);          // the image can be rendered to (colour, depth or stencil attachment usage)
 // The image can be bound as a storage image (created with NVN_TEXTURE_FLAGS_IMAGE).
 bool tex_has_storage(Texture* t);
 // The image was created with VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT (can be sampled in-place while bound as a colour attachment).
@@ -403,6 +416,7 @@ void snapshot_flush(std::vector<TraceSnap>& ready, bool drain);
 void trace_dump_prepared(Texture* t, const std::string& dir);
 int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_flush writes the bytes
 void tex_destroy(TexGpu* g);      // render thread
+void tex_retry_failed();          // render thread, once per present
 void tex_release(Texture* t);     // render thread: a finalized texture gives up its image, and with the last owner every finalized one drawn through it
 void tex_shutdown();              // frees samplers and dummy resources (device idle)
 // Image formats chosen: bool descriptor for tests and logs
