@@ -62,6 +62,7 @@ std::unordered_map<const ShaderInfo*, VkShaderModule> g_modules;
 std::mutex g_module_id_mu;
 std::unordered_map<VkShaderModule, SubgroupShader> g_module_subgroups;
 std::unordered_map<VkShaderModule, uint64_t> g_module_ids;   // every module create_module made: the hash of its words (module_content_id)
+std::unordered_map<VkShaderModule, std::string> g_module_names;   // and the hash of the game's shader it was made for
 std::atomic<uint64_t> g_built_at_draw{0};                    // whole pipelines built by the render thread at a draw
 std::atomic<bool> g_cache_dirty{false};
 std::atomic<uint32_t> g_new_since_save{0};      // pipelines and parts created since the cache file was last written
@@ -189,7 +190,8 @@ void ensure_cache() {
     } else if (!data.empty()) {
         NXLOG_I(kTag, "pipeline cache loaded: %zu bytes from %s", data.size(), g_cache_path.c_str());
     }
-    if (!g_cache_path.empty() && config_get_bool("nvn", "pipeline_quarantine", true)) pipe_journal().open(g_cache_path);
+    if (!g_cache_path.empty() && config_get_bool("nvn", "pipeline_quarantine", true) && pipe_journal().open(g_cache_path))
+        pipe_journal().watch({config_get_double("nvn", "compile_hang_s", 120), static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "compile_grow_mb", 3072))) << 20});
     g_cache_ready.store(true, std::memory_order_release);
 }
 
@@ -517,6 +519,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         // for the lifetime of these device-local caches.
         g_module_ids[m] = subgroup.used ? id ^ 0x6775657374333201ull : id;
         g_module_subgroups[m] = subgroup;
+        g_module_names[m] = what;
     }
     return m;
 }
@@ -1308,13 +1311,26 @@ uint64_t pipeline_id(const VkGraphicsPipelineCreateInfo& gi) {
     return h.v ? h.v : 1;
 }
 
+// The game's shaders of a pipeline, for the journal's reports: "vs <hash> fs <hash>". A link of finished parts has none, some parts too.
+std::string shader_names(const VkPipelineShaderStageCreateInfo* st, uint32_t n) {
+    std::string out;
+    std::lock_guard<std::mutex> lk(g_module_id_mu);
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto it = g_module_names.find(st[i].module);
+        const char* stage = st[i].stage == VK_SHADER_STAGE_VERTEX_BIT ? "vs" : st[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT ? "fs" : st[i].stage == VK_SHADER_STAGE_COMPUTE_BIT ? "cs"
+                          : st[i].stage == VK_SHADER_STAGE_GEOMETRY_BIT ? "gs" : "ts";
+        out += (out.empty() ? "" : " ") + std::string(stage) + " " + (it != g_module_names.end() ? it->second : "?");
+    }
+    return out.empty() ? "no shader of its own" : out;
+}
+
 // Around the driver's compile: the journal, and what the strikes of an earlier crash ask for.
-template <class Info, class Create> VkResult journaled(uint64_t id, bool compute, Info& info, Create create) {
+template <class Info, class Create> VkResult journaled(uint64_t id, bool compute, Info& info, const std::string& shaders, Create create) {
     PipeJournal& j = pipe_journal();
     const int strikes = j.strikes(id);
     if (strikes >= 2) return VK_ERROR_UNKNOWN;
     if (strikes == 1) info.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
-    const int slot = j.begin(id, compute);
+    const int slot = j.begin(id, compute, shaders.c_str());
     if (slot >= 0 && gfx::fault_hit(gfx::Fault::CompileCrash)) {
         NXLOG_W(kTag, "%s", j.crashed().c_str());      // and no end(): so the file looks after a crash
         return VK_ERROR_UNKNOWN;
@@ -1338,7 +1354,7 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
     std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
     if (cache != VK_NULL_HANDLE) cache_lk.lock();
     const uint64_t id = pipe_journal().is_open() ? pipeline_id(*gi) : 0;
-    const VkResult r = journaled(id, false, info, [&] { return vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out); });
+    const VkResult r = journaled(id, false, info, id ? shader_names(gi->pStages, gi->stageCount) : std::string(), [&] { return vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out); });
     if (r == VK_SUCCESS && id && (gi->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) {
         std::lock_guard<std::mutex> lk(g_part_id_mu);
         g_part_ids[*out] = id;
@@ -1356,7 +1372,7 @@ VkResult create_compute_pipeline_tracked(VkDevice dev, VkPipelineCache cache, co
     VkComputePipelineCreateInfo info = *ci;
     IdHash h;
     h.stage(ci->stage);
-    const VkResult r = journaled(h.v, true, info, [&] { return vkCreateComputePipelines(dev, cache, 1, &info, nullptr, out); });
+    const VkResult r = journaled(h.v, true, info, shader_names(&ci->stage, 1), [&] { return vkCreateComputePipelines(dev, cache, 1, &info, nullptr, out); });
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
     return r;
@@ -2514,6 +2530,7 @@ static void clear_all_shader_modules_locked(VkDevice d) {
     std::lock_guard<std::mutex> lk2(g_module_id_mu);
     g_module_ids.clear();
     g_module_subgroups.clear();
+    g_module_names.clear();
     {
         std::lock_guard<std::mutex> lk3(g_part_id_mu);
         g_part_ids.clear();
@@ -2556,6 +2573,7 @@ void pipeline_hot_shader_changed(const ShaderInfo* s) {
             std::lock_guard<std::mutex> lk2(g_module_id_mu);
             g_module_ids.erase(m);
             g_module_subgroups.erase(m);
+            g_module_names.erase(m);
         };
         auto plain = [&](std::unordered_map<const ShaderInfo*, VkShaderModule>& m) {
             auto it = m.find(s);
