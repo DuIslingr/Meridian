@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Builds small programs of our own as Switch modules, for tests that need no game.
+
+    python build_nso.py <out.nso> [--clang clang] [--lld ld.lld] <source.c|.cpp|.S>...
+
+Compiles freestanding AArch64 code with clang, links it with module.ld and writes the NSO (uncompressed segments, hashes filled in)."""
+import argparse
+import hashlib
+import os
+import struct
+import subprocess
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def segments(elf):
+    """[(address, bytes)] for code, read-only data and data, and the size of the zeroed part."""
+    shoff, = struct.unpack_from('<Q', elf, 0x28)
+    shentsize, shnum = struct.unpack_from('<HH', elf, 0x3A)
+    symbols, strings, parts = None, None, []
+    heads = [struct.unpack_from('<IIQQQQIIQQ', elf, shoff + i * shentsize) for i in range(shnum)]
+    for h in heads:
+        _, kind, flags, addr, off, size, link = h[:7]
+        if kind == 2:                                             # the symbol table
+            symbols, strings = (off, size), heads[link][4]
+        if flags & 2 and kind != 8 and size:                      # in memory, with contents
+            parts.append((addr, elf[off:off + size]))
+    value = {}
+    for at in range(symbols[0], symbols[0] + symbols[1], 24):
+        name, _, _, _, v, _ = struct.unpack_from('<IBBHQQ', elf, at)
+        end = elf.index(b'\0', strings + name)
+        value[elf[strings + name:end].decode()] = v
+    ro, data, data_end = value['__ro_start'], value['__data_start'], value['__data_end']
+    image = bytearray(data_end)
+    for addr, body in parts:
+        image[addr:addr + len(body)] = body
+    text_end = max([a + len(b) for a, b in parts if a < ro])
+    ro_end = max([a + len(b) for a, b in parts if a < data])
+    return [(0, bytes(image[:text_end])), (ro, bytes(image[ro:ro_end])), (data, bytes(image[data:data_end]))], value['__bss_end'] - data_end
+
+
+def nso(elf):
+    segs, bss = segments(elf)
+    head = bytearray(0x100)
+    head[0:4] = b'NSO0'
+    struct.pack_into('<I', head, 0x0C, 0b111000)                  # check the hashes; nothing is compressed
+    off = 0x101                                                   # one byte of module name before the segments, as the SDK's tools do
+    struct.pack_into('<I', head, 0x1C, 0x100)
+    struct.pack_into('<I', head, 0x2C, 1)
+    body = b'\0'
+    for i, (addr, data) in enumerate(segs):
+        struct.pack_into('<III', head, 0x10 + 0x10 * i, off, addr, len(data))
+        struct.pack_into('<I', head, 0x60 + 4 * i, len(data))
+        head[0xA0 + 0x20 * i:0xC0 + 0x20 * i] = hashlib.sha256(data).digest()
+        body += data
+        off += len(data)
+    struct.pack_into('<I', head, 0x3C, max(bss, 0))
+    head[0x40:0x60] = hashlib.sha256(body).digest()               # the build id: what the program is
+    return bytes(head) + body
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('out')
+    ap.add_argument('sources', nargs='+')
+    ap.add_argument('--clang', default='clang')
+    ap.add_argument('--lld', default='ld.lld')
+    a = ap.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        objects = []
+        for i, src in enumerate([os.path.join(HERE, 'crt0.S')] + a.sources):
+            obj = os.path.join(tmp, '%d.o' % i)
+            subprocess.run([a.clang, '--target=aarch64-none-elf', '-march=armv8-a+crypto+crc', '-O2', '-fPIC', '-ffreestanding', '-nostdlib', '-fno-stack-protector',
+                            '-fno-exceptions', '-funwind-tables', '-fvisibility=hidden', '-I', HERE, '-c', src, '-o', obj], check=True)
+            objects.append(obj)
+        elf = os.path.join(tmp, 'module.elf')
+        subprocess.run([a.lld, '-m', 'aarch64elf', '-pie', '-Bsymbolic', '--no-dynamic-linker', '--eh-frame-hdr', '--hash-style=both', '-z', 'max-page-size=4096',
+                        '-T', os.path.join(HERE, 'module.ld'), '-o', elf] + objects, check=True)
+        with open(elf, 'rb') as f:
+            out = nso(f.read())
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    with open(a.out, 'wb') as f:
+        f.write(out)
+
+
+if __name__ == '__main__':
+    main()

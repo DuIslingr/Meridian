@@ -1,14 +1,27 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The per-game configuration seam.
 
-Everything game-specific that the generic lifter must not know lives in a `GameConfig` subclass under
-recomp/games/<name>/config.py (and is selected with --game <name>). smo-recomp kept this knowledge inside its
+Everything game-specific that the generic lifter must not know lives in a `GameConfig` subclass in the port's own
+config file (selected with --game <file.py>). Most games need none. smo-recomp kept this knowledge inside its
 lifter (sdklift_rules.txt, "nerve" RTTI naming, NPDM / version checks, base-to-update symbol matching); here the
 lifter only asks the config. The default config is a neutral one that lifts a module as it is.
 """
 import importlib
 import importlib.util
 import os
+
+
+# Where the modules of a process go when nothing else is said. The runtime maps a module at the base it was lifted for; it keeps
+# 0x7100000000 (main) and 0x7500000000 up to its heap at 0x7800000000 (everything else) free for them (nxrt/memory.h). 1 GiB each.
+_BASES = {'main': 0x7100000000, 'sdk': 0x7500000000, 'rtld': 0x7700000000,
+          'subsdk0': 0x7600000000, 'subsdk1': 0x7640000000, 'subsdk2': 0x7680000000, 'subsdk3': 0x76C0000000,
+          'subsdk4': 0x7740000000, 'subsdk5': 0x7780000000, 'subsdk6': 0x77C0000000,
+          'subsdk7': 0x7540000000, 'subsdk8': 0x7580000000, 'subsdk9': 0x75C0000000}
+
+
+def default_base(name):
+    """The guest address of a module by its file name in the ExeFS."""
+    return _BASES.get(name, _BASES['main'])
 
 
 class ModuleSpec:
@@ -50,12 +63,15 @@ class GameConfig:
 
 
 def load_game(name):
-    """The GameConfig instance of recomp/games/<name>/config.py (class `Config`)."""
+    """The GameConfig instance (class `Config`) of a game: the path of its config file, or the name of a folder of recomp/games."""
     if not name or name == 'generic':
         return GameConfig()
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    path = os.path.join(here, 'games', name, 'config.py')
-    spec = importlib.util.spec_from_file_location('nxrecomp_game_' + name, path)
+    if name.endswith('.py'):
+        path = os.path.abspath(name)
+    else:
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(here, 'games', name, 'config.py')
+    spec = importlib.util.spec_from_file_location('nxrecomp_game_config', path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod.Config()

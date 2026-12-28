@@ -3,11 +3,12 @@
 # nxrecomp_add_module(<target>
 #     INPUT <module file>          NSO or static ELF (see --kind)
 #     NAME <module name>           default: main        (the generated descriptor is `nxmod_<NAME>`)
-#     [BASE <0x...>]               guest address the module is mapped at (default 0x7100000000)
-#     [INDEX <n>]                  NxModule.index / import-id module number (default: position in the game config's module list)
-#     [GAME <name>]                recomp/games/<name>/config.py (default: generic)
+#     [BASE <0x...>]               guest address the module is mapped at (default: by its name, nxrecomp/config.py)
+#     [INDEX <n>]                  NxModule.index / import-id module number: different for every module of a program
+#     [CONFIG <file.py>]           the game's lifter config (class Config, nxrecomp/config.py); most games need none
+#     [GAME <name>]                the same by name: recomp/games/<name>/config.py
 #     [KIND nso|nx_elf|static_elf] default: guessed from the file's magic
-#     [SHARDS <n>]                 exactly n translation units c_000.cpp ... (default 16)
+#     [SHARDS <n>]                 exactly n translation units c_000.cpp ... (default: by the size of the module)
 #     [JOBS <n>]                   lifter processes (default: all cores)
 #     [JOB_POOL <pool>]            Ninja job pool of the lift step (declared by the caller in the JOB_POOLS global property)
 #     [PATCHES <file>]             instruction patch list
@@ -19,13 +20,25 @@
 # expects the runtime to provide the functions ctx.h declares as runtime-provided. Public include directories: recomp/include
 # (nxrecomp/ctx.h) and the generated folder (funcs.h).
 #
-# Flags: clang-cl, C++20, no exceptions/RTTI, -fno-strict-aliasing and -ffp-contract=off (smo-recomp's: lifted FP must not be
-# fused or reordered), -mcx16 (128-bit exclusives are cmpxchg16b). Functions longer than the game config's optnone_insns are
-# emitted with NX_OPTNONE by the lifter itself (bounded compile time); cmake/nx_cc_launcher.py adds the time-limit fallback.
+# Flags: C++20, no exceptions/RTTI, -fno-strict-aliasing and -ffp-contract=off (lifted FP must not be fused or reordered), -mcx16
+# (128-bit exclusives are cmpxchg16b), -fno-math-errno (sqrtf and friends become instructions; the guest's errno is guest memory).
+# Functions longer than the game config's optnone_insns are emitted with NX_OPTNONE by the lifter itself (bounded compile time);
+# cmake/nx_cc_launcher.py adds the time-limit fallback.
 
 set(NXRECOMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." CACHE PATH "recomp/ folder")
-set(NX_PYTHON "${NXRECOMP_ROOT}/../tools/.venv/Scripts/python.exe" CACHE FILEPATH "Python with the nxrecomp requirements")
-set(NX_OPT "/O1" CACHE STRING "optimisation flag of the lifted code (clang-cl syntax)")
+if(NOT NX_PYTHON)
+  foreach(_p "${NXRECOMP_ROOT}/../.venv/bin/python" "${NXRECOMP_ROOT}/../.venv/Scripts/python.exe")
+    if(EXISTS "${_p}")
+      set(NX_PYTHON "${_p}" CACHE FILEPATH "Python with the packages of recomp/requirements.txt")
+    endif()
+  endforeach()
+  if(NOT NX_PYTHON)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(NX_PYTHON "${Python3_EXECUTABLE}" CACHE FILEPATH "Python with the packages of recomp/requirements.txt")
+  endif()
+endif()
+set(NX_OPT "2" CACHE STRING "optimisation level of the lifted code: 1 builds faster, 2 runs faster")
+set(NX_CPU "x86-64-v3" CACHE STRING "the oldest processor the lifted code runs on (-march): x86-64-v3 has AVX2 and FMA (2013 on), x86-64-v2 has SSE4.2; native is this computer only")
 set(NX_EXTRA_FLAGS "" CACHE STRING "more compile flags of the lifted code, space-separated (a profile-guided build: -fprofile-instr-generate, then -fprofile-instr-use=<file>)")
 option(NX_USE_LAUNCHER "wrap lifted-code compiles in cmake/nx_cc_launcher.py (time-limit fallback to optnone / -O0)" OFF)
 
@@ -34,15 +47,19 @@ file(GLOB NX_LIFTER_SOURCES CONFIGURE_DEPENDS
      "${NXRECOMP_ROOT}/include/nxrecomp/*.h")
 
 function(nxrecomp_add_module target)
-  cmake_parse_arguments(A "" "INPUT;NAME;BASE;INDEX;GAME;KIND;SHARDS;JOBS;JOB_POOL;OUTDIR;PATCHES;SITES" "" ${ARGN})
+  cmake_parse_arguments(A "" "INPUT;NAME;BASE;INDEX;CONFIG;GAME;KIND;SHARDS;JOBS;JOB_POOL;OUTDIR;PATCHES;SITES" "" ${ARGN})
   if(NOT A_NAME)
     set(A_NAME main)
   endif()
-  if(NOT A_BASE)
-    set(A_BASE 0x7100000000)
-  endif()
-  if(NOT A_SHARDS)
-    set(A_SHARDS 16)
+  if(NOT A_SHARDS)            # one file per 96 KiB of (compressed) module: a few seconds of compiling each
+    set(A_SHARDS 1)
+    if(EXISTS "${A_INPUT}")
+      file(SIZE "${A_INPUT}" _size)
+      math(EXPR A_SHARDS "${_size} / 98304 + 1")
+      if(A_SHARDS GREATER 400)
+        set(A_SHARDS 400)
+      endif()
+    endif()
   endif()
   if(NOT A_JOBS)
     cmake_host_system_information(RESULT A_JOBS QUERY NUMBER_OF_LOGICAL_CORES)
@@ -52,9 +69,15 @@ function(nxrecomp_add_module target)
   endif()
   set(extra "")
   set(game_deps "")
-  if(A_GAME)
-    list(APPEND extra --game ${A_GAME})
-    file(GLOB game_deps CONFIGURE_DEPENDS "${NXRECOMP_ROOT}/games/${A_GAME}/*.py")
+  if(A_GAME AND NOT A_CONFIG)
+    set(A_CONFIG "${NXRECOMP_ROOT}/games/${A_GAME}/config.py")
+  endif()
+  if(A_CONFIG)
+    list(APPEND extra --game "${A_CONFIG}")
+    list(APPEND game_deps "${A_CONFIG}")
+  endif()
+  if(A_BASE)
+    list(APPEND extra --base ${A_BASE})
   endif()
   if(A_KIND)
     list(APPEND extra --kind ${A_KIND})
@@ -89,25 +112,24 @@ function(nxrecomp_add_module target)
   add_custom_command(
     OUTPUT ${outs} ${shard_srcs}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${A_OUTDIR}"
-    COMMAND "${NX_PYTHON}" -m nxrecomp lift "${A_INPUT}" "${A_OUTDIR}" --name ${A_NAME} --base ${A_BASE}
+    COMMAND "${NX_PYTHON}" -m nxrecomp lift "${A_INPUT}" "${A_OUTDIR}" --name ${A_NAME}
             --shards ${A_SHARDS} --jobs ${A_JOBS} ${extra}
     WORKING_DIRECTORY "${NXRECOMP_ROOT}"
-    DEPENDS "${A_INPUT}" ${A_SITES} ${NX_LIFTER_SOURCES} ${game_deps}
+    DEPENDS "${A_INPUT}" ${A_SITES} ${A_PATCHES} ${NX_LIFTER_SOURCES} ${game_deps}
     COMMENT "nxrecomp: lifting ${A_NAME} (${A_INPUT})"
     ${pool}
     VERBATIM)
   add_library(${target} STATIC ${shard_srcs} "${A_OUTDIR}/module_${A_NAME}.cpp")
   target_include_directories(${target} PUBLIC "${NXRECOMP_ROOT}/include" "${A_OUTDIR}")
   target_compile_features(${target} PUBLIC cxx_std_20)
-  if(MSVC)   # clang-cl
-    # clang-cl ignores -ffp-contract=off ("unknown argument"; the compiler then contracts): it takes the clang spelling through /clang:.
-    # -fno-math-errno: sqrtf and friends become instructions (the guest's errno is guest memory, the host's is never read). /GS-: no stack
-    # cookie in every lifted function that has a local array.
-    target_compile_options(${target} PRIVATE ${NX_OPT} /w /EHs-c- /GR- /GS- -fno-strict-aliasing /clang:-ffp-contract=off -fno-math-errno -mcx16)
-    separate_arguments(extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
-    target_compile_options(${target} PRIVATE ${extra_flags})
+  target_compile_definitions(${target} PRIVATE NX_INLINE_INDIRECT)
+  separate_arguments(extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
+  set(shared -fno-strict-aliasing -fno-math-errno -mcx16 -march=${NX_CPU} ${extra_flags})
+  if(MSVC)   # clang-cl ignores -ffp-contract=off (the compiler then contracts): it takes the clang spelling through /clang:.
+             # /GS-: no stack cookie in every lifted function that has a local array.
+    target_compile_options(${target} PRIVATE /O${NX_OPT} /w /EHs-c- /GR- /GS- /clang:-ffp-contract=off ${shared})
   else()
-    target_compile_options(${target} PRIVATE -O1 -w -fno-exceptions -fno-rtti -fno-strict-aliasing -ffp-contract=off -mcx16)
+    target_compile_options(${target} PRIVATE -O${NX_OPT} -w -fno-exceptions -fno-rtti -fno-stack-protector -ffp-contract=off ${shared})
   endif()
   if(NX_USE_LAUNCHER)
     set_target_properties(${target} PROPERTIES CXX_COMPILER_LAUNCHER "${NX_PYTHON};${NXRECOMP_ROOT}/cmake/nx_cc_launcher.py")

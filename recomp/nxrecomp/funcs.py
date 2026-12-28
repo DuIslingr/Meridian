@@ -87,6 +87,8 @@ def analyse(img):
         hdr_end = img.u32(4) + 0x1c
         header = sorted(a for a in (bl | rel | tail) if a < hdr_end and a not in exact)
     allstarts = (set(starts) | bl | rel | tail) - set(secondary) - set(header)
+    if nso and (img.u32(0) & 0xfc000000) == 0x14000000:      # the process can start here, whether or not anything refers to it
+        allstarts |= {t for t in (0, sext(img.u32(0) & 0x3ffffff, 26) * 4) if ts <= t < te and containing(t) in (None, t)}
     order = sorted(allstarts)
     rows = []
     for k, s in enumerate(order):

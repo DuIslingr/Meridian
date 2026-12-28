@@ -56,7 +56,8 @@ std::string g_prefix;
 #ifdef _WIN32
     if (!::GetConsoleWindow()) ::MessageBoxA(nullptr, msg, game::info().title, MB_OK | MB_ICONERROR);   // started by a double click
 #endif
-    std::exit(2);
+    std::fflush(nullptr);
+    std::_Exit(2);          // no destructors: the runtime's threads are still running
 }
 
 struct Args {
