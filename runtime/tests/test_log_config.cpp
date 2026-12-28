@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -485,12 +486,22 @@ NXTEST(config_write_keys_all_or_nothing) {
     const std::vector<std::pair<std::string, std::string>> kv = {
         {"grass_distance", "2.00"}, {"shadow_distance", "1.50"}, {"shadow_quality", "3.00"}};
 
+#ifdef _WIN32
     HANDLE lock = CreateFileA(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     REQUIRE(lock != INVALID_HANDLE_VALUE);
+#else
+    // an open file does not keep others out here; a folder where the temporary file has to go does
+    const std::string blocker = p + ".tmp";
+    REQUIRE(std::filesystem::create_directory(blocker));
+#endif
     std::string err;
     CHECK(!config_write_keys("world", kv, &err));
     CHECK(!err.empty());
+#ifdef _WIN32
     CloseHandle(lock);
+#else
+    std::filesystem::remove(blocker);
+#endif
     CHECK(read_file(p) == original);
     CHECK(config_get_double("world", "grass_distance", 0) == 1.0);
     CHECK(config_get_double("world", "shadow_quality", 0) == 0.0);
