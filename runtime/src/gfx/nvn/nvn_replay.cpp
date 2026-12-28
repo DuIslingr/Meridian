@@ -3451,20 +3451,13 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         const GState::Bind& bind = S.ubo[d.nvn_stage][idx];
                         if (d.nvn_stage == kCompute || !out_lazy()) {                   // draws: checked before the op (out_before_op)
                             const VkDeviceSize ua = device().properties().limits.minUniformBufferOffsetAlignment;
-                            out_draw_read(bind.addr, bind.size ? bind.size : 65536, ua && (bind.addr % ua) == 0, kOutDrawBuffer);   // resolve_read serves the copy
+                            out_draw_read(bind.addr, bind.size, ua && (bind.addr % ua) == 0, kOutDrawBuffer);   // resolve_read serves the copy
                         }
-                        // Size 0 is bound as 64 KiB (`want`); resolving 0 would mean the rest of the pool.
-                        BufRef br = resolve_read(bind.addr, bind.size ? bind.size : 65536, kReadUniform);
+                        BufRef br = resolve_read(bind.addr, bind.size, kReadUniform);
                         const VkDeviceSize align = device().properties().limits.minUniformBufferOffsetAlignment;
                         const float ufs = ufs_scale_for(d, idx);
                         const bool tsr = d.nvn_stage == kVertex && idx == 0 && bind.size >= 272 && replay_temporal_wanted() && S.depth_tex;
-                        // The console's constants are one flat buffer: a shader reads past the size the game declared for a block
-                        // without noticing. XC2's shadow caster takes the fourth row of its 4x4 light matrix from a block declared as
-                        // 48 bytes (three rows), and a binding of exactly 48 makes robustBufferAccess return zeros for that row:
-                        // gl_Position.w becomes 0, the caster collapses, the cascade maps stay empty and the sun leaks through the
-                        // roof (HANDOVER 28.9). Bind the block plus one matrix row of slack, taken from the same pool bytes.
-                        constexpr VkDeviceSize kBlockSlack = 64;
-                        const VkDeviceSize want = std::min<VkDeviceSize>((bind.size ? bind.size : 65536) + kBlockSlack, 65536);
+                        const VkDeviceSize want = bind.size;       // rounded up already (uniform_range)
                         const ReplayUboBind rbind{bind.addr, bind.size};
                         const bool bound_tsr = tsr && replay_tsr_try_bind_ubo(d, idx, rbind, br, want, align, ufs, &bi);
                         if (bound_tsr) {
@@ -8234,6 +8227,13 @@ void raw_binds_reset() {
     g_raw_attr_n = g_raw_stream_n = UINT32_MAX;
 }
 
+// What the console's driver makes of a uniform buffer's range: the size rounded up to 256 bytes, and a size of 0 unbinds the slot. Shaders do read
+// past the size a game declared (XC2's shadow casters take the fourth row of a matrix from a block of 48 bytes) and find what is in memory there.
+GState::Bind uniform_range(const NVNbufferRange& r) {
+    if (!r.address || !r.size) return {};
+    return {r.address, r.size >= 65536 ? 65536 : (r.size + 255) & ~uint64_t{255}};
+}
+
 // Is the bind op `r` (before it is applied) a no-op on S? Also keeps the raw state blocks up to date: call it for every bind op or never.
 bool bind_is_same(const RecordReader& r) {
     switch (r.op()) {
@@ -8253,7 +8253,8 @@ bool bind_is_same(const RecordReader& r) {
                 if (p.kind == kBufVertex && k < 16) b = &S.vtx[k];
                 else if (p.kind == kBufUniform && p.stage < 6 && k < 16) b = &S.ubo[p.stage][k];
                 else if (p.kind == kBufStorage && p.stage < 6 && k < 16) b = &S.ssbo[p.stage][k];
-                if (b && (b->addr != rg[i].address || b->size != rg[i].size)) return false;
+                const GState::Bind want = p.kind == kBufUniform ? uniform_range(rg[i]) : GState::Bind{rg[i].address, rg[i].size};
+                if (b && (b->addr != want.addr || b->size != want.size)) return false;
             }
             return true;
         }
@@ -8415,7 +8416,7 @@ void run_list(const CmdList& list, int depth) {
                         for (uint32_t i = 0; i < p.count; ++i) {
                             const uint32_t k = p.first + i;
                             if (k < 16) {
-                                const uint64_t a = rg[i].address, sz = rg[i].size;
+                                const auto [a, sz] = uniform_range(rg[i]);
                                 if (dst[k].addr != a || dst[k].size != sz) {
                                     same = false;
                                     dst[k] = {a, sz};

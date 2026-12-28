@@ -565,6 +565,26 @@ NXTEST(sample_count_without_any_reset) {
     s.check_valid();
 }
 
+// The console's driver rounds a uniform buffer's size up to 256 bytes, and a size of 0 unbinds the slot: shaders read zeros there.
+NXTEST(uniform_buffer_sizes_are_the_drivers) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "block_tail.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf u = s.app.make_buffer(4096);
+    for (int i = 0; i < 1024; ++i) reinterpret_cast<float*>(u.ptr)[i] = 1.0f;
+    const std::pair<size_t, uint32_t> cases[] = {{0xa0, 0xffff00ffu}, {0x100, 0xffff00ffu}, {0x101, 0xffffffffu}, {0, 0xff000000u}, {0x10, 0xffff00ffu}};
+    for (const auto& [size, want] : cases) {
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferBindUniformBuffer(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, u.address, size);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        CHECK_EQ(count_other(s.read(t->obj.get()), want), size_t{0});
+    }
+    s.check_valid();
+}
+
 // Every compare function against a reference below, at and above the alpha the shader writes, with and without a colour target's depth.
 NXTEST(alpha_test_discards_what_fails) {
     NEED_SYNTH();

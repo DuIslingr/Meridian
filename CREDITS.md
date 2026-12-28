@@ -135,6 +135,7 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | ee6e9c235: a fragment shader itself asks for early depth and stencil tests in its control section |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 936f9c925: the samples-passed counter goes on after a report and needs no reset (idea; here several queries are added up on the GPU) |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c0d5106c1: a counter report's timestamp is in the GPU's 614.4 MHz ticks |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | d77e9ee59: a uniform buffer's size is rounded up to 256 bytes, and a size of 0 unbinds it |
 
 ## Ideas, without code
 
