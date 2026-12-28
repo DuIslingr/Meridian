@@ -146,6 +146,7 @@ Authors: leitoga
 | [scarletnx/amberlith](https://github.com/scarletnx/amberlith) | GPL-3.0 | docs/cases.tsv: a wait on a handle that cannot be waited on answers InvalidHandle |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 9fb4d842a, b06555076: the output of a web page that was closed |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c9dddf655, 6d56d8c35, d1d517dac, 77dd78230, 08601a04b, 4f79b18a2: transfer storages, stored open contexts, acc:u1, the movie maker, key code maps and small commands |
+| [sostenesfreitas/ocarina-recomp](https://github.com/sostenesfreitas/ocarina-recomp) | GPL-3.0 | 1e41f464c: a settings file that may come from somebody else cannot name a library to load |
 
 ## Ideas, without code
 
