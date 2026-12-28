@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -172,6 +173,26 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(VkDebugUtilsMessageSeverityFlagBit
                                               const VkDebugUtilsMessengerCallbackDataEXT* data, void* user);
 
 // ---- start-up diagnostics ---------------------------------------------------------------------------------------------
+// Mesa keeps every program's compiled shaders in one folder of 1 GB and throws some out with each new one once it is full: pipelines built
+// ahead for this game were gone again when a draw asked for them. A larger limit set here would not help while the folder is shared, since
+// every other program still trims it to its own limit. So the game gets a folder of its own beside its settings ([gfx] driver_cache_gb,
+// 0: the shared one). What the player has set for Mesa stays.
+void own_driver_cache() {
+#ifndef _WIN32
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const int64_t gb = config_get_int("gfx", "driver_cache_gb", 10);
+        if (gb <= 0 || std::getenv("MESA_SHADER_CACHE_DIR") || std::getenv("MESA_SHADER_CACHE_MAX_SIZE") || std::getenv("MESA_SHADER_CACHE_DISABLE")) return;
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::absolute("driver_cache", ec);
+        if (ec || (!std::filesystem::is_directory(dir, ec) && !std::filesystem::create_directory(dir, ec))) return;
+        setenv("MESA_SHADER_CACHE_DIR", dir.c_str(), 0);
+        setenv("MESA_SHADER_CACHE_MAX_SIZE", (std::to_string(gb) + "G").c_str(), 0);
+        NXLOG_I(kTag, "driver shader cache (Mesa): %s, up to %lld GB", dir.c_str(), static_cast<long long>(gb));
+    });
+#endif
+}
+
 // A driver older than Vulkan 1.3 fails at vkCreateInstance with INCOMPATIBLE_DRIVER and nothing else, and that used to be
 // the whole message: "vkCreateInstance failed (-9)". Nothing in it says which number is wrong or what to update, so the
 // report from a player whose driver is the problem was indistinguishable from a crash. These run only after start-up has
@@ -584,6 +605,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
     ici.ppEnabledExtensionNames = inst_exts.data();
     ici.pNext = vfeat_ok ? static_cast<void*>(&vfeat) : (debug_utils_ ? static_cast<void*>(&dbg) : nullptr);
+    own_driver_cache();
     VkResult r = vkCreateInstance(&ici, nullptr, &instance_);
     if (r != VK_SUCCESS) {
         std::string why = "vkCreateInstance failed (" + std::string(vk_result_text(r)) + ", " +

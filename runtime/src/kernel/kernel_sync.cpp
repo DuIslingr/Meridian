@@ -187,7 +187,12 @@ void stats_report_loop(int64_t seconds) {
 void sleep_locked(KThread& t, DWORD ms) {
     void (*fn)() = g_blocked_fn.load(std::memory_order_acquire);
     if (fn && GetCurrentThreadId() == g_blocked_tid.load(std::memory_order_relaxed)) {
-        if (!SleepConditionVariableSRW(thread_cv(t), &g_k, std::min<DWORD>(ms, 10), 0)) {
+        // By the time that has passed, not only when the wait runs out: a thread that is woken all the time would never call it otherwise.
+        static int64_t last = 0;                 // only this one thread comes here
+        const bool woken = SleepConditionVariableSRW(thread_cv(t), &g_k, std::min<DWORD>(ms, 10), 0);
+        const int64_t now = now_ns();
+        if (!woken || now - last >= 10'000'000) {
+            last = now;
             ReleaseSRWLockExclusive(&g_k);
             fn();
             AcquireSRWLockExclusive(&g_k);

@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "audio_device_pick.h"
@@ -83,23 +85,14 @@ SDL_AudioDeviceID chosen_device() {
 
 class SdlAudioSink final : public AudioSink {
 public:
-    ~SdlAudioSink() override { close(); }
+    ~SdlAudioSink() override { close(); if (reopen_.joinable()) reopen_.join(); }
 
     bool open(uint32_t sample_rate, uint32_t channels) override {
         std::lock_guard<std::mutex> lk(mu_);
         close_locked();
         if (!sample_rate || !channels) return false;
         if (!ensure_sdl_audio()) return false;
-        SDL_AudioSpec spec{};
-        spec.format = SDL_AUDIO_S16;
-        spec.channels = static_cast<int>(channels);
-        spec.freq = static_cast<int>(sample_rate);
-        const SDL_AudioDeviceID dev = chosen_device();
-        stream_ = SDL_OpenAudioDeviceStream(dev, &spec, nullptr, nullptr);
-        if (!stream_ && dev != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
-            NXLOG_W(kTag, "the chosen output device does not open (%s): using the system default", SDL_GetError());
-            stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
-        }
+        stream_ = open_stream(sample_rate, channels);
         if (!stream_) {
             NXLOG_W(kTag, "SDL_OpenAudioDeviceStream(%u Hz, %u ch) failed: %s", sample_rate, channels, SDL_GetError());
             return false;
@@ -107,6 +100,8 @@ public:
         rate_ = sample_rate;
         channels_ = channels;
         started_ = false;
+        drained_at_ = Clock::now();
+        stall_wait_ = kStallFirst;
         SDL_SetAudioStreamGain(stream_, effective_volume());
         SDL_ResumeAudioStreamDevice(stream_);
         return true;
@@ -127,7 +122,13 @@ public:
         if (started_ && q_before == 0) underruns_.fetch_add(1, std::memory_order_relaxed);
         // Cap host queue at ~250 ms so latency never runs away if guest submits bursts.
         const uint32_t max_q = std::max<uint32_t>(rate_ / 4, 4096u);
+        if (q_before < last_q_) {
+            drained_at_ = Clock::now();
+            if (!reopening_) stall_wait_ = kStallFirst;
+        }
+        last_q_ = q_before;
         if (q_before >= max_q) {
+            reopen_if_stalled_locked();
             frames_dropped_.fetch_add(frames, std::memory_order_relaxed);
             return 0;
         }
@@ -167,6 +168,52 @@ public:
     }
 
 private:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kStallFirst = std::chrono::seconds(3), kStallMost = std::chrono::seconds(60);
+
+    static SDL_AudioStream* open_stream(uint32_t rate, uint32_t channels) {
+        SDL_AudioSpec spec{};
+        spec.format = SDL_AUDIO_S16;
+        spec.channels = static_cast<int>(channels);
+        spec.freq = static_cast<int>(rate);
+        const SDL_AudioDeviceID dev = chosen_device();
+        SDL_AudioStream* s = SDL_OpenAudioDeviceStream(dev, &spec, nullptr, nullptr);
+        if (!s && dev != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+            NXLOG_W(kTag, "the chosen output device does not open (%s): using the system default", SDL_GetError());
+            s = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+        }
+        return s;
+    }
+
+    // The queue is full and has not shrunk for seconds: the device stopped taking samples (a screen that went to sleep takes its HDMI sound
+    // along), and the game would stay silent for good. Opened anew on a thread of its own, since that can take seconds; mu_ held.
+    void reopen_if_stalled_locked() {
+        if (reopening_ || Clock::now() - drained_at_ < stall_wait_) return;
+        if (reopen_.joinable()) reopen_.join();              // it has ended: reopening_ is its last word
+        NXLOG_W(kTag, "the output device takes no samples: opening it again");
+        drained_at_ = Clock::now();
+        stall_wait_ = std::min<Clock::duration>(stall_wait_ * 2, kStallMost);
+        reopening_ = true;
+        reopen_ = std::thread([this, old = stream_, rate = rate_, channels = channels_] {
+            SDL_AudioStream* fresh = open_stream(rate, channels);
+            SDL_AudioStream* gone = fresh;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (fresh && old && stream_ == old && rate_ == rate && channels_ == channels) {        // not closed or opened by the game meanwhile
+                    gone = old;
+                    stream_ = fresh;
+                    started_ = false;
+                    last_q_ = 0;
+                    SDL_SetAudioStreamGain(stream_, effective_volume());
+                    SDL_ResumeAudioStreamDevice(stream_);
+                }
+                drained_at_ = Clock::now();
+                reopening_ = false;
+            }
+            if (gone) SDL_DestroyAudioStream(gone);
+        });
+    }
+
     void close_locked() {
         if (stream_) {
             SDL_DestroyAudioStream(stream_);
@@ -194,6 +241,11 @@ private:
     uint32_t rate_ = 0;
     uint32_t channels_ = 0;
     bool started_ = false;
+    std::thread reopen_;
+    bool reopening_ = false;
+    uint32_t last_q_ = 0;
+    Clock::time_point drained_at_{};
+    Clock::duration stall_wait_ = kStallFirst;
     std::atomic<uint64_t> frames_written_{0};
     std::atomic<uint64_t> frames_accepted_{0};
     std::atomic<uint64_t> frames_dropped_{0};

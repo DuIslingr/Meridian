@@ -1579,8 +1579,14 @@ void wb_apply_one(const WbCopy& c) {   // g_wb_mu
         auto it = m.self_wr.find(p);
 #ifndef _WIN32
         // First the bytes, then whether the game wrote: a write in between shows in one of the two.
-        if (it == m.self_wr.end() && mem::ww::all_armed(m.ww, p, 1) && wb_read(now.data(), page, kPageBytes) && !nxrt_ww_page_written(page))
+        if (it == m.self_wr.end() && mem::ww::all_armed(m.ww, p, 1) && wb_read(now.data(), page, kPageBytes) && !nxrt_ww_page_written(page)) {
+            // Most results are what the page holds already. Writing them would only mark it as written, for the next capture to look at.
+            if (std::memcmp(now.data() + (a - p * kPageBytes), src, static_cast<size_t>(e - a)) == 0) {
+                a = e;
+                continue;
+            }
             it = m.self_wr.emplace(p, now).first;
+        }
 #endif
         if (it != m.self_wr.end()) std::memcpy(it->second.data() + (a - p * kPageBytes), src, static_cast<size_t>(e - a));
         wb_copy(base + a, src, static_cast<size_t>(e - a));

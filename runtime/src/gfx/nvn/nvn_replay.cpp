@@ -4219,6 +4219,18 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
               key.logic_op, key.write_mask[0], key.blend_enable[0]);
     if (S.color.alpha_test != 0 && S.color.alpha_test != NVN_ALPHA_FUNC_ALWAYS) log_once("alpha-test", "alpha test is enabled by the game: not implemented (needs a shader variant)");
     key.uint_samplers = xfb ? 0ull : g_draw_uint_samplers;
+    if (xfb) {
+        // No fragment stage: nothing defined to write, so nothing of the colour state may tell two keys apart. XC3 draws one stream-out
+        // vertex shader under many of them, and each was a new pipeline the driver compiled at the draw (66 to 310 ms).
+        key.color_count = P.ncolor;
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (i >= P.ncolor) key.color_format[i] = 0;
+            key.blend_enable[i] = key.blend_src_rgb[i] = key.blend_dst_rgb[i] = key.blend_src_a[i] = key.blend_dst_a[i] = 0;
+            key.blend_op_rgb[i] = key.blend_op_a[i] = key.write_mask[i] = 0;
+        }
+        key.logic_op_enable = key.logic_op = 0;
+        key.alpha_to_coverage = key.dual_src = key.no_out = key.sdr_tone_map = 0;
+    }
     return true;
 }
 
@@ -5304,6 +5316,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         { RsScope rs(kRsKey); build_key(key, topo); }
         bool once = false;            // a target that is not drawn every frame: this draw is not skipped while its pipeline is built
         for (uint32_t i = 0; i < S.ncolor && !once; ++i) once = S.color_tex[i] && !tex_drawn_steadily(S.color_tex[i].get());
+        if (!once && !S.ncolor && S.depth_tex) once = !tex_drawn_steadily(S.depth_tex.get());   // depth alone: a shadow map kept for many frames
         { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, once); }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;

@@ -453,6 +453,33 @@ void after_flush(uint64_t serial) {
     if (g->flush_want_serial.load() > serial) g->flush_wanted.store(true);
 }
 
+// One submission. The driver may refuse it for want of memory while the kernel is moving buffers: tried again for up to five seconds, with
+// the queue free in between, since a submission left out never signals its serial. Any other failure, and memory that stays short, is the
+// end of the device: everything waits for serials that cannot come.
+VkResult queue_submit(const VkSubmitInfo2& si, const char* where) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (int tries = 0;; ++tries) {
+        VkResult r;
+        {
+            const uint64_t tl = nxrt::hitch_ticks();
+            std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
+            nxrt::hitch_phase_add(nxrt::kHpRenderLockWait, nxrt::hitch_ticks() - tl);
+            r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
+        }
+        const bool memory = r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (memory && std::chrono::steady_clock::now() < until) {
+            if (!tries) NXLOG_W(kTag, "%s: the driver is out of memory (%d), trying again", where, static_cast<int>(r));
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(1 + tries, 20)));
+            continue;
+        }
+        if (r != VK_SUCCESS) {
+            if (r != VK_ERROR_DEVICE_LOST) NXLOG_E(kTag, "%s failed (%d)", where, static_cast<int>(r));
+            g->dev->note_device_lost(VK_ERROR_DEVICE_LOST, where);
+        }
+        return r;
+    }
+}
+
 void flush_batch() {
     if (g->batch.empty()) return;
     VkCommandBufferSubmitInfo cbi_stack[32];
@@ -507,13 +534,9 @@ void flush_batch() {
     VkResult r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
     if (!g->dev->device_lost()) {
         nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
-        const uint64_t tl = nxrt::hitch_ticks();
-        std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
-        nxrt::hitch_phase_add(nxrt::kHpRenderLockWait, nxrt::hitch_ticks() - tl);
-        r = vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
+        r = queue_submit(si, "nvn flush_batch(vkQueueSubmit2)");
     }
     if (r != VK_SUCCESS) {
-        g->dev->note_device_lost(r, "nvn flush_batch(vkQueueSubmit2)");
         // ONCE, not once per frame. A lost device makes every submit fail identically, and the retail log of one
         // session with a lost device held 21,872 copies of this line over 556 seconds - which buries the frames that
         // came BEFORE the loss, the ones that would say why it happened.
@@ -1137,14 +1160,10 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     VkResult r;
     {
         nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
-        const uint64_t tl = nxrt::hitch_ticks();
-        std::unique_lock<std::mutex> lk(g->dev->queue_mutex());
-        nxrt::hitch_phase_add(nxrt::kHpRenderLockWait, nxrt::hitch_ticks() - tl);
-        r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
-        if (r == VK_SUCCESS) vkQueueWaitIdle(g->dev->queue());   // nothing else tells when it is done
-        else {
-            lk.unlock();
-            g->dev->note_device_lost(r, "nvn sync submit(vkQueueSubmit2)");
+        r = queue_submit(si, "nvn sync submit(vkQueueSubmit2)");
+        if (r == VK_SUCCESS) {                                   // nothing else tells when it is done
+            std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
+            vkQueueWaitIdle(g->dev->queue());
         }
     }
     g->recording = 0;
@@ -1185,15 +1204,10 @@ bool split_flush(Frame& f) {
     VkResult r;
     {
         nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
-        std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
-        r = vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
+        r = queue_submit(si, "nvn split_flush(vkQueueSubmit2)");
     }
     g->batch_wait_present = 0;
-    if (r != VK_SUCCESS) {
-        g->dev->note_device_lost(r, "nvn split_flush(vkQueueSubmit2)");
-        NXLOG_E(kTag, "split submit failed (%d): the frame stays in one command buffer", static_cast<int>(r));
-        return false;
-    }
+    // On failure the device is given up; the rest of the frame still needs a command buffer to be recorded into, the old one is ended.
     VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = s->pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;

@@ -435,6 +435,8 @@ HostMark Stream::play(const Entry& e) {
     if (pcm_buf_.size() < want) pcm_buf_.resize(want);
     if (readable) std::memcpy(pcm_buf_.data(), reinterpret_cast<const void*>(static_cast<uintptr_t>(e.samples)), static_cast<size_t>(n));
     else std::memset(pcm_buf_.data(), 0, static_cast<size_t>(n));
+    if (const float v = volume(); v != 1.0f)
+        for (size_t i = 0; i < want; ++i) pcm_buf_[i] = static_cast<int16_t>(std::clamp(static_cast<float>(pcm_buf_[i]) * v, -32768.0f, 32767.0f));
     return play_host(rate_, channels_, pcm_buf_.data(), e.frames);
 }
 

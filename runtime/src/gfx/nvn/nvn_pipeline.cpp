@@ -223,13 +223,23 @@ void save_cache(int wait_ms = 300) {
         path = g_cache_path;
     }
     std::lock_guard<std::mutex> save_lk(g_save_mu);
+    bool saved = false;
+    struct Again {                               // not saved (a full disk): the next save tries again
+        const bool& ok;
+        ~Again() { if (!ok) g_cache_dirty.store(true); }
+    } again{saved};
     // written to a temporary file and renamed, so a process that ends in the middle of it leaves the old cache intact
         const std::string tmp = path + ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return;
         f.write(data.data(), static_cast<std::streamsize>(n));
-        if (!f) return;
+        f.close();                               // with what was still buffered: a full disk shows here
+        if (!f) {
+            std::error_code rm;
+            std::filesystem::remove(tmp, rm);
+            return;
+        }
     }
     if (n >= (64u << 20)) g_cache_big.store(true, std::memory_order_relaxed);
     std::error_code ec;
@@ -238,6 +248,7 @@ void save_cache(int wait_ms = 300) {
         std::filesystem::remove(path, ec);
         std::filesystem::rename(tmp, path, ec);
     }
+    saved = !ec;
 }
 
 }  // namespace
