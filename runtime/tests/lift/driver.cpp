@@ -18,6 +18,7 @@
 #include <windows.h>
 #else
 #include "nxrt/win_compat.h"
+#include <sys/wait.h>
 #endif
 
 #include <atomic>
@@ -254,15 +255,19 @@ int run() {
     return ok ? 0 : 1;
 }
 
+int g_argc;
+char** g_argv;
+
 int spawn() {
-    std::string cmd = std::string("\"") + __argv[0] + "\"";
-    for (int i = 1; i < __argc; i++) {
-        std::string a = __argv[i];
+    std::string cmd = std::string("\"") + g_argv[0] + "\"";
+    for (int i = 1; i < g_argc; i++) {
+        std::string a = g_argv[i];
         if (a == "--spawn-expect-exit" || a == "--log-contains") { i++; continue; }
         cmd += " \"" + a + "\"";
     }
     cmd += " --child";
-    DeleteFileA(g_opt.log.c_str());
+    std::remove(g_opt.log.c_str());
+#ifdef _WIN32
     STARTUPINFOA si{};
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
@@ -272,6 +277,10 @@ int spawn() {
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+#else
+    const int status = std::system(cmd.c_str());
+    const int code = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+#endif
     bool ok = static_cast<int>(code) == g_opt.spawn_exit;
     if (!ok) std::fprintf(stderr, "child exit code %d, expected %d\n", static_cast<int>(code), g_opt.spawn_exit);
     std::string text;
@@ -290,6 +299,7 @@ int spawn() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    g_argc = argc, g_argv = argv;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };

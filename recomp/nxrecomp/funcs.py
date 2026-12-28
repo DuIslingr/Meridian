@@ -30,6 +30,15 @@ def sext(v, n):
     return v - (1 << n) if v & (1 << (n - 1)) else v
 
 
+ADR_X30_NEXT = 0x1000005e                             # adr x30, #8
+
+
+def is_adr_x30_call(words, i):
+    """words[i] is an unconditional `b` and words[i - 1] is `adr x30, #8`: together they are a BL to the b's target. Hand-written code caves
+    in exefs patches call their helpers that way (MorpheusCode117/xc3-ns2-recomp a741325, GPL-3.0-or-later)."""
+    return i > 0 and (words[i] & 0xfc000000) == 0x14000000 and words[i - 1] == ADR_X30_NEXT
+
+
 def analyse(img):
     """(rows, stats): rows are dicts start/end/src/end_from/names, offsets module-relative."""
     ts = img.text_start
@@ -48,7 +57,7 @@ def analyse(img):
                 names[v].append(name)
     bl, rel, tail = set(), set(), set()
     for i, w in enumerate(words):
-        if (w & 0xfc000000) == 0x94000000:
+        if (w & 0xfc000000) == 0x94000000 or is_adr_x30_call(words, i):
             t = ts + 4 * i + sext(w & 0x3ffffff, 26) * 4
             if ts <= t < te:
                 bl.add(t)
@@ -116,9 +125,10 @@ def analyse(img):
         while a < hi:
             b = a
             while b < hi:
-                w = words[(b - ts) // 4]
+                k = (b - ts) // 4
+                w = words[k]
                 b += 4
-                if (w & 0xfffffc1f) in (0xd65f0000, 0xd61f0000) or (w & 0xfc000000) == 0x14000000:
+                if (w & 0xfffffc1f) in (0xd65f0000, 0xd61f0000) or ((w & 0xfc000000) == 0x14000000 and not is_adr_x30_call(words, k)):
                     break
             seg = [words[(x - ts) // 4] for x in range(a, b, 4)]
             while seg and seg[0] in (0, 0xd503201f):

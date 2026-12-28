@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))                 # Metroid-Prime
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
 E2E = os.path.join(ROOT, 'recomp', 'oracle', 'e2e')
 GUEST = os.path.abspath(os.path.join(HERE, '..', 'lift', 'guest'))
 sys.path.insert(0, E2E)
@@ -24,7 +24,7 @@ def build(src, out, opt='-O2'):
     if r.returncode:
         return False, 'compile/link failed:\n' + r.stdout + r.stderr
     _, expect = build_prog.program_flags(src)
-    dis = subprocess.run([os.path.join(build_prog.LLVM, 'llvm-objdump.exe'), '-d', '--no-show-raw-insn', out], capture_output=True, text=True).stdout
+    dis = subprocess.run([os.path.join(build_prog.LLVM, 'llvm-objdump' + build_prog.EXE), '-d', '--no-show-raw-insn', out], capture_output=True, text=True).stdout
     missing = [e for e in expect if not re.search(e, dis, re.M)]
     if missing:
         return False, 'EXPECT-INSN not found in the disassembly: ' + ', '.join(missing)

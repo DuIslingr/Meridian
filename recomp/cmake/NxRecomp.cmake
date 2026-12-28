@@ -46,6 +46,22 @@ file(GLOB NX_LIFTER_SOURCES CONFIGURE_DEPENDS
      "${NXRECOMP_ROOT}/nxrecomp/*.py" "${NXRECOMP_ROOT}/nxrecomp/lift/*.py" "${NXRECOMP_ROOT}/nxrecomp/lift/tier2/*.py"
      "${NXRECOMP_ROOT}/include/nxrecomp/*.h")
 
+# How lifted code is compiled, for the processor `cpu` (-march).
+function(nxrecomp_compile_options target cpu)
+  separate_arguments(extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
+  set(shared -fno-strict-aliasing -fno-math-errno -mcx16 -march=${cpu})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    list(APPEND shared -fdenormal-fp-math=dynamic)      # the guest may flush denormals (ctx.h nx_set_fpcr)
+  endif()
+  list(APPEND shared ${extra_flags})
+  if(MSVC)   # clang-cl ignores -ffp-contract=off (the compiler then contracts): it takes the clang spelling through /clang:.
+             # /GS-: no stack cookie in every lifted function that has a local array.
+    target_compile_options(${target} PRIVATE /O${NX_OPT} /w /EHs-c- /GR- /GS- /clang:-ffp-contract=off ${shared})
+  else()
+    target_compile_options(${target} PRIVATE -O${NX_OPT} -w -fno-exceptions -fno-rtti -fno-stack-protector -ffp-contract=off ${shared})
+  endif()
+endfunction()
+
 function(nxrecomp_add_module target)
   cmake_parse_arguments(A "" "INPUT;NAME;BASE;INDEX;CONFIG;GAME;KIND;SHARDS;JOBS;JOB_POOL;OUTDIR;PATCHES;SITES" "" ${ARGN})
   if(NOT A_NAME)
@@ -123,14 +139,7 @@ function(nxrecomp_add_module target)
   target_include_directories(${target} PUBLIC "${NXRECOMP_ROOT}/include" "${A_OUTDIR}")
   target_compile_features(${target} PUBLIC cxx_std_20)
   target_compile_definitions(${target} PRIVATE NX_INLINE_INDIRECT)
-  separate_arguments(extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
-  set(shared -fno-strict-aliasing -fno-math-errno -mcx16 -march=${NX_CPU} ${extra_flags})
-  if(MSVC)   # clang-cl ignores -ffp-contract=off (the compiler then contracts): it takes the clang spelling through /clang:.
-             # /GS-: no stack cookie in every lifted function that has a local array.
-    target_compile_options(${target} PRIVATE /O${NX_OPT} /w /EHs-c- /GR- /GS- /clang:-ffp-contract=off ${shared})
-  else()
-    target_compile_options(${target} PRIVATE -O${NX_OPT} -w -fno-exceptions -fno-rtti -fno-stack-protector -ffp-contract=off ${shared})
-  endif()
+  nxrecomp_compile_options(${target} ${NX_CPU})
   if(NX_USE_LAUNCHER)
     set_target_properties(${target} PROPERTIES CXX_COMPILER_LAUNCHER "${NX_PYTHON};${NXRECOMP_ROOT}/cmake/nx_cc_launcher.py")
   endif()

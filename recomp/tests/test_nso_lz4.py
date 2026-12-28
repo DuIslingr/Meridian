@@ -1,4 +1,4 @@
-"""The built-in LZ4 block decoder against the lz4 package: python recomp/test_nso_lz4.py [an NSO file ...]"""
+"""The built-in LZ4 block decoder against the lz4 package: python recomp/tests/test_nso_lz4.py [an NSO file ...]"""
 import os
 import random
 import sys
@@ -7,7 +7,7 @@ from unittest import mock
 
 import lz4.block
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from nxrecomp import nso  # noqa: E402
 
 FILES = sys.argv[1:]

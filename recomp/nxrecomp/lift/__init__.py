@@ -9,7 +9,7 @@ Lifter.lift(w, pc) tries tier 1, then tier 2, and raises Unimpl when neither kno
 from .a64 import Fn, Unimpl, bits, sext
 
 try:
-    from .tier2 import Tier2
+    from .tier2 import Tier2, wanted
 except ImportError:                      # tier 2 not available (no Capstone)
     Tier2 = None
 
@@ -23,6 +23,8 @@ class Lifter(Fn):
 
     def lift(self, w, pc):
         try:
+            if Tier2 is not None and wanted(w):
+                raise Unimpl('not of the Cortex-A57')
             return Fn.lift(self, w, pc)
         except Unimpl as e1:
             if Tier2 is None:

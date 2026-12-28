@@ -357,7 +357,7 @@ static inline double fp_s2d(float x) {
     return (double)x;
 }
 
-/* FRINTx: mode 0 nearest-even (FRINTN, FRINTX, FRINTI in the default rounding mode), 1 nearest ties away (FRINTA),
+/* FRINTx: mode 0 as FPCR says (FRINTX, FRINTI; nx_set_fpcr), 5 nearest-even (FRINTN), 1 nearest ties away (FRINTA),
  * 2 floor (FRINTM), 3 ceiling (FRINTP), 4 towards zero (FRINTZ). A quiet NaN stays; a signalling NaN is quietened
  * (payload and sign kept); the sign of a zero result is that of the operand. */
 static inline float fp_frint32(float x, int mode) {
@@ -368,6 +368,7 @@ static inline float fp_frint32(float x, int mode) {
     case 2: return floorf(x);
     case 3: return ceilf(x);
     case 4: return truncf(x);
+    case 5: return __builtin_roundevenf(x);
     default: return rintf(x);
     }
 }
@@ -379,6 +380,7 @@ static inline double fp_frint64(double x, int mode) {
     case 2: return floor(x);
     case 3: return ceil(x);
     case 4: return trunc(x);
+    case 5: return __builtin_roundeven(x);
     default: return rint(x);
     }
 }

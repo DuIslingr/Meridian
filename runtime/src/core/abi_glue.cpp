@@ -84,6 +84,8 @@ void guest_msr(Ctx* c, uint32_t sysreg, uint64_t value) {
     if (nxrt::g_sysregs_seen.insert(sysreg | 0x10000u).second) NXLOG_W("guest", "MSR to system register 0x%04x = 0x%llx (not modelled): ignored (in f_%llx)", sysreg, static_cast<unsigned long long>(value), static_cast<unsigned long long>(c->fn));
 }
 
+uint64_t nx_ex_gen[NX_EX_SLOTS];     // the exclusive monitor (nxrecomp/ctx.h)
+
 // Called on every failed exclusive store; reports a loop that never succeeds.
 void stx_diag(Ctx* c, uint64_t a, uint64_t expected, uint64_t seen, uint64_t v, int bits) {
     uint64_t n = ++c->ex_fail;

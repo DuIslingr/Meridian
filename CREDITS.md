@@ -85,6 +85,11 @@ Authors: leitoga
 | [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) and its [ssbu-recomp](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | GPL-3.0-or-later | da35436, 8d993a1, 6698433, 37b743e, a823c7b, ab5fe66: busy files on Windows, sleep against freeze reports, keyboard diagonals, sound devices that appear later, log lines before a crash |
 | [AngeloAscheri/mario-tennis-fever-recomp](https://github.com/AngeloAscheri/mario-tennis-fever-recomp), [jaigner-hub/metroid-prime-4-recomp](https://github.com/jaigner-hub/metroid-prime-4-recomp) | MIT | ec9b65f; 50b616b: mapped memory stays readable for the graphics driver |
 | [peiikai/LASRecomp](https://github.com/peiikai/LASRecomp) | MIT | 7411468: threads pause at their system calls |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX), instruction tests | GPL-3.0-or-later | `recomp/tests/a64_ported_cases.h` and the checks of `a64_cases.cpp` |
+| [Revivedx/SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) | MIT | rounding and flushing of the guest set on the host |
+| [featureJosh/pokopia-recomp](https://github.com/featureJosh/pokopia-recomp), later commits | GPL-3.0-or-later | cfeae4c, 11bf157, 3fe4019: dot products, `ret` through another register |
+| [kuraeow/ultratears](https://github.com/kuraeow/ultratears), exclusive monitor | GPL-3.0-or-later | 03bced5 |
+| [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp), code caves | GPL-3.0-or-later | a741325 by KazimeirzOdnowiciel |
 | [seedds/nxnative](https://github.com/seedds/nxnative) | MIT | Opus handling, used by the Xenoblade game modules |
 
 ## Ideas, without code

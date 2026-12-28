@@ -15,6 +15,9 @@ is mapped at its real address, so guest pointers are host pointers.
 """
 import struct
 
+from ..funcs import ADR_X30_NEXT
+
+
 def bits(w, hi, lo):
     return (w >> lo) & ((1 << (hi - lo + 1)) - 1)
 
@@ -192,7 +195,8 @@ class Fn:
     def branch(self, w, pc):
         if bits(w, 30, 26) == 5:
             target = pc + sext(bits(w, 25, 0), 26) * 4
-            if bits(w, 31, 31):
+            word = getattr(self.env, 'word', None)       # adr x30, #8; b: a call (funcs.is_adr_x30_call)
+            if bits(w, 31, 31) or (word and pc - 4 >= self.entry and word(pc - 4) == ADR_X30_NEXT):
                 return 'c->x[30] = 0x%xULL; %s' % (pc + 4, self.env.call(target))
             return self.jump(target)
         if bits(w, 31, 24) == 0x54:
@@ -208,6 +212,8 @@ class Fn:
         if bits(w, 31, 25) == 0x6b:
             opc, rn = bits(w, 24, 21), bits(w, 9, 5)
             if opc == 2:
+                if rn < 30:                              # a branch to Xn that says it is a return: it leaves for there. (31: RETAA / RETAB)
+                    return '{ call_indirect(c, %s); return; }' % X(rn)
                 return 'return;'
             if opc == 1:
                 return '{ uint64_t t = %s; c->x[30] = 0x%xULL; call_indirect(c, t); }' % (X(rn), pc + 4)
@@ -242,8 +248,8 @@ class Fn:
             return SET(rt, 1, 'c->fpcr')
         if (w & 0xffffffe0) == 0xd53b4420:               # mrs xt, fpsr
             return SET(rt, 1, 'c->fpsr')
-        if (w & 0xffffffe0) == 0xd51b4400:               # msr fpcr, xt   (stored, not honoured: docs/GAPS.md)
-            return 'c->fpcr = %s & 0x07f70000ULL;' % X(rt)      # the bits a Cortex-A57 implements
+        if (w & 0xffffffe0) == 0xd51b4400:               # msr fpcr, xt
+            return 'nx_set_fpcr(c, %s & 0x07f70000ULL);' % X(rt)     # the bits a Cortex-A57 implements
         if (w & 0xffffffe0) == 0xd51b4420:               # msr fpsr, xt
             return 'c->fpsr = %s & 0xf800009fULL;' % X(rt)
         if (w & 0xffffffe0) == 0xd53b4200:               # mrs xt, nzcv
@@ -268,6 +274,23 @@ class Fn:
         raise Unimpl('system')
 
     # ---- loads and stores
+    def plain_update(self, pc, rn):
+        """Whether the STXR at pc closes an LDXR / STXR pair on [rn] that touches no other memory: then the value of the word is all there
+        is to compare (ctx.h, STXR). Anything not seen to be one is not."""
+        word = getattr(self.env, 'word', None)
+        if word is None:
+            return False
+        for a in range(pc - 4, max(self.entry, pc - 64) - 4, -4):
+            w = word(a)
+            if w & 0x3fe07c00 == 0x08407c00:             # LDXR / LDAXR
+                return bits(w, 9, 5) == rn
+            if bits(w, 27, 27) and not bits(w, 25, 25):  # any other load or store
+                return False
+            if bits(w, 28, 26) == 5 and (w & 0x7e000000) not in (0x34000000, 0x36000000) and (w & 0xff000010) != 0x54000000 \
+                    and (w & 0xfffff000) not in (0xd5033000, 0xd5032000):
+                return False                             # a call, a jump, a system call
+        return False
+
     def addr_mode(self, w, scale):
         """Single-register addressing. Returns (pre, address, post)."""
         rn = bits(w, 9, 5)
@@ -367,8 +390,7 @@ class Fn:
                 rt2, rs = bits(w, 14, 10), bits(w, 20, 16)
                 if load:
                     if size == 2:
-                        return ('{ uint64_t a = %s; uint64_t v = __atomic_load_n((uint64_t *)(uintptr_t)a, __ATOMIC_ACQUIRE); '
-                                'c->ex_addr = a; c->ex_val = v; %s %s }' % (XS(rn), SET(rt, 0, '(uint32_t)v'), SET(rt2, 0, '(uint32_t)(v >> 32)')))
+                        return ('{ uint64_t a = %s; uint64_t v = ldx64(c, a); %s %s }' % (XS(rn), SET(rt, 0, '(uint32_t)v'), SET(rt2, 0, '(uint32_t)(v >> 32)')))
                     return ('{ uint64_t a = %s; uint64_t lo, hi; ldxp128(c, a, &lo, &hi); %s %s }'
                             % (XS(rn), SET(rt, 1, 'lo'), SET(rt2, 1, 'hi')))
                 if size == 2:
@@ -380,12 +402,14 @@ class Fn:
                 # AArch64 orders STLR before a later LDAR (RCsc); x86 lets a later load pass a plain (release) store, so STLR is a
                 # seq_cst store (xchg): store-then-check handshakes (job systems, sleep/wake flags) otherwise see stale values.
                 if load:
-                    return SET(rt, 1, '__atomic_load_n((uint%d_t *)(uintptr_t)%s, __ATOMIC_ACQUIRE)' % (nb, XS(rn)))
-                return '__atomic_store_n((uint%d_t *)(uintptr_t)%s, (uint%d_t)%s, __ATOMIC_SEQ_CST);' % (nb, XS(rn), nb, R(rt, size == 3))
+                    return SET(rt, 1, '__atomic_load_n((uint%d_t *)NX_HOST(%s), __ATOMIC_ACQUIRE)' % (nb, XS(rn)))
+                return '__atomic_store_n((uint%d_t *)NX_HOST(%s), (uint%d_t)%s, __ATOMIC_SEQ_CST);' % (nb, XS(rn), nb, R(rt, size == 3))
             if load:                                     # ldxr / ldaxr: remember address and value
-                return '{ uint64_t a = %s; c->ex_addr = a; c->ex_val = rd%d(a); %s }' % (XS(rn), nb, SET(rt, 1, 'c->ex_val'))
+                # (an acquire load, as LDAXR asks: a plain one let the compiler move the loads of a critical section above it)
+                return SET(rt, 1, 'ldx%d(c, %s)' % (nb, XS(rn)))
             # stxr / stlxr: succeeds only if the value is still the one loaded (compare-and-swap)
-            return SET(rs, 0, 'stx%d(c, %s, %s)' % (nb, XS(rn), R(rt, size == 3)))
+            form = 'stx' if self.plain_update(pc, rn) else 'stxg'
+            return SET(rs, 0, '%s%d(c, %s, %s)' % (form, nb, XS(rn), R(rt, size == 3)))
         if bits(w, 31, 31) == 0 and bits(w, 29, 24) in (0x0c, 0x0d):   # AdvSIMD structure load/store
             q, post, load, rm = bits(w, 30, 30), bits(w, 23, 23), bits(w, 22, 22), bits(w, 20, 16)
             size = bits(w, 11, 10)
@@ -650,8 +674,8 @@ class Fn:
                     # FCVT single <-> double: a signalling NaN is quietened on the bit patterns (fp_s2d / fp_d2s, fpexact.h)
                     return '{ %s t = %s(%s); %s }' % (tt, 'fp_s2d' if op == 5 else 'fp_d2s', a, self.low(rd, op == 5))
                 # FRINTN (8) nearest-even, FRINTP (9) ceiling, FRINTM (10) floor, FRINTZ (11) towards zero,
-                # FRINTA (12) nearest ties away, FRINTX (14) and FRINTI (15) the current mode = nearest-even
-                frmode = {8: 0, 9: 3, 10: 2, 11: 4, 12: 1, 14: 0, 15: 0}.get(op)
+                # FRINTA (12) nearest ties away, FRINTX (14) and FRINTI (15) the current mode
+                frmode = {8: 5, 9: 3, 10: 2, 11: 4, 12: 1, 14: 0, 15: 0}.get(op)
                 if frmode is not None:
                     return setf('fp_frint%d(%s, %d)' % (nbits, a, frmode))
                 raise Unimpl('fp1')
@@ -775,7 +799,7 @@ class Fn:
                       (0, 1, 0x0e): 'F1_CMLT0', (1, 1, 0x0d): 'F1_CMLE0'}.get((u, a, opc))
                 # FRINTN (u0 a0 18), FRINTM (u0 a0 19), FRINTP (u0 a1 18), FRINTZ (u0 a1 19), FRINTA (u1 a0 18),
                 # FRINTX (u1 a0 19), FRINTI (u1 a1 19); modes as in fp_frint32 (fpexact.h)
-                frint = {(0, 0, 0x18): 0, (0, 0, 0x19): 2, (0, 1, 0x18): 3, (0, 1, 0x19): 4, (1, 0, 0x18): 1,
+                frint = {(0, 0, 0x18): 5, (0, 0, 0x19): 2, (0, 1, 0x18): 3, (0, 1, 0x19): 4, (1, 0, 0x18): 1,
                          (1, 0, 0x19): 0, (1, 1, 0x19): 0}.get((u, a, opc))
                 if frint is not None and not scalar:
                     return 'v_frint(%s, %s, %d, %d, %d);' % (V(rd), V(rn), frint, sz, fcount())

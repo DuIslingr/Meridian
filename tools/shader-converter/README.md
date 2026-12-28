@@ -4,7 +4,7 @@
 the player's machine and with the player's own dump:
 
 - **at setup**: `tools/shader-cache/convert_dump.py` takes every shader stored in the dump's archives and converts it (under a minute);
-- **while playing**: the runtime (`runtime-src/src/gfx/nvn/nvn_shader_convert.h`) keeps `spirv_harness --serve` running and hands it each
+- **while playing**: the runtime (`runtime/src/gfx/nvn/nvn_shader_convert.h`) keeps `spirv_harness --serve` running and hands it each
   shader that has no translation yet. The game puts some of its shaders together at run time, so those are in no file.
 
 No converted shader is part of this repository or of a release.

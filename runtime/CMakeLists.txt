@@ -138,13 +138,13 @@ if(NXRT_BUILD_TESTS)
     endforeach()
     message(STATUS "nxrt test groups: ${NXRT_GROUPS}")
 
-    # Lifted-code integration tests (tests/lift): need the recompiler, its Python environment and the AArch64 clang.
+    # Lifted-code integration tests (tests/lift): need the recompiler with its Python packages, and a clang that builds for AArch64.
     option(NXRT_BUILD_LIFT_TESTS "Lift test programs with nxrecomp and run them on the runtime (CTest entries lift_*)" ON)
-    if(NXRT_BUILD_LIFT_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../recomp/cmake/NxRecomp.cmake"
-       AND (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/.venv/Scripts/python.exe" OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/.venv/bin/python3"))
-        add_subdirectory(tests/lift)
+    find_program(NXRT_GUEST_CLANG clang)
+    if(NXRT_BUILD_LIFT_TESTS AND NXRT_GUEST_CLANG AND NXRT_BUILD_GFX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../recomp/cmake/NxRecomp.cmake")
+        set(NXRT_LIFT_TESTS_WANTED ON)      # added behind the graphics library, which the runner links
     else()
-        message(STATUS "nxrt: lifted-code integration tests (tests/lift) are off: ../recomp or ../tools/.venv not found")
+        message(STATUS "nxrt: lifted-code integration tests (tests/lift) are off: ../recomp or clang not found")
     endif()
 endif()
 
@@ -189,4 +189,6 @@ if(NXRT_BUILD_TESTS AND NXRT_TEST_GAME)
         endif()
     endforeach()
 endif()
-
+if(NXRT_LIFT_TESTS_WANTED)
+    add_subdirectory(tests/lift)
+endif()

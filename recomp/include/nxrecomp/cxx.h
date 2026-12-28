@@ -36,78 +36,63 @@ using ::adds64; using ::adds32; using ::logic64; using ::logic32; using ::set_nz
 template <typename T>
 NX_INLINE T ld(uint64_t a) {
     T v;
-    std::memcpy(&v, reinterpret_cast<const void*>(a), sizeof(T));
+    std::memcpy(&v, reinterpret_cast<const void*>(NX_HOST(a)), sizeof(T));
     return v;
 }
 
 template <typename T>
 NX_INLINE void st(uint64_t a, T v) {
-    std::memcpy(reinterpret_cast<void*>(a), &v, sizeof(T));
+    std::memcpy(reinterpret_cast<void*>(NX_HOST(a)), &v, sizeof(T));
 }
 
 template <typename T>
 NX_INLINE T ld_acq(uint64_t a) {
-    return __atomic_load_n(reinterpret_cast<T*>(a), __ATOMIC_ACQUIRE);
+    return __atomic_load_n(reinterpret_cast<T*>(NX_HOST(a)), __ATOMIC_ACQUIRE);
 }
 
 // STLR: sequentially consistent, not just release. AArch64 keeps an STLR ahead of a later LDAR (RCsc); on x86 only a seq_cst store
 // (xchg) stops the later load from passing it.
 template <typename T>
 NX_INLINE void st_rel(uint64_t a, T v) {
-    __atomic_store_n(reinterpret_cast<T*>(a), v, __ATOMIC_SEQ_CST);
+    __atomic_store_n(reinterpret_cast<T*>(NX_HOST(a)), v, __ATOMIC_SEQ_CST);
 }
 
-// Exclusive monitor: LDXR remembers (address, value); STXR succeeds if memory still holds that value.
+// Exclusive accesses, with the monitor of ctx.h (tier 1 has every form; these are for lifted sources written with them).
 template <typename T>
 NX_INLINE T ldxr(Ctx *c, uint64_t a) {
-    T v = __atomic_load_n(reinterpret_cast<T*>(a), __ATOMIC_ACQUIRE);
-    c->ex_addr = a;
-    c->ex_val = v;
-    return v;
+    if constexpr (sizeof(T) == 1) return T(ldx8(c, a));
+    else if constexpr (sizeof(T) == 2) return T(ldx16(c, a));
+    else if constexpr (sizeof(T) == 4) return T(ldx32(c, a));
+    else return T(ldx64(c, a));
 }
 
 template <typename T>
 NX_INLINE uint32_t stxr(Ctx *c, uint64_t a, T v) {
-    if (c->ex_addr != a) return 1;
-    c->ex_addr = ~0ull;
-    T expected = static_cast<T>(c->ex_val);
-    return __atomic_compare_exchange_n(reinterpret_cast<T*>(a), &expected, v, false, __ATOMIC_SEQ_CST,
-                                       __ATOMIC_SEQ_CST)
-               ? 0
-               : 1;
+    if constexpr (sizeof(T) == 1) return stxg8(c, a, v);
+    else if constexpr (sizeof(T) == 2) return stxg16(c, a, v);
+    else if constexpr (sizeof(T) == 4) return stxg32(c, a, v);
+    else return stxg64(c, a, v);
 }
 
 NX_INLINE void clrex(Ctx *c) { c->ex_addr = ~0ull; }
 
-// Exclusive pairs (LDXP/STXP). Two 32-bit registers are one 64-bit access; two 64-bit registers are one 128-bit
-// access, compared and swapped as a whole (the monitor keeps the high half in excl_val_hi).
+// Exclusive pairs (LDXP/STXP): two 32-bit registers are one 64-bit access, two 64-bit registers one of 128 bits.
 template <typename T>
 NX_INLINE void ldxp(Ctx *c, uint64_t a, T& lo, T& hi) {
     if constexpr (sizeof(T) == 4) {
-        uint64_t v = ldxr<uint64_t>(c, a);
+        const uint64_t v = ldx64(c, a);
         lo = T(v), hi = T(v >> 32);
     } else {
-        unsigned __int128 v = __atomic_load_n(reinterpret_cast<unsigned __int128*>(a), __ATOMIC_ACQUIRE);
-        c->ex_addr = a;
-        c->ex_val = uint64_t(v), c->ex_val_hi = uint64_t(v >> 64);
-        lo = T(v), hi = T(v >> 64);
+        uint64_t l, h;
+        ldxp128(c, a, &l, &h);
+        lo = l, hi = h;
     }
 }
 
 template <typename T>
 NX_INLINE uint32_t stxp(Ctx *c, uint64_t a, T lo, T hi) {
-    if constexpr (sizeof(T) == 4) {
-        return stxr<uint64_t>(c, a, uint64_t(lo) | (uint64_t(hi) << 32));
-    } else {
-        if (c->ex_addr != a) return 1;
-        c->ex_addr = ~0ull;
-        unsigned __int128 expected = (unsigned __int128)c->ex_val_hi << 64 | c->ex_val;
-        unsigned __int128 v = (unsigned __int128)hi << 64 | lo;
-        return __atomic_compare_exchange_n(reinterpret_cast<unsigned __int128*>(a), &expected, v, false,
-                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
-                   ? 0
-                   : 1;
-    }
+    if constexpr (sizeof(T) == 4) return stxp32(c, a, lo, hi);
+    else return stxp64(c, a, lo, hi);
 }
 
 // LDSMAX / LDSMIN / LDUMAX / LDUMIN: no builtin, a compare-exchange loop. Returns the old value.
@@ -265,7 +250,10 @@ inline I fcvt_sat(F v) {
 template <typename F>
 inline F round_away(F v) { return std::round(v); }
 template <typename F>
-inline F round_even(F v) { return std::nearbyint(v); }  // host default rounding: nearest-even
+inline F round_even(F v) {                    // whatever the rounding mode is
+    if constexpr (sizeof(F) == 4) return __builtin_roundevenf(v);
+    else return __builtin_roundeven(v);
+}
 
 template <typename F>
 inline bool is_snan(F v) {
@@ -562,6 +550,7 @@ inline V128 clmul64(uint64_t a, uint64_t b) {
 #include "cxx_ldst.h"
 #include "cxx_neon1.h"
 #include "cxx_neon2.h"
+#include "cxx_a78.h"
 
 // Indirect calls (BLR, BR out of a function, unresolved jump tables): the runtime's flat table of the main module's functions
 // (runtime core/dispatch.cpp nx_fn_flat; one entry per 4-byte slot from 0x7100000000, nxrt::mem::kMainBase, as an offset from

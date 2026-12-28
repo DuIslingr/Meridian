@@ -4,10 +4,10 @@
 # the lifted module, runs test_main on a runtime guest thread and compares results[] with the expected output:
 #   EXPECT unicorn  Unicorn executing the original AArch64 code (S1's reference, recomp/oracle/e2e/unicorn_side.py)
 #   EXPECT native   the same program text compiled for the host (tests/lift/native/rt2.h) and run with the host's C++ exceptions
-# Needs ../recomp (lifter, ABI header, oracle helpers), ../tools/.venv (Python with unicorn) and LLVM clang for the AArch64 target.
-set(NXRT_RECOMP_ROOT "${CMAKE_SOURCE_DIR}/../recomp")
+# Needs a clang with the AArch64 target and lld. The Unicorn cases also need the Python package of that name; without it they are left out.
+set(NXRT_RECOMP_ROOT "${NXRT_SOURCE_DIR}/../recomp")
 include("${NXRT_RECOMP_ROOT}/cmake/NxRecomp.cmake")
-set(NXRT_LIFT_TOOLS "${CMAKE_SOURCE_DIR}/tests/tools")
+set(NXRT_LIFT_TOOLS "${NXRT_SOURCE_DIR}/tests/tools")
 set(NXRT_LIFT_GUEST "${CMAKE_CURRENT_SOURCE_DIR}/guest")
 file(GLOB NXRT_LIFT_HEADERS CONFIGURE_DEPENDS "${NXRT_LIFT_GUEST}/*.h" "${NXRT_RECOMP_ROOT}/oracle/e2e/progs/*.h")
 
@@ -46,7 +46,9 @@ function(nxrt_lift_case name)
   nxrecomp_add_module(lift_${name} INPUT "${elf}" NAME main SHARDS 2 JOBS 2 KIND static_elf ${lift_extra})
   add_executable(liftrun_${name} "${CMAKE_CURRENT_SOURCE_DIR}/driver.cpp")
   target_link_libraries(liftrun_${name} PRIVATE lift_${name} nxrt $<TARGET_NAME_IF_EXISTS:nxrt_gfx>)   # nxrt calls into the graphics shell
-  target_link_options(liftrun_${name} PRIVATE /MAP /STACK:67108864 /HIGHENTROPYVA:NO /DEBUG)
+  if(MSVC)
+    target_link_options(liftrun_${name} PRIVATE /MAP /STACK:67108864 /HIGHENTROPYVA:NO /DEBUG)
+  endif()
   set_target_properties(liftrun_${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
   add_custom_target(lift_data_${name} DEPENDS "${elf}" "${expected}")
   add_dependencies(liftrun_${name} lift_data_${name})
@@ -82,6 +84,8 @@ set(PR "${CMAKE_CURRENT_SOURCE_DIR}/progs")
 # S1's end-to-end programs (recomp/oracle/e2e/progs): every one of them, lifted and run on the real runtime. The expected results are what Unicorn
 # computes from the original AArch64 code. The C++ exception programs 12-14 reach the unwinder through host services at fixed addresses
 # (progs/rt.h); the rest need no exception support.
+execute_process(COMMAND "${NX_PYTHON}" -c "import unicorn" RESULT_VARIABLE NO_UNICORN OUTPUT_QUIET ERROR_QUIET)
+if(NOT NO_UNICORN)
 foreach(p 00_smoke.c 01_int.c 02_switch.c 03_fp.c 04_neon_int.c 05_neon_fp_mem.c 06_crypto_crc.c 07_lse.c 08_excl.c 10_virtual.cpp 11_tailcall.c
           12_eh_basic.cpp 13_eh_classes.cpp 14_eh_calls.cpp)
   string(REGEX REPLACE "[.](c|cpp)$" "" pname "${p}")
@@ -96,6 +100,7 @@ endforeach()
 # pattern; the runtime: its kernel-region TLS blocks), so they are masked. The 500 other words (TLS variable offsets and contents,
 # local-exec addressing, TPIDR_EL0 writes) must match.
 nxrt_lift_case(09_tls SRC "${S1}/09_tls.c" EXPECT unicorn MASK "100,101,102,103,104,105,106,107,108,109,110,113,285")
+endif()
 
 # This work's exception programs (libc++abi-shaped guest runtime, tests/lift/guest/rt2.h; expected from the host's exceptions)
 nxrt_lift_case(19_eh_probe SRC "${PR}/19_eh_probe.cpp" EXPECT native SITES)

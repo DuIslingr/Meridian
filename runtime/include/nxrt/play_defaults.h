@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // What a game adds to the settings menu (nxrt/game.h Info::play_defaults): its factory settings and its own rows. Public, because a game's
-// source is compiled on the player's machine against runtime-src/include alone.
+// source is compiled on the player's machine against runtime/include alone.
 #pragma once
 
 namespace nxrt::play {

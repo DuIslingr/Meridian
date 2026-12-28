@@ -6,7 +6,7 @@ The emitters are SuperMarioWonderRecomp's (MIT; see recomp/THIRD_PARTY.md), port
 what Wonder's own test accepted (NaN payloads "both NaN", estimates "more precise") is not accepted here.
 
 Tier2.lift(fn, w, pc) -> one statement for the instruction word w at address pc, or raises Unimpl. Branches are never seen
-here: tier 1 handles every branch.
+here: tier 1 handles every branch. `wanted` words go here before tier 1 (x_a78.py).
 """
 import re
 import struct
@@ -23,6 +23,7 @@ from .misc import MiscOps
 from .neon import NeonOps
 from .neon_wide import NeonWideOps
 from .vldst import VecLdSt
+from .x_a78 import XA78, wanted
 from .x_fp import XFp
 from .x_ldst import XLdst
 from .x_lse import XLse
@@ -31,7 +32,7 @@ from .x_neon2 import XNeon2
 from .x_pac import XPac
 
 
-class Tier2(XFp, XLdst, XLse, XPac, XNeon1, XNeon2, LseOps, ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps, MiscOps):
+class Tier2(XA78, XFp, XLdst, XLse, XPac, XNeon1, XNeon2, LseOps, ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps, MiscOps):
     _shared = None
     # The ported FP lane emitters name the V128 view after the element size; V128 (ctx.h) has no half-precision view, so a
     # FEAT_FP16 vector form they do not special-case would not compile. Such a form is reported as not translated (debug note 010).
@@ -56,6 +57,8 @@ class Tier2(XFp, XLdst, XLse, XPac, XNeon1, XNeon2, LseOps, ExtOps, VecLdSt, Int
         mn = i.mnemonic
         h = getattr(self, 'i_' + mn.replace('.', '_'), None)
         try:
+            if wanted(w):
+                return self.a78(w, i, ops)
             if h:
                 out = h(f, i, ops)
                 if self.NO_VIEW.search(out):

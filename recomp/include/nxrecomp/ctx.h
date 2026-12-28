@@ -61,7 +61,7 @@ typedef struct Ctx {
     uint64_t x[32];              /* x0..x30; x[31] is SP. XZR is handled by the lifter, never stored */
     V128 v[32];
     uint32_t N, Z, C, V;         /* PSTATE.NZCV, each 0 or 1 */
-    uint64_t fpcr, fpsr;         /* stored and read back by MSR/MRS, NOT honoured by the FP code (docs/GAPS.md) */
+    uint64_t fpcr, fpsr;         /* read back by MRS; nx_set_fpcr for what the FP code honours (docs/GAPS.md) */
     uint64_t tpidr;              /* TPIDR_EL0   (read/write at EL0) */
     uint64_t tpidrro;            /* TPIDRRO_EL0 (read-only at EL0; the console keeps the thread's TLS block here) */
     uint64_t ex_addr;            /* exclusive monitor: address of the last LDXR / LDXP, or ~0 when open */
@@ -70,6 +70,7 @@ typedef struct Ctx {
     uint64_t fn;                 /* entry address of the lifted function entered most recently (crash reports) */
     const char *in_import;       /* name of the host import currently executing on this context, or NULL */
     uint64_t import_from;        /* guest return address of that import call */
+    uint64_t ex_gen;             /* exclusive monitor: the generation of the granule (nx_ex_gen) at the LDXR. Behind the older fields: ABI 3 stays */
 } Ctx;
 
 /* ======================================================================================================== */
@@ -168,37 +169,74 @@ typedef struct NxModule {
 /* guest memory: guest pointers are host pointers (the image is mapped at its guest address)                  */
 /* ======================================================================================================== */
 
+/* The host address of a guest address, as an integer. Every access of lifted code goes through it; the tests put their own there. */
+#ifndef NX_HOST
+#define NX_HOST(a) ((uintptr_t)(a))
+#endif
+
 #define NX_DEF_MEM(bits) \
-    static inline uint##bits##_t rd##bits(uint64_t a) { uint##bits##_t v; memcpy(&v, (void *)(uintptr_t)a, sizeof v); return v; } \
-    static inline void wr##bits(uint64_t a, uint##bits##_t v) { memcpy((void *)(uintptr_t)a, &v, sizeof v); }
+    static inline uint##bits##_t rd##bits(uint64_t a) { uint##bits##_t v; memcpy(&v, (void *)NX_HOST(a), sizeof v); return v; } \
+    static inline void wr##bits(uint64_t a, uint##bits##_t v) { memcpy((void *)NX_HOST(a), &v, sizeof v); }
 NX_DEF_MEM(8) NX_DEF_MEM(16) NX_DEF_MEM(32) NX_DEF_MEM(64)
 
-/* STXR: store only if the location still holds the value the matching LDXR read (compare-and-swap). Returns 0 on
- * success. Known gap: an ABA change between LDXR and STXR is not noticed (docs/GAPS.md). */
+/* STXR: store only if the location still holds the value the matching LDXR read (compare-and-swap). Returns 0 on success.
+ *
+ * For an update of the word itself (a lock, a counter) that is all the console's monitor does too. Code that read other memory in between (the
+ * next pointer of a list's head) must also fail when the word changed and changed back, or it puts a stale pointer into the list: the forms
+ * with a g. Each 16-byte granule has a generation, even when free, that a successful store of such a form moves on, and that LDXR remembers.
+ * A store that finds it taken or moved on fails, which the console may do at any time, and the guest tries again. The lifter picks the form
+ * (Fn.plain_update). After kuraeow/ultratears 03bced5 (GPL-3.0-or-later), where it ended crashes in a game's allocator. */
+#define NX_EX_SLOTS 4096
+extern uint64_t nx_ex_gen[NX_EX_SLOTS];
+#define NX_EX_SLOT(a) (&nx_ex_gen[((a) >> 4) & (NX_EX_SLOTS - 1)])
+static inline void ldx_open(Ctx *c, uint64_t a) { c->ex_gen = __atomic_load_n(NX_EX_SLOT(a), __ATOMIC_ACQUIRE); c->ex_addr = a; }
+static inline int ex_take(Ctx *c, uint64_t a) {
+    uint64_t g = c->ex_gen;
+    return !(g & 1) && __atomic_compare_exchange_n(NX_EX_SLOT(a), &g, g | 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+static inline void ex_give(Ctx *c, uint64_t a, uint32_t failed) { __atomic_store_n(NX_EX_SLOT(a), c->ex_gen + (failed ? 0 : 2), __ATOMIC_RELEASE); }
+
 #define NX_DEF_STX(bits) \
+    static inline uint64_t ldx##bits(Ctx *c, uint64_t a) { \
+        ldx_open(c, a); \
+        return c->ex_val = __atomic_load_n((uint##bits##_t *)NX_HOST(a), __ATOMIC_ACQUIRE); \
+    } \
     static inline uint32_t stx##bits(Ctx *c, uint64_t a, uint##bits##_t v) { \
         if (c->ex_addr != a) { stx_diag(c, a, 0, 0, v, -bits); return 1; } \
         c->ex_addr = ~0ull; \
         { uint##bits##_t exp_ = (uint##bits##_t)c->ex_val; \
-          if (__atomic_compare_exchange_n((uint##bits##_t *)(uintptr_t)a, &exp_, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { c->ex_fail = 0; return 0; } \
+          if (__atomic_compare_exchange_n((uint##bits##_t *)NX_HOST(a), &exp_, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) { c->ex_fail = 0; return 0; } \
           stx_diag(c, a, c->ex_val, exp_, v, bits); } \
         return 1; \
+    } \
+    static inline uint32_t stxg##bits(Ctx *c, uint64_t a, uint##bits##_t v) { \
+        uint32_t r; \
+        if (c->ex_addr != a) { stx_diag(c, a, 0, 0, v, -bits); return 1; } \
+        if (!ex_take(c, a)) { c->ex_addr = ~0ull; return 1; } \
+        r = stx##bits(c, a, v); \
+        ex_give(c, a, r); \
+        return r; \
     }
 NX_DEF_STX(8) NX_DEF_STX(16) NX_DEF_STX(32) NX_DEF_STX(64)
 
 /* Exclusive pairs. 32-bit pair: one 64-bit access through ex_addr / ex_val and stx64. 64-bit pair: a 128-bit access,
  * compared and swapped as a whole (the monitor keeps the high half in ex_val_hi). Needs -mcx16 on x64 (cmpxchg16b). */
 static inline void ldxp128(Ctx *c, uint64_t a, uint64_t *lo, uint64_t *hi) {
-    unsigned __int128 v = __atomic_load_n((unsigned __int128 *)(uintptr_t)a, __ATOMIC_ACQUIRE);
-    c->ex_addr = a; c->ex_val = (uint64_t)v; c->ex_val_hi = (uint64_t)(v >> 64);
+    unsigned __int128 v;
+    ldx_open(c, a);
+    v = __atomic_load_n((unsigned __int128 *)NX_HOST(a), __ATOMIC_ACQUIRE);
+    c->ex_val = (uint64_t)v; c->ex_val_hi = (uint64_t)(v >> 64);
     *lo = (uint64_t)v; *hi = (uint64_t)(v >> 64);
 }
-static inline uint32_t stxp32(Ctx *c, uint64_t a, uint32_t lo, uint32_t hi) { return stx64(c, a, (uint64_t)lo | ((uint64_t)hi << 32)); }
+static inline uint32_t stxp32(Ctx *c, uint64_t a, uint32_t lo, uint32_t hi) { return stxg64(c, a, (uint64_t)lo | ((uint64_t)hi << 32)); }
 static inline uint32_t stxp64(Ctx *c, uint64_t a, uint64_t lo, uint64_t hi) {
     if (c->ex_addr != a) { stx_diag(c, a, 0, 0, lo, -128); return 1; }
     c->ex_addr = ~0ull;
+    if (!ex_take(c, a)) return 1;
     unsigned __int128 e = ((unsigned __int128)c->ex_val_hi << 64) | c->ex_val, n = ((unsigned __int128)hi << 64) | lo;
-    return __atomic_compare_exchange_n((unsigned __int128 *)(uintptr_t)a, &e, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+    uint32_t r = __atomic_compare_exchange_n((unsigned __int128 *)NX_HOST(a), &e, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : 1;
+    ex_give(c, a, r);
+    return r;
 }
 
 /* A load clears the rest of the register. On x86-64 the 4, 8 and 16 byte forms go through a host vector register as one value: as a
@@ -206,18 +244,18 @@ static inline uint32_t stxp64(Ctx *c, uint64_t a, uint64_t lo, uint64_t hi) {
 static inline V128 rdv(uint64_t a, int n) {
     V128 v;
 #ifdef NX_X86_VEC
-    const void *p = (const void *)(uintptr_t)a;
+    const void *p = (const void *)NX_HOST(a);
     if (n == 16) { _mm_storeu_si128((__m128i *)&v, _mm_loadu_si128((const __m128i *)p)); return v; }
     if (n == 8) { _mm_storeu_si128((__m128i *)&v, _mm_loadl_epi64((const __m128i *)p)); return v; }
     if (n == 4) { _mm_storeu_ps(v.f, _mm_load_ss((const float *)p)); return v; }
 #endif
-    v.d[0] = 0; v.d[1] = 0; memcpy(&v, (void *)(uintptr_t)a, (size_t)n); return v;
+    v.d[0] = 0; v.d[1] = 0; memcpy(&v, (void *)NX_HOST(a), (size_t)n); return v;
 }
 static inline void wrv(uint64_t a, const V128 *v, int n) {
 #ifdef NX_X86_VEC
-    if (n == 16) { _mm_storeu_si128((__m128i *)(uintptr_t)a, _mm_loadu_si128((const __m128i *)v)); return; }
+    if (n == 16) { _mm_storeu_si128((__m128i *)NX_HOST(a), _mm_loadu_si128((const __m128i *)v)); return; }
 #endif
-    memcpy((void *)(uintptr_t)a, v, (size_t)n);
+    memcpy((void *)NX_HOST(a), v, (size_t)n);
 }
 static inline void vzero(V128 *v) { v->d[0] = 0; v->d[1] = 0; }
 /* One element in lane 0, the rest cleared, written as one store. */
@@ -334,6 +372,20 @@ static inline uint64_t f2u64(double v) { if (v != v || v <= 0) return 0; if (v >
 #ifdef __cplusplus
 }
 #endif
+
+/* MSR FPCR. Flush-to-zero (FZ) and the rounding mode become the host thread's own (MXCSR), which every guest thread has to itself: Xenoblade
+ * Chronicles X and Breath of the Wild turn FZ on, and x86 is slow with the denormals it would leave. Default NaNs (DN) are not modelled. The
+ * lifted code is compiled with -fdenormal-fp-math=dynamic, so that the compiler does not reckon with denormals either way. After
+ * Revivedx/SavageWindRecomp runtime/simd.h (MIT). */
+static inline void nx_set_fpcr(Ctx *c, uint64_t v) {
+#ifdef NX_X86_VEC
+    if ((v ^ c->fpcr) & 0x01C00000u) {
+        static const unsigned rc[4] = {0u, 2u, 1u, 3u};                 /* RMode: nearest, up, down, zero; MXCSR.RC: nearest, down, up, zero */
+        _mm_setcsr((_mm_getcsr() & ~0xE040u) | rc[v >> 22 & 3] << 13 | (v & 0x01000000u ? 0x8040u : 0u));
+    }
+#endif
+    c->fpcr = v;
+}
 
 /* WFE (kind 1) and YIELD (kind 0): the hints a spin-wait loop gives. AArch64 hardware pauses the core; here the runtime may set
  * nx_spin_hook to hand the host processor to another ready thread (the console runs a spinner and the lock holder on separate
