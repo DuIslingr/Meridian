@@ -9,6 +9,7 @@ their path; components fetched at build time by CMake (`FetchContent`, see
 | component | path | licence |
 |---|---|---|
 | fefw-recomp runtime (fork of Goldoire/fefw-recomp) | `third_party/fefw-recomp` | **GPL-3.0** (see its `LICENSE` and `MODIFICATIONS.md`) |
+| Runtime and game fixes from [Aionios Native](https://github.com/Puddz/Aionios-Native), [fefw-recomp](https://github.com/metrist38/fefw-recomp) (metrist38), [ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber), [xc3-ns2-recomp](https://github.com/oakosb/xc3-ns2-recomp) (oakosb) | `runtime-src`, `recomp/include`, `src` | GPL-3.0-or-later (the commit that brought each one names its source) |
 | AMD FidelityFX API headers | `third_party/fefw-recomp/runtime/third_party/amd_ffx_api` | MIT (see its `LICENSE.txt`) |
 | AMD FidelityFX API, frame generation | `third_party/fefw-recomp/runtime/third_party/amd_ffx_api_fg` | MIT (see its `LICENSE.txt`) |
 | AMD FidelityFX FSR 1 | `third_party/fefw-recomp/runtime/third_party/ffx_fsr1` | MIT (see its `LICENSE.txt`) |
