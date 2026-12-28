@@ -84,8 +84,11 @@ struct Slot {
     VkCommandBuffer pro_cur = VK_NULL_HANDLE, pro_final = VK_NULL_HANDLE;
 };
 
+enum class Timeline { Render, Present };
+
 struct Deferred {
     uint64_t serial;
+    uint64_t present;   // an unmerged present can still sample the image after the render serial completes
     std::function<void()> fn;
 };
 
@@ -98,8 +101,9 @@ struct Gpu {
     VkSemaphore timeline = VK_NULL_HANDLE;
     std::atomic<uint64_t> completed{0};
     VkSemaphore present_timeline = VK_NULL_HANDLE;
-    uint64_t present_seq = 0;
-    uint64_t present_completed = 0;
+    // Render thread writes, fault reports on any thread read the last good values.
+    std::atomic<uint64_t> present_seq{0};   // last successfully submitted present
+    std::atomic<uint64_t> present_completed{0};
     uint64_t batch_wait_present = 0;
     std::unordered_map<VkImage, uint64_t> present_img_seq;
     uint64_t submitted = 0;               // render thread: last serial recorded (handed to vkQueueSubmit2, or waiting in `batch`)
@@ -228,11 +232,14 @@ void writeback_stop() {
 }
 
 uint64_t read_present_completed() {
-    if (!g || !g->present_timeline || g->dev->device_lost()) return g ? g->present_completed : 0;
+    if (!g) return 0;
+    const uint64_t previous = g->present_completed.load(std::memory_order_relaxed);
+    if (!g->present_timeline || g->dev->device_lost()) return previous;
     uint64_t v = 0;
-    if (vkGetSemaphoreCounterValue(g->dev->device(), g->present_timeline, &v) == VK_SUCCESS && v > g->present_completed)
-        g->present_completed = v;
-    return g->present_completed;
+    const bool ok = vkGetSemaphoreCounterValue(g->dev->device(), g->present_timeline, &v) == VK_SUCCESS;
+    const uint64_t next = ok && v > previous ? v : previous;
+    g->present_completed.store(next, std::memory_order_relaxed);
+    return next;
 }
 
 void drain_pending_destroy() {
@@ -242,22 +249,24 @@ void drain_pending_destroy() {
         pend.swap(g->pending_destroy);
     }
     const uint64_t cur = g->recording ? g->recording : g->submitted;
-    for (auto& d : pend) {
-        const uint64_t s = std::max(cur, d.serial);
-        g->deferred.push_back({s, std::move(d.fn)});
-    }
+    for (auto& d : pend) g->deferred.push_back({std::max(cur, d.serial), g->present_seq, std::move(d.fn)});
 }
 
 void retire(int64_t budget_ns = 0) {
     drain_pending_destroy();
+    // The two timelines advance independently with submit_batch = 1. Poll the
+    // present counter only if queued destruction actually depends on a new value.
+    const uint64_t rendered = read_completed();
+    if (!g->deferred.empty() && g->deferred.back().present > g->present_completed) read_present_completed();
     const bool lost = g->dev->device_lost();
     // Per the Vulkan spec, once VK_ERROR_DEVICE_LOST is observed all previously submitted commands are terminated and
     // destroying child objects of the lost device remains valid. Without draining here, defer_destroy closures (such as
     // mirror_capture CapArenas, textures, and pools) leak unboundedly after device loss (#81).
-    const uint64_t done = lost ? UINT64_MAX : read_completed();
+    const uint64_t done = lost ? UINT64_MAX : rendered;
     const auto t0 = budget_ns > 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     size_t ran = 0;
-    while (!g->deferred.empty() && g->deferred.front().serial <= done) {
+    while (!g->deferred.empty() && g->deferred.front().serial <= done &&
+           (lost || g->deferred.front().present <= g->present_completed)) {
         auto fn = std::move(g->deferred.front().fn);
         g->deferred.pop_front();
         g_gauge_deferred.sub(1);
@@ -536,17 +545,19 @@ void want_flush(uint64_t serial) {
     g->qcv.notify_one();
 }
 
-void wait_serial_blocking(uint64_t serial) {
-    if (!serial || !g || g->dev->device_lost() || read_completed() >= serial) return;
-    if (serial > g->flushed && on_render_thread()) flush_batch();     // a serial still in the batch would never signal
+void wait_serial_blocking(uint64_t serial, Timeline which = Timeline::Render) {
+    const bool present = which == Timeline::Present;
+    const auto completed = [present] { return present ? read_present_completed() : read_completed(); };
+    if (!serial || !g || g->dev->device_lost() || completed() >= serial) return;
+    if (!present && serial > g->flushed && on_render_thread()) flush_batch();     // a serial still in the batch would never signal
     if (g->dev->device_lost()) return;
     NXFT("gpu.wait");
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wi.semaphoreCount = 1;
-    wi.pSemaphores = &g->timeline;
+    wi.pSemaphores = present ? &g->present_timeline : &g->timeline;
     wi.pValues = &serial;
     for (;;) {
-        if (g->dev->device_lost() || read_completed() >= serial) break;
+        if (g->dev->device_lost() || completed() >= serial) break;
         const VkResult r = vkWaitSemaphores(g->dev->device(), &wi, 2000000000ull);
         if (r == VK_SUCCESS) break;
         if (r == VK_TIMEOUT) continue;
@@ -554,7 +565,7 @@ void wait_serial_blocking(uint64_t serial) {
             NXLOG_E(kTag, "vkWaitSemaphores failed (%d)", static_cast<int>(r));
         break;
     }
-    read_completed();
+    completed();
 }
 
 Slot& acquire_slot() {
@@ -752,7 +763,7 @@ UploadAlloc Frame::adopt_staging(gfx::Buffer b) {
 }
 
 void Frame::defer(std::function<void()> fn) {
-    g->deferred.push_back({serial, std::move(fn)});
+    g->deferred.push_back({std::max(serial, g->recording), g->present_seq, std::move(fn)});
     g_gauge_deferred.add(1);
 }
 
@@ -824,7 +835,7 @@ void defer_destroy(std::function<void()> fn) {
     // g->submitted; capture g->reserved so retire() waits until every already-queued submission has completed on the GPU.
     const uint64_t min_serial = on_render_thread() ? 0 : g->reserved.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(g->dmu);
-    g->pending_destroy.push_back({min_serial, std::move(fn)});
+    g->pending_destroy.push_back({min_serial, 0, std::move(fn)});
     g_gauge_deferred.add(1);
 }
 
@@ -832,17 +843,10 @@ void flush_deferred_destroys() {
     if (!g || !on_render_thread()) return;
     flush_batch();
     if (!g->dev->device_lost()) g->dev->wait_idle();
-    read_completed();
-    for (int pass = 0; pass < 3; ++pass) {
-        drain_pending_destroy();
-        if (g->deferred.empty()) break;
-        while (!g->deferred.empty()) {
-            auto fn = std::move(g->deferred.front().fn);
-            g->deferred.pop_front();
-            g_gauge_deferred.sub(1);
-            fn();
-        }
-    }
+    // An import retry can be inside record(). Device idle only covers commands
+    // already submitted. Keep the current recording's images and readbacks alive.
+    // Repeat for destructors that enqueue their chunks for another pass.
+    for (int pass = 0; pass < 3; ++pass) retire();
 }
 
 void run_on_render_thread(const std::function<void()>& fn) {
@@ -1066,7 +1070,10 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         if (g->reserved.load() == g->submitted) serial = g->reserved.fetch_add(1) + 1;
         else { serial = g->submitted; unsignalled = true; }
     }
-    g->recording = serial;
+    // A synchronous debug submission can share the last completed serial. In
+    // that case a later serial is already reserved. Protect its resources until
+    // that serial instead of retiring them while the commands are being built.
+    g->recording = unsignalled ? serial + 1 : serial;
     Frame f;
     f.cb = s.cb;
     f.serial = serial;
@@ -1215,7 +1222,7 @@ void submit_recorded() {
     if (g) flush_batch();
 }
 
-bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::SubmitPrefix* p, VkImage present_img) {
+bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::SubmitPrefix* p) {
     const bool merged = g && g->frame_batch && !g->batch.empty();
     if (!merged) {
         // The frame's draws go to the GPU on their own submission here. The present then copies the window texture they
@@ -1240,25 +1247,25 @@ bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::S
         g->batch_wait_present = 0;
     }
     if (g && g->present_timeline) {
-        const uint64_t pseq = ++g->present_seq;
         p->extra_signal = g->present_timeline;
-        p->extra_signal_value = pseq;
-        if (present_img != VK_NULL_HANDLE) g->present_img_seq[present_img] = pseq;
+        p->extra_signal_value = g->present_seq + 1;
     }
     return merged;
 }
 
-void present_batch_done(const gfx::Renderer::SubmitPrefix& p, bool merged) {
+void present_batch_done(const gfx::Renderer::SubmitPrefix& p, bool merged, VkImage present_img) {
     if (!g) return;
-    if (!p.submitted && p.extra_signal && !g->dev->device_lost()) {
-        VkSemaphoreSignalInfo ssi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
-        ssi.semaphore = p.extra_signal;
-        ssi.value = p.extra_signal_value;
-        const VkResult sr = vkSignalSemaphore(g->dev->device(), &ssi);
-        g->dev->note_device_lost(sr, "nvn present_batch_done(present_timeline)");
+    // Do not arm a destruction or image-reuse wait until the queue accepted
+    // the present. A failed submit leaves no signal for the GPU to deliver.
+    if (p.submitted && p.extra_signal) {
+        g->present_seq.store(p.extra_signal_value, std::memory_order_relaxed);
+        if (present_img != VK_NULL_HANDLE) g->present_img_seq[present_img] = p.extra_signal_value;
     }
     if (!merged) return;
-    if (!p.submitted && !g->dev->device_lost()) {   // keep the timeline moving if submit failed transiently without device loss
+    // The render serial was already promised to guest waits. A host signal for
+    // a failed batch must not overtake older signals still pending on the queue.
+    if (!p.submitted && !g->dev->device_lost()) g->dev->wait_idle();
+    if (!p.submitted && !g->dev->device_lost()) {
         VkSemaphoreSignalInfo ssi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
         ssi.semaphore = g->timeline;
         ssi.value = p.value;
@@ -1355,6 +1362,7 @@ void finish() {
     if (!g) return;
     run_on_render_thread([] {
         wait_serial_blocking(g->submitted);
+        wait_serial_blocking(g->present_seq, Timeline::Present);
         retire();
     });
 }
@@ -1394,6 +1402,12 @@ std::string gpu_report() {
                   static_cast<unsigned long long>(g_waits_begun.load()), static_cast<unsigned long long>(g_waits_done.load()),
                   static_cast<unsigned long long>(g->ctr.submits.load()), static_cast<unsigned long long>(g->ctr.presents.load()), got ? "" : "(busy) ", q,
                   fault.empty() ? "" : "; device fault: ", fault.empty() ? "" : fault.c_str());
+    // A lost driver can return UINT64_MAX or fail the query entirely. Preserve
+    // the last counters actually observed without another call into the driver.
+    char progress[192];
+    std::snprintf(progress, sizeof progress, "NVN last observed completions: render %llu, present %llu (last present submitted %llu)\n",
+                  static_cast<unsigned long long>(g->completed.load()), static_cast<unsigned long long>(g->present_completed.load()),
+                  static_cast<unsigned long long>(g->present_seq.load()));
     // Video memory next to the fault: a device loss at 4K is either a bad submission or an exhausted heap, and the two
     // look identical from the draw ring alone (issues #10, #63, #89, #97). vram_live_info() only queries the physical
     // device and reads atomics, so it is safe on a lost device.
@@ -1404,7 +1418,7 @@ std::string gpu_report() {
                   static_cast<unsigned long long>(vi.vram_total_mb), static_cast<unsigned long long>(vi.pool_copy_mb),
                   static_cast<unsigned long long>(vi.pool_cap_mb), vi.capture_on ? "on" : "off",
                   static_cast<double>(render_scale_live()), static_cast<double>(output_scale_live()));
-    return std::string(b) + vb;
+    return std::string(b) + progress + vb;
 }
 }  // namespace
 
@@ -1766,6 +1780,7 @@ void tear_down() {
             gp->last_window = nullptr;
         }
         wait_serial_blocking(gp->submitted);
+        wait_serial_blocking(gp->present_seq, Timeline::Present);
         retire();
         replay_shutdown();
         tex_shutdown();

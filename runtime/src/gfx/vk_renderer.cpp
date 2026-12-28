@@ -971,7 +971,13 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
                 pid.pPresentIds = &present_id;
                 pi.pNext = &pid;
             }
-            const VkResult pr = vkQueuePresentKHR(s.dev->queue(), &pi);
+            VkResult pr;
+            {
+                // Present shares the queue with uploads and device-idle waits.
+                // Keep diagnostics outside the lock, as for vkQueueSubmit2.
+                std::lock_guard<std::mutex> lk(s.dev->queue_mutex());
+                pr = s.dev->device_lost() ? VK_ERROR_DEVICE_LOST : vkQueuePresentKHR(s.dev->queue(), &pi);
+            }
             s.st.presents++;
             if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
                 s.dirty = true;

@@ -2259,7 +2259,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
     {   // what the copy was given, for the texdump history line
         // Counted over the prepared data in host memory, never over the staging buffer: that one is write-combined, and reading
         // it back costs tens of ms per MB (a render thread upload of 9 MB took 1.7 s that way).
-        const uint64_t n = std::min<uint64_t>(prep.data.size(), 1u << 20);
+        const uint64_t n = std::min<uint64_t>(prep.data.size(), 4096);     // "is there anything": a byte loop on the render thread
         uint64_t nz = 0;
         for (uint64_t i = 0; i < n; ++i) nz += prep.data[static_cast<size_t>(i)] != 0;
         g->h_uploads++;

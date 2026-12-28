@@ -908,9 +908,7 @@ bool move_pool_arrays(std::vector<uint32_t>& w, ShaderReflection& refl, std::str
             if (n > 0 && f > n) v.push_back({n, f});
         return v;
     }();
-    if (!planes.empty() && refl.stage == ShaderStage::Vertex) {
-        const bool split = split_depth_on();
-        refl.split_depth = nxrt::nvn::exact_depth(w, planes.data(), planes.size(), 1e-6f, split) && split;
+    if (!planes.empty() && refl.stage == ShaderStage::Vertex) nxrt::nvn::exact_depth(w, planes.data(), planes.size(), 1e-6f);
     auto fail = [&](std::string why) {
         if (error) *error = std::move(why);
         return false;

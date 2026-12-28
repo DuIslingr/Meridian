@@ -682,7 +682,7 @@ void reopen_staging() {
     if (g_state) S().quiesced.store(false);
 }
 
-void ready_textures(std::vector<Ref<Texture>>& out, size_t max) {
+void ready_textures(std::vector<Ref<Texture>>& out, size_t max, uint64_t max_bytes) {
     if (!g_state || !enabled()) return;
     State& s = S();
     if (!s.has_unoffered.load(std::memory_order_acquire)) return;
@@ -695,8 +695,19 @@ void ready_textures(std::vector<Ref<Texture>>& out, size_t max) {
         }
         Entry& e = kv.second;
         if (e.st == Entry::Done && e.res && e.keep && !e.offered) {
+            // Only what fits is marked: the first one that does not waits for the next submission, where even an oversized one goes alone.
+            const uint64_t bytes = e.keep->storage_size;
+            if (!out.empty() && bytes > max_bytes) {
+                hit_max = true;
+                break;
+            }
             e.offered = true;
             out.push_back(e.keep);
+            if (bytes >= max_bytes) {
+                hit_max = true;
+                break;
+            }
+            max_bytes -= bytes;
         }
     }
     if (!hit_max) s.has_unoffered.store(false, std::memory_order_release);

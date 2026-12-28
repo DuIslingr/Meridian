@@ -197,6 +197,68 @@ NXTEST(flush_deferred_destroys_drains_chained_closures_and_is_noop_off_render_th
     teardown(r);
 }
 
+NXTEST(import_retry_keeps_the_current_recording_alive) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    std::atomic<int> released{0};
+    int during_recording = -1;
+    gpu::run_frame_sync([&](gpu::Frame& f) {
+        f.defer([&] { ++released; });
+        gpu::defer_destroy([&] { ++released; });
+        // The host import retry idles the device before recording has ended.
+        gpu::flush_deferred_destroys();
+        during_recording = released.load();
+    });
+    CHECK_EQ(during_recording, 0);
+    CHECK_EQ(released.load(), 2);
+    teardown(r);
+}
+
+NXTEST(separate_present_protects_deferred_resources_until_its_own_signal) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    // No swapchain or driver fault needed. Hold the signal for one present
+    // while empty render work completes on the independent render timeline.
+    std::vector<VkCommandBuffer> cmds;
+    nxrt::gfx::Renderer::SubmitPrefix pre;
+    std::atomic<int> released{0};
+    gpu::run_frame_sync([](gpu::Frame&) {});
+    gpu::run_on_render_thread([&] {
+        const bool merged = gpu::take_batch_for_present(&cmds, &pre);
+        pre.submitted = true;
+        gpu::present_batch_done(pre, merged, VK_NULL_HANDLE);
+        gpu::defer_destroy([&] { ++released; });
+    });
+    gpu::run_frame_sync([](gpu::Frame&) {});
+    CHECK_EQ(released.load(), 0);
+    VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+    signal.semaphore = pre.extra_signal;
+    signal.value = pre.extra_signal_value;
+    const VkResult result = vkSignalSemaphore(r.dev->device(), &signal);
+    r.dev->note_device_lost(result, "test present signal");
+    CHECK_EQ(result, VK_SUCCESS);
+    gpu::finish();
+    CHECK_EQ(released.load(), 1);
+
+    // A refused submission must not publish a wait for a nonexistent signal.
+    nxrt::gfx::Renderer::SubmitPrefix refused, retry;
+    gpu::run_on_render_thread([&] {
+        for (auto* next : {&refused, &retry}) {
+            const bool merged = gpu::take_batch_for_present(&cmds, next);
+            gpu::present_batch_done(*next, merged, VK_NULL_HANDLE);
+        }
+    });
+    CHECK_EQ(refused.extra_signal_value, pre.extra_signal_value + 1);
+    CHECK_EQ(retry.extra_signal_value, refused.extra_signal_value);
+    teardown(r);
+}
+
 NXTEST(same_host_va_pool_reimport_succeeds_without_dummy_fallback) {
     Rig r;
     if (!bring_up(r)) {

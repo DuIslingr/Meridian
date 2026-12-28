@@ -46,6 +46,7 @@
 #include "nvn_mask_clear.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_tess_gen.h"
+#include "nvn_viewport_fit.h"
 #include "nxrt/lowlat.h"
 #include "nvn_pipeline.h"
 #include "extras/temporal.h"
@@ -135,6 +136,7 @@ struct Pass {
     Target color[8];
     Target depth;
     VkExtent2D extent = {0, 0};
+    VkExtent2D game_extent = {0, 0};   // the same in the game's pixels: what the attachments' size was before `scale`
     VkFormat color_fmt[8] = {};
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
     bool has_stencil = false;
@@ -1156,6 +1158,28 @@ bool targets_match() {
     return P.depth == make_target(S.depth_tex.get(), S.depth_view, S.depth_has_view);
 }
 
+// [nvn] console_size_targets = "48f3873e,...": the colour targets of these fragment shaders (hash prefixes) keep the console's size at any
+// render scale. For a small map with one texel per screen tile that later draws read at the tile's centre: in a scaled map that point lies
+// between texels, so draws that must cover the same tiles come out at different sizes. XC3 lists its motion blur's tile maximum and tile
+// mask (pale bars near the screen's edges with the boat's boost). Empty: none.
+bool console_size_targets_wanted() {
+    static const std::vector<std::string> list = [] {
+        std::vector<std::string> v;
+        const std::string s = nxrt::config_get_str("nvn", "console_size_targets", "");
+        for (size_t k = 0; k < s.size();) {
+            size_t j = s.find(',', k);
+            if (j == std::string::npos) j = s.size();
+            if (j > k) v.push_back(s.substr(k, j - k));
+            k = j + 1;
+        }
+        return v;
+    }();
+    if (list.empty() || !S.stage[kFragment]) return false;
+    const std::string& h = S.stage[kFragment]->hash;
+    for (const std::string& p : list) if (h.compare(0, p.size(), p) == 0) return true;
+    return false;
+}
+
 // The current render targets get their images (scaled when they qualify, tex_gpu_attachment). With `fix` (no pass open), as Ryujinx does
 // when it binds render targets: a target whose image was made unscaled (first used another way) is scaled now, and the targets of one
 // pass are brought to one scale: that of a target whose image cannot be changed, else the lowest. The fixed one is not always the lowest:
@@ -1167,8 +1191,10 @@ float attach_targets(bool fix) {
     for (uint32_t i = 0; i < S.ncolor && i < 8; ++i) if (S.color_tex[i]) ts[n++] = S.color_tex[i].get();
     if (S.depth_tex) ts[n++] = S.depth_tex.get();
     float lo = 0.0f, hi = 0.0f, fixed = 0.0f;
+    const bool console_size = fix && console_size_targets_wanted();
     for (uint32_t i = 0; i < n; ++i) {
         if (!tex_gpu_attachment(ts[i])) continue;
+        if (console_size && tex_scale(ts[i]) != 1.0f) tex_rescale(ts[i], *F, 1.0f, "[nvn] console_size_targets");   // for good
         if (fix) {
             const float want = tex_scale_wanted(ts[i]);
             if (want != tex_scale(ts[i])) tex_rescale(ts[i], *F, want, "used as a render target", false);
@@ -1333,7 +1359,12 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     VkRenderingAttachmentInfo depth = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     VkRenderingAttachmentInfo stencil = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     bool any = false;
-    VkExtent2D extent = {UINT32_MAX, UINT32_MAX};
+    VkExtent2D extent = {UINT32_MAX, UINT32_MAX}, game_extent = extent;
+    auto fits = [&](Texture* t, uint32_t level) {
+        const VkExtent3D e = tex_image_extent(t, level), g = tex_extent(t, level);
+        extent = {std::min(extent.width, e.width), std::min(extent.height, e.height)};
+        game_extent = {std::min(game_extent.width, g.width), std::min(game_extent.height, g.height)};
+    };
     P.ncolor = S.ncolor;
     for (uint32_t i = 0; i < S.ncolor; ++i) {
         colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -1367,9 +1398,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         if (g_trace)
             TRACE("    pass color %u t%u requested %u resolved %u (image %u) mutable %d", i, t->id, static_cast<unsigned>(P.color[i].view_format),
                   static_cast<unsigned>(P.color_fmt[i]), static_cast<unsigned>(tex_vk_format(t)), t->gpu ? 1 : 0);
-        const VkExtent3D e = tex_image_extent(t, P.color[i].level);
-        extent.width = std::min(extent.width, e.width);
-        extent.height = std::min(extent.height, e.height);
+        fits(t, P.color[i].level);
         any = true;
     }
     Texture* dt = S.depth_tex.get();
@@ -1390,23 +1419,22 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
             stencil.clearValue.depthStencil = {1.0f, 0};
             P.depth_fmt = tex_vk_format(dt);
             P.has_stencil = (tex_aspect(dt) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
-            const VkExtent3D e = tex_image_extent(dt, P.depth.level);
-            extent.width = std::min(extent.width, e.width);
-            extent.height = std::min(extent.height, e.height);
+            fits(dt, P.depth.level);
             have_depth = true;
             any = true;
         }
     }
     if (!any && bare.width && bare.height) {
-        extent = bare;
+        extent = game_extent = bare;
         any = true;
     }
     if (!any && g_xfb_active && device().features().transform_feedback) {   // a stream-out pass without attachments
-        extent = {1, 1};
+        extent = game_extent = {1, 1};
         any = true;
     }
     if (!any || extent.width == UINT32_MAX) return false;
     P.extent = extent;
+    P.game_extent = game_extent;
     P.samples = std::max<uint32_t>(1, S.color_tex[0] ? static_cast<uint32_t>(S.color_tex[0]->b.samples) : 1);
     if (P.samples == 0) P.samples = 1;
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -1556,7 +1584,10 @@ void set_viewports_and_scissors() {
     for (uint32_t i = 0; i < nvp; ++i) {
         float x = S.vp[i][0], y = S.vp[i][1], w = S.vp[i][2], h = S.vp[i][3];
         if (!S.nvp) { x = 0; y = 0; w = static_cast<float>(P.extent.width); h = static_cast<float>(P.extent.height); }
-        else if (P.scale != 1.0f) { x *= P.scale; y *= P.scale; w *= P.scale; h *= P.scale; }
+        else if (P.scale != 1.0f) {
+            scale_viewport_side(x, w, P.scale, P.game_extent.width, P.extent.width);
+            scale_viewport_side(y, h, P.scale, P.game_extent.height, P.extent.height);
+        }
         bool sub_vp_unscaled_x = false;
         bool sub_vp_unscaled_y = false;
         if (center_ui) {
@@ -8770,20 +8801,17 @@ void replay_begin_submit(Frame& f) {
             ready.clear();
             static const size_t max_pre_n = static_cast<size_t>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "tex_preupload_max", 12), 1, 1024));
             static const uint64_t max_pre_bytes = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "tex_preupload_kb", 4096), 256, 524288)) << 10;
-            texprep::ready_textures(ready, max_pre_n);
+            texprep::ready_textures(ready, max_pre_n, max_pre_bytes);
             if (!ready.empty()) {
                 NXFT("tex.preupload");
                 uint32_t n = 0;
-                uint64_t bytes = 0;
                 for (const Ref<Texture>& rt : ready) {
                     Texture* t = rt.get();
                     if (!t || t->destroyed.load() || !tex_gpu(t)) continue;
-                    if (n > 0 && bytes + t->storage_size > max_pre_bytes) break;
                     out_texture_read(t);
                     tex_ensure_current(t, f);
                     tex_note_early(t);
                     tex_transition(t, f, tex_sampled_layout(t));
-                    bytes += t->storage_size;
                     ++n;
                 }
                 static uint64_t total = 0, calls = 0;
