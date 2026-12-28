@@ -4,6 +4,7 @@
 
 #include <nvn/nvn.h>
 #include "test_framework.h"
+#include "../../src/gfx/nvn/nvn_api_version.h"
 NXTEST_GROUP(gfx_nvn_device_info)
 
 namespace {
@@ -66,4 +67,19 @@ NXTEST(known_switch_values) {
     CHECK_EQ(value_of(t, NVN_DEVICE_INFO_SUPPORTS_ASTC_FORMATS), 1);
     CHECK_EQ(value_of(t, NVN_DEVICE_INFO_MAX_TEXTURE_SIZE), 16384);
     CHECK_EQ(value_of(t, NVN_DEVICE_INFO_MEMORY_POOL_PAGE_SIZE), 65536);
+}
+
+NXTEST(api_version_follows_the_sdk) {
+    using namespace nxrt::nvn;
+    CHECK_EQ(sdk_major_in("..SDK MW+Nintendo+NintendoSdk_nnSdk-10_4_0-Release.."), 10);
+    CHECK_EQ(sdk_major_in("NintendoSdk_nnSdk-x NintendoSdk_nnSdk-6_5_0"), 6);
+    CHECK_EQ(sdk_major_in("NintendoSdk_nnSdk-"), 0);
+    CHECK_EQ(sdk_major_in("nothing"), 0);
+    const auto is = [](ApiVersion v, int major, int minor) { return v.major == major && v.minor == minor; };
+    CHECK(is(api_version_for(6, "auto"), 53, 313));
+    CHECK(is(api_version_for(10, ""), 53, 313));
+    CHECK(is(api_version_for(11, "auto"), 55, 15));
+    CHECK(is(api_version_for(20, "auto"), 55, 15));
+    CHECK(is(api_version_for(0, "auto"), 55, 15));          // no name found
+    CHECK(is(api_version_for(20, "53.207"), 53, 207));
 }

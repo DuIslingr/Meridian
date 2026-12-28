@@ -705,6 +705,23 @@ NXTEST(builder_storage_queries_match_the_texture) {
     a.finalize(&tex);
 }
 
+// Games allocate the ZCull storage of their depth targets: no allocator may be asked for 0 bytes.
+NXTEST(zcull_storage_of_depth_targets_is_not_empty) {
+    setup();
+    Api a;
+    Pool pool(1 << 22);
+    for (const NVNformat f : {NVN_FORMAT_DEPTH16, NVN_FORMAT_DEPTH24_STENCIL8, NVN_FORMAT_DEPTH32F}) {
+        NVNtextureBuilder bld;
+        build(a, bld, pool, NVN_TEXTURE_TARGET_2D, 640, 360, 1, 1, f);
+        CHECK_EQ(a.bget_zcull(&bld), 8192u);        // 40 x 23 tiles
+        NVNtexture tex;
+        std::memset(&tex, 0, sizeof tex);
+        CHECK_EQ(a.init(&tex, &bld), 1);
+        CHECK_EQ(a.zcull(&tex), 8192u);
+        a.finalize(&tex);
+    }
+}
+
 // ================================================================================================================================
 // Texel access: write, read back, and check that the rest of the texture is untouched
 // ================================================================================================================================

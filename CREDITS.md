@@ -100,6 +100,7 @@ Authors: leitoga
 | [Ivanprestef2/Monado-Reborn](https://github.com/Ivanprestef2/Monado-Reborn) | MIT | 4f6de8f911, c42ab26d4b: caches step down before video memory runs out |
 | [gminustwo/primerecomp](https://github.com/gminustwo/primerecomp) | MIT | b87fa950, 0072a9bd: free, wait and retry when an image finds no video memory; textures without one are tried again |
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | 78c482845e: alpha test as a discard in the fragment shader |
+| [fedebuonco/nxrt](https://github.com/fedebuonco/nxrt) | Unlicense | b9092ee9b2 (values from nxnative, MIT): NVN version by the game's SDK; dd3a259e65: ZCull storage size is not 0 |
 
 ## Ideas, without code
 
