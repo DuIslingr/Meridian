@@ -141,6 +141,8 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 65ff7298c, 650240033, 7f5123580: storage sizes, alignments, classes and ZCull sizes of textures as the Switch driver answers them |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c973b8fbd: a wait for a sync nothing fenced fails at once |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 0aae8f941, 75b49fbec: pipelines made one at a time (here a setting) |
+| [peiikai/LASRecomp](https://github.com/peiikai/LASRecomp) | MIT | f88df7be0: a thread that only yields sleeps a little at each yield (as a setting) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | b3153473: the floating-point mode of game threads put back when host code changed it |
 
 ## Ideas, without code
 

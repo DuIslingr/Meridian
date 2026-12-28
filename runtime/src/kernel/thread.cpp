@@ -23,6 +23,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
+#include "../core/fp_mode.h"
 
 namespace nxrt {
 void fiber_thread_end();     // src/core/fiber_hle.cpp
@@ -72,6 +73,7 @@ DWORD WINAPI host_thread_main(LPVOID param) {
     diag_register_thread(t->name.c_str(), &t->ctx, t->id);
     NXLOG_D("thread", "%s (id 0x%llx) starts at 0x%llx, core mask %llx prio %d", t->name.c_str(), (unsigned long long)t->id,
             (unsigned long long)t->entry, (unsigned long long)t->core_mask, t->prio);
+    fp_mode_sync(&t->ctx, "at the thread's start", true);
     dispatch_call(&t->ctx, t->entry);
     NXLOG_D("thread", "%s returned from its entry function", t->name.c_str());
     finish_current(*t);

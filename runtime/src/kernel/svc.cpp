@@ -30,6 +30,7 @@
 #include "nxrt/module.h"
 #include "nxrt/tl_counts.h"
 #include "nxrt/tt.h"
+#include "../core/fp_mode.h"
 
 namespace nxrt {
 namespace {
@@ -218,15 +219,32 @@ static void svc_dispatch_running(::Ctx* c, uint32_t number, uint64_t pc);
 void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc) {
     kernel::KThread* self = kernel::current_thread();
     if (!self) return svc_dispatch_running(c, number, pc);
+    fp_mode_sync(c, "before an SVC");                   // host code the thread ran since the last one (an NVN call into the driver)
     kernel::detail::park_if_paused(*self);              // before, so a paused thread does nothing more, and after, for one paused in a wait
     svc_dispatch_running(c, number, pc);
     kernel::detail::park_if_paused(*self);
+    fp_mode_sync(c, "in an SVC");
+}
+
+namespace {
+std::atomic<uint64_t> g_fp_repairs{0};
+}
+uint64_t fp_mode_repairs() { return g_fp_repairs.load(std::memory_order_relaxed); }
+
+void fp_mode_note(uint32_t found, uint32_t wanted, const char* where) {
+    const uint64_t n = g_fp_repairs.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > 8 && (n & (n - 1))) return;
+    NXLOG_W("kernel", "floating-point mode 0x%04x instead of 0x%04x on a game thread, left by host code %s: put back (%llu so far)", found, wanted, where,
+            static_cast<unsigned long long>(n));
 }
 
 static void svc_dispatch_running(::Ctx* c, uint32_t number, uint64_t pc) {
     GameSvcTimer game_timer(number);
     nxrt::media::media_drain_signals(c);
-    if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);   // the starvation line
+    if (kernel::KThread* self = kernel::current_thread()) {
+        self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);   // the starvation line
+        if (number != 0x0B) self->yield_since = 0;                                                         // it does more than yield
+    }
     if (auto fn = g_busy_hook.load(std::memory_order_relaxed)) fn();
     if (tt::detail::svc_every.load(std::memory_order_relaxed)) tt::detail::on_svc(c);      // test tooling: frame_source = svc:N
     SvcHandler h = svc_handler(number);

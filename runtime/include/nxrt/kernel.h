@@ -117,6 +117,8 @@ struct KThread : KObject {
     std::atomic<bool> aged{false};      // starvation guard (starvation_guard.cpp): the host leaves this thread ready, so its yields keep the processor
     std::atomic<uint64_t> host_affinity{0};   // the host affinity mask sched_apply (or a starvation boost) last gave the host thread
     std::atomic<int> last_proc{-1};     // host processor the thread was on at its last SVC (svc_dispatch), for the starvation line
+    uint64_t yield_since = 0;           // [sched] yield_backoff_us (svc_thread.cpp): when the thread began to do nothing but yield (0: it does not) ...
+    uint64_t yield_regs[10] = {};       // ... and its x19 to x28 then
     int occ_group = 0;                  // [kernel] occupancy (occupancy.cpp): 0 none, 1 main, 2.. a named game pool; set before the thread starts
     // wait state, protected by the kernel lock (kernel_sync.cpp)
     bool wake = false;
