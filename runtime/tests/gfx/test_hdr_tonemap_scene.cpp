@@ -22,7 +22,11 @@ namespace {
 namespace fs = std::filesystem;
 namespace hdr = nxrt::extras;
 
+#ifdef _WIN32
 const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+#else
+const char* kSpirvVal = "/usr/bin/spirv-val";
+#endif
 const char* kToneMap = "9b73d3e9a467d01a.spv";   // the tone-map pass (LUT grade, clamp at 1)
 const char* kToneMapNoDepth = "bf9de56bc2edcf37.spv";   // the same without the depth write
 const char* kFieldToneMap = "8ebbfb88f749b1c8.spv";     // the field's: two volumes blended by depth

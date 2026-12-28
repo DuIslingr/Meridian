@@ -25,7 +25,11 @@ NXTEST_GROUP(exact_depth)
 namespace {
 
 namespace fs = std::filesystem;
+#ifdef _WIN32
 const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+#else
+const char* kSpirvVal = "/usr/bin/spirv-val";
+#endif
 constexpr nxrt::nvn::DepthPlanes kPlanes[] = {{0.1f, 40000.0f}, {0.1f, 80000.0f}};
 
 std::vector<uint32_t> test_shader() { return {std::begin(kExactDepthSpv), std::end(kExactDepthSpv)}; }

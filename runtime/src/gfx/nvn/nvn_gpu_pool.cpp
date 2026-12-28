@@ -662,6 +662,8 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
 }
 }  // namespace
 
+namespace { void reserve_start(); void reserve_shutdown(); }   // [nvn] mirror_reserve, below
+
 void pool_shutdown() {
     {   // stop the importer first: a pool it is working on finishes, queued ones are dropped
         std::unique_lock<std::mutex> lk(g_pf_mu);
@@ -674,6 +676,7 @@ void pool_shutdown() {
         std::lock_guard<std::mutex> lk(g_pf_mu);
         g_pf_stop = false;           // a later back end (tests bring it up and down) starts clean
     }
+    reserve_shutdown();
     std::vector<PoolGpu*> left;
     {
         std::lock_guard<std::mutex> lk(g_live_mu);
@@ -1071,6 +1074,7 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     m->unshared = !pg->viewed && in_alias && mem::ww::region_is_vamm(m->ww) && pools_unshared();
     std::lock_guard<std::mutex> cap_lk(g_cap_mu);
     m->cap_id = ++g_cap_next_id;
+    reserve_start();
     pg->mirror = m.release();
     g_mirrors.push_back(pg->mirror);
     return pg->mirror;
@@ -1281,6 +1285,112 @@ constexpr uint64_t kMirrorCaptureOverlap = 12ull << 20;   // > 11.87 MiB 4K NV12
 // between the bounds the plan checks and the bounds the copy is actually laid out with.
 static uint64_t mirror_capture_overlap() { return mirror_capture_on() ? std::max(kMirrorCaptureOverlap, import_overlap()) : 0; }
 
+// texel buffer and transfer source usage: compute dispatches bind the copy directly as storage and texel buffers, and their results go
+// back to the pool from it (nvn_replay.cpp, compute shadows)
+static VkBufferUsageFlags mirror_usage() {
+    return VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+           VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+           VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+           (device().features().transform_feedback ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0u);
+}
+
+// ---- [nvn] mirror_reserve: device-local chunks of the copies made ahead, off the render thread -----------------------------------------
+// A chunk is made when a draw first binds one of its pages, on the render thread. When the memory block VMA suballocates from is full,
+// vmaCreateBuffer asks the driver for a new one, and on an RX 9070 XT that vkAllocateMemory took 85-200 ms in the middle of a cutscene
+// (issue #17: the frame shows as "pool_mirror_chunks_mb +44" with the time in the replay). A few chunks of the usual size (one granule
+// plus the overlap) are made ahead on this thread instead, each its own allocation (no shared block is held while the driver works), and
+// mirror_chunk takes one when the size matches. Within the copies' budget: the chunks kept ready count against it.
+namespace {
+std::mutex g_rs_mu;
+std::condition_variable g_rs_cv;
+std::thread g_rs_thread;
+std::vector<gfx::Buffer> g_rs_ready;
+uint64_t g_rs_bytes = 0;            // the size kept ready
+uint64_t g_rs_cap = 0;              // the copies' budget (mirror_cap_bytes)
+size_t g_rs_want = 0;               // [nvn] mirror_reserve
+bool g_rs_inited = false, g_rs_stop = false, g_rs_failed = false;
+
+void reserve_main() {
+    log_set_thread_name("nvn-mirror-reserve");
+    std::unique_lock<std::mutex> lk(g_rs_mu);
+    while (!g_rs_stop) {
+        if (g_rs_failed || g_rs_ready.size() >= g_rs_want) {
+            g_rs_cv.wait(lk);
+            continue;
+        }
+        const uint64_t live = static_cast<uint64_t>(std::max<int64_t>(0, g_st_live_bytes.load(std::memory_order_relaxed)));
+        if (live + (g_rs_ready.size() + 1) * g_rs_bytes > g_rs_cap) {      // nothing more fits: wait until a copy goes or one is taken
+            g_rs_cv.wait_for(lk, std::chrono::seconds(2));
+            continue;
+        }
+        const uint64_t bytes = g_rs_bytes;
+        lk.unlock();
+        gfx::Buffer b;
+        const VkResult r = device().create_buffer(bytes, mirror_usage(), gfx::MemoryUse::GpuOnlyDedicated, &b, "nvn pool mirror (reserve)");
+        lk.lock();
+        if (r != VK_SUCCESS) {
+            g_rs_failed = true;
+            NXLOG_W(kTag, "mirror_reserve: a %llu MiB chunk could not be made ahead (VkResult %d): chunks are made at the draw from now on",
+                    static_cast<unsigned long long>(bytes >> 20), static_cast<int>(r));
+            continue;
+        }
+        if (g_rs_stop) {
+            lk.unlock();
+            device().destroy_buffer(b);
+            lk.lock();
+            break;
+        }
+        g_rs_ready.push_back(b);
+    }
+}
+
+// Starts the thread, the first time a pool gets a copy. [nvn] mirror_reserve: how many; an area can need several in one frame, so a card with
+// room keeps more ready.
+void reserve_start() {
+    std::lock_guard<std::mutex> lk(g_rs_mu);
+    if (g_rs_inited) return;
+    g_rs_inited = true;
+    g_rs_cap = mirror_cap_bytes();
+    const int64_t n = config_get_int("nvn", "mirror_reserve", g_rs_cap >= (uint64_t{6} << 30) ? 8 : 2);
+    g_rs_want = n > 0 ? static_cast<size_t>(std::min<int64_t>(n, 16)) : 0;
+    g_rs_bytes = granule_bytes() + mirror_capture_overlap();
+    g_rs_stop = g_rs_failed = false;
+    if (!g_rs_want) return;
+    g_rs_thread = std::thread(reserve_main);
+    NXLOG_I(kTag, "mirror_reserve: %zu chunks of %llu MiB made ahead on a background thread", g_rs_want, static_cast<unsigned long long>(g_rs_bytes >> 20));
+}
+
+// A chunk of `bytes` made ahead, in *out (false: none of that size is ready; the caller makes it).
+bool reserve_take(uint64_t bytes, gfx::Buffer* out) {
+    std::lock_guard<std::mutex> lk(g_rs_mu);
+    if (!g_rs_want || bytes != g_rs_bytes) return false;
+    bool took = false;
+    if (!g_rs_ready.empty()) {
+        *out = g_rs_ready.back();
+        g_rs_ready.pop_back();
+        took = true;
+    }
+    g_rs_cv.notify_all();
+    return took;
+}
+
+// pool_shutdown: the thread stops and the chunks still ready are freed (a later back end starts clean).
+void reserve_shutdown() {
+    {
+        std::lock_guard<std::mutex> lk(g_rs_mu);
+        g_rs_stop = true;
+    }
+    g_rs_cv.notify_all();
+    if (g_rs_thread.joinable()) g_rs_thread.join();
+    std::lock_guard<std::mutex> lk(g_rs_mu);
+    for (gfx::Buffer& b : g_rs_ready) device().destroy_buffer(b);
+    g_rs_ready.clear();
+    g_rs_inited = false;
+}
+}  // namespace
+
+
+
 void mirror_chunk_bounds(const Mirror& m, size_t ci, uint64_t* lo, uint64_t* hi) {
     bind_chunk_bounds(ci, granule_bytes(), m.pool_bytes, mirror_capture_overlap(), lo, hi);
 }
@@ -1335,11 +1445,8 @@ const CapSpan* mirror_make_span(Mirror& m, uint64_t a, uint64_t b) {
     if (m.spans.size() >= kMaxCapSpans || bytes > kMaxCapSpanBytes || g_mirror_bytes + bytes > mirror_cap_bytes()) return nullptr;
     const VkCommandBuffer pc = g_cur_frame ? g_cur_frame->prologue() : VK_NULL_HANDLE;
     if (!pc) return nullptr;
-    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-                                     (device().features().transform_feedback ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0u);
-    if (device().create_buffer(bytes, usage, gfx::MemoryUse::GpuOnly, &s.buf, "nvn pool mirror span") != VK_SUCCESS) return nullptr;
+    const VkBufferUsageFlags usage = mirror_usage();
+    if (device().create_buffer(bytes, usage, gfx::MemoryUse::GpuOnlyDedicated, &s.buf, "nvn pool mirror span") != VK_SUCCESS) return nullptr;
     g_mirror_bytes += bytes;
     g_st_chunk_bytes_made.fetch_add(bytes, std::memory_order_relaxed);
     NXLOG_I(kTag, "pool %p: a copy of %llu MiB at offset 0x%llx for a block of %llu KiB at 0x%llx", static_cast<void*>(m.pg->base),
@@ -1402,14 +1509,11 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
         }
         use_host = true;
     }
-    // texel buffer and transfer source usage: compute dispatches bind the copy directly as storage and texel buffers, and their results go
-    // back to the pool from it (nvn_replay.cpp, compute shadows)
-    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-                                     (device().features().transform_feedback ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0u);
-    const gfx::MemoryUse mem_use = use_host ? gfx::MemoryUse::Upload : gfx::MemoryUse::GpuOnly;
-    if (device().create_buffer(bytes, usage, mem_use, &c, "nvn pool mirror") != VK_SUCCESS) {
+    const VkBufferUsageFlags usage = mirror_usage();
+    // its own allocation: a chunk made here never waits for VMA to get a whole new block (up to 256 MiB) from the driver
+    const gfx::MemoryUse mem_use = use_host ? gfx::MemoryUse::Upload : gfx::MemoryUse::GpuOnlyDedicated;
+    const bool ahead = !use_host && reserve_take(bytes, &c);
+    if (!ahead && device().create_buffer(bytes, usage, mem_use, &c, "nvn pool mirror") != VK_SUCCESS) {
         if (!use_host && mirror_capture_on() && device().create_buffer(bytes, usage, gfx::MemoryUse::Upload, &c, "nvn pool mirror (host)") == VK_SUCCESS) {
             use_host = true;
         } else {

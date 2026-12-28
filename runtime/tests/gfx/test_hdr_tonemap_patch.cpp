@@ -25,7 +25,11 @@ namespace hdr = nxrt::extras;
 
 const fs::path kSpvDir = nxtest::project_path("work/shader_cache/spirv");
 const fs::path kTonemapPath = kSpvDir / "e728113b14f3564a.spv";
+#ifdef _WIN32
 const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+#else
+const char* kSpirvVal = "/usr/bin/spirv-val";
+#endif
 
 constexpr uint32_t kOpExtInst = 12, kOpFMul = 133, kOpStore = 62, kOpImageSampleImplicitLod = 87;
 constexpr uint32_t kGlslFMax = 40;

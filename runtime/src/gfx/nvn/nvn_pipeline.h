@@ -132,6 +132,17 @@ bool fs_int_outputs_available(const ShaderInfo* fs);
 // The shader module each stage of a key runs (the translated one or a patched variant: varyings the next stage reads, integer attributes,
 // stream-out, dual-source, private outputs, HDR tone map), by stage slot as in GraphicsKey::stage, then 3 tessellation control and 4 evaluation
 // (GraphicsKey::tess); null = no such stage. False on a Vulkan error.
+// A stream-out key has no fragment stage: nothing defined to write, so nothing of the colour state may tell two keys apart (the formats of the
+// pass's targets stay).
+inline void key_without_colour_state(GraphicsKey& key) {
+    for (uint32_t i = 0; i < 8; ++i) {
+        if (i >= key.color_count) key.color_format[i] = 0;
+        key.blend_enable[i] = key.blend_src_rgb[i] = key.blend_dst_rgb[i] = key.blend_src_a[i] = key.blend_dst_a[i] = 0;
+        key.blend_op_rgb[i] = key.blend_op_a[i] = key.write_mask[i] = 0;
+    }
+    key.logic_op_enable = key.logic_op = 0;
+    key.alpha_to_coverage = key.dual_src = key.no_out = key.sdr_tone_map = 0;
+}
 struct StageModules { VkShaderModule m[5] = {}; };
 bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);
 // The vertex inputs the vertex shader declares as floats that this key feeds with integer attributes (the shader module is then a patched variant).

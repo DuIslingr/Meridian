@@ -4268,13 +4268,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         // No fragment stage: nothing defined to write, so nothing of the colour state may tell two keys apart. XC3 draws one stream-out
         // vertex shader under many of them, and each was a new pipeline the driver compiled at the draw (66 to 310 ms).
         key.color_count = P.ncolor;
-        for (uint32_t i = 0; i < 8; ++i) {
-            if (i >= P.ncolor) key.color_format[i] = 0;
-            key.blend_enable[i] = key.blend_src_rgb[i] = key.blend_dst_rgb[i] = key.blend_src_a[i] = key.blend_dst_a[i] = 0;
-            key.blend_op_rgb[i] = key.blend_op_a[i] = key.write_mask[i] = 0;
-        }
-        key.logic_op_enable = key.logic_op = 0;
-        key.alpha_to_coverage = key.dual_src = key.no_out = key.sdr_tone_map = 0;
+        key_without_colour_state(key);
     }
     return true;
 }

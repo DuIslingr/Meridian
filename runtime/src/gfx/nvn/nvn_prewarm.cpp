@@ -130,20 +130,12 @@ uint64_t digest_of(const Rec& r) {
     return d;
 }
 
-// A stream-out key from before build_key dropped the fragment stage and the colour state: no draw asks for it any more.
-bool xfb_key_old(const Rec& r, const GraphicsKey& k) {
-    if (r.h[1] || k.logic_op_enable || k.alpha_to_coverage || k.dual_src || k.no_out || k.sdr_tone_map || r.uint_samplers) return true;
-    for (int i = 0; i < 8; ++i)
-        if (k.write_mask[i] || k.blend_enable[i] || k.blend_src_rgb[i] || k.blend_src_a[i]) return true;
-    return false;
-}
-
 void note_xfb_shape_locked(const Rec& r) {
     if (r.h[1] || g_xfb_shapes.size() >= 16) return;
     GraphicsKey k;
     std::memset(&k, 0, sizeof k);
     std::memcpy(reinterpret_cast<uint8_t*>(&k) + kStageBytes, r.rest, kRestBytes);
-    if (!k.xfb || xfb_key_old(r, k)) return;
+    if (!k.xfb) return;
     for (const XfbShape& s : g_xfb_shapes)
         if (s.gs == r.h[2] && std::memcmp(s.rest, r.rest, kRestBytes) == 0) return;
     XfbShape s;
@@ -192,7 +184,6 @@ bool stub_key(const Rec& r, GraphicsKey& k, const ProgLayout*& pl) {
     }
     std::memcpy(reinterpret_cast<uint8_t*>(&k) + kStageBytes, r.rest, kRestBytes);
     k.uint_samplers = r.uint_samplers;
-    if (k.xfb && xfb_key_old(r, k)) return false;
     const ShaderInfo* st6[6] = {k.stage[0], k.stage[1], k.stage[2], nullptr, nullptr, nullptr};
     pl = prog_layout(st6);
     return pl != nullptr;
@@ -214,14 +205,17 @@ void erase_job_locked(const std::shared_ptr<Job>& j) {
 // Stream-out (XFB) pipelines have no fragment stage (resolve_stage_modules). Normalise older recorded XFB keys that still carried
 // whatever unrelated fragment shader happened to be bound during transform feedback. The geometry shader stays: it is what is captured.
 void normalise_xfb(Rec& r) {
-    constexpr size_t kXfbOff = offsetof(GraphicsKey, xfb) - kStageBytes;
-    constexpr size_t kNoOutOff = offsetof(GraphicsKey, no_out) - kStageBytes;
-    constexpr size_t kSdrOff = offsetof(GraphicsKey, sdr_tone_map) - kStageBytes;
-    if (!r.rest[kXfbOff]) return;
+    GraphicsKey k;
+    std::memset(&k, 0, sizeof k);
+    std::memcpy(reinterpret_cast<uint8_t*>(&k) + kStageBytes, r.rest, kRestBytes);
+    if (!k.xfb) return;
     r.h[1] = 0;
     r.uint_samplers = 0;
-    r.rest[kNoOutOff] = 0;
-    r.rest[kSdrOff] = 0;
+    k.color_count = 0;                                          // the pass's own targets: older keys also counted the fragment shader's outputs
+    for (uint32_t i = 0; i < 8; ++i)
+        if (k.color_format[i]) k.color_count = i + 1;
+    key_without_colour_state(k);
+    std::memcpy(r.rest, reinterpret_cast<const uint8_t*>(&k) + kStageBytes, kRestBytes);
 }
 
 void load_file() {

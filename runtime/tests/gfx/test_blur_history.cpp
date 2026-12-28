@@ -22,7 +22,11 @@ NXTEST_GROUP(blur_history)
 namespace {
 
 namespace fs = std::filesystem;
+#ifdef _WIN32
 const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+#else
+const char* kSpirvVal = "/usr/bin/spirv-val";
+#endif
 constexpr uint32_t kOne = 0x3f800000u, kEight = 0x41000000u;
 
 std::vector<uint32_t> test_shader() { return {std::begin(kBlurHistorySpv), std::end(kBlurHistorySpv)}; }

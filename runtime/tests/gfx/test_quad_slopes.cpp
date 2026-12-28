@@ -22,7 +22,11 @@ NXTEST_GROUP(quad_slopes)
 namespace {
 
 namespace fs = std::filesystem;
+#ifdef _WIN32
 const char* kSpirvVal = "C:\\VulkanSDK\\1.4.363.0\\Bin\\spirv-val.exe";
+#else
+const char* kSpirvVal = "/usr/bin/spirv-val";
+#endif
 enum : uint32_t { kEntryPoint = 15, kConstant = 43, kCall = 57, kAdd = 129, kSlopeX = 210, kSlopeY = 211, kShuffle = 345 };
 
 std::vector<uint32_t> plain() { return {std::begin(kQuadSlopesSpv), std::end(kQuadSlopesSpv)}; }
