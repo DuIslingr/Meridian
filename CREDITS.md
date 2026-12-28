@@ -101,6 +101,8 @@ Authors: leitoga
 | [gminustwo/primerecomp](https://github.com/gminustwo/primerecomp) | MIT | b87fa950, 0072a9bd: free, wait and retry when an image finds no video memory; textures without one are tried again |
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | 78c482845e: alpha test as a discard in the fragment shader |
 | [fedebuonco/nxrt](https://github.com/fedebuonco/nxrt) | Unlicense | b9092ee9b2 (values from nxnative, MIT): NVN version by the game's SDK; dd3a259e65: ZCull storage size is not 0 |
+| [Revivedx/SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) | MIT | 4afca846b2: the view formats of an image in a list |
+| [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | d8528dcaa3: the same for colour targets |
 
 ## Ideas, without code
 

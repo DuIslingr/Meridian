@@ -83,6 +83,9 @@ struct ImageDesc {
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VkImageCreateFlags flags = 0;
+    // Every format a view of a mutable image will have, its own included (count 0: not known). With the list the driver may keep the image compressed.
+    VkFormat view_formats[6] = {};
+    uint32_t view_format_count = 0;
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
     bool create_view = true;              // a view of the whole image (2D / 2D array / 3D / cube by flags and layer count)
     const char* name = nullptr;           // debug name

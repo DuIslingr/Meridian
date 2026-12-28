@@ -1325,6 +1325,12 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    VkImageFormatListCreateInfo list = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    if (d.view_format_count && (d.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+        list.viewFormatCount = d.view_format_count;
+        list.pViewFormats = d.view_formats;
+        ci.pNext = &list;
+    }
     ci.flags = d.flags;
     ci.imageType = d.type;
     ci.format = d.format;

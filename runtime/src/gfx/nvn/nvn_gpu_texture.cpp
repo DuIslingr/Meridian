@@ -261,14 +261,26 @@ bool can_bind_integer_view(VkFormat f) {
     }
 }
 
-// Same image family: the format itself, its sRGB / UNORM partner, or a raw-bit alias of the same size, on a mutable image.
-bool format_view_ok(const TexGpu& g, VkFormat fmt) {
-    if (fmt == g.format) return true;
-    if (!g.mutable_fmt) return false;
-    if (srgb_partner(g.format) == fmt) return true;
-    if (view_reinterpret_on() && unorm_alias(g.format) == fmt) return true;
-    return bit_alias_class(g.format) && (fmt == float_alias(g.format) || fmt == uint_alias(g.format) || fmt == sint_alias(g.format));
+// The formats a colour image of format f is viewed as: its own, its sRGB / UNORM partner, the raw-bit aliases of the same size. Views are only
+// made of these (format_view_ok) and the image is created with exactly this list (make_desc), so the two cannot differ.
+struct ViewFormats {
+    VkFormat f[6] = {};
+    uint32_t n = 0;
+    bool has(VkFormat x) const { return std::find(f, f + n, x) != f + n; }
+    void add(VkFormat x) { if (x != VK_FORMAT_UNDEFINED && !has(x)) f[n++] = x; }
+};
+ViewFormats view_formats_of(VkFormat f) {
+    ViewFormats v;
+    v.add(f);
+    v.add(srgb_partner(f));
+    v.add(float_alias(f));
+    v.add(uint_alias(f));
+    v.add(sint_alias(f));
+    if (view_reinterpret_on()) v.add(unorm_alias(f));
+    return v;
 }
+
+bool format_view_ok(const TexGpu& g, VkFormat fmt) { return fmt == g.format || (g.mutable_fmt && view_formats_of(g.format).has(fmt)); }
 
 // A promoted image answers the 8-bit RGBA formats the game asks for (its sRGB and UNORM views) with its own format: the values are linear floats.
 VkFormat promoted_view_format(const TexGpu& g, VkFormat f) {
@@ -359,6 +371,14 @@ gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, 
     d.samples = static_cast<VkSampleCountFlagBits>(s.samples);
     d.create_view = false;
     d.name = "nvn texture";
+    // [nvn] image_format_list (default on): a mutable image without the list loses its colour compression on AMD (before RDNA 3) and Intel. Not for
+    // depth-stencil images: the format of their stencil view may not stand in a list with the image's own.
+    static const bool list = nxrt::config_get_bool("nvn", "image_format_list", true);
+    if (list && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && fmt != VK_FORMAT_D24_UNORM_S8_UINT && fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) {
+        const ViewFormats v = view_formats_of(fmt);
+        std::copy(v.f, v.f + v.n, d.view_formats);
+        d.view_format_count = v.n;
+    }
     return d;
 }
 
