@@ -27,6 +27,7 @@
 #include "nxrt/log.h"
 #include "nxrt/platform.h"
 #include "vk_gauges.h"
+#include "vk_fault.h"
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
@@ -523,6 +524,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 #endif
     const bool want_validation = desc.validation >= 0 ? desc.validation != 0 : config_get_bool("gfx", "validation", kDebugBuild);
     const bool headless = desc.headless >= 0 ? desc.headless != 0 : config_get_bool("gfx", "headless", false);
+    if (const std::string faults = config_get_str("gfx", "fault_inject", ""); !faults.empty() && !fault_arm_text(faults))
+        NXLOG_W(kTag, "[gfx] fault_inject = %s: not understood (name@first or name@firstxcount, comma-separated)", faults.c_str());
     std::string gpu_want = !desc.gpu.empty() ? desc.gpu : config_get_str("gfx", "gpu", "");
 
     // FSR through ffx-vk-linux (Linux): RADV reads radv_disable_dcc_stores when the instance is created, so it is set before

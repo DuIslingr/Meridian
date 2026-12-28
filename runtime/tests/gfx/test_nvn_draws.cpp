@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Draws through the NVN entry points with small authored shaders (synth_shader.h), read back with CopyTextureToBuffer. Validation must report nothing.
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <thread>
 #include <vector>
 
 #include "nvn_app.h"
+#include "nvn_gpu_internal.h"
 #include "synth_shader.h"
+#include "vk_fault.h"
 NXTEST_GROUP(gfx_nvn_draws)
 
 using namespace nvnapp;
@@ -212,4 +216,110 @@ NXTEST(integer_texture_through_a_float_sampler) {
         CHECK_EQ(got, 0.75f);
     }
     s.check_valid();
+}
+
+// Without a descriptor set a draw is left out; the next one, with memory again, is drawn.
+NXTEST(draw_without_a_descriptor_set_is_left_out) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "texture.frag"));
+    auto& api = s.app.api;
+    const int smp = s.app.make_sampler([](NVNsamplerBuilder&) {});
+    const uint32_t white = 0xffffffffu;
+    const App::Buf data = s.app.make_buffer(16 * 16 * 4);
+    for (size_t i = 0; i < 16 * 16; ++i) std::memcpy(data.ptr + i * 4, &white, 4);
+    for (const bool fail : {true, false}) {
+        auto src = s.app.make_texture_2d(NVN_FORMAT_RGBA8, 16, 16);      // a texture of its own: its set is in no cache
+        auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+        const uint64_t before = s.app.dev ? nxrt::nvn::be::gpu::counters().draws_skipped.load() : 0;
+        s.begin();
+        const NVNcopyRegion all{0, 0, 0, 16, 16, 1};
+        api.nvnCommandBufferCopyBufferToTexture(s.c, data.address, src->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferBarrier(s.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, s.app.texture_handle(src->id, smp));
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        if (fail) nxrt::gfx::fault_arm(nxrt::gfx::Fault::DescriptorSet, 1, 1000);
+        const auto px = s.read(t->obj.get());
+        nxrt::gfx::fault_disarm_all();
+        CHECK_EQ(texel(px, kW / 2, kH / 2) & 0xffffffu, fail ? 0u : 0xffffffu);
+        CHECK_EQ(nxrt::nvn::be::gpu::counters().draws_skipped.load() - before, fail ? 1ull : 0ull);
+    }
+    s.check_valid();
+}
+
+// A game that waits for the timestamp of a samples-passed report finds the counter there already.
+NXTEST(sample_count_arrives_before_its_timestamp) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    constexpr int kReports = 64;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf rep = s.app.make_buffer(kReports * 16);
+    std::memset(rep.ptr, 0, rep.size);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    s.color(1, 1, 1, 1);
+    for (int i = 0; i < kReports; ++i) {
+        api.nvnCommandBufferResetCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        api.nvnCommandBufferReportCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep.address + static_cast<uint64_t>(i) * 16);
+    }
+    std::atomic<bool> stop{false};
+    int early = 0, seen = 0;
+    std::thread poll([&] {
+        auto* w = reinterpret_cast<std::atomic<uint64_t>*>(rep.ptr);
+        for (int i = 0; i < kReports; ++i) {
+            while (!w[i * 2 + 1].load(std::memory_order_acquire))
+                if (stop.load()) return;
+            ++seen;
+            if (w[i * 2].load(std::memory_order_acquire) != kW * kH) ++early;
+        }
+    });
+    s.read(t->obj.get());
+    stop = true;
+    poll.join();
+    CHECK_EQ(early, 0);
+    for (int i = 0; i < kReports; ++i) {
+        uint64_t v[2];
+        std::memcpy(v, rep.ptr + i * 16, 16);
+        CHECK_EQ(v[0], static_cast<uint64_t>(kW * kH));
+        CHECK(v[1] != 0);
+    }
+    s.check_valid();
+}
+
+NXTEST(viewport_limits) {
+    VkPhysicalDeviceLimits l = {};
+    l.maxViewportDimensions[0] = l.maxViewportDimensions[1] = 16384;
+    l.viewportBoundsRange[0] = -32768;
+    l.viewportBoundsRange[1] = 32767;
+    using nxrt::nvn::be::gpu::viewport_in_limits;
+    CHECK(viewport_in_limits({0, 0, 1920, 1080, 0, 1}, l));
+    CHECK(viewport_in_limits({0, 1080, 1920, -1080, 0, 1}, l));
+    CHECK(viewport_in_limits({-32768, 0, 16384, 16384, 0, 1}, l));
+    CHECK(!viewport_in_limits({0, 0, 16385, 1080, 0, 1}, l));
+    CHECK(!viewport_in_limits({0, 0, 1920, -16385, 0, 1}, l));
+    CHECK(!viewport_in_limits({-32769, 0, 100, 100, 0, 1}, l));
+    CHECK(!viewport_in_limits({32700, 0, 100, 100, 0, 1}, l));
+    CHECK(!viewport_in_limits({0, -32760, 100, -100, 0, 1}, l));
+    CHECK(!viewport_in_limits({0, 0, 0, 100, 0, 1}, l));
+}
+
+NXTEST(fault_lists) {
+    using namespace nxrt::gfx;
+    CHECK(fault_arm_text("present_submit@2, device_memory@1x2"));
+    CHECK(!fault_hit(Fault::PresentSubmit));
+    CHECK(fault_hit(Fault::PresentSubmit));
+    CHECK(!fault_hit(Fault::PresentSubmit));
+    CHECK(fault_hit(Fault::DeviceMemory));
+    CHECK(fault_hit(Fault::DeviceMemory));
+    CHECK(!fault_hit(Fault::DeviceMemory));
+    CHECK(!fault_arm_text("swapchain@0"));
+    CHECK(!fault_arm_text("no_such_fault@1"));
+    CHECK(!fault_arm_text("swapchain@1y"));
+    CHECK_EQ(g_faults_armed.load(), 0u);
+    fault_disarm_all();
 }

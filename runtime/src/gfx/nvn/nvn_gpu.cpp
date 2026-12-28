@@ -38,6 +38,7 @@
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
 #include "vk_gauges.h"
+#include "vk_fault.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
@@ -869,7 +870,7 @@ void Frame::defer(std::function<void()> fn) {
 }
 
 VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
-    if (g->dev->device_lost()) return VK_NULL_HANDLE;
+    if (g->dev->device_lost() || gfx::fault_hit(gfx::Fault::DescriptorSet)) return VK_NULL_HANDLE;
     Slot& s = *static_cast<Slot*>(slot);
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (s.dpool_cur >= s.dpools.size()) {

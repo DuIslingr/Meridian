@@ -49,6 +49,14 @@ Counters* counters_if();   // null before the GPU is up
 void note_unsupported(const char* what);
 std::string unsupported_report();
 
+// Whether Vulkan accepts the viewport on a GPU with these limits.
+inline bool viewport_in_limits(const VkViewport& v, const VkPhysicalDeviceLimits& l) {
+    const float lo = l.viewportBoundsRange[0], hi = l.viewportBoundsRange[1];
+    const float h = v.height < 0 ? -v.height : v.height;     // a negative height turns the picture upside down
+    const float y0 = v.height < 0 ? v.y + v.height : v.y;
+    return v.width > 0 && v.width <= static_cast<float>(l.maxViewportDimensions[0]) && h <= static_cast<float>(l.maxViewportDimensions[1]) &&
+           v.x >= lo && v.x + v.width <= hi && y0 >= lo && y0 + h <= hi;
+}
 // Hands the submissions recorded so far to the GPU ([nvn] submit_batch keeps them back). Call before a queue operation that must come after
 // them: the present, sparse binds.
 void submit_recorded();

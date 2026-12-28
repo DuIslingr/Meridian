@@ -84,6 +84,9 @@ Authors: leitoga
 | [didslima/PokeV-Recomp](https://github.com/didslima/PokeV-Recomp) | MIT | vertex divisors above 1 |
 | [CheezerWheezer/CheezyEmu](https://github.com/CheezerWheezer/CheezyEmu) | GPL-3.0-or-later | 45d3b1b84b: comparing samplers in plain samples |
 | [Revivedx/SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) | MIT | 5c5eea3c57: the feature behind the dynamic states, for RADV |
+| [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | 5756970ce: no draw without its descriptor sets |
+| [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0-or-later | 39a68b2: order of an occlusion report |
+| [AngeloAscheri/mario-tennis-fever-recomp](https://github.com/AngeloAscheri/mario-tennis-fever-recomp) | MIT | 726b880: viewports beyond the GPU's limits (log) |
 
 ## Ideas, without code
 

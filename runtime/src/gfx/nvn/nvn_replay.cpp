@@ -51,6 +51,7 @@
 #include "nvn_pipeline.h"
 #include "extras/temporal.h"
 #include "nvn_replay_hooks.h"
+#include "vk_fault.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_shaders.h"
 #include "nvn_texprep.h"
@@ -256,6 +257,7 @@ bool set_keep_usable() {
     return g_keep.frame - g_keep.last_drop >= SetKeep::kQuietFrames;
 }
 VkDescriptorSet set_keep_alloc(VkDescriptorSetLayout layout) {
+    if (nxrt::gfx::fault_hit(nxrt::gfx::Fault::DescriptorSet)) return VK_NULL_HANDLE;
     if (g_keep.count >= SetKeep::kKeepMax) { set_keep_drop(false); return VK_NULL_HANDLE; }
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!g_keep.cur) {
@@ -1774,6 +1776,13 @@ void set_viewports_and_scissors() {
         }
     }
     if (g_bound_dyn.cb != cb) g_bound_dyn.invalidate(cb);
+    static bool vp_logged = false;
+    for (uint32_t i = 0; i < nvp && !vp_logged; ++i) {
+        if (viewport_in_limits(vp[i], device().properties().limits)) continue;
+        vp_logged = true;
+        NXLOG_W(kTag, "a viewport is outside what this GPU allows (%g %g, %g x %g in a %ux%u target): what it draws may be cut off or missing",
+                vp[i].x, vp[i].y, vp[i].width, vp[i].height, P.extent.width, P.extent.height);
+    }
     if (!g_bound_dyn.vp_valid || g_bound_dyn.vp_count != nvp || std::memcmp(g_bound_dyn.vp, vp, nvp * sizeof(VkViewport)) != 0) {
         vkCmdSetViewportWithCount(cb, nvp, vp);
         g_bound_dyn.vp_valid = true;
@@ -4100,7 +4109,12 @@ void push_set0(VkPipelineBindPoint bp, const ProgLayout& pl, const VkWriteDescri
     vkCmdPushDescriptorSetKHR(F->cb, bp, pl.layout, 0, nchg, changed);
 }
 
-void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
+void no_set() {
+    log_once("no-descriptor-set", "a descriptor set could not be allocated (out of memory or the GPU was lost): draws and dispatches that need one are left out");
+}
+// False: a set could not be allocated. Nothing was bound then, and the draw or dispatch must not run: its shaders would read whatever sets the
+// command buffer had before, which is a GPU hang on some drivers.
+[[nodiscard]] bool bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
     VkDescriptorSet ds[kPoolSet + 1] = {};
     PushSet0 push0;
     // Only invalidate set 0 when the new pipeline layout is incompatible for set 0 (different set-0 layout or push constant range).
@@ -4108,8 +4122,12 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
     for (uint32_t set = 0; set < 4; ++set) {
         if (!pl.has_set[set]) continue;
         ds[set] = build_set(pl, set, set == 0 && pl.push_set0 ? &push0 : nullptr);
+        if (!ds[set] && !(set == 0 && push0.ready)) { no_set(); return false; }
     }
-    if (pl.has_set[kPoolSet]) ds[kPoolSet] = pool_set(S.tpool.get(), S.spool.get(), *F);   // the texture and sampler pools as arrays (nvn_pipeline.cpp)
+    if (pl.has_set[kPoolSet]) {
+        ds[kPoolSet] = pool_set(S.tpool.get(), S.spool.get(), *F);   // the texture and sampler pools as arrays (nvn_pipeline.cpp)
+        if (!ds[kPoolSet]) { no_set(); return false; }
+    }
     if (push0.ready && push0.count) {   // a push of no writes is not allowed
         push_set0(bp, pl, push0.writes, push0.count);
         push0.ready = false;
@@ -4159,6 +4177,7 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
             i = j;
         }
     }
+    return true;
 }
 
 // ---- draws -------------------------------------------------------------------------------------------------------------------
@@ -4881,14 +4900,16 @@ void earlyz_plan(const ProgLayout& pl) {
 }
 
 // Before the pre-pass geometry: the masked pipeline, the draw's depth test, our stencil operations, the scratch storage images.
-void earlyz_prepass_begin(const ProgLayout& pl) {
+// False: without its scratch images the pre-pass would write the game's, so it is left out.
+[[nodiscard]] bool earlyz_prepass_begin(const ProgLayout& pl) {
     vkCmdBindPipeline(F->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_earlyz_pipe);
     g_bound_pipeline = g_earlyz_pipe;
     earlyz_depth_state(true);
     earlyz_stencil_state(true);
     g_earlyz_scratch = true;
-    bind_sets(pl, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    const bool bound = bind_sets(pl, VK_PIPELINE_BIND_POINT_GRAPHICS);
     g_earlyz_scratch = false;
+    return bound;
 }
 
 // After the pre-pass geometry: the real pipeline, the game's storage images, no depth test and the stencil gate.
@@ -4897,7 +4918,7 @@ void earlyz_prepass_end(const ProgLayout& pl) {
     g_bound_pipeline = g_pipe;
     earlyz_depth_state(false);
     earlyz_stencil_state(false);
-    bind_sets(pl, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    (void)bind_sets(pl, VK_PIPELINE_BIND_POINT_GRAPHICS);   // when it fails, the draw writes into the scratch images still bound
     g_bound_dyn.depth_valid = g_bound_dyn.depth_bounds_valid = false;
     g_bound_dyn.stencil_test_valid = g_bound_dyn.stencil_face_valid[0] = g_bound_dyn.stencil_face_valid[1] = false;
     g_dirty |= kDynDepth | kDynStencil;   // the next draw sets its own depth/stencil again (set_dynamic_state's "previous" copies are stale)
@@ -5741,7 +5762,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     if (g_dirty & kDesc) {
         support_for_draw(*pl, false);
-        bind_sets(*pl, VK_PIPELINE_BIND_POINT_GRAPHICS);
+        if (!bind_sets(*pl, VK_PIPELINE_BIND_POINT_GRAPHICS)) return false;
         g_sets_pl = pl;
         g_sets_cb = F->cb;
         for (uint16_t& m : g_ubo_dirty_mask) m = 0;
@@ -6388,7 +6409,7 @@ void do_draw_arrays(const P_DrawArrays& p) {
         TRACE("    vertices %u instances %u first %u", p.count, p.instance_count, p.first);
         if (g_trace) trace_dump_geometry(p.mode, p.count, false, 0, 0, static_cast<int32_t>(p.first), p.base_instance);
         auto geo = [&] { vkCmdDraw(F->cb, p.count, inst, p.first, p.base_instance); };
-        if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
+        if (g_earlyz_pending) { if (earlyz_prepass_begin(*g_pl)) geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
             geo();
@@ -6405,7 +6426,7 @@ void do_draw_arrays(const P_DrawArrays& p) {
         if (!bind_u32_indices(idx)) return;
         const uint32_t n = static_cast<uint32_t>(idx.size());
         auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, 0, p.base_instance); };
-        if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
+        if (g_earlyz_pending) { if (earlyz_prepass_begin(*g_pl)) geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
             geo();
@@ -6632,7 +6653,7 @@ void do_draw_elements(const P_DrawElements& p) {
         const uint32_t n = static_cast<uint32_t>(idx.size());
         const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
         auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, p.base_vertex, p.base_instance); };
-        if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
+        if (g_earlyz_pending) { if (earlyz_prepass_begin(*g_pl)) geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
             geo();
@@ -6645,7 +6666,7 @@ void do_draw_elements(const P_DrawElements& p) {
         bind_index_buffer_cached(br.buffer, br.offset, vk_index_type(static_cast<int>(p.type)));
         const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
         auto geo = [&] { vkCmdDrawIndexed(F->cb, p.count, inst, 0, p.base_vertex, p.base_instance); };
-        if (g_earlyz_pending) { earlyz_prepass_begin(*g_pl); geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
+        if (g_earlyz_pending) { if (earlyz_prepass_begin(*g_pl)) geo(); earlyz_prepass_end(*g_pl); }   // [nvn] earlyz: the depth pre-pass first
         {
             DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
             geo();
@@ -7112,7 +7133,16 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
             if (indirect) log_once("cs-c0-indirect", "indirect dispatch of an NVN2 compute shader that reads c[0]: its work-group counts there read 0");
         }
     }
-    bind_sets(*pl, VK_PIPELINE_BIND_POINT_COMPUTE);
+    if (!bind_sets(*pl, VK_PIPELINE_BIND_POINT_COMPUTE)) {
+        g_shadow_uses.clear();
+        g_shadowing = false;
+        memory_barrier(F->cb);     // copies into shadows that did get recorded
+        g_cs_c0 = UploadAlloc();
+        invalidate_bound_state();
+        g_dirty = kAllDirty;
+        g_vb_dirty_mask = 0xFFFF;
+        return;
+    }
     if (g_sh_copied) {
         memory_barrier(F->cb);     // the copies into the shadows before the dispatch reads them
         gstamp("shadow in");
@@ -7490,14 +7520,17 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
             return;
         }
     }
-    do_write_memory(address, &rep, sizeof rep);
-    if (query < 0) return;
+    const BufRef b = query < 0 ? BufRef{} : resolve_buffer(address, sizeof rep);
+    if (!b.ok) { do_write_memory(address, &rep, sizeof rep); return; }
+    // The result first, the timestamp last (it also covers the feedback query's second result): a game that polls the timestamp must not
+    // find it new above a counter that is still 0.
+    end_pass();
     flush_write_mem_barrier();
-    const BufRef b = resolve_buffer(address, sizeof rep);
-    if (!b.ok) return;
+    flush_pending_reports_if_overlaps(address, sizeof rep);
+    memory_barrier(F->cb);
     vkCmdCopyQueryPoolResults(F->cb, qp, static_cast<uint32_t>(query), 1, b.buffer, b.offset, 16, kFlags);
     memory_barrier(F->cb);
-    if (stamp_after) do_write_memory(address + 8, &rep.timestamp, 8);
+    do_write_memory(address + 8, &rep.timestamp, 8);
 }
 
 bool conditional_render_enabled(uint32_t mode, uint64_t address) {
