@@ -3,6 +3,8 @@
 // background while frames flow ([nvn] async_pipelines); a
 // VkPipelineCache persists between runs ([nvn] pipeline_cache, default "pipeline_cache.bin").
 #include "nvn_pipeline.h"
+#include "nvn_pipe_journal.h"
+#include "vk_fault.h"
 
 #include <algorithm>
 #include <atomic>
@@ -187,6 +189,7 @@ void ensure_cache() {
     } else if (!data.empty()) {
         NXLOG_I(kTag, "pipeline cache loaded: %zu bytes from %s", data.size(), g_cache_path.c_str());
     }
+    if (!g_cache_path.empty() && config_get_bool("nvn", "pipeline_quarantine", true)) pipe_journal().open(g_cache_path);
     g_cache_ready.store(true, std::memory_order_release);
 }
 
@@ -1244,6 +1247,68 @@ void note_pipeline_created(double ms, const char* what, bool persisted) {
     NXLOG_D(kTag, "%s created in %.1f ms", what, ms);
 }
 
+namespace {
+struct IdHash {
+    uint64_t v = 1469598103934665603ull;
+    void add(uint64_t x) { v = (v ^ x) * 1099511628211ull; }
+    void bytes(const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        for (size_t i = 0; i < n; ++i) add(b[i]);
+    }
+    void stage(const VkPipelineShaderStageCreateInfo& s) {
+        add(s.stage);
+        add(module_content_id(s.module));
+        if (s.pSpecializationInfo) bytes(s.pSpecializationInfo->pData, s.pSpecializationInfo->dataSize);
+    }
+};
+std::mutex g_part_id_mu;
+std::unordered_map<VkPipeline, uint64_t> g_part_ids;       // pipeline library parts: what a link of them is made of
+
+// A name for the pipeline that is the same in every run: its shaders and the state a compiler looks at. 0: made of parts that have none.
+uint64_t pipeline_id(const VkGraphicsPipelineCreateInfo& gi) {
+    IdHash h;
+    h.add(gi.flags);
+    for (uint32_t i = 0; i < gi.stageCount; ++i) h.stage(gi.pStages[i]);
+    if (gi.pInputAssemblyState) h.add(gi.pInputAssemblyState->topology);
+    if (gi.pMultisampleState) h.add(gi.pMultisampleState->rasterizationSamples);
+    if (const auto* cb = gi.pColorBlendState; cb && cb->pAttachments) h.bytes(cb->pAttachments, cb->attachmentCount * sizeof *cb->pAttachments);
+    for (auto* n = static_cast<const VkBaseInStructure*>(gi.pNext); n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+            const auto& ri = *reinterpret_cast<const VkPipelineRenderingCreateInfo*>(n);
+            for (uint32_t i = 0; ri.pColorAttachmentFormats && i < ri.colorAttachmentCount; ++i) h.add(ri.pColorAttachmentFormats[i]);
+            h.add(ri.depthAttachmentFormat);
+        } else if (n->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
+            h.add(reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(n)->flags);
+        } else if (n->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+            const auto& li = *reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(n);
+            std::lock_guard<std::mutex> lk(g_part_id_mu);
+            for (uint32_t i = 0; i < li.libraryCount; ++i) {
+                const auto it = g_part_ids.find(li.pLibraries[i]);
+                if (it == g_part_ids.end()) return 0;
+                h.add(it->second);
+            }
+        }
+    }
+    return h.v ? h.v : 1;
+}
+
+// Around the driver's compile: the journal, and what the strikes of an earlier crash ask for.
+template <class Info, class Create> VkResult journaled(uint64_t id, bool compute, Info& info, Create create) {
+    PipeJournal& j = pipe_journal();
+    const int strikes = j.strikes(id);
+    if (strikes >= 2) return VK_ERROR_UNKNOWN;
+    if (strikes == 1) info.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    const int slot = j.begin(id, compute);
+    if (slot >= 0 && gfx::fault_hit(gfx::Fault::CompileCrash)) {
+        NXLOG_W(kTag, "%s", j.crashed().c_str());      // and no end(): so the file looks after a crash
+        return VK_ERROR_UNKNOWN;
+    }
+    const VkResult r = create();
+    j.end(slot);
+    return r;
+}
+}  // namespace
+
 VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* gi, VkPipeline* out) {
     compiles_in_flight().fetch_add(1, std::memory_order_relaxed);
     const uint64_t t0 = nxrt::hitch_ticks();
@@ -1256,7 +1321,12 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
     info.pStages = stages.data();
     std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
     if (cache != VK_NULL_HANDLE) cache_lk.lock();
-    const VkResult r = vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out);
+    const uint64_t id = pipe_journal().is_open() ? pipeline_id(*gi) : 0;
+    const VkResult r = journaled(id, false, info, [&] { return vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out); });
+    if (r == VK_SUCCESS && id && (gi->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) {
+        std::lock_guard<std::mutex> lk(g_part_id_mu);
+        g_part_ids[*out] = id;
+    }
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
     return r;
@@ -1267,7 +1337,10 @@ VkResult create_compute_pipeline_tracked(VkDevice dev, VkPipelineCache cache, co
     const uint64_t t0 = nxrt::hitch_ticks();
     std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
     if (cache != VK_NULL_HANDLE) cache_lk.lock();
-    const VkResult r = vkCreateComputePipelines(dev, cache, 1, ci, nullptr, out);
+    VkComputePipelineCreateInfo info = *ci;
+    IdHash h;
+    h.stage(ci->stage);
+    const VkResult r = journaled(h.v, true, info, [&] { return vkCreateComputePipelines(dev, cache, 1, &info, nullptr, out); });
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
     return r;
@@ -2424,6 +2497,10 @@ static void clear_all_shader_modules_locked(VkDevice d) {
     std::lock_guard<std::mutex> lk2(g_module_id_mu);
     g_module_ids.clear();
     g_module_subgroups.clear();
+    {
+        std::lock_guard<std::mutex> lk3(g_part_id_mu);
+        g_part_ids.clear();
+    }
 }
 
 void module_cache_clear() {
@@ -2604,6 +2681,7 @@ void pipeline_shutdown() {
         g_new_since_save.store(0);
         g_cache_path.clear();
     }
+    pipe_journal().close();
     g_pipeline_count.sub(g_pipeline_count.get());
 }
 

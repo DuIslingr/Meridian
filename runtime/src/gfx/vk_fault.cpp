@@ -12,7 +12,7 @@ namespace nxrt::gfx {
 std::atomic<uint32_t> g_faults_armed{0};
 
 namespace {
-constexpr const char* kNames[] = {"descriptor_set", "present_submit", "guest_submit", "begin_commands", "end_commands", "device_memory", "swapchain"};
+constexpr const char* kNames[] = {"descriptor_set", "present_submit", "guest_submit", "begin_commands", "end_commands", "device_memory", "swapchain", "compile_crash"};
 static_assert(sizeof kNames / sizeof kNames[0] == static_cast<size_t>(Fault::Count));
 struct Slot {
     uint32_t skip = 0, left = 0;

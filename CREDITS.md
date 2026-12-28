@@ -94,6 +94,7 @@ Authors: leitoga
 | [jaigner-hub/metroid-prime-4-recomp](https://github.com/jaigner-hub/metroid-prime-4-recomp) | MIT | e6b5ba7c: pace and wording of swapchain retries |
 | [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | 5756970ce: saving a very large pipeline cache |
 | [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | MIT | 8dc6d0c59: Reflex timings on old NVIDIA drivers |
+| [sostenesfreitas/ocarina-recomp](https://github.com/sostenesfreitas/ocarina-recomp) | GPL-3.0-or-later | da26a8726: quarantine of pipelines that crash the driver's compiler |
 
 ## Ideas, without code
 
