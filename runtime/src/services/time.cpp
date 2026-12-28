@@ -314,6 +314,16 @@ struct ClockSnapshot {
 };
 static_assert(sizeof(ClockSnapshot) == 0xD0);
 
+bool read_snapshot(const ipc::Buffer& b, ClockSnapshot* out) {
+    if (!b.addr || b.size < sizeof *out) return false;
+    std::memcpy(out, buf_ptr(b), sizeof *out);
+    return true;
+}
+// b - a in ns. The game saves snapshots, so the numbers can be anything: no signed overflow.
+int64_t span_ns(int64_t a, int64_t b) {
+    return static_cast<int64_t>((static_cast<uint64_t>(b) - static_cast<uint64_t>(a)) * 1000000000ull);
+}
+
 // Ryubing IStaticServiceForPsc.GetClockSnapshotFromSystemClockContextInternal: the steady time point now, both contexts, the times
 // they give at that point (a context from another clock source gives none: the user one fails, the network one is 0) and the
 // calendar times of both under the device rule. Called with mu() held.
@@ -611,6 +621,28 @@ std::shared_ptr<ipc::Service> make_static(const char* name, uint32_t perm) {
             const uint32_t r = make_snapshot(state_locked(), user, network, type, &cs);
             if (r) return r;
             buf_write(req.out_buf(0), &cs, sizeof cs);
+            return 0;
+        });
+        // Two snapshots (buffers of type 0x19), a then b -> TimeSpanType (ns), the time from a to b. Ryubing IStaticServiceForPsc.
+        // 500: how far the user clock was moved between them; 0 when the clock source is another one or both were corrected automatically.
+        // Xenoblade X asks for it to give its daily bonus (nn::time::ClaimPeriodicBenefitWithUserSystemClock).
+        s.add_cmd(500, "CalculateStandardUserSystemClockDifferenceByUser", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            ClockSnapshot a, b;
+            if (!read_snapshot(req.in_buf(0), &a) || !read_snapshot(req.in_buf(1), &b)) return err_out_of_range();
+            const bool other = std::memcmp(a.user_ctx.source, b.user_ctx.source, 16) != 0 || (a.auto_correction && b.auto_correction);
+            rsp.push<int64_t>(other ? 0 : span_ns(a.user_ctx.offset, b.user_ctx.offset));
+            return 0;
+        });
+        // 501: the time that passed, by the steady clock; with another clock source by the network time, if both have it.
+        s.add_cmd(501, "CalculateSpanBetween", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            ClockSnapshot a, b;
+            if (!read_snapshot(req.in_buf(0), &a) || !read_snapshot(req.in_buf(1), &b)) return err_out_of_range();
+            if (std::memcmp(a.steady_source, b.steady_source, 16) == 0) {
+                rsp.push<int64_t>(span_ns(a.steady_time_point, b.steady_time_point));
+                return 0;
+            }
+            if (!a.network_time || !b.network_time) return res(116, 102);   // TimeMismatch
+            rsp.push<int64_t>(span_ns(a.network_time, b.network_time));
             return 0;
         });
         s.add_cmd(100, "IsStandardUserSystemClockAutomaticCorrectionEnabled", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {

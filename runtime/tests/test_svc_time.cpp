@@ -298,6 +298,47 @@ NXTEST(svc_time_automatic_correction_flag) {
     CHECK_EQ(user.call(101, nxsvc::Args().u8(0)).result, kPermDenied);
 }
 
+// ClockSnapshot (0xD0): user context offset +0x00 and source +0x10, network time +0x48, steady time point +0x90 and source +0x98, automatic
+// correction +0xCC.
+NXTEST(svc_time_clock_snapshot_spans) {
+    nxsvc::Env env;
+    nxsvc::Session st = nxsvc::connect("time:u");
+    using Snap = std::vector<uint8_t>;
+    const auto take = [&]() -> Snap {
+        Snap s(0xD0);
+        CHECK(st.call(400, nxsvc::Args().u8(0).buf_c(s.data(), 0xD0)).ok());
+        return s;
+    };
+    const auto put64 = [](Snap& s, size_t at, int64_t v) { std::memcpy(s.data() + at, &v, 8); };
+    const auto get64 = [](const Snap& s, size_t at) { int64_t v; std::memcpy(&v, s.data() + at, 8); return v; };
+    const auto ask = [&](uint32_t cmd, Snap& a, Snap& b) { return st.call(cmd, nxsvc::Args().buf_x(a.data(), 0xD0).buf_x(b.data(), 0xD0)); };
+    Snap a = take(), b = take();
+
+    put64(b, 0x00, get64(a, 0x00) + 90);                  // the user moved the clock 90 s on
+    nxsvc::Reply r = ask(500, a, b);
+    REQUIRE(r.ok());
+    CHECK_EQ(r.get<int64_t>(0), 90000000000ll);
+    CHECK_EQ(ask(500, b, a).get<int64_t>(0), -90000000000ll);
+    a[0xCC] = b[0xCC] = 1;                                // both corrected automatically: nobody moved it
+    CHECK_EQ(ask(500, a, b).get<int64_t>(0), 0);
+    a[0xCC] = 0;
+    CHECK_EQ(ask(500, a, b).get<int64_t>(0), 90000000000ll);
+    b[0x10] ^= 1;                                         // another clock
+    CHECK_EQ(ask(500, a, b).get<int64_t>(0), 0);
+
+    put64(b, 0x90, get64(a, 0x90) + 86400);               // a day later
+    r = ask(501, a, b);
+    REQUIRE(r.ok());
+    CHECK_EQ(r.get<int64_t>(0), 86400000000000ll);
+    b[0x98] ^= 1;                                         // another steady clock: by the network time
+    put64(a, 0x48, 1000);
+    put64(b, 0x48, 1007);
+    CHECK_EQ(ask(501, a, b).get<int64_t>(0), 7000000000ll);
+    put64(b, 0x48, 0);
+    CHECK(!ask(501, a, b).ok());
+    CHECK(!st.call(500, nxsvc::Args().buf_x(a.data(), 0xD0)).ok());   // one snapshot missing
+}
+
 NXTEST(svc_time_unknown_command_is_stub) {
     nxsvc::Env env;
     nxsvc::Session st = nxsvc::connect("time:u");
