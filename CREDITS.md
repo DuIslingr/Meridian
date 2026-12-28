@@ -151,6 +151,7 @@ Authors: leitoga
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | a002612e: the game hears of the window's focus (idea; as a setting) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 18fe4256, b3c92714: the guest memory map and its last changes in the crash report (idea) |
 | [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | MIT | 13eb24e0a, 43a06b9fe, ef59ca18b, 8a65cef7b: sent signals, driver messages and the write tracking method in the log (idea) |
+| [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0 | cfb0710: a save commit and a save's .meta survive a power cut (idea) |
 
 ## Ideas, without code
 

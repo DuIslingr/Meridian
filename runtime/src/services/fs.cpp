@@ -22,6 +22,12 @@
 #include <mutex>
 #include <sstream>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include "nxrt/win_compat.h"
+#endif
+
 #include "fs_romfs.h"
 #include "nxrt/nup.h"
 #include "fs_volume.h"
@@ -184,7 +190,10 @@ bool write_meta(const std::string& key, const SaveMeta& m) {
         written = static_cast<bool>(out);
     }
     ec.clear();
-    if (written) stdfs::rename(tmp, meta_of(key), ec);
+    // On disk before it gets its name, and the name after it: a power cut leaves the old file or the new one, not an empty one.
+    if (written && (!fs::flush_to_disk(tmp) || !MoveFileExW(tmp.wstring().c_str(), meta_of(key).wstring().c_str(),
+                                                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)))
+        ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
     if (!written || ec) {
         NXLOG_E("fs", "save data %s: cannot write %s (%s)", key.c_str(), meta_of(key).string().c_str(), written ? ec.message().c_str() : "write failed");
         std::error_code rm;

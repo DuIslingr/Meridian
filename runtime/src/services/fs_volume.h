@@ -13,6 +13,7 @@
 // runtime/fs/nnfs.c (GPL-3.0); the code is new.
 #pragma once
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -88,6 +89,8 @@ public:
     // Test hook: when set to 1 commit() stops after phase 1 (the marker is written, nothing applied); 2 stops inside phase 2 after the
     // first applied change. The volume object is left as a crashed process would leave the folders.
     static void set_crash_point_for_tests(int point);
+    // Test hook: commits add "file <name>", "folder <name>" (written to disk), "decided <marker>" and "finished <marker>"; null ends it.
+    static void record_disk_order_for_tests(std::vector<std::string>* out);
 
 private:
     struct Impl;
@@ -98,6 +101,7 @@ private:
 
 // Guest path hygiene: "/a/b/c" with single separators and no "." / ".." components, no trailing separator, no backslash or control
 // characters, at most 0x300 bytes. Returns false with *err = a result code for a path that is not acceptable.
+bool flush_to_disk(const std::filesystem::path& p);     // a file's data is on the disk; false with GetLastError()
 bool windows_refuses_name(const std::string& name);     // "CON", "nul.txt", "save.": not usable on a Windows host
 bool normalize_path(const char* raw, size_t max_len, std::string* out, uint32_t* err);
 

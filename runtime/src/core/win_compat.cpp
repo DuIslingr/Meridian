@@ -2525,7 +2525,18 @@ BOOL MoveFileExA(const char* from, const char* to, DWORD flags) {
         set_errno_win(S_ISDIR(st_to.st_mode) ? ERROR_ACCESS_DENIED : ERROR_FILE_EXISTS);
         return FALSE;
     }
-    if (rename(from, to) == 0) return TRUE;   // same-directory renames (the shader-card pattern) never leave the fs
+    if (rename(from, to) == 0) {              // same-directory renames (the shader-card pattern) never leave the fs
+        if (flags & MOVEFILE_WRITE_THROUGH) {   // the new name is on disk when this returns
+            const char* slash = std::strrchr(to, '/');
+            const std::string dir = !slash ? "." : slash == to ? "/" : std::string(to, slash);
+            const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (fd >= 0) {
+                fsync(fd);
+                close(fd);
+            }
+        }
+        return TRUE;
+    }
     switch (errno) {
     case ENOENT: set_errno_win(ERROR_FILE_NOT_FOUND); break;
     case EEXIST: case ENOTEMPTY: case EISDIR: set_errno_win(ERROR_DIR_NOT_EMPTY); break;
