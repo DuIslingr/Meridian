@@ -21,7 +21,8 @@
 # (nxrecomp/ctx.h) and the generated folder (funcs.h).
 #
 # Flags: C++20, no exceptions/RTTI, -fno-strict-aliasing and -ffp-contract=off (lifted FP must not be fused or reordered), -mcx16
-# (128-bit exclusives are cmpxchg16b), -fno-math-errno (sqrtf and friends become instructions; the guest's errno is guest memory).
+# (128-bit exclusives are cmpxchg16b), -fno-math-errno (sqrtf and friends become instructions; the guest's errno is guest memory),
+# -fno-finite-loops (C++ lets a compiler drop a loop without effects; a guest thread may stop in one).
 # Functions longer than the game config's optnone_insns are emitted with NX_OPTNONE by the lifter itself (bounded compile time);
 # cmake/nx_cc_launcher.py adds the time-limit fallback.
 
@@ -49,7 +50,7 @@ file(GLOB NX_LIFTER_SOURCES CONFIGURE_DEPENDS
 # How lifted code is compiled, for the processor `cpu` (-march).
 function(nxrecomp_compile_options target cpu)
   separate_arguments(extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
-  set(shared -fno-strict-aliasing -fno-math-errno -mcx16 -march=${cpu})
+  set(shared -fno-strict-aliasing -fno-math-errno -fno-finite-loops -mcx16 -march=${cpu})
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     list(APPEND shared -fdenormal-fp-math=dynamic)      # the guest may flush denormals (ctx.h nx_set_fpcr)
   endif()

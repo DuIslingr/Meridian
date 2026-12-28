@@ -179,6 +179,12 @@ typedef struct NxModule {
     static inline void wr##bits(uint64_t a, uint##bits##_t v) { memcpy((void *)NX_HOST(a), &v, sizeof v); }
 NX_DEF_MEM(8) NX_DEF_MEM(16) NX_DEF_MEM(32) NX_DEF_MEM(64)
 
+/* A load in a loop that another thread may end (nxrecomp/polls.py): read every time, and the loop is never taken for one without effect. */
+#define NX_DEF_POLL(bits) \
+    typedef uint##bits##_t __attribute__((aligned(1), may_alias)) nx_poll##bits; \
+    static inline uint##bits##_t rdv##bits(uint64_t a) { return *(const volatile nx_poll##bits *)NX_HOST(a); }
+NX_DEF_POLL(8) NX_DEF_POLL(16) NX_DEF_POLL(32) NX_DEF_POLL(64)
+
 /* STXR: store only if the location still holds the value the matching LDXR read (compare-and-swap). Returns 0 on success.
  *
  * For an update of the word itself (a lock, a counter) that is all the console's monitor does too. Code that read other memory in between (the

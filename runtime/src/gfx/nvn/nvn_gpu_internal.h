@@ -318,6 +318,9 @@ bool tex_scale_fixed(Texture* t);                       // tex_rescale cannot ch
 bool tex_rescale(Texture* t, Frame& f, float to, const char* why, bool block_future = false);
 // Remakes an 8-bit RGBA UNORM render target as float16 (content blitted over), so it keeps HDR highlights above 1. No render pass open.
 bool tex_promote_float(Texture* t, Frame& f, const char* why);
+// An RGB9E5 texture gets an image the GPU can render to, when RGB9E5 itself is not one. True when the image was remade.
+bool tex_make_renderable(Texture* t, Frame& f);
+void test_no_rgb9e5_targets(bool on);
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
 // Must be called with no render pass open on `f.cb`. Leaves the image in SHADER_READ_ONLY_OPTIMAL after an upload.
 void tex_ensure_current(Texture* t, Frame& f);

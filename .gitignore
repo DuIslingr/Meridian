@@ -1,6 +1,7 @@
 # build output
 build/
 build-*/
+obj/
 out/
 CMakeUserPresets.json
 __pycache__/

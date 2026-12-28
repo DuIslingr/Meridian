@@ -119,6 +119,8 @@ Authors: leitoga
 | [fedebuonco/nxrt](https://github.com/fedebuonco/nxrt) | Unlicense | b9092ee9b2 (values from nxnative, MIT): NVN version by the game's SDK; dd3a259e65: ZCull storage size is not 0 |
 | [Revivedx/SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) | MIT | 4afca846b2: the view formats of an image in a list |
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | d8528dcaa3: the same for colour targets |
+| [sostenesfreitas/ocarina-recomp](https://github.com/sostenesfreitas/ocarina-recomp) | GPL-3.0 | 297d8a87d: found that GPUs which cannot render to RGB9E5 lose those passes; solved here with another image format |
+| [AngeloAscheri/mario-tennis-fever-recomp](https://github.com/AngeloAscheri/mario-tennis-fever-recomp) | MIT | 4266589 (from totk-pc-recomp and nxnative): that loops waiting on memory need care; the lifter's own search is new (nxrecomp/polls.py) |
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp), by way of [Ivanprestef2/Monado-Reborn](https://github.com/Ivanprestef2/Monado-Reborn) 874d4e6e03 | MIT | recomp/flags.py: the condition flags of a lifted function in a local |
 | [fedebuonco/nxrt](https://github.com/fedebuonco/nxrt) | Unlicense | c41d913a27, f82b856258: 32-bit programs recognised; exception tables in other encodings or without a header |
 | [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) | no licence: idea only | ef897891d: held submissions go out before a present that waits or is left out |
@@ -143,6 +145,9 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 65ff7298c, 650240033, 7f5123580: storage sizes, alignments, classes and ZCull sizes of textures as the Switch driver answers them |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c973b8fbd: a wait for a sync nothing fenced fails at once |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 0aae8f941, 75b49fbec: pipelines made one at a time (here a setting) |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 403be1788, e5292c05b, 524d44d1e, a37f75813, cd7e69013, 065230218: what F2IP, PSETP, the w scale factors, doubles, IMAD.WIDE.X and TXD with a uniform handle do (shader converter, written anew) |
+| [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | idea only | fd585626b: integers become floats in the instruction's rounding (shader converter) |
+| [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 548a3663e0: MEMBAR.CTA outside a compute shader (shader converter) |
 | [peiikai/LASRecomp](https://github.com/peiikai/LASRecomp) | MIT | f88df7be0: a thread that only yields sleeps a little at each yield (as a setting) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | b3153473: the floating-point mode of game threads put back when host code changed it |
 | [scarletnx/amberlith](https://github.com/scarletnx/amberlith) | GPL-3.0 | docs/cases.tsv: a wait on a handle that cannot be waited on answers InvalidHandle |

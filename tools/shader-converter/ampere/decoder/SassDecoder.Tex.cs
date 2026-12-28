@@ -21,8 +21,8 @@ namespace Nx.Shaders.Ampere
             c.Add(c.Hex(54, 5), c.Imm((long)c.F(40, 14), SassText.Hex((long)c.F(40, 14))));
         }
 
-        /// TEX/TLD/TLD4 0xf60/0xf66/0xf63: the handle is a uniform register (40..45) plus an 8-bit immediate (46..53) [probe].
-        static bool IsUrHandle(Ctx c) => (c.Lo & 0xfff) is 0xf60 or 0xf63 or 0xf66;
+        /// TEX/TLD/TLD4/TXD 0xf60/0xf66/0xf63/0xf6c (the last after ScarletNX 065230218): the handle is a uniform register (40..45) plus an 8-bit immediate (46..53) [probe].
+        static bool IsUrHandle(Ctx c) => (c.Lo & 0xfff) is 0xf60 or 0xf63 or 0xf66 or 0xf6c;
 
         static void TexMask(Ctx c)
         {
@@ -68,6 +68,7 @@ namespace Nx.Shaders.Ampere
             Op12(0x36a, c => TexCommon(c, "TMML", true, tmmlMods));
             Op12(0xb6c, c => TexCommon(c, "TXD", false, txdMods));
             Op12(0x36d, c => TexCommon(c, "TXD", true, txdMods));
+            Op12(0xf6c, c => TexCommon(c, "TXD", false, txdMods));
             // TXQ: R64, R16, R24, query, handle, mask
             Action<Ctx> txq = c =>
             {

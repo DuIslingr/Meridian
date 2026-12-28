@@ -27,6 +27,15 @@ spirv_harness --version                                           # raised when 
 
 `--spirv-val <program>` instead of `--no-val` checks every result with the Vulkan SDK's validator.
 
+## Test
+
+```bash
+tools/shader-converter/tests/run.sh tools/shader-converter/bin/spirv_harness
+```
+
+Converts small programs with known results, runs them on the GPU and compares every bit. `VK_DRIVER_FILES` picks another driver, such as
+Mesa's software one.
+
 ## Layout
 
 | path | what |
@@ -38,4 +47,4 @@ spirv_harness --version                                           # raised when 
 | `docs/`, `licenses/` | notes on Ampere and the thread-group size; licences of what this is built on |
 
 It comes from `tools/shaders` of [xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp). Changed here: vector stores that use the
-zero register, tensor products (HMMA) in packed 16-bit maths, image atomics without a result (SURED), `--serve`, `--version`, and the build as a native program.
+zero register, doubles, packed byte conversions, the rounding of integers to floats, tensor products (HMMA) in packed 16-bit maths, image atomics without a result (SURED), `--serve`, `--version`, and the build as a native program.
