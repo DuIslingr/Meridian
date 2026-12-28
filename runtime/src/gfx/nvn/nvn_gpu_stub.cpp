@@ -39,7 +39,5 @@ bool download_texture(Texture*) { return false; }
 bool hold_texture_image(Texture*) { return false; }
 void cpu_will_read(uint64_t, uint64_t) {}
 void set_window_modes(int, int) {}
-uint64_t timestamp_ns() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-}
+uint64_t timestamp_ns() { return gpu_clock_ns(); }
 }  // namespace nxrt::nvn::be::gpu

@@ -546,6 +546,7 @@ void nvnCommandBufferFenceSync(NVNcommandBuffer* cmd, NVNsync* sync, NVNsyncCond
     cb->rec->hold(s);
     p.condition = static_cast<uint32_t>(condition);
     p.flags = static_cast<uint32_t>(flags);
+    cb->rec->fences.push_back(s);
     cb->rec->emit(Op::FenceSync, p);
 }
 

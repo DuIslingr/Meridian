@@ -18,7 +18,7 @@ struct TexLayout {
     bool block_linear = true;    // false: pitch-linear (NVN_TEXTURE_FLAGS_LINEAR)
     uint64_t pitch = 0;          // pitch-linear only: bytes per row
     uint64_t storage_size = 0;   // bytes of the texture's storage: all levels, layers and samples
-    uint64_t alignment = 0;      // storage alignment the layout implies
+    uint64_t alignment = 0;      // storage alignment the layout implies; games are told texture_storage()'s
     const FormatInfo* fmt = nullptr;
     bool valid = false;          // false: unknown format, bad size, a target without a layout (buffer), or a bad layout
 };
@@ -30,6 +30,13 @@ bool sparse_tile_shape(int nvn_target, const FormatInfo* fmt, int out[3]);
 
 // The layout of the texture the builder describes. Never fails on a zero-filled builder: it returns valid = false.
 TexLayout compute_texture_layout(const TextureBuilderInfo& b);
+
+// What a game is told about a texture's storage. `L` is the texture's layout: what it really covers, never more than `size`.
+struct TexStorage {
+    uint64_t size = 0, alignment = 0, zcull = 0;
+    int storage_class = 0;       // nvnTextureGetStorageClass
+};
+TexStorage texture_storage(const TextureBuilderInfo& b, const TexLayout& L);
 
 // Level-0 block height in GOBs of a block-linear 2D texture with that many block rows, when the game gives no packaged layout.
 uint32_t console_block_height(uint32_t block_rows);

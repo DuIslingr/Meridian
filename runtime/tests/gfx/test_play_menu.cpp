@@ -180,7 +180,7 @@ NXTEST(a_change_reaches_the_overriding_key) {
     play::Settings c = b;
     c.display.vsync = false;
     c.display.width = c.display.height = 0;
-    CHECK_EQ(joined(play::ini_changes(b, c)), std::string("gfx.present_mode=mailbox;gfx.window_width=0;gfx.window_height=0;"));
+    CHECK_EQ(joined(play::ini_changes(b, c)), std::string("gfx.present_mode=immediate;gfx.window_width=0;gfx.window_height=0;"));
     nxrt::config_clear();
 }
 

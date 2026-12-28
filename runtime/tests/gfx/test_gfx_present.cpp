@@ -14,6 +14,17 @@ NXTEST_GROUP(gfx_present)
 
 using namespace gfxtest;
 
+NXTEST(a_missing_present_mode_does_not_become_a_torn_one) {
+    const std::vector<VkPresentModeKHR> no_mailbox = {VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_RELAXED_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
+    const std::vector<VkPresentModeKHR> no_immediate = {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR}, fifo = {VK_PRESENT_MODE_FIFO_KHR};
+    CHECK(present_mode_offered(PresentMode::Mailbox, no_mailbox) == PresentMode::Fifo);
+    CHECK(present_mode_offered(PresentMode::Immediate, no_mailbox) == PresentMode::Immediate);
+    CHECK(present_mode_offered(PresentMode::Mailbox, no_immediate) == PresentMode::Mailbox);
+    CHECK(present_mode_offered(PresentMode::Immediate, no_immediate) == PresentMode::Mailbox);
+    CHECK(present_mode_offered(PresentMode::FifoRelaxed, no_immediate) == PresentMode::Fifo);
+    CHECK(present_mode_offered(PresentMode::Immediate, fifo) == PresentMode::Fifo);
+}
+
 NXTEST(present_mode_switching_and_resizing_with_a_window) {
     DWORD handles_start = handle_count();
     SceneRunDesc d = base_desc();

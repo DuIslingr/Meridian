@@ -239,7 +239,7 @@ NVNdepthMode nvnDeviceGetDepthMode(const NVNdevice* device) {
 
 uint64_t nvnDeviceGetTimestampInNanoseconds(const NVNdevice* device, const NVNcounterData* counter) {
     if (!be::host_of<be::Device>(device) || !counter) return 0;
-    return counter->timestamp;
+    return be::gpu::ns_of_gpu_ticks(counter->timestamp);
 }
 
 void nvnDeviceApplyDeferredFinalizes(NVNdevice*, int) {}
@@ -308,6 +308,18 @@ namespace {
 
 void nvnQueueSetDebugLabel(NVNqueue*, const char*) {}
 
+// The syncs fenced by a list and by the lists it calls. Done at the submit, not when the render thread gets to the record: the game may wait for the
+// sync as soon as the submit returns, and the same sync may be fenced again by a later submit.
+void arm_fences(const be::CmdList& l, uint64_t serial, int depth = 0) {
+    for (be::Sync* s : l.fences) {
+        s->serial.store(serial);
+        s->armed.store(true);
+    }
+    if (depth < 8)
+        for (const uint64_t h : l.called)
+            if (const be::Ref<be::CmdList> c = be::handle_lookup(h)) arm_fences(*c, serial, depth + 1);
+}
+
 void nvnQueueSubmitCommands(NVNqueue* queue, int count, const NVNcommandHandle* handles) {
     if (!be::host_of<be::Queue>(queue)) return;
     const auto t0 = GuestNvnProf::clk::now();
@@ -320,7 +332,9 @@ void nvnQueueSubmitCommands(NVNqueue* queue, int count, const NVNcommandHandle* 
             else note_unknown_handle(handles[i], count);
         }
     }
-    be::host_of<be::Queue>(queue)->last_serial.store(be::gpu::submit(lists));
+    const uint64_t serial = be::gpu::submit(lists);
+    be::host_of<be::Queue>(queue)->last_serial.store(serial);
+    for (const auto& l : lists) arm_fences(*l, serial);
     t_gprof.submit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(GuestNvnProf::clk::now() - t0).count();
     ++t_gprof.submits;
 }
@@ -487,7 +501,8 @@ void nvnSyncSetDebugLabel(NVNsync*, const char*) {}
 
 NVNsyncWaitResult nvnSyncWait(const NVNsync* sync, uint64_t timeout_ns) {
     const be::Sync* s = be::host_of<be::Sync>(sync);
-    if (!s || !s->armed.load()) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    if (!s) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    if (!s->armed.load()) return NVN_SYNC_WAIT_RESULT_FAILED;      // nothing to wait for: the console's driver fails at once, whatever the timeout
     const uint64_t serial = s->serial.load();
     if (serial && be::gpu::lost_for_game(serial)) return NVN_SYNC_WAIT_RESULT_FAILED;
     if (serial == 0 || be::gpu::serial_done(serial)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;

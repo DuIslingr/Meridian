@@ -34,6 +34,7 @@
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_bind_plan.h"
+#include "nvn_guest_read.h"
 #include "nvn_mirror_cap.h"
 #include "nvn_range_memo.h"
 #include "nvn_pool_policy.h"
@@ -1693,17 +1694,16 @@ WbArena* wb_arena(uint64_t bytes) {
     return a;
 }
 
-// Memory the game has given back (it may, once it saw its fence) must not fault here: the kernel copies, and refuses instead.
+// Memory the game has given back (it may, once it saw its fence) must not fault here. On Linux the kernel copies: no write fault, which the
+// tracking would take for the game's. What it refuses (gone, or a heap page not committed yet) goes the way of nvn_guest_read.h.
 bool wb_copy(void* dst, const void* src, size_t n) {
 #ifndef _WIN32
     const iovec l{const_cast<void*>(src), n}, r{dst, n};
     static const pid_t pid = getpid();
     const ssize_t k = process_vm_writev(pid, &l, 1, &r, 1, 0);
     if (k == static_cast<ssize_t>(n)) return true;
-    if (k >= 0 || errno == EFAULT) return false;
 #endif
-    std::memcpy(dst, src, n);
-    return true;
+    return guest_write(dst, src, n);
 }
 bool wb_read(void* dst, const void* src, size_t n) {
 #ifndef _WIN32
@@ -1711,10 +1711,8 @@ bool wb_read(void* dst, const void* src, size_t n) {
     static const pid_t pid = getpid();
     const ssize_t k = process_vm_readv(pid, &l, 1, &r, 1, 0);
     if (k == static_cast<ssize_t>(n)) return true;
-    if (k >= 0 || errno == EFAULT) return false;
 #endif
-    std::memcpy(dst, src, n);
-    return true;
+    return guest_read(dst, src, n);
 }
 
 void wb_apply_one(const WbCopy& c) {   // g_wb_mu
@@ -1746,9 +1744,11 @@ void wb_apply_one(const WbCopy& c) {   // g_wb_mu
 // Pages a capture found written that only wb_apply wrote: the copy has those bytes (it is where they came from). g_wb_mu.
 void wb_drop_own(Mirror& m, std::vector<uint64_t>& pages) {
     if (m.self_wr.empty()) return;
+    static std::array<uint8_t, kPageBytes> now;
     std::erase_if(pages, [&](uint64_t p) {
         const auto it = m.self_wr.find(p);
-        if (it == m.self_wr.end() || std::memcmp(it->second.data(), m.pg->base + p * kPageBytes, kPageBytes) != 0) return false;
+        if (it == m.self_wr.end() || !guest_read(now.data(), m.pg->base + p * kPageBytes, kPageBytes) || std::memcmp(it->second.data(), now.data(), kPageBytes) != 0)
+            return false;
         g_wb_self.fetch_add(1, std::memory_order_relaxed);
         return true;
     });
@@ -1865,7 +1865,7 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
             if (!m.self_wr.empty())
                 for (uint64_t i = p; i < q; ++i) m.self_wr.erase(i);
         }
-        std::memcpy(u.ptr, m.pg->base + p * kPageBytes, static_cast<size_t>(len));
+        guest_read(u.ptr, m.pg->base + p * kPageBytes, static_cast<size_t>(len));
         if (pc != g_cap_pc) { memory_barrier(pc); g_cap_pc = pc; }   // earlier work on the copy (previous parts) first
         const uint64_t copy_lo = p * kPageBytes, copy_hi = q * kPageBytes;
         g_cap_excl += static_cast<int64_t>(ranges_without(copy_lo, copy_hi, excl, parts));
@@ -2279,7 +2279,7 @@ std::shared_ptr<void> mirror_capture_take() {
                 i = j;
                 continue;
             }
-            std::memcpy(static_cast<uint8_t*>(a->buf.mapped) + a->used, m.pg->base + lo, static_cast<size_t>(len));
+            guest_read(static_cast<uint8_t*>(a->buf.mapped) + a->used, m.pg->base + lo, static_cast<size_t>(len));
             cap->runs.push_back({mp, m.cap_id, lo, hi, a, a->used});
             a->used += (len + 255) & ~uint64_t{255};
             g_cap_take_bytes.fetch_add(static_cast<int64_t>(len), std::memory_order_relaxed);
@@ -2416,7 +2416,7 @@ void mirror_capture_begin(Frame& f) {
                 i = j;
                 continue;
             }
-            std::memcpy(u.ptr, m.pg->base + lo, static_cast<size_t>(hi - lo));
+            guest_read(u.ptr, m.pg->base + lo, static_cast<size_t>(hi - lo));
             for (size_t k = i; k < j; ++k) {
                 const size_t pk = static_cast<size_t>(pages[k]);
                 m.copied_at[pk] = cpu_stamp;
@@ -2602,7 +2602,8 @@ BufRef resolve_storage_read(Frame& f, uint64_t gpu_address, uint64_t size, std::
                 const uint64_t done = poll_completed();
                 for (const CapWrite& w : g_cap_wr)   // a result there that the pool does not have yet: the copy does
                     if (w.m == m && w.serial > done && w.lo < poff + size && poff < w.hi) return resolve_command(gpu_address, size, false, from);
-                if (const UploadAlloc u = f.staging(size); u && wb_read(u.ptr, pg->base + poff, static_cast<size_t>(size))) {
+                if (const UploadAlloc u = f.staging(size)) {
+                    wb_read(u.ptr, pg->base + poff, static_cast<size_t>(size));   // zeros where the memory is gone
                     return BufRef{u.buffer, u.offset, size, true, true};
                 }
             }
@@ -2693,7 +2694,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
                 NXFT_MIN("snap.block", 1000000);
                 UploadAlloc u = g_cur_frame->upload(blen, 256);
                 if (u) {
-                    std::memcpy(u.ptr, m->pg->base + blk, static_cast<size_t>(blen));
+                    guest_read(u.ptr, m->pg->base + blk, static_cast<size_t>(blen));
                     g_snap_used += blen;
                     if (is_ubo) g_st_snap_ubo_blocks++;
                     else g_st_snap_blocks++;
@@ -2712,7 +2713,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
         if (g_snap_used + size > kSnapBudget) { g_st_snap_over++; return out; }
         UploadAlloc u = g_cur_frame->upload(size, 256);
         if (!u) return out;
-        std::memcpy(u.ptr, m->pg->base + poff, static_cast<size_t>(size));
+        guest_read(u.ptr, m->pg->base + poff, static_cast<size_t>(size));
         g_snap_used += size;
         g_st_snap_bind++;
         BufRef sb{u.buffer, u.offset, size, true, true};
@@ -2806,7 +2807,7 @@ bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64
             UploadAlloc su;
             if (cpu_snapshot_on() && g_cur_frame && gpu_wr_done(m, p, q - 1) && g_snap_used + len <= kSnapBudget) su = g_cur_frame->upload(len, 256);
             if (su) {   // [nvn] mirror_cpu_snapshot: the CPU's bytes now (armed above, so a later write invalidates the page)
-                std::memcpy(su.ptr, m.pg->base + p * kPageBytes, static_cast<size_t>(len));
+                guest_read(su.ptr, m.pg->base + p * kPageBytes, static_cast<size_t>(len));
                 g_snap_used += len;
                 g_st_snap_fill++;
                 const VkBufferCopy c{su.offset, p * kPageBytes - base, len};
@@ -2909,6 +2910,7 @@ void mirror_end_submit() {
 void mirror_begin_submit(Frame& f, bool on) {
     NXFT_MIN("mirror.begin", 2000000);   // [prof] trace: only the submissions where the copies and the write-watch poll took 2 ms or more
     g_cur_frame = nullptr;
+    guest_read_next_submission();
     g_mirror_on = on && mirror_mode() != MirrorMode::Off;
     out_retire();
     out_log();
@@ -2971,7 +2973,7 @@ void mirror_begin_submit(Frame& f, bool on) {
             UploadAlloc su;
             if (armed && cpu_snapshot_on() && gpu_wr_done(m, p, q - 1) && g_snap_used + len <= kSnapBudget) su = f.upload(len, 256);
             if (armed && su) {   // armed first, then read: a CPU write after the arm faults and invalidates the page again
-                std::memcpy(su.ptr, m.pg->base + p * kPageBytes, static_cast<size_t>(len));
+                guest_read(su.ptr, m.pg->base + p * kPageBytes, static_cast<size_t>(len));
                 g_snap_used += len;
                 g_st_snap_fill++;
                 const uint64_t base = (p / chunk_pages) * granule_bytes();

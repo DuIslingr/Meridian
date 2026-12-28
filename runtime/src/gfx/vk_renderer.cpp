@@ -84,6 +84,12 @@ bool parse_present_mode(const char* s, PresentMode* out) {
     return false;
 }
 
+PresentMode present_mode_offered(PresentMode want, const std::vector<VkPresentModeKHR>& offered) {
+    const auto has = [&](PresentMode m) { return std::find(offered.begin(), offered.end(), to_vk(m)) != offered.end(); };
+    if (has(want)) return want;
+    return want == PresentMode::Immediate && has(PresentMode::Mailbox) ? PresentMode::Mailbox : PresentMode::Fifo;
+}
+
 VkPresentModeKHR to_vk(PresentMode m) {
     switch (m) {
         case PresentMode::Fifo: return VK_PRESENT_MODE_FIFO_KHR;
@@ -252,14 +258,7 @@ struct Renderer::Impl {
     // -- present mode resolution
     PresentMode resolve(PresentMode want) const {
         if (headless) return want;
-        auto has = [&](PresentMode m) { return std::find(supported_modes.begin(), supported_modes.end(), to_vk(m)) != supported_modes.end(); };
-        if (has(want)) return want;
-        switch (want) {
-            case PresentMode::Mailbox: if (has(PresentMode::Immediate)) return PresentMode::Immediate; break;
-            case PresentMode::Immediate: if (has(PresentMode::Mailbox)) return PresentMode::Mailbox; break;
-            default: break;
-        }
-        return PresentMode::Fifo;
+        return present_mode_offered(want, supported_modes);
     }
 
     // Records the swapchain flavour in use; publishes the change.
@@ -511,7 +510,10 @@ struct Renderer::Impl {
         vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &n, nullptr);
         supported_modes.assign(n, VK_PRESENT_MODE_FIFO_KHR);
         vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surf, &n, supported_modes.data());
+        const PresentMode before = active;
         active = resolve(requested);
+        if (active != requested && active != before)
+            NXLOG_W(kTag, "this screen does not offer the present mode %s: %s is used", present_mode_name(requested), present_mode_name(active));
 
         vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surf, &n, nullptr);
         std::vector<VkSurfaceFormatKHR> fmts(n);

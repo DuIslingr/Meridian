@@ -62,6 +62,60 @@ NXTEST(pipelines_that_crash_the_compiler_are_remembered) {
     j.close();
 }
 
+// Compiles that never come back: the file names them, so the next run knows, however this one ended.
+NXTEST(compiles_that_hang_or_eat_the_memory_are_remembered) {
+    TempDir dir;
+    const std::string base = (dir.path / "pipelines.bin").string();
+    constexpr uint64_t kHang = 0x1111, kGrow = 0x2222, kSlow = 0x3333;
+    static uint64_t bytes;
+    const auto have = []() -> uint64_t { return bytes; };
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const gpu::PipeJournal::Limits hang{120, 0}, grow{0, 1000};
+    gpu::PipeJournal j;
+    REQUIRE(j.open(base));
+    // the size counts from the first look past 1.5 s on, not from the start of the compile
+    bytes = 5000;
+    j.begin(kGrow, false, "vs aa fs bb");
+    j.look(t + 1, have, grow);
+    bytes = 7000;
+    j.look(t + 2, have, grow);
+    std::string text;
+    const auto other_thread = [&] { std::thread([&] { text = j.crashed(); }).join(); };
+    other_thread();
+    CHECK(text.find("graphics pipeline 0000000000002222 (vs aa fs bb)") != std::string::npos);
+    REQUIRE(j.open(base));
+    CHECK_EQ(j.strikes(kGrow), 0);
+    j.begin(kGrow, false);
+    j.look(t + 2, have, grow);
+    bytes = 8000;
+    j.look(t + 3, have, grow);
+    REQUIRE(j.open(base));
+    CHECK_EQ(j.strikes(kGrow), 1);
+    // two minutes in the driver; one that comes back after all is not held against it
+    j.begin(kHang, true);
+    const int slow = j.begin(kSlow, false);
+    j.look(t + 100, have, hang);
+    j.look(t + 130, have, hang);
+    j.end(slow);
+    REQUIRE(j.open(base));
+    CHECK_EQ(j.strikes(kHang), 1);
+    CHECK_EQ(j.strikes(kSlow), 0);
+    CHECK_EQ(j.strikes(kGrow), 1);
+    // a freeze is reported by another thread: every compile in progress is named, none is blamed
+    j.begin(kSlow, true, "cs cc");
+    other_thread();
+    CHECK(text.find("compute pipeline 0000000000003333 (cs cc)") != std::string::npos);
+    REQUIRE(j.open(base));
+    CHECK_EQ(j.strikes(kSlow), 0);
+    // the thread that looks starts and stops
+    j.watch({0.1, 0});
+    j.begin(kSlow, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(900));
+    REQUIRE(j.open(base));
+    CHECK_EQ(j.strikes(kSlow), 1);
+    j.close();
+}
+
 // The same through the back end: a pipeline whose compile "crashed" is built again (without optimisation), after a second time it is left out.
 NXTEST(draws_of_a_quarantined_pipeline) {
     const App::ShaderBlob *vs = synth("screen.vert"), *fs = synth("flat_color.frag");

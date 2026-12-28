@@ -129,6 +129,7 @@ struct DeviceFeatures {
     bool image_cube_array = false, shader_draw_parameters = false, sampler_mirror_clamp_to_edge = false;
     bool descriptor_indexing = false, host_query_reset = false;
     bool fragment_shader_interlock = false, depth_clip_control = false, depth_clip_enable = false, custom_border_color = false;
+    bool depth_clamp_zero_one = false;     // with the depth clamp off, a depth outside 0..1 is clamped to it (else it is undefined)
     bool depth_bias_control_force_unorm = false;   // VK_EXT_depth_bias_control (depthBiasControl + leastRepresentableValueForceUnormRepresentation)
     bool early_and_late_fragment_tests_amd = false;
     bool attachment_feedback_loop_layout = false;
@@ -280,6 +281,9 @@ enum class PresentMode : uint8_t { Fifo, FifoRelaxed, Mailbox, Immediate };
 const char* present_mode_name(PresentMode m);
 bool parse_present_mode(const char* s, PresentMode* out);          // "fifo", "fifo_relaxed", "mailbox", "immediate"
 VkPresentModeKHR to_vk(PresentMode m);
+// The mode to use where a surface offers only these. Every surface has fifo. A missing mailbox becomes fifo, not immediate: who asks for it
+// wants vsync without its delay, not a torn picture. A missing immediate becomes mailbox where there is one.
+PresentMode present_mode_offered(PresentMode want, const std::vector<VkPresentModeKHR>& offered);
 
 struct RendererDesc {
     PresentMode present_mode = PresentMode::Fifo;   // [gfx] present_mode overrides

@@ -15,6 +15,7 @@
 
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
+#include "nxrt/config.h"
 #include "nxrt/log.h"
 
 struct NVNdlssNetworkBuilder;
@@ -327,24 +328,16 @@ DlssOptimal dlss_optimal(int out_w, int out_h, int method) {
     if (scale == 1.0f) {
         hi = 1.0f;
         lo = 0.99f;
-    } else if (const char* mn = std::getenv("XC2_DLSS_MIN_SCALE")) {
-        // Experiment: the game keeps its 3D scene inside the range this call reports, and it picks the range's floor
-        // today (1280x720 = 0.5 of the 2560x1440 output). Raising the floor makes the game render the scene higher
-        // through its own dynamic resolution instead of us faking the record (HANDOVER 217).
-        const float v = static_cast<float>(std::atof(mn));
-        if (v > 0.0f && v <= hi) lo = v;
+    } else if (const float v = static_cast<float>(config_get_double("dlss", "min_scale", 0.0)); v > 0.0f && v <= hi) {
+        // A game that renders its scene at the floor of the range this call reports renders it higher with a higher floor.
+        lo = v;
     }
-    if (const char* sc = std::getenv("XC2_DLSS_SCALE")) {
-        // Experiment (HANDOVER 219): the game chooses which network to build by matching its scene size to the
-        // *optimal* render size this call reports (opt = scale x output; 0.58 for method 0). Lowering the scale makes a
-        // larger output look "optimal" for the same 720p scene, so the game can pick a bigger DLSS output and NDSR has
-        // less left to do. The range widens with it, or the scene would fall outside it.
-        const float v = static_cast<float>(std::atof(sc));
-        if (v > 0.0f && v < 1.0f) {
-            scale = v;
-            lo = v * 0.9f;
-            hi = 1.0f;
-        }
+    if (const float v = static_cast<float>(config_get_double("dlss", "optimal_scale", 0.0)); v > 0.0f && v < 1.0f) {
+        // A game that picks its network by the optimal size nearest to its scene picks a larger output with a smaller scale.
+        // The range widens with it, or the scene would fall outside it.
+        scale = v;
+        lo = v * 0.9f;
+        hi = 1.0f;
     }
     auto r = [](float v) { return static_cast<int>(std::lround(v)); };
     DlssOptimal o;

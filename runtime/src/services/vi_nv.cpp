@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "nxrt/gpu_clock.h"
 #include "nxrt/fast_start.h"
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
@@ -968,12 +969,9 @@ uint32_t ctrlgpu_ioctl(uint32_t nr, Arg a, Arg xout, bool& handled) {
         }
         return kNvOk;
     }
-    case 0x1c: {   // GET_GPU_TIME {out u64 timestamp; reserved}: nanoseconds since the first call, 56 bits as the device has them
-        static const auto t0 = std::chrono::steady_clock::now();
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-        a.put64(0, static_cast<uint64_t>(ns) & 0xFFFFFFFFFFFFFFull);
+    case 0x1c:     // GET_GPU_TIME {out u64 timestamp; reserved}: the GPU's ticks, which its counter reports hold too; 56 bits as the device has them
+        a.put64(0, gpu_ticks_of_ns(gpu_clock_ns()) & 0xFFFFFFFFFFFFFFull);
         return kNvOk;
-    }
     default:
         handled = false;
         return kNvOk;

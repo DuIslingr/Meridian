@@ -1992,8 +1992,7 @@ bool install_video_codec_hle() {
     static std::once_flag once;
     std::call_once(once, [] {
         if (game::info().platform != game::Platform::Switch2) return;
-        const bool mkw = std::strcmp(game::info().id, "mkw") == 0;
-        const std::string mode = config_get_str("media", "video_decoder", mkw ? "off" : "library");
+        const std::string mode = config_get_str("media", "video_decoder", game::info().no_movies_default ? "off" : "library");
         if (mode == "off") {
             NXLOG_I("vcodec", "[media] video_decoder = off: nn::codec video decoders are not on the host (movies are left out)");
             return;

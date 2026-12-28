@@ -43,7 +43,9 @@
 #include "nvn_enums.h"
 #include "nvn_hudless.h"
 #include "nvn_format.h"
+#include "nvn_guest_read.h"
 #include "nvn_mask_clear.h"
+#include "nvn_count_sum.h"
 #include "nvn_depth_copy.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_tess_gen.h"
@@ -75,7 +77,7 @@ struct GState {
     uint64_t img[6][16] = {};
     Ref<TexturePool> tpool;
     Ref<SamplerPool> spool;
-    VertexAttribInfo attr[16];
+    VertexAttribInfo attr[kMaxVertexAttrs];
     uint32_t attr_count = 0;
     VertexStreamInfo stream[16];
     uint32_t stream_count = 0;
@@ -506,7 +508,7 @@ VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 VkPrimitiveTopology g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 bool g_restart = false, g_restart_valid = false;
 uint32_t g_key_attr_count = 0;
-uint8_t g_key_binding[16] = {};
+uint8_t g_key_binding[kMaxVertexAttrs] = {};
 
 // Vertex data that is not aligned to its components. NVN takes any address and stride; Vulkan wants each attribute at a multiple of its component
 // size, and Radeon cards (RDNA) hang on some that are not: the opening of XC3's Future Redeemed has a model whose vertices start at ...1e and one
@@ -553,7 +555,14 @@ BufRef aligned_vertex_buffer(const VbLayout& l, uint64_t addr, uint64_t size, ui
     BufRef out{dummy_buffer(), 0, 65536, true, true};   // no memory: no picture of it, but no hang either
     if (u) {
         uint8_t* to = u.ptr + shift;
-        if (!recs) std::memcpy(to, host, static_cast<size_t>(n));
+        static std::vector<uint8_t> whole;
+        if (recs) {
+            whole.resize(static_cast<size_t>(n));
+            guest_read(whole.data(), host, static_cast<size_t>(n));
+            host = whole.data();
+        } else {
+            guest_read(to, host, static_cast<size_t>(n));
+        }
         for (uint64_t i = 0; i < recs; ++i) {
             const uint64_t have = std::min<uint64_t>(ns, n - i * stride);
             std::memcpy(to + i * ns, host + i * stride, static_cast<size_t>(have));
@@ -568,14 +577,22 @@ BufRef aligned_vertex_buffer(const VbLayout& l, uint64_t addr, uint64_t size, ui
 }
 uint32_t g_key_inst_mask = 0;   // bit b set when current pipeline binding b is per-instance (divisor > 0)
 // Occlusion counter (NVN_COUNTER_TYPE_SAMPLES_PASSED): ResetCounter starts a Vulkan occlusion query outside any pass; it stays active across
-// the passes that follow (the console counts continuously); ReportCounter ends it and copies its 64-bit result into the report.
+// the passes that follow; ReportCounter ends it and copies its 64-bit result into the report. The console counts on after a report, and a game may
+// compare two reports without a reset: then a new query follows the report, and the queries since the reset are added up (nvn_count_sum.h).
+// Most games reset before every use, and counting costs a little, so it goes on only where another report comes before the next reset in the same
+// list, or once the game has been seen to do that (g_occ_runs).
 constexpr uint32_t kOccSlots = 4096;
 constexpr uint32_t kOccBlock = 512;
 VkQueryPool g_occ_pool = VK_NULL_HANDLE;
 bool g_occ_tried = false;
 uint32_t g_occ_next = 0;
 uint32_t g_occ_reset_block = UINT32_MAX;
-int32_t g_occ_active = -1, g_occ_last = -1;
+int32_t g_occ_active = -1;
+std::vector<uint32_t> g_occ_parts;     // the ended queries since the last reset that are not in the total yet
+bool g_occ_total = false;              // the total holds what was counted before them
+bool g_occ_fresh = false;              // reset, and not reported since
+bool g_occ_runs = false;
+bool g_occ_resume = false;             // counting at the end of the last submission: goes on in the next one
 gfx::Buffer g_rep_scratch;
 
 bool occ_ready() {
@@ -2002,7 +2019,7 @@ uint32_t read_handle_word(int stage, int bank, int word) {
     const GState::Bind& b = S.ubo[stage][ub];
     if (!b.addr || static_cast<uint64_t>(word) * 4 + 4 > b.size) return 0;
     uint32_t v = 0;
-    std::memcpy(&v, host_ptr(b.addr) + static_cast<size_t>(word) * 4, 4);
+    guest_read(&v, host_ptr(b.addr) + static_cast<size_t>(word) * 4, 4);
     return v;
 }
 
@@ -3434,20 +3451,13 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         const GState::Bind& bind = S.ubo[d.nvn_stage][idx];
                         if (d.nvn_stage == kCompute || !out_lazy()) {                   // draws: checked before the op (out_before_op)
                             const VkDeviceSize ua = device().properties().limits.minUniformBufferOffsetAlignment;
-                            out_draw_read(bind.addr, bind.size ? bind.size : 65536, ua && (bind.addr % ua) == 0, kOutDrawBuffer);   // resolve_read serves the copy
+                            out_draw_read(bind.addr, bind.size, ua && (bind.addr % ua) == 0, kOutDrawBuffer);   // resolve_read serves the copy
                         }
-                        // Size 0 is bound as 64 KiB (`want`); resolving 0 would mean the rest of the pool.
-                        BufRef br = resolve_read(bind.addr, bind.size ? bind.size : 65536, kReadUniform);
+                        BufRef br = resolve_read(bind.addr, bind.size, kReadUniform);
                         const VkDeviceSize align = device().properties().limits.minUniformBufferOffsetAlignment;
                         const float ufs = ufs_scale_for(d, idx);
                         const bool tsr = d.nvn_stage == kVertex && idx == 0 && bind.size >= 272 && replay_temporal_wanted() && S.depth_tex;
-                        // The console's constants are one flat buffer: a shader reads past the size the game declared for a block
-                        // without noticing. XC2's shadow caster takes the fourth row of its 4x4 light matrix from a block declared as
-                        // 48 bytes (three rows), and a binding of exactly 48 makes robustBufferAccess return zeros for that row:
-                        // gl_Position.w becomes 0, the caster collapses, the cascade maps stay empty and the sun leaks through the
-                        // roof (HANDOVER 28.9). Bind the block plus one matrix row of slack, taken from the same pool bytes.
-                        constexpr VkDeviceSize kBlockSlack = 64;
-                        const VkDeviceSize want = std::min<VkDeviceSize>((bind.size ? bind.size : 65536) + kBlockSlack, 65536);
+                        const VkDeviceSize want = bind.size;       // rounded up already (uniform_range)
                         const ReplayUboBind rbind{bind.addr, bind.size};
                         const bool bound_tsr = tsr && replay_tsr_try_bind_ubo(d, idx, rbind, br, want, align, ufs, &bi);
                         if (bound_tsr) {
@@ -3457,7 +3467,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const VkDeviceSize n = std::min<VkDeviceSize>({want, br.avail, 65536});
                             UploadAlloc u = F->upload(n, std::max<VkDeviceSize>(align, 256));
                             if (u) {
-                                std::memcpy(u.ptr, host_ptr(bind.addr), n);
+                                guest_read(u.ptr, host_ptr(bind.addr), n);
                                 if (tsr && n >= 272) replay_tsr_jitter_block(reinterpret_cast<uint32_t*>(u.ptr), static_cast<size_t>(n / 4));   // temporal upscaling
                                 const uint32_t mask = ufs != 1.0f ? nxrt::gfx::tuning().ufs_mask.load(std::memory_order_relaxed) : 0u;
                                 for (uint32_t i = 0; i < 32; ++i) {
@@ -3476,7 +3486,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const VkDeviceSize n = std::min<VkDeviceSize>({want, br.avail, 65536});
                             UploadAlloc u = F->upload(n, std::max<VkDeviceSize>(align, 256));
                             if (u) {
-                                std::memcpy(u.ptr, host_ptr(bind.addr), n);
+                                guest_read(u.ptr, host_ptr(bind.addr), n);
                                 bi = {u.buffer, u.offset, n};
                             }
                         }
@@ -4239,7 +4249,7 @@ bool split_attrs_on() {
 }
 uint32_t unaligned_attrs() {
     uint32_t mask = 0;
-    for (uint32_t i = 0; i < S.attr_count && i < 16; ++i) {
+    for (uint32_t i = 0; i < S.attr_count; ++i) {
         const VertexAttribInfo& at = S.attr[i];
         const uint32_t b = static_cast<uint32_t>(at.stream) & 15;
         const uint64_t first = S.vtx[b].addr + static_cast<uint64_t>(at.relative_offset);
@@ -4280,21 +4290,32 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     // attributes: those the vertex shader reads. An input array takes one location per element. A location the game did not set up
     // (no attribute, or a disabled one) still has to exist in the pipeline; it reads (0, 0, 0, 1) from a dummy binding.
     struct Missing { uint32_t location; ScalarType type; };
-    Missing missing[32];
+    static const uint32_t max_attrs = std::min<uint32_t>(kMaxVertexAttrs, device().properties().limits.maxVertexInputAttributes);
+    Missing missing[kMaxVertexAttrs];
     uint32_t nmissing = 0;
+    // An attribute split into halves takes the location 16 further on too (kSplitLocation), unless the shader reads that one itself.
+    uint32_t split = g_split_attrs & 0xffffu;
+    if (split)
+        for (const ShaderIo& in : vs->refl.inputs)
+            for (uint32_t loc = std::max(in.location, kSplitLocation); loc < in.location + (in.array ? in.array : 1) && loc < kMaxVertexAttrs; ++loc)
+                split &= ~(1u << (loc - kSplitLocation));
+    if (split != g_split_attrs) log_once("attr-unaligned-many", "a vertex attribute off its 4-byte boundary is not split: the shader reads more than 16 attributes");
     for (const ShaderIo& in : vs->refl.inputs) {
         const uint32_t elems = in.array ? in.array : 1;
         for (uint32_t e = 0; e < elems; ++e) {
             const uint32_t loc = in.location + e;
-            if (loc >= 32) break;
+            if (loc >= max_attrs) {
+                log_once("vertex-attributes", "a vertex shader reads more attributes than this GPU has");
+                break;
+            }
             VkFormat f = VK_FORMAT_UNDEFINED;
             const VertexAttribInfo* a = nullptr;
-            if (loc < S.attr_count && loc < 16) {
+            if (loc < S.attr_count) {
                 a = &S.attr[loc];
                 f = vertex_format(a->format);
             }
             if (f == VK_FORMAT_UNDEFINED) {
-                if (nmissing < 32) missing[nmissing++] = {loc, in.type};
+                if (nmissing < kMaxVertexAttrs) missing[nmissing++] = {loc, in.type};
                 continue;
             }
             // a float input fed by an integer attribute gets the raw bits: the integer format stays and the pipeline patches the shader
@@ -4302,9 +4323,9 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
             if (in.type == ScalarType::Float && is_int_format(f) && g_xfb_active) f = scaled_for(f);
             else if ((in.type == ScalarType::Uint || in.type == ScalarType::Sint) && !is_int_format(f))
                 log_once("attr-type-mismatch", "a vertex attribute with a float format feeds an integer shader input (needs a SPIR-V variant)");
-            if (key.attr_count >= 16) break;
-            KeyAttr& k = key.attr[key.attr_count++];
-            k.location = static_cast<uint8_t>(loc | (((g_split_attrs >> loc) & 1u) && in.type == ScalarType::Float && components32(f) ? kAttrSplit : 0u));
+            if (key.attr_count >= kMaxVertexAttrs) break;
+            KeyAttr& k = key.attr_at(key.attr_count++);
+            k.location = static_cast<uint8_t>(loc | (((split >> loc) & 1u) && in.type == ScalarType::Float && components32(f) ? kAttrSplit : 0u));
             k.binding = static_cast<uint8_t>(a->stream & 15);
             k.offset = static_cast<uint16_t>(a->relative_offset);
             k.format = f;
@@ -4316,14 +4337,14 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     }
     if (nmissing) {
         uint32_t used = 0;
-        for (uint32_t i = 0; i < key.attr_count; ++i) used |= 1u << key.attr[i].binding;
+        for (uint32_t i = 0; i < key.attr_count; ++i) used |= 1u << key.attr_at(i).binding;
         uint32_t free_binding = 0;
         while (free_binding < 16 && (used >> free_binding & 1)) ++free_binding;
         if (free_binding < 16) {
             key.dummy_binding = static_cast<uint8_t>(free_binding + 1);
             key.binding_instance[free_binding] = 0;
-            for (uint32_t i = 0; i < nmissing && key.attr_count < 16; ++i) {
-                KeyAttr& k = key.attr[key.attr_count++];
+            for (uint32_t i = 0; i < nmissing && key.attr_count < kMaxVertexAttrs; ++i) {
+                KeyAttr& k = key.attr_at(key.attr_count++);
                 k.location = static_cast<uint8_t>(missing[i].location);
                 k.binding = static_cast<uint8_t>(free_binding);
                 const bool is_float = missing[i].type != ScalarType::Uint && missing[i].type != ScalarType::Sint;
@@ -5046,7 +5067,7 @@ void earlyz_mask_plan(const ProgLayout& pl) {
         return;
     }
     const ShaderInfo* ezm_fs = S.stage[kFragment];
-    if (ezm_fs->early_ft_cached < 0) ezm_fs->early_ft_cached = early_fragment_tests_patched(ezm_fs->hash) ? 1 : 0;
+    if (ezm_fs->early_ft_cached < 0) ezm_fs->early_ft_cached = early_fragment_tests_patched(ezm_fs->hash) || program_early_tests(*ezm_fs) != EarlyTests::Off ? 1 : 0;
     if (ezm_fs->early_ft_cached != 0) {
         static std::unordered_set<const ShaderInfo*> s_ezm_hw;
         if (s_ezm_hw.insert(S.stage[kFragment]).second)
@@ -5518,9 +5539,9 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         g_key_inst_mask = 0;
         for (VbLayout& l : g_key_vb) l = VbLayout();
         for (uint32_t i = 0; i < key.attr_count; ++i) {
-            const uint8_t b = key.attr[i].binding;
+            const uint8_t b = key.attr_at(i).binding;
             g_key_binding[i] = b;
-            if (b < 16) g_key_vb[b].add(key.attr[i].offset, static_cast<VkFormat>(key.attr[i].format));
+            if (b < 16) g_key_vb[b].add(key.attr_at(i).offset, static_cast<VkFormat>(key.attr_at(i).format));
             if (b < 16 && key.binding_instance[b] && !(g_key_dummy_binding && b == static_cast<uint8_t>(g_key_dummy_binding - 1)))
                 g_key_inst_mask |= 1u << b;
         }
@@ -5651,7 +5672,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         // this maps a draw to a model (XC2_MODEL_PROBE prints each ml::Scn::createMdl block address next to its asset path, HANDOVER 19.9).
         {
             std::string vb;
-            for (uint32_t i = 0; i < S.attr_count && i < 16; ++i) {
+            for (uint32_t i = 0; i < S.attr_count; ++i) {
                 const VertexAttribInfo& at = S.attr[i];
                 const VertexStreamInfo& st = S.stream[at.stream];
                 const GState::Bind& b = S.vtx[at.stream];
@@ -6090,6 +6111,8 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
     const uint8_t* base = vb.addr ? static_cast<const uint8_t*>(host_ptr(vb.addr)) : nullptr;
     if (!base) return false;
     const size_t stride = static_cast<size_t>(si.stride);
+    for (uint32_t k = 0; k < quads * 4; ++k)
+        if (!guest_there(base + uint64_t(corner[k]) * stride + at.relative_offset, 12)) return false;
     // For 1..3 quads, skip flat screen-space quads (constant Z across all 4 corners, e.g. z=0.5 NDC quads).
     if (quads < 4) {
         bool has_3d_z = false;
@@ -6408,7 +6431,7 @@ void snapshot_instances(uint32_t first_instance, uint32_t instances) {
         if (bytes > (4ull << 20)) { ++g_snap_big; continue; }
         UploadAlloc u = F->upload(bytes, 16);
         if (!u) continue;
-        std::memcpy(u.ptr, host, static_cast<size_t>(bytes));
+        guest_read(u.ptr, host, static_cast<size_t>(bytes));
         const VkDeviceSize off = u.offset, size = bytes, vstride = stride;
         vkCmdBindVertexBuffers2(F->cb, b, 1, &u.buffer, &off, &size, &vstride);
         g_bound_vb[b].valid = false;
@@ -6511,7 +6534,7 @@ static void trace_dump_geometry(uint32_t mode, uint32_t count, bool indexed, uin
           << " mode " << mode << " count " << count << " type " << (indexed ? index_type : 0xffffffffu) << " base_vertex " << base_vertex
           << " base_instance " << base_instance << " index_address 0x" << std::hex << index_address << std::dec << "\n";
         m << "attr_count " << S.attr_count << "\n";
-        for (uint32_t i = 0; i < S.attr_count && i < 16; ++i) {
+        for (uint32_t i = 0; i < S.attr_count; ++i) {
             const VertexAttribInfo& at = S.attr[i];
             const VertexStreamInfo& st = S.stream[at.stream];
             const GState::Bind& b = S.vtx[at.stream];
@@ -6526,7 +6549,7 @@ static void trace_dump_geometry(uint32_t mode, uint32_t count, bool indexed, uin
         }
     }
     bool stream_done[16] = {};
-    for (uint32_t i = 0; i < S.attr_count && i < 16; ++i) {
+    for (uint32_t i = 0; i < S.attr_count; ++i) {
         const int stream = S.attr[i].stream;
         if (stream < 0 || stream >= 16 || stream_done[stream]) continue;
         stream_done[stream] = true;
@@ -6665,8 +6688,11 @@ void do_draw_elements(const P_DrawElements& p) {
     const uint32_t isz = index_size_bytes(static_cast<int>(p.type));
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
     if (conv != PrimConversion::None || isz == 1) {
-        const uint8_t* src = host_ptr(p.index_address);
         // widen to 32 bit and/or convert the primitive
+        static std::vector<uint8_t> raw;
+        raw.resize(static_cast<size_t>(p.count) * isz);
+        guest_read(raw.data(), host_ptr(p.index_address), raw.size());
+        const uint8_t* src = raw.data();
         std::vector<uint32_t> in(p.count);
         for (uint32_t i = 0; i < p.count; ++i) {
             uint32_t v = 0;
@@ -6727,6 +6753,7 @@ const uint8_t* cpu_view(uint64_t addr, uint64_t size) {
         out_fetch(addr, size, false);
         if (out_overlaps(addr, size)) return nullptr;
     }
+    if (!guest_there(host_ptr(addr), static_cast<size_t>(size))) return nullptr;
     return host_ptr(addr);
 }
 
@@ -7221,8 +7248,7 @@ bool report_counter(uint64_t address, uint64_t* out) {
     }
     const PoolHit hit = pool_lookup(address);
     if (!hit.pool || hit.pool->is_virtual || !hit.pool->base || hit.offset + 8 > hit.pool->size) return false;
-    std::memcpy(out, host_ptr(address), 8);
-    return true;
+    return guest_read(out, host_ptr(address), 8);
 }
 
 void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size);
@@ -7566,6 +7592,118 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
     vkCmdCopyQueryPoolResults(F->cb, qp, static_cast<uint32_t>(query), 1, b.buffer, b.offset, 16, kFlags);
     memory_barrier(F->cb);
     do_write_memory(address + 8, &rep.timestamp, 8);
+}
+
+// ---- samples passed (see g_occ_pool) ---------------------------------------------------------------------------------------------
+// Outside a pass, all of these.
+void forget_bound_pipeline();
+
+void occ_begin() {
+    if (g_occ_active >= 0 || !occ_ready()) return;
+    const uint32_t slot = g_occ_next++ % kOccSlots;
+    const uint32_t block = slot / kOccBlock;
+    if (block != g_occ_reset_block) {
+        const uint32_t bstart = block * kOccBlock;
+        const uint32_t bend = bstart + kOccBlock;
+        for (const PendingReport& pr : g_pending_reports) {
+            if (pr.qp == g_occ_pool && pr.query >= static_cast<int>(bstart) && pr.query < static_cast<int>(bend)) {
+                flush_pending_reports();
+                break;
+            }
+        }
+        vkCmdResetQueryPool(F->cb, g_occ_pool, bstart, kOccBlock);
+        g_occ_reset_block = block;
+    } else if (!g_pending_reports.empty()) {
+        flush_pending_reports_for_query(g_occ_pool, slot);
+    }
+    vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    g_occ_active = static_cast<int32_t>(slot);
+}
+
+// The queries so far go into the total.
+void occ_fold() {
+    if (g_occ_parts.empty()) return;
+    if (count_sum_add(*F, g_occ_pool, g_occ_parts, g_occ_total)) {
+        g_occ_total = true;
+        forget_bound_pipeline();
+    } else {
+        log_once("occ-sum", "samples-passed reports without a reset between them could not be added up: the later ones count from the report before");
+    }
+    g_occ_parts.clear();
+}
+
+void occ_end() {
+    if (g_occ_active < 0) return;
+    vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
+    g_occ_parts.push_back(static_cast<uint32_t>(g_occ_active));
+    g_occ_active = -1;
+}
+
+// Is the next thing that this list does with the counter a report?
+bool occ_reported_again(RecordReader look) {
+    while (look.next()) {
+        const Op op = look.op();
+        if ((op == Op::ReportCounter || op == Op::ResetCounter) && look.payload<P_Counter>().type == NVN_COUNTER_TYPE_SAMPLES_PASSED) return op == Op::ReportCounter;
+    }
+    return false;
+}
+
+void occ_report(const RecordReader& r, uint64_t address, uint64_t timestamp) {
+    end_pass(true);
+    if (!g_occ_fresh) g_occ_runs = true;
+    g_occ_fresh = false;
+    occ_end();
+    if (address && !g_occ_total && g_occ_parts.size() <= 1) {
+        report_from_query(address, timestamp, g_occ_pool, g_occ_parts.empty() ? -1 : static_cast<int>(g_occ_parts[0]), false);
+    } else if (address) {
+        occ_fold();
+        flush_pending_reports_if_overlaps(address, 16);
+        g_reports[address] = kReportUnknown;
+        // As in report_from_query: with a device-local copy of the pool the result goes there too, and the counter arrives before its timestamp.
+        BufRef copy, pool;
+        if (mirror_capture_on()) {
+            const BufRef own = resolve_command(address, 16, true);
+            pool = own.snapped ? BufRef{} : resolve_buffer(address, 16);
+            copy = own.snapped ? own : pool.ok ? mirror_capture_bind(address, 16, true) : BufRef{};
+            if (!copy.ok || copy.buffer == pool.buffer) copy = BufRef{};
+        }
+        if (!copy.ok) pool = resolve_buffer(address, 16);
+        const VkBuffer sum = g_occ_total ? count_sum_buffer() : VK_NULL_HANDLE;
+        const auto put = [&](const BufRef& to) {
+            const VkBufferCopy c = {0, to.offset, 8};
+            if (sum) vkCmdCopyBuffer(F->cb, sum, to.buffer, 1, &c);
+            else vkCmdFillBuffer(F->cb, to.buffer, to.offset, 8, 0);
+        };
+        end_pass();
+        flush_write_mem_barrier();
+        memory_barrier(F->cb);
+        if (copy.ok) {
+            gpu_wrote(address, 16, kWriteUpdate);
+            put(copy);
+            vkCmdUpdateBuffer(F->cb, copy.buffer, copy.offset + 8, 8, &timestamp);
+            memory_barrier(F->cb);
+            if (pool.buffer) {
+                const VkBufferCopy c = {copy.offset, pool.offset, 16};
+                vkCmdCopyBuffer(F->cb, copy.buffer, pool.buffer, 1, &c);
+                memory_barrier(F->cb);
+            }
+        } else if (pool.ok) {
+            put(pool);
+            memory_barrier(F->cb);
+            do_write_memory(address + 8, &timestamp, 8);
+        }
+    }
+    if (!g_occ_runs) g_occ_runs = occ_reported_again(r);
+    if (g_occ_runs) occ_begin();
+}
+
+void occ_reset() {
+    end_pass(true);
+    occ_end();
+    g_occ_parts.clear();
+    g_occ_total = false;
+    g_occ_fresh = true;
+    occ_begin();
 }
 
 bool conditional_render_enabled(uint32_t mode, uint64_t address) {
@@ -8078,7 +8216,7 @@ bool same_binds_on() {
 struct RawLast { bool valid = false; uint8_t b[sizeof(P_RawState::bytes)] = {}; };
 RawLast g_raw_state[6], g_raw_blend[8];   // the raw state blocks S was last set from (BindColor .. BindMultisample; BindBlend per target)
 uint32_t g_raw_attr_n = UINT32_MAX, g_raw_stream_n = UINT32_MAX;
-uint32_t g_raw_attr[16] = {};
+uint32_t g_raw_attr[kMaxVertexAttrs] = {};
 uint64_t g_raw_stream[16] = {};
 
 bool raw_same(RawLast& l, const uint8_t* bytes) {
@@ -8087,8 +8225,8 @@ bool raw_same(RawLast& l, const uint8_t* bytes) {
     l.valid = true;
     return same;
 }
-template <typename T> bool raw_list_same(uint32_t& last_n, T* last, uint32_t count, const uint8_t* blob) {
-    const uint32_t n = std::min<uint32_t>(count, 16);
+template <typename T, uint32_t N> bool raw_list_same(uint32_t& last_n, T (&last)[N], uint32_t count, const uint8_t* blob) {
+    const uint32_t n = std::min(count, N);
     const bool same = last_n == count && std::memcmp(last, blob, n * sizeof(T)) == 0;
     last_n = count;
     std::memcpy(last, blob, n * sizeof(T));
@@ -8098,6 +8236,13 @@ void raw_binds_reset() {
     for (RawLast& l : g_raw_state) l.valid = false;
     for (RawLast& l : g_raw_blend) l.valid = false;
     g_raw_attr_n = g_raw_stream_n = UINT32_MAX;
+}
+
+// What the console's driver makes of a uniform buffer's range: the size rounded up to 256 bytes, and a size of 0 unbinds the slot. Shaders do read
+// past the size a game declared (XC2's shadow casters take the fourth row of a matrix from a block of 48 bytes) and find what is in memory there.
+GState::Bind uniform_range(const NVNbufferRange& r) {
+    if (!r.address || !r.size) return {};
+    return {r.address, r.size >= 65536 ? 65536 : (r.size + 255) & ~uint64_t{255}};
 }
 
 // Is the bind op `r` (before it is applied) a no-op on S? Also keeps the raw state blocks up to date: call it for every bind op or never.
@@ -8119,7 +8264,8 @@ bool bind_is_same(const RecordReader& r) {
                 if (p.kind == kBufVertex && k < 16) b = &S.vtx[k];
                 else if (p.kind == kBufUniform && p.stage < 6 && k < 16) b = &S.ubo[p.stage][k];
                 else if (p.kind == kBufStorage && p.stage < 6 && k < 16) b = &S.ssbo[p.stage][k];
-                if (b && (b->addr != rg[i].address || b->size != rg[i].size)) return false;
+                const GState::Bind want = p.kind == kBufUniform ? uniform_range(rg[i]) : GState::Bind{rg[i].address, rg[i].size};
+                if (b && (b->addr != want.addr || b->size != want.size)) return false;
             }
             return true;
         }
@@ -8281,7 +8427,7 @@ void run_list(const CmdList& list, int depth) {
                         for (uint32_t i = 0; i < p.count; ++i) {
                             const uint32_t k = p.first + i;
                             if (k < 16) {
-                                const uint64_t a = rg[i].address, sz = rg[i].size;
+                                const auto [a, sz] = uniform_range(rg[i]);
                                 if (dst[k].addr != a || dst[k].size != sz) {
                                     same = false;
                                     dst[k] = {a, sz};
@@ -8386,7 +8532,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 g_dirty |= kPipe | kVb;
                 const NVNvertexAttribState* a = reinterpret_cast<const NVNvertexAttribState*>(bl);
-                S.attr_count = std::min<uint32_t>(p.count, 16);
+                S.attr_count = std::min(p.count, kMaxVertexAttrs);
                 for (uint32_t i = 0; i < S.attr_count; ++i) S.attr[i] = decode(&a[i]);
                 break;
             }
@@ -8766,15 +8912,9 @@ void run_list(const CmdList& list, int depth) {
             case Op::DispatchIndirect: { RsScope rs(kRsDispatch); ++g_rs.dispatches; g_fb_valid.clear(); do_dispatch(0, 0, 0, r.payload<P_DispatchIndirect>().address); break; }
             case Op::ReportCounter: {
                 const auto& p = r.payload<P_Counter>();
-                struct { uint64_t counter, timestamp; } rep = {1, timestamp_ns()};   // counters other than the ones handled below are reported as non-zero
+                struct { uint64_t counter, timestamp; } rep = {1, gpu_ticks_of_ns(timestamp_ns())};   // counters other than the ones handled below are reported as non-zero
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true);
-                    if (g_occ_active >= 0) {
-                        vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-                        g_occ_last = g_occ_active;
-                        g_occ_active = -1;
-                    }
-                    if (p.address) report_from_query(p.address, rep.timestamp, g_occ_pool, g_occ_last, false);
+                    occ_report(r, p.address, rep.timestamp);
                     break;
                 }
                 if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
@@ -8803,7 +8943,7 @@ void run_list(const CmdList& list, int depth) {
             }
             case Op::ReportValue: {
                 const auto& p = r.payload<P_ReportValue>();
-                struct { uint64_t counter, timestamp; } rep = {p.value, timestamp_ns()};
+                struct { uint64_t counter, timestamp; } rep = {p.value, gpu_ticks_of_ns(timestamp_ns())};
                 note_report(p.address, rep.counter);
                 if (p.address) do_write_memory(p.address, &rep, sizeof rep);
                 break;
@@ -8811,27 +8951,7 @@ void run_list(const CmdList& list, int depth) {
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready() && !replay_workbench_deep_pick_recording()) {
-                    end_pass(true);
-                    if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-                    const uint32_t slot = g_occ_next++ % kOccSlots;
-                    const uint32_t block = slot / kOccBlock;
-                    if (block != g_occ_reset_block) {
-                        const uint32_t bstart = block * kOccBlock;
-                        const uint32_t bend = bstart + kOccBlock;
-                        for (const PendingReport& pr : g_pending_reports) {
-                            if (pr.qp == g_occ_pool && pr.query >= static_cast<int>(bstart) && pr.query < static_cast<int>(bend)) {
-                                flush_pending_reports();
-                                break;
-                            }
-                        }
-                        vkCmdResetQueryPool(F->cb, g_occ_pool, bstart, kOccBlock);
-                        g_occ_reset_block = block;
-                    } else if (!g_pending_reports.empty()) {
-                        flush_pending_reports_for_query(g_occ_pool, slot);
-                    }
-                    vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-                    g_occ_active = static_cast<int32_t>(slot);
-                    g_occ_last = -1;
+                    occ_reset();
                 } else if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
@@ -8903,11 +9023,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 break;
             }
-            case Op::FenceSync: {
-                const auto& p = r.payload<P_Sync>();
-                if (p.sync) { p.sync->serial.store(F->serial); p.sync->armed.store(true); }
-                break;
-            }
+            case Op::FenceSync: break;          // armed at the submit (nvnQueueSubmitCommands)
             case Op::WaitSync: break;
             case Op::SignalEvent: {
                 const auto& p = r.payload<P_Event>();
@@ -9025,6 +9141,10 @@ void replay_begin_submit(Frame& f) {
     F = &f;
     replay_tsr_cache_clear();
     tex_poll_cpu_writes();
+    if (g_occ_resume) {
+        g_occ_resume = false;
+        occ_begin();
+    }
     if (extras::LowLatency* ll = extras::lowlat()) ll->submit_begin();     // RENDERSUBMIT_START of the frame (S14)
     if (g_trace_frame == -2) {
         // [nvn] trace_frame = "6050" or "6050,9300": every listed presented frame is traced (the first one is the main one)
@@ -9351,9 +9471,10 @@ void replay_end_submit(Frame& f) {
             else ++it;
         }
     }
-    if (g_occ_active >= 0) {   // a query cannot outlive its command buffer: the count of an unreported counter is dropped
-        vkCmdEndQuery(f.cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-        g_occ_active = -1;
+    if (g_occ_active >= 0) {   // a query cannot outlive its command buffer: another one goes on in the next submission
+        occ_end();
+        if (g_occ_parts.size() + 1 >= kCountSumMax) occ_fold();
+        g_occ_resume = true;
     }
     for (int k = 0; k < 2; ++k) {
         cw_end_query(g_cw[k], k == 1);
@@ -9378,6 +9499,8 @@ void replay_abort_submit() {
     g_occ_next = (g_occ_next + kOccBlock - 1u) & ~(kOccBlock - 1u);
     g_occ_reset_block = UINT32_MAX;
     g_occ_active = -1;
+    g_occ_parts.clear();
+    g_occ_total = g_occ_resume = false;
     for (int k = 0; k < 2; ++k) g_cw[k].active = -1;
     g_dbg_depth = 0;
     g_fb_use.clear();
@@ -9418,7 +9541,10 @@ void replay_shutdown() {
     g_occ_tried = false;
     g_occ_next = 0;
     g_occ_reset_block = UINT32_MAX;
-    g_occ_active = g_occ_last = -1;
+    g_occ_active = -1;
+    g_occ_parts.clear();
+    g_occ_total = g_occ_fresh = g_occ_runs = g_occ_resume = false;
+    count_sum_shutdown();
     if (g_rep_scratch) device().destroy_buffer(g_rep_scratch);
     g_rep_scratch = gfx::Buffer();
     g_prims_generated = g_prims_xfb = 0;

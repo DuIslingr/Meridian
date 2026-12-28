@@ -26,6 +26,7 @@
 #include "nvn_enums.h"
 #include "nvn_gpu.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_guest_read.h"
 #include "nvn_pool_policy.h"
 #include "nxrt/gfx.h"
 #include "nxrt/memory.h"
@@ -381,6 +382,50 @@ NXTEST(memory_given_back_under_a_live_import_does_not_lose_the_device) {
 }
 #endif
 
+// What the back end copies out of the game's memory: pages the game has given back read as zeros (nvn_guest_read.h).
+NXTEST(memory_given_back_reads_as_zeros) {
+    constexpr size_t kBytes = 256 * 1024, kPage = 4096;
+    auto* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, kBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(mem != nullptr);
+    if (!mem) return;
+    std::memset(mem, 0x5a, kBytes);
+    std::vector<uint8_t> to(kBytes, 0xcc);
+    const auto is = [&](size_t lo, size_t hi, uint8_t v) { return std::all_of(to.begin() + static_cast<ptrdiff_t>(lo), to.begin() + static_cast<ptrdiff_t>(hi), [v](uint8_t b) { return b == v; }); };
+    CHECK(gpu::guest_read(to.data(), mem, kBytes));
+    CHECK(is(0, kBytes, 0x5a));
+    CHECK(VirtualFree(mem + 64 * 1024, 64 * 1024, MEM_DECOMMIT));
+    CHECK(VirtualFree(mem + 200 * 1024, kPage, MEM_DECOMMIT));
+    const uint64_t before = gpu::guest_gone_reads();
+    for (int round = 0; round < 40; ++round) {   // more often than the no-progress guard of the fault handler counts
+        if (round % 2) gpu::guest_read_next_submission();
+        std::fill(to.begin(), to.end(), uint8_t{0xcc});
+        CHECK(!gpu::guest_read(to.data(), mem + 100, kBytes - 100));
+        CHECK(is(0, 64 * 1024 - 100, 0x5a) && is(64 * 1024 - 100, 128 * 1024 - 100, 0) && is(128 * 1024 - 100, 200 * 1024 - 100, 0x5a));
+        CHECK(is(200 * 1024 - 100, 204 * 1024 - 100, 0) && is(204 * 1024 - 100, kBytes - 100, 0x5a) && is(kBytes - 100, kBytes, 0xcc));
+    }
+    CHECK_EQ(gpu::guest_gone_reads() - before, 40ull);
+    CHECK(!gpu::guest_there(mem + 60 * 1024, 5 * 1024));
+    CHECK(gpu::guest_there(mem + 60 * 1024, 4 * 1024));
+    // results that go back: what is there gets its part
+    std::fill(to.begin(), to.end(), uint8_t{0x77});
+    CHECK(!gpu::guest_write(mem + 60 * 1024, to.data(), 80 * 1024));
+    CHECK(mem[60 * 1024 - 1] == 0x5a && mem[60 * 1024] == 0x77 && mem[64 * 1024 - 1] == 0x77 && mem[128 * 1024] == 0x77 && mem[140 * 1024] == 0x5a);
+    // the game takes the memory again: seen from the next submission on
+    CHECK(VirtualAlloc(mem + 64 * 1024, 64 * 1024, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+    std::memset(mem + 64 * 1024, 0x33, 64 * 1024);
+    gpu::guest_read_next_submission();
+    CHECK(gpu::guest_read(to.data(), mem + 64 * 1024, 64 * 1024));
+    CHECK(is(0, 64 * 1024, 0x33));
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 100000; ++i) gpu::guest_read(to.data(), mem + (i & 15) * 256, 256);
+    std::printf("    a copy of 256 bytes: %.1f ns\n", std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / 100000);
+    CHECK(VirtualFree(mem, 0, MEM_RELEASE));
+}
+
+// The settings of the tests below are read once per process: a group, which is a process, for each set of them.
+namespace capture {
+NXTEST_GROUP(gfx_nvn_pool_capture)
+
 #ifndef _WIN32
 // A block larger than an import chunk, in a pool whose chunks are in use already: bound where it is, not copied together for every draw.
 NXTEST(block_across_imported_chunks_is_bound_in_place) {
@@ -638,6 +683,11 @@ NXTEST(large_block_keeps_the_bytes_of_its_submission) {
 }
 #endif
 
+}  // namespace capture
+
+namespace unshared {
+NXTEST_GROUP(gfx_nvn_pool_unshared)
+
 #ifndef _WIN32
 // [nvn] pool_unshared: the GPU's results reach the game's memory without an import of it, the write tracking does not take them for the game's
 // writes, and finding those writes at a submit does not wait for the GPU.
@@ -792,6 +842,83 @@ NXTEST(unshared_pool_gets_results_and_captures_without_waiting) {
     teardown(r);
 }
 #endif
+
+#ifndef _WIN32
+// A 64 KB binding whose tail the game has given back: the part that is there arrives, the rest reads as zeros, and a result that goes back
+// over the gap does no harm.
+NXTEST(a_binding_over_memory_given_back_draws_on) {
+    setenv("NXRT_NVN_MIRROR_CAPTURE", "1", 1);
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    constexpr uint64_t kGranule = 64 * 1024, kBytes = 32 * MiB;
+    auto* mem = reinterpret_cast<uint8_t*>(nxrt::mem::alias_base() + 0x60000000ull);
+    bool mapped = r.dev->features().external_memory_host && gpu::mirror_capture_on() && gpu::mirror_enabled() && gpu::pools_unshared();
+    for (uint64_t o = 0; mapped && o < kBytes; o += kGranule)
+        mapped = VirtualAlloc(mem + o, kGranule, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == mem + o &&
+                 VirtualAlloc(mem + o, kGranule, MEM_COMMIT, PAGE_READWRITE);
+    if (!mapped) {
+        teardown(r);
+        nxtest::skip("needs mirror_capture and pool_unshared from the start of the process");
+        return;
+    }
+    std::memset(mem, 0x11, kBytes);
+    Ref<MemoryPool> p(new MemoryPool());
+    p->base = mem;
+    p->gpu_base = reinterpret_cast<uint64_t>(mem);
+    p->size = kBytes;
+    p->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    pool_register(p.get());
+    gpu::prefetch_pool(p.get());
+    nxrt::gfx::Buffer seen;
+    CHECK(r.dev->create_buffer(65536, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::Readback, &seen, "seen") == VK_SUCCESS);
+    const auto frame = [&](const std::function<void()>& late, const std::function<void(gpu::Frame&)>& draws) {
+        const auto cap = gpu::mirror_capture_take();
+        gpu::run_frame_sync([&](gpu::Frame& f) {
+            gpu::mirror_capture_set(cap);
+            gpu::mirror_begin_submit(f, true);
+            draws(f);
+            gpu::memory_barrier(f.cb);
+            gpu::mirror_capture_end(f.cb);
+            gpu::mirror_end_submit();
+            late();
+        });
+    };
+    const uint64_t at = 4 * MiB + 32 * 1024;   // 32 KB there, 32 KB of the next granule
+    CHECK(VirtualFree(mem + 4 * MiB + kGranule, kGranule, MEM_DECOMMIT));
+    const uint64_t before = gpu::guest_gone_reads();
+    frame([] {}, [&](gpu::Frame& f) {
+        const gpu::BufRef b = gpu::resolve_storage_read(f, p->gpu_base + at, 65536);
+        CHECK(b.ok);
+        const VkBufferCopy c{b.offset, 0, 65536};
+        if (b.ok) vkCmdCopyBuffer(f.cb, b.buffer, seen.buffer, 1, &c);
+    });
+    const auto* o = static_cast<const uint8_t*>(seen.mapped);
+    CHECK(o[0] == 0x11 && o[32767] == 0x11 && o[32768] == 0 && o[65535] == 0);
+    CHECK(gpu::guest_gone_reads() > before);
+    // a result over the gap, and one whose memory goes while the GPU works
+    frame([&] { CHECK(VirtualFree(mem + 8 * MiB + kGranule, kGranule, MEM_DECOMMIT)); }, [&](gpu::Frame& f) {
+        const gpu::BufRef w = gpu::resolve_command(p->gpu_base + 8 * MiB + 32 * 1024, 65536, true);
+        CHECK(w.ok);
+        if (w.ok) vkCmdFillBuffer(f.cb, w.buffer, w.offset, 65536, 0x44444444u);
+    });
+    gpu::finish();
+    CHECK(mem[8 * MiB + 32 * 1024 - 1] == 0x11 && mem[8 * MiB + 32 * 1024] == 0x44 && mem[8 * MiB + kGranule - 1] == 0x44);
+    CHECK(mem[8 * MiB + 2 * kGranule] == 0x11);
+    r.dev->destroy_buffer(seen);
+    pool_unregister(p.get());
+    p->dead.store(true);
+    p = Ref<MemoryPool>();
+    gpu::finish();
+    gpu::run_on_render_thread([] { gpu::flush_deferred_destroys(); });
+    for (uint64_t o2 = 0; o2 < kBytes; o2 += kGranule) CHECK(VirtualFree(mem + o2, 0, MEM_RELEASE));
+    teardown(r);
+}
+#endif
+
+}  // namespace unshared
 
 #ifdef _WIN32
 NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {

@@ -1440,7 +1440,7 @@ namespace nxrt::nvn::be::gpu {
 // depends on that - its OR shaders register the tile in t51 and write the index in the same branch, and a registration that comes from a
 // fragment the depth test rejects fills the per-tile slot with nothing (HANDOVER 42.21: the black rectangle). EarlyFragmentTests makes
 // the tests run before the fragment shader, which is the console's order.
-bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool amd, bool only_light_list) {
+bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool amd, bool only_light_list, bool asked) {
     enum : uint32_t {
         OpExtensionOp = 10, OpEntryPointOp = 15, OpExecutionModeOp = 16, OpCapabilityOp = 17, OpDecorateOp = 71,
         OpImageTexelPointerOp = 60, OpImageWriteOp = 99, OpBitCountOp = 205, OpAtomicOrOp = 241,
@@ -1478,10 +1478,10 @@ bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector
         i += len;
     }
     const bool is_light_list = has_texel_ptr && has_atomic_or && has_bitcount;
-    if (!fragment || !image_write || writes_depth || already || !entry_at) return false;
+    if (!fragment || (!image_write && !asked) || writes_depth || already || !entry_at) return false;
     if (only_light_list) {
         if (!is_light_list) return false;
-    } else if (has_discard && !is_light_list) {
+    } else if (has_discard && !is_light_list && !asked) {
         return false;
     }
     // AMD's mode also wants the extension declared: a null-terminated literal, padded to whole words, after the capabilities
@@ -1958,6 +1958,110 @@ bool spirv_nan_safe_minmax(const std::vector<uint32_t>& in, std::vector<uint32_t
     if (edits.empty()) return false;
     out = in;
     for (const auto& [at, value] : edits) out[at] = value;
+    return true;
+}
+
+bool spirv_exact_pack_half(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        ExtInstImport = 11, ExtInst = 12, TypeBool = 20, TypeInt = 21, TypeFloat = 22, TypeVector = 23, TypeFunction = 33, Constant = 43,
+        Function = 54, FunctionParameter = 55, FunctionEnd = 56, FunctionCall = 57, CompositeExtract = 81, Bitcast = 124,
+        IAdd = 128, ISub = 130, ShiftRightLogical = 194, ShiftLeftLogical = 196, BitwiseOr = 197, BitwiseAnd = 199,
+        LogicalOr = 166, LogicalAnd = 167, Select = 169, IEqual = 170, INotEqual = 171, UGreaterThan = 172, UGreaterThanEqual = 174, ULessThan = 176,
+        Label = 248, ReturnValue = 254, PackHalf2x16 = 58,
+    };
+    if (in.size() < 5 || in[0] != 0x07230203u) return false;
+    uint32_t glsl = 0, t_bool = 0, t_uint = 0, t_float = 0, t_vec2 = 0, t_fn = 0;
+    size_t functions = 0;
+    std::vector<size_t> sites;
+    for (size_t at = 5; at < in.size();) {
+        const uint32_t len = in[at] >> 16, op = in[at] & 0xffffu;
+        if (!len || at + len > in.size()) return false;
+        const uint32_t* w = &in[at];
+        if (op == ExtInstImport && len >= 6 && !std::memcmp(w + 2, "GLSL.std.450", 13)) glsl = w[1];
+        else if (op == TypeBool) t_bool = w[1];
+        else if (op == TypeInt && len == 4 && w[2] == 32 && w[3] == 0) t_uint = w[1];
+        else if (op == TypeFloat && len >= 3 && w[2] == 32) t_float = w[1];
+        else if (op == TypeVector && len == 4 && t_float && w[2] == t_float && w[3] == 2) t_vec2 = w[1];
+        else if (op == TypeFunction && len == 4 && t_vec2 && w[2] == t_uint && w[3] == t_vec2) t_fn = w[1];
+        else if (op == Function && !functions) functions = at;
+        else if (op == ExtInst && len == 6 && glsl && w[3] == glsl && w[4] == PackHalf2x16) {
+            if (w[1] != t_uint) return false;       // a signed result: not something the translator writes
+            sites.push_back(at);
+        }
+        at += len;
+    }
+    if (sites.empty() || !functions || !t_uint || !t_vec2) return false;
+
+    uint32_t next = in[3];
+    std::vector<uint32_t> decl, fn;
+    auto put = [](std::vector<uint32_t>& to, uint32_t op, std::initializer_list<uint32_t> args) {
+        to.push_back(static_cast<uint32_t>(args.size() + 1) << 16 | op);
+        to.insert(to.end(), args);
+    };
+    if (!t_bool) put(decl, TypeBool, {t_bool = next++});
+    if (!t_fn) put(decl, TypeFunction, {t_fn = next++, t_uint, t_vec2});
+    std::map<uint32_t, uint32_t> consts;
+    auto k = [&](uint32_t v) {
+        uint32_t& id = consts[v];
+        if (!id) put(decl, Constant, {t_uint, id = next++, v});
+        return id;
+    };
+    auto op2 = [&](uint32_t type, uint32_t op, uint32_t a, uint32_t b) {
+        const uint32_t id = next++;
+        put(fn, op, {type, id, a, b});
+        return id;
+    };
+    auto u = [&](uint32_t op, uint32_t a, uint32_t b) { return op2(t_uint, op, a, b); };
+    auto cmp = [&](uint32_t op, uint32_t a, uint32_t b) { return op2(t_bool, op, a, b); };
+    auto select = [&](uint32_t c, uint32_t a, uint32_t b) {
+        const uint32_t id = next++;
+        put(fn, Select, {t_uint, id, c, a, b});
+        return id;
+    };
+    const uint32_t func = next++, param = next++;
+    put(fn, Function, {t_uint, func, 0u, t_fn});
+    put(fn, FunctionParameter, {t_vec2, param});
+    put(fn, Label, {next++});
+    uint32_t half[2];
+    for (uint32_t c = 0; c < 2; ++c) {
+        const uint32_t f = next++, x = next++;
+        put(fn, CompositeExtract, {t_float, f, param, c});
+        put(fn, Bitcast, {t_uint, x, f});
+        const uint32_t sign = u(BitwiseAnd, u(ShiftRightLogical, x, k(16)), k(0x8000));
+        const uint32_t a = u(BitwiseAnd, x, k(0x7fffffff));
+        const uint32_t tiny = cmp(ULessThan, a, k(0x33000001));        // rounds to zero
+        const uint32_t normal = cmp(UGreaterThanEqual, a, k(0x38800000));
+        // A normal half: the exponent moved, 13 bits off. A denormal one: the mantissa with its leading 1, shifted by what the exponent lacks.
+        const uint32_t denorm_shift = select(tiny, k(24), u(ISub, k(126), u(ShiftRightLogical, a, k(23))));
+        const uint32_t shift = select(normal, k(13), denorm_shift);
+        const uint32_t m = select(normal, u(ISub, a, k(0x38000000)), u(BitwiseOr, u(BitwiseAnd, a, k(0x7fffff)), k(0x800000)));
+        const uint32_t cut = u(ShiftRightLogical, m, shift);
+        const uint32_t rest = u(BitwiseAnd, m, u(ISub, u(ShiftLeftLogical, k(1), shift), k(1)));
+        const uint32_t middle = u(ShiftLeftLogical, k(1), u(ISub, shift, k(1)));
+        const uint32_t odd = cmp(INotEqual, u(BitwiseAnd, cut, k(1)), k(0));
+        const uint32_t up = cmp(LogicalOr, cmp(UGreaterThan, rest, middle), cmp(LogicalAnd, cmp(IEqual, rest, middle), odd));
+        uint32_t r = u(IAdd, cut, select(up, k(1), k(0)));
+        r = select(tiny, k(0), r);
+        r = select(cmp(UGreaterThanEqual, a, k(0x477ff000)), k(0x7c00), r);
+        r = select(cmp(UGreaterThan, a, k(0x7f800000)), k(0x7e00), r);
+        half[c] = u(BitwiseOr, sign, r);
+    }
+    put(fn, ReturnValue, {u(BitwiseOr, half[0], u(ShiftLeftLogical, half[1], k(16)))});
+    put(fn, FunctionEnd, {});
+
+    out.clear();
+    out.reserve(in.size() + decl.size() + fn.size());
+    out.insert(out.end(), in.begin(), in.begin() + static_cast<std::ptrdiff_t>(functions));
+    out.insert(out.end(), decl.begin(), decl.end());
+    size_t from = functions;
+    for (size_t at : sites) {
+        out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(from), in.begin() + static_cast<std::ptrdiff_t>(at));
+        put(out, FunctionCall, {in[at + 1], in[at + 2], func, in[at + 5]});
+        from = at + 6;
+    }
+    out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(from), in.end());
+    out.insert(out.end(), fn.begin(), fn.end());
+    out[3] = next;
     return true;
 }
 

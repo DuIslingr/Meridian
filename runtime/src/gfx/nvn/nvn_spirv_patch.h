@@ -106,9 +106,11 @@ bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint3
 // spirv_add_early_fragment_tests: a fragment shader that writes a storage image gets EarlyFragmentTests, so the depth / stencil test
 // runs before it - the console's order. Without it a driver may run the shader for fragments the test rejects, and their image writes
 // land while their colour does not (HANDOVER 42.21).
+// asked: the game's own shader declared it, so it is done whatever the shader contains (but not where it writes depth).
 // amd: use EarlyAndLateFragmentTestsAMD (mode 5017, extension SPV_AMD_shader_early_and_late_fragment_tests) instead of
 // EarlyFragmentTests - the mode amdvlk takes without faulting while it builds the pipeline.
-bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool amd = false, bool only_light_list = false);
+bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool amd = false, bool only_light_list = false,
+                                    bool asked = false);
 
 // Stores the console's start value (component 3 = 1, the others 0, counted from the Component decoration; 1.0f for floats, 1 for
 // integers) to every Location output a Vertex / TessellationEvaluation / Geometry entry point lists, right after the leading OpVariables
@@ -149,6 +151,11 @@ bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<
 // RADV may drop the guard in max(0, sqrt(1 - x*x - y*y)) and leak NaN into colour targets (black shield panels).
 // Rewrites FMin/FMax/FClamp (37/40/43) to NMin/NMax/NClamp (79/80/81), keeping identical operands and module size.
 bool spirv_nan_safe_minmax(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
+// spirv_exact_pack_half: every PackHalf2x16 becomes a call of a function that does the conversion with integers: round to nearest even, too
+// large becomes infinity, a NaN stays one, small values become denormal halves. What the instruction gives for those is the driver's own.
+// False (out untouched): the module has none.
+bool spirv_exact_pack_half(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 // spirv_fix_switch_fallthrough: fixes a Maxwell-to-SPIR-V CFG structurizer bug in switch loops where the last
 // predicated case (typically case 0: `if (!flag) { pred = (sel != 0); if (!pred) { ... } }`) unconditionally
 // falls through into the `default:` merge block (`flag = false; out0 = 0; out1 = 0; ...`), wiping the outputs

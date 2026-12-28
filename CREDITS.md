@@ -127,6 +127,20 @@ Authors: leitoga
 | [CheezerWheezer/CheezyEmu](https://github.com/CheezerWheezer/CheezyEmu) | GPL-3.0-or-later | c08bd7432b: robust storage reads (as a setting) |
 | [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | b1f1bb3b0: small dispatches work in the pool |
 | [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | 1da87a642d: presents on a queue of their own (as a setting) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | db1432ec, 4748053b: memory the game has given back reads as zeros |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 1792baba, 5c5043c3, d4e946eb: the pipelines at the driver are named in reports; compiles that hang or allocate without end are remembered |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 16d24cee: PackHalf2x16 done with integers for AMD cards (a setting here, as a SPIR-V rewrite) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | e25df87a: shader modules given back to the driver (idea; here the words are packed and a module exists only during a compile) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | cad4e42b: a missing mailbox present mode becomes fifo, not immediate |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | ee6e9c235: a fragment shader itself asks for early depth and stencil tests in its control section |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 936f9c925: the samples-passed counter goes on after a report and needs no reset (idea; here several queries are added up on the GPU) |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c0d5106c1: a counter report's timestamp is in the GPU's 614.4 MHz ticks |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | d77e9ee59: a uniform buffer's size is rounded up to 256 bytes, and a size of 0 unbinds it |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | d7c645110: up to 32 vertex attributes |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | f062e14f0, e6ef55269: a depth outside the range is clamped to 0..1 with the depth clamp off (here through VK_KHR_depth_clamp_zero_one) |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 65ff7298c, 650240033, 7f5123580: storage sizes, alignments, classes and ZCull sizes of textures as the Switch driver answers them |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c973b8fbd: a wait for a sync nothing fenced fails at once |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 0aae8f941, 75b49fbec: pipelines made one at a time (here a setting) |
 
 ## Ideas, without code
 

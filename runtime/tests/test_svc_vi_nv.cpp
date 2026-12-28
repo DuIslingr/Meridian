@@ -2,6 +2,7 @@
 // vi:u display services, the layer's binder driver, and nvdrv (S3c). Request bytes and expected replies are written out
 // here from Switchbrew (NV_services, Display_services: command ids, the Parcel header, the nvmap structs and their ioctl words)
 // and from Ryujinx (NvError numbers, the GM20B characteristics words). Nothing is read back from the service's own code.
+#include "nxrt/gpu_clock.h"
 #include "svc_test_util.h"
 
 #include <cstring>
@@ -261,6 +262,13 @@ NXTEST(nvdrv_ctrl_gpu_characteristics) {
     CHECK_EQ(get32(out + 88), 0x28u);                // GPU VA bits
     CHECK_EQ(get32(out + 160), 0x30326D67u);         // chip name "gm20b", low word
     CHECK_EQ(get32(out + 164), 0x62u);
+    // GET_GPU_TIME (nr 0x1c): the ticks of the clock that counter reports use, 384 in 625 ns
+    const uint64_t before = nxrt::gpu_ticks_of_ns(nxrt::gpu_clock_ns());
+    r = nv.call(1, nxsvc::Args().u32(fd).u32(0xC010471C).buf_a(in, 16).buf_b(out, 16));
+    CHECK_EQ(r.get<uint32_t>(0), 0u);
+    CHECK(get64(out) >= before);
+    CHECK(get64(out) <= nxrt::gpu_ticks_of_ns(nxrt::gpu_clock_ns()));
+    CHECK_EQ(nxrt::gpu_ticks_of_ns(16014034169ull), 9839022593ull);
 }
 
 NXTEST(nvdrv_as_gpu_va_regions_and_fixed_alloc) {

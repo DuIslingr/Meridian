@@ -207,6 +207,41 @@ NXTEST(vertices_past_the_end_of_a_stream_are_zero) {
     s.check_valid();
 }
 
+// A Switch 2 game may bind more than 16 attributes.
+NXTEST(more_than_16_vertex_attributes) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("attr17.vert", "varying.frag"));
+    auto& api = s.app.api;
+    struct V { float pos[2]; uint8_t mid[15][4]; uint8_t color[4]; } v[3] = {};
+    const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    for (int i = 0; i < 3; ++i) {
+        std::memcpy(v[i].pos, pos[i], 8);
+        std::memset(v[i].mid, 0xff, sizeof v[i].mid);
+        v[i].color[1] = 0xff;
+        v[i].color[2] = 0x80;
+    }
+    const App::Buf vb = s.app.make_buffer(sizeof v, v);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    NVNvertexAttribState a[17];
+    for (int i = 0; i < 17; ++i) {
+        api.nvnVertexAttribStateSetDefaults(&a[i]);
+        api.nvnVertexAttribStateSetFormat(&a[i], i ? NVN_FORMAT_RGBA8 : NVN_FORMAT_RG32F, i ? 4 + 4 * i : 0);
+        api.nvnVertexAttribStateSetStreamIndex(&a[i], 0);
+    }
+    NVNvertexStreamState st;
+    api.nvnVertexStreamStateSetDefaults(&st);
+    api.nvnVertexStreamStateSetStride(&st, sizeof(V));
+    api.nvnCommandBufferBindVertexAttribState(s.c, 17, a);
+    api.nvnCommandBufferBindVertexStreamState(s.c, 1, &st);
+    api.nvnCommandBufferBindVertexBuffer(s.c, 0, vb.address, vb.size);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    CHECK_EQ(count_other(s.read(t->obj.get()), 0xff80ff00u), size_t{0});
+    s.check_valid();
+}
+
 // What texture.frag reads from a texture of one colour, through a sampler set up by `setup`.
 static std::vector<uint8_t> sample(Scene& s, int format, const void* value, size_t bytes, const std::function<void(NVNsamplerBuilder&)>& setup) {
     auto src = s.app.make_texture_2d(format, 16, 16);
@@ -498,6 +533,93 @@ NXTEST(views_of_other_formats_are_in_the_list) {
     s.check_valid();
 }
 
+// The samples-passed counter goes on after a report, across submissions too, until it is reset; and it runs before the first reset.
+NXTEST(sample_count_goes_on_after_a_report) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf rep = s.app.make_buffer(16 * 16);
+    std::memset(rep.ptr, 0xee, rep.size);
+    constexpr uint64_t kAll = kW * kH;
+    int n = 0;
+    const auto begin = [&] {
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(1, 1, 1, 1);
+    };
+    const auto draw = [&] { api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3); };
+    const auto report = [&] { api.nvnCommandBufferReportCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep.address + 16ull * n++); };
+    const auto reset = [&] { api.nvnCommandBufferResetCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED); };
+    const auto value = [&](int i) {
+        uint64_t v;
+        std::memcpy(&v, rep.ptr + 16 * i, 8);
+        return v;
+    };
+    begin();
+    reset(); draw(); report();                            // 0: the usual pair
+    draw(); report();                                     // 1: goes on
+    report();                                             // 2: nothing drawn since
+    draw(); draw(); report();                             // 3
+    reset(); report();                                    // 4: from zero
+    draw(); report();                                     // 5
+    draw();
+    s.read(t->obj.get());
+    begin();
+    draw(); report();                                     // 6: with the draw of the submission before
+    reset(); draw();
+    s.read(t->obj.get());
+    begin();
+    report();                                             // 7: the reset and the draw were in the one before
+    s.read(t->obj.get());
+    const uint64_t want[8] = {1, 2, 2, 4, 0, 1, 3, 1};
+    for (int i = 0; i < 8; ++i) CHECK_EQ(value(i), want[i] * kAll);
+    s.check_valid();
+}
+
+// A game that never resets the counter and compares two reports around a draw.
+NXTEST(sample_count_without_any_reset) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf rep = s.app.make_buffer(32);
+    for (int frame = 0; frame < 70; ++frame) {            // more submissions than one sum takes queries
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(1, 1, 1, 1);
+        if (frame == 0 || frame == 69) api.nvnCommandBufferReportCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep.address + (frame ? 16 : 0));
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        s.read(t->obj.get());
+    }
+    uint64_t v[4];
+    std::memcpy(v, rep.ptr, sizeof v);
+    CHECK_EQ(v[2] - v[0], uint64_t{69} * kW * kH);
+    s.check_valid();
+}
+
+// The console's driver rounds a uniform buffer's size up to 256 bytes, and a size of 0 unbinds the slot: shaders read zeros there.
+NXTEST(uniform_buffer_sizes_are_the_drivers) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "block_tail.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf u = s.app.make_buffer(4096);
+    for (int i = 0; i < 1024; ++i) reinterpret_cast<float*>(u.ptr)[i] = 1.0f;
+    const std::pair<size_t, uint32_t> cases[] = {{0xa0, 0xffff00ffu}, {0x100, 0xffff00ffu}, {0x101, 0xffffffffu}, {0, 0xff000000u}, {0x10, 0xffff00ffu}};
+    for (const auto& [size, want] : cases) {
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferBindUniformBuffer(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, u.address, size);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        CHECK_EQ(count_other(s.read(t->obj.get()), want), size_t{0});
+    }
+    s.check_valid();
+}
+
 // Every compare function against a reference below, at and above the alpha the shader writes, with and without a colour target's depth.
 NXTEST(alpha_test_discards_what_fails) {
     NEED_SYNTH();
@@ -545,6 +667,85 @@ NXTEST(alpha_test_discards_what_fails) {
             }
         CHECK_EQ(wrong, 0);
     }
+    s.check_valid();
+}
+
+// A depth outside the viewport's range: with the depth clamp off the console clamps it to 0..1, with it on to the viewport's range.
+NXTEST(depth_outside_the_range) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "frag_depth.frag"));
+    if (!s.app.dev->features().depth_clamp_zero_one) { nxtest::skip("no VK_KHR_depth_clamp_zero_one on this GPU"); return; }
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH);
+    REQUIRE(t != nullptr);
+    struct { bool clamp; float n, f, depth, want; } cases[] = {
+        {false, 0.0f, 1.0f, 2.0f, 1.0f},     {false, 0.0f, 1.0f, -1.0f, 0.0f},    {false, 0.25f, 0.75f, 0.875f, 0.875f},
+        {false, 0.25f, 0.75f, 0.5f, 0.5f},   {true, 0.25f, 0.75f, 0.875f, 0.75f}, {true, 0.25f, 0.75f, 0.125f, 0.25f},
+        {true, 0.25f, 0.75f, 0.5f, 0.5f},
+    };
+    for (const auto& k : cases) {
+        s.begin();
+        set_target(s.app, s.c, nullptr, t->obj.get(), kW, kH);
+        api.nvnCommandBufferClearDepthStencil(s.c, 0.375f, 1, 0, 0);
+        NVNdepthStencilState ds;
+        api.nvnDepthStencilStateSetDefaults(&ds);
+        api.nvnDepthStencilStateSetDepthTestEnable(&ds, 1);
+        api.nvnDepthStencilStateSetDepthWriteEnable(&ds, 1);
+        api.nvnDepthStencilStateSetDepthFunc(&ds, NVN_DEPTH_FUNC_ALWAYS);
+        api.nvnCommandBufferBindDepthStencilState(s.c, &ds);
+        api.nvnCommandBufferSetDepthRange(s.c, k.n, k.f);
+        api.nvnCommandBufferSetDepthClamp(s.c, k.clamp);
+        s.color(k.depth, 0, 0, 0);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const auto px = s.read(t->obj.get());
+        float got;
+        std::memcpy(&got, &px[4 * (kW * 5 + 7)], 4);
+        std::printf("    clamp %d range %g..%g: %g becomes %g\n", k.clamp, k.n, k.f, k.depth, got);
+        CHECK_EQ(got, k.want);
+    }
+    s.check_valid();
+}
+
+// A sync fenced by a command buffer (or by one that buffer calls) can be waited for as soon as the submit returns, and the wait covers the work.
+NXTEST(command_buffer_fences_are_armed_by_the_submit) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf out = s.app.make_buffer(kW * kH * 4);
+    NVNsync sync{};
+    REQUIRE(api.nvnSyncInitialize(&sync, s.app.device.get()));
+    int failed = 0, early = 0;
+    for (int i = 0; i < 40; ++i) {
+        std::memset(out.ptr, 0, out.size);
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(1, 1, 1, 1);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const NVNcopyRegion all{0, 0, 0, kW, kH, 1};
+        api.nvnCommandBufferCopyTextureToBuffer(s.c, t->obj.get(), nullptr, &all, out.address, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferFenceSync(s.c, &sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        if (i & 1) {
+            const NVNcommandHandle inner = api.nvnCommandBufferEndRecording(s.c);
+            auto outer = s.app.make_cmdbuf();
+            api.nvnCommandBufferBeginRecording(outer->obj.get());
+            api.nvnCommandBufferCallCommands(outer->obj.get(), 1, &inner);
+            s.app.end_and_submit(*outer);
+        } else {
+            s.app.end_and_submit(*s.cb);
+        }
+        const NVNsyncWaitResult w = api.nvnSyncWait(&sync, 5000000000ull);
+        failed += w != NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED && w != NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        uint32_t px;
+        std::memcpy(&px, out.ptr + out.size - 4, 4);
+        early += px != 0xffffffffu;
+        s.app.finish();
+    }
+    CHECK_EQ(failed, 0);
+    CHECK_EQ(early, 0);
+    api.nvnSyncFinalize(&sync);
     s.check_valid();
 }
 

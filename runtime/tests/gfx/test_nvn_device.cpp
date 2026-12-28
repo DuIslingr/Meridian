@@ -223,7 +223,7 @@ NXTEST(device_handles_timestamps_and_debug_domains) {
     NVNcounterData counter{};
     counter.counter = 3;
     counter.timestamp = 12345;
-    CHECK(P<uint64_t(const NVNdevice*, const NVNcounterData*)>("nvnDeviceGetTimestampInNanoseconds")(&dev, &counter) == 12345u);
+    CHECK(P<uint64_t(const NVNdevice*, const NVNcounterData*)>("nvnDeviceGetTimestampInNanoseconds")(&dev, &counter) == 20092u);       // 12345 ticks of 614.4 MHz
     CHECK(P<uint64_t(const NVNdevice*, const NVNcounterData*)>("nvnDeviceGetTimestampInNanoseconds")(&dev, nullptr) == 0u);
 
     auto domain = P<NVNdebugDomainId(const NVNdevice*, const char*)>("nvnDeviceGenerateDebugDomainId");
@@ -334,7 +334,7 @@ NXTEST(sync_arm_by_queue_fence_and_wait) {
     NVNsync s{};
     CHECK(P<NVNboolean(NVNsync*, NVNdevice*)>("nvnSyncInitialize")(&s, &dev) == 1);
     auto wait = P<NVNsyncWaitResult(const NVNsync*, uint64_t)>("nvnSyncWait");
-    CHECK(static_cast<int>(wait(&s, 0)) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);   // unarmed
+    for (const uint64_t timeout : {uint64_t{0}, UINT64_MAX}) CHECK_EQ(static_cast<int>(wait(&s, timeout)), static_cast<int>(NVN_SYNC_WAIT_RESULT_FAILED));   // nothing fenced it
 
     CHECK(P<NVNboolean(NVNqueue*, const NVNsync*)>("nvnQueueWaitSync")(&q, &s) == 1);
 

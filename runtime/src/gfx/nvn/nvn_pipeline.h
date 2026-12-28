@@ -78,6 +78,7 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]);
 uint64_t prog_layout_gen();
 
 // Vertex input for the key.
+constexpr uint32_t kMaxVertexAttrs = 32;       // what nvnCommandBufferBindVertexAttribState takes on a Switch 2 (a Switch: 16)
 constexpr uint8_t kAttrSplit = 0x80;           // in KeyAttr::location: fetched as 16-bit halves (SpvIntSlot::split)
 struct KeyAttr {
     uint8_t location = 0, binding = 0;
@@ -92,7 +93,7 @@ struct GraphicsKey {
     uint32_t depth_format = 0, stencil_format = 0;
     uint32_t samples = 1;
     uint32_t attr_count = 0;
-    KeyAttr attr[16] = {};
+    KeyAttr attr[16] = {};                      // the first 16; attr_at() has them all
     uint8_t binding_instance[16] = {};          // 0 = per vertex, n = moves on every n-th instance
     // blend, per colour slot
     uint8_t blend_enable[8] = {};
@@ -117,6 +118,11 @@ struct GraphicsKey {
     uint64_t uint_samplers = 0;
     // Alpha test: NVNalphaFunc (0: none) and the reference's float bits; the fragment shader discards what fails it (spirv_alpha_test).
     uint32_t alpha_func = 0, alpha_ref = 0;
+    // The attributes from the 17th on. Last: a key without them is hashed and compared up to here, and only such keys are recorded for the prewarm.
+    KeyAttr attr_more[kMaxVertexAttrs - 16] = {};
+    KeyAttr& attr_at(uint32_t i) { return i < 16 ? attr[i] : attr_more[i - 16]; }
+    const KeyAttr& attr_at(uint32_t i) const { return i < 16 ? attr[i] : attr_more[i - 16]; }
+    size_t used_bytes() const;                  // of the key: with or without attr_more
     bool operator==(const GraphicsKey& o) const;
     uint64_t hash() const;
 };
@@ -154,10 +160,10 @@ struct StageModules { VkShaderModule m[5] = {}; };
 bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);
 // The vertex inputs the vertex shader declares as floats that this key feeds with integer attributes (the shader module is then a patched variant).
 std::vector<SpvIntSlot> key_int_slots(const GraphicsKey& key);
-// The Vulkan vertex input of a key: up to 16 bindings, and up to 32 attributes (a split attribute of three or four components takes two).
+// The Vulkan vertex input of a key: up to 16 bindings, and an attribute per location (a split attribute of three or four components takes two).
 struct VertexInputDesc {
     VkVertexInputBindingDescription vb[16];
-    VkVertexInputAttributeDescription va[32];
+    VkVertexInputAttributeDescription va[2 * kMaxVertexAttrs];
     uint32_t nvb = 0, nva = 0;
     VkVertexInputBindingDivisorDescriptionEXT div[16];        // of the bindings whose divisor is above 1
     VkPipelineVertexInputDivisorStateCreateInfoEXT divisors;
@@ -303,12 +309,17 @@ using PrepareResult = nxrt::nvn::ShaderPrepareResult;
 bool gpl_prepare(const PrepareOptions& o, PrepareResult* r);       // false: nothing could be done (see r->error)
 void module_cache_clear();                                          // destroys every cached shader module and variant (nothing may be creating pipelines)
 
+// What becomes of a fragment shader's own request for early tests (ShaderControl::early_tests); [nvn] program_early_tests.
+enum class EarlyTests : uint8_t { Off, On, Amd };
+EarlyTests program_early_tests(const ShaderInfo& s);
 bool early_fragment_tests_active();   // true when hardware EarlyFragmentTests is injected for all storage-image fragment shaders
 void pipeline_shutdown();
 size_t pipeline_count();
 
 // Pipelines being compiled right now, on any thread (a frame that ran long while this was non-zero was waiting on, or competing with, a compile): the
 // hitch log shows it. Every vkCreateGraphicsPipelines of the back end goes through the wrapper.
+// The most compiles that were inside the driver at the same time; with [nvn] serial_compiles that is 1.
+int compiles_at_driver_peak();
 inline std::atomic<int>& compiles_in_flight() {
     static std::atomic<int> n{0};
     return n;

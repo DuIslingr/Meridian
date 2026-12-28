@@ -8,6 +8,7 @@
 
 #include "nvn_cmd.h"
 #include "nvn_core.h"
+#include "nxrt/gpu_clock.h"
 
 namespace nxrt::nvn::be::gpu {
 
@@ -75,5 +76,8 @@ void set_window_modes(int origin_mode, int depth_mode);
 
 // ---- device facts for the api files ------------------------------------------------------------------------------------
 uint64_t timestamp_ns();                       // nvnDeviceGetCurrentTimestampInNanoseconds
+// The timestamp word of a counter report is in the console GPU's ticks (nxrt/gpu_clock.h).
+using nxrt::gpu_ticks_of_ns;
+using nxrt::ns_of_gpu_ticks;
 
 }  // namespace nxrt::nvn::be::gpu

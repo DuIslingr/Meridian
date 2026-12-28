@@ -36,6 +36,9 @@ void setup() {
     CHECK_EQ(abi::mismatches(), 0u);
 }
 
+// The storage answers of a Switch game are the console driver's; those of a Switch 2 game are the layout's.
+bool sw1() { return nxrt::game::info().platform == nxrt::game::Platform::Switch1; }
+
 uint64_t div_up(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
 uint64_t align_up(uint64_t a, uint64_t b) { return div_up(a, b) * b; }
 
@@ -523,8 +526,8 @@ NXTEST(initialize_getters_and_finalize) {
     NVNtextureBuilder bld;
     build(a, bld, pool, NVN_TEXTURE_TARGET_2D, 64, 64, 1, 7, NVN_FORMAT_RGBA8);
     CHECK_EQ(a.bget_size(&bld), 23552u);
-    CHECK_EQ(a.bget_align(&bld), 4096u);
-    CHECK_EQ(a.bget_class(&bld), 0);
+    CHECK_EQ(a.bget_align(&bld), sw1() ? 512u : 4096u);
+    CHECK_EQ(a.bget_class(&bld), sw1() ? 0x1fe : 0);
     CHECK_EQ(a.bget_zcull(&bld), 0u);
     NVNtextureSparseTileLayout sparse{};
     sparse.numTiledLevels = 9;
@@ -554,7 +557,7 @@ NXTEST(initialize_getters_and_finalize) {
     CHECK_EQ(static_cast<long long>(a.pool_offset(&tex)), 0ll);
     CHECK(a.pool_of(&tex) == &pool.guest);
     CHECK_EQ(a.address(&tex), Pool::kGpuBase);
-    CHECK_EQ(a.tclass(&tex), 0);
+    CHECK_EQ(a.tclass(&tex), sw1() ? 0x1fe : 0);
     CHECK_EQ(a.zcull(&tex), 0u);
     NVNtextureSwizzle r = NVN_TEXTURE_SWIZZLE_ZERO, g = r, bl = r, al = r;
     a.swizzle(&tex, &r, &g, &bl, &al);
@@ -692,7 +695,7 @@ NXTEST(builder_storage_queries_match_the_texture) {
     NVNtextureBuilder bld;
     build(a, bld, pool, NVN_TEXTURE_TARGET_2D_ARRAY, 20, 20, 2, 2, NVN_FORMAT_R8);
     CHECK_EQ(a.bget_size(&bld), 6144u);
-    CHECK_EQ(a.bget_align(&bld), 1024u);
+    CHECK_EQ(a.bget_align(&bld), sw1() ? 512u : 1024u);
     NVNtexture tex;
     std::memset(&tex, 0, sizeof tex);
     CHECK_EQ(a.init(&tex, &bld), 1);
@@ -705,6 +708,44 @@ NXTEST(builder_storage_queries_match_the_texture) {
     a.finalize(&tex);
 }
 
+// The Switch driver's answers: 64 KiB pages for depth and compressible colour, the page kind in the storage class. A Switch 2 game keeps the layout's.
+NXTEST(storage_answers_of_depth_and_compressible_textures) {
+    setup();
+    Api a;
+    Pool pool(1 << 22);
+    constexpr int kC = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    const struct { int format, flags, samples, cls; uint32_t align; } cases[] = {
+        {NVN_FORMAT_RGBA8, 0, 0, 0x1fe, 0x200},           {NVN_FORMAT_RGBA8, kC, 0, 0x1db, 0x10000},
+        {NVN_FORMAT_RGBA8, kC, 2, 0x1cc, 0x10000},        {NVN_FORMAT_RGBA8, kC, 4, 0x1e0, 0x10000},
+        {NVN_FORMAT_RG16F, kC, 0, 0x1db, 0x10000},        {NVN_FORMAT_RGBA16F, kC, 0, 0x1e9, 0x10000},
+        {NVN_FORMAT_RGBA16F, kC, 4, 0x1ee, 0x10000},      {NVN_FORMAT_RGBA32F, kC, 0, 0x1f5, 0x10000},
+        {NVN_FORMAT_R8, kC, 0, 0x1fe, 0x200},             {NVN_FORMAT_RGBA_DXT1, kC, 0, 0x1fe, 0x200},
+        {NVN_FORMAT_DEPTH16, 0, 0, 0x101, 0x10000},       {NVN_FORMAT_DEPTH16, kC, 4, 0x109, 0x10000},
+        {NVN_FORMAT_DEPTH24_STENCIL8, 0, 0, 0x146, 0x10000}, {NVN_FORMAT_DEPTH24_STENCIL8, kC, 2, 0x152, 0x10000},
+        {NVN_FORMAT_DEPTH32F, 0, 0, 0x17b, 0x10000},      {NVN_FORMAT_DEPTH32F, kC, 0, 0x186, 0x10000},
+        {NVN_FORMAT_DEPTH32F_STENCIL8, kC, 4, 0x1d0, 0x10000}, {NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_LINEAR, 0, 0x100, 0x20},
+        {NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, 0, 0x100, 0x80},
+    };
+    auto set_samples = abi::proc<PFNNVNTEXTUREBUILDERSETSAMPLESPROC>("nvnTextureBuilderSetSamples");
+    const nxrt::game::Info* before = nxrt::game::current();
+    for (const auto& k : cases)
+        for (const auto platform : {nxrt::game::Platform::Switch1, nxrt::game::Platform::Switch2}) {
+            nxrt::game::Info g;
+            g.platform = platform;
+            nxrt::game::set_current(&g);
+            NVNtextureBuilder bld;
+            build(a, bld, pool, k.samples ? NVN_TEXTURE_TARGET_2D_MULTISAMPLE : NVN_TEXTURE_TARGET_2D, 100, 60, 1, 1, k.format, 0, k.flags);
+            set_samples(&bld, k.samples);
+            const TexLayout L = be::compute_texture_layout(decode(&bld));
+            const bool sw1 = platform == nxrt::game::Platform::Switch1;
+            CHECK(L.valid);
+            CHECK_EQ(a.bget_class(&bld), sw1 ? k.cls : 0);
+            CHECK_EQ(a.bget_align(&bld), sw1 ? size_t{k.align} : static_cast<size_t>(L.alignment));
+            CHECK_EQ(a.bget_size(&bld), static_cast<size_t>(sw1 && k.align == 0x10000 ? align_up(L.storage_size, 0x10000) : L.storage_size));
+            nxrt::game::set_current(before);
+        }
+}
+
 // Games allocate the ZCull storage of their depth targets: no allocator may be asked for 0 bytes.
 NXTEST(zcull_storage_of_depth_targets_is_not_empty) {
     setup();
@@ -713,11 +754,11 @@ NXTEST(zcull_storage_of_depth_targets_is_not_empty) {
     for (const NVNformat f : {NVN_FORMAT_DEPTH16, NVN_FORMAT_DEPTH24_STENCIL8, NVN_FORMAT_DEPTH32F}) {
         NVNtextureBuilder bld;
         build(a, bld, pool, NVN_TEXTURE_TARGET_2D, 640, 360, 1, 1, f);
-        CHECK_EQ(a.bget_zcull(&bld), 8192u);        // 40 x 23 tiles
+        CHECK_EQ(a.bget_zcull(&bld), sw1() ? 7904u : 8192u);        // 20 x 12 tiles of 32 bytes and the headers; 40 x 23 tiles of 8 in whole pages
         NVNtexture tex;
         std::memset(&tex, 0, sizeof tex);
         CHECK_EQ(a.init(&tex, &bld), 1);
-        CHECK_EQ(a.zcull(&tex), 8192u);
+        CHECK_EQ(a.zcull(&tex), sw1() ? 7904u : 8192u);
         a.finalize(&tex);
     }
 }
@@ -808,7 +849,7 @@ NXTEST(builder_packaged_layout_and_stride_change_the_size) {
     a.bflags(&bld, NVN_TEXTURE_FLAGS_LINEAR);
     a.bstride(&bld, 256);
     CHECK_EQ(a.bget_size(&bld), 5120u);
-    CHECK_EQ(a.bget_align(&bld), 4096u);
+    CHECK_EQ(a.bget_align(&bld), sw1() ? 32u : 4096u);
 }
 
 NXTEST(array_layer_and_view_offset) {
@@ -883,7 +924,7 @@ NXTEST(pitch_linear_round_trip_and_strides) {
     std::memset(&tex, 0, sizeof tex);
     CHECK_EQ(a.init(&tex, &bld), 1);
     CHECK_EQ(a.storage_size(&tex), 1280);
-    CHECK_EQ(a.bget_align(&bld), 4096u);
+    CHECK_EQ(a.bget_align(&bld), sw1() ? 32u : 4096u);
     be::Texture* host = be::host_of<be::Texture>(&tex);
     CHECK(host && !host->block_linear);
 

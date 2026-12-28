@@ -440,24 +440,15 @@ void nvnTextureSetDebugLabel(NVNtexture* texture, const char* label) {
     (void)label;   // be::Texture has no label field; the label is dropped
 }
 
-// Nothing is ever stored there (the host GPU culls by itself), but games allocate this much for a depth target, and an allocator may not take 0.
-// 8 bytes for each 16x16 tile in whole pages: enough to look like the console's.
-size_t zcull_storage_size(int format, int width, int height) {
-    const FormatInfo* f = format_info(format);
-    if (!f || (f->aspect != kAspectDepth && f->aspect != kAspectDepthStencil)) return 0;
-    const size_t tiles = (static_cast<size_t>(std::max(width, 1)) + 15) / 16 * ((static_cast<size_t>(std::max(height, 1)) + 15) / 16);
-    return (tiles * 8 + 4095) & ~size_t{4095};
+be::TexStorage storage_of(const TextureBuilderInfo& b) { return be::texture_storage(b, be::compute_texture_layout(b)); }
+be::TexStorage storage_of(const NVNtexture* texture) {
+    const Texture* t = tex_of(texture);
+    return t ? storage_of(t->b) : be::TexStorage();
 }
+be::TexStorage storage_of(const NVNtextureBuilder* builder) { return builder ? storage_of(decode(builder)) : be::TexStorage(); }
 
-size_t nvnTextureGetZCullStorageSize(const NVNtexture* texture) {
-    const be::Texture* t = be::host_of<be::Texture>(texture);
-    return t ? zcull_storage_size(t->b.format, t->b.width, t->b.height) : 0;
-}
-
-NVNstorageClass nvnTextureGetStorageClass(const NVNtexture* texture) {
-    (void)texture;
-    return 0;   // the storage class only matters for compressed or sparse textures, not modelled here
-}
+size_t nvnTextureGetZCullStorageSize(const NVNtexture* texture) { return static_cast<size_t>(storage_of(texture).zcull); }
+NVNstorageClass nvnTextureGetStorageClass(const NVNtexture* texture) { return storage_of(texture).storage_class; }
 
 // NVN2: int (const NVNtexture*), from the flags and format the texture was built with.
 int nvnTextureGetRawStorageClass(const NVNtexture* texture) {
@@ -645,8 +636,7 @@ ptrdiff_t nvnTextureGetMemoryOffset(const NVNtexture* texture) {
 }
 
 int nvnTextureGetStorageSize(const NVNtexture* texture) {
-    Texture* t = tex_of(texture);
-    return t ? static_cast<int>(t->storage_size) : 0;
+    return static_cast<int>(storage_of(texture).size);
 }
 
 // Same host object, or the same storage (address and size) with the same description and channel mapping. Layout libraries
@@ -678,22 +668,9 @@ uint64_t nvnTextureGetDebugID(const NVNtexture* texture) {
 }
 
 // ---- builder queries that need the layout (the rest of the builder is in api_texture_builder.cpp) -----------------------
-size_t nvnTextureBuilderGetStorageSize(const NVNtextureBuilder* builder) {
-    if (!builder) return 0;
-    const TexLayout L = be::compute_texture_layout(decode(builder));
-    return L.valid ? static_cast<size_t>(L.storage_size) : 0;
-}
-
-size_t nvnTextureBuilderGetStorageAlignment(const NVNtextureBuilder* builder) {
-    if (!builder) return 0;
-    const TexLayout L = be::compute_texture_layout(decode(builder));
-    return L.valid ? static_cast<size_t>(L.alignment) : 0;
-}
-
-NVNstorageClass nvnTextureBuilderGetStorageClass(const NVNtextureBuilder* builder) {
-    (void)builder;
-    return 0;
-}
+size_t nvnTextureBuilderGetStorageSize(const NVNtextureBuilder* builder) { return static_cast<size_t>(storage_of(builder).size); }
+size_t nvnTextureBuilderGetStorageAlignment(const NVNtextureBuilder* builder) { return static_cast<size_t>(storage_of(builder).alignment); }
+NVNstorageClass nvnTextureBuilderGetStorageClass(const NVNtextureBuilder* builder) { return storage_of(builder).storage_class; }
 
 void nvnTextureBuilderGetSparseTileLayout(const NVNtextureBuilder* builder, NVNtextureSparseTileLayout* layout) {
     if (!builder) {
@@ -703,11 +680,7 @@ void nvnTextureBuilderGetSparseTileLayout(const NVNtextureBuilder* builder, NVNt
     fill_sparse_layout(decode(builder), layout);
 }
 
-size_t nvnTextureBuilderGetZCullStorageSize(const NVNtextureBuilder* builder) {
-    if (!builder) return 0;
-    const TextureBuilderInfo b = decode(builder);
-    return zcull_storage_size(b.format, b.width, b.height);
-}
+size_t nvnTextureBuilderGetZCullStorageSize(const NVNtextureBuilder* builder) { return static_cast<size_t>(storage_of(builder).zcull); }
 
 }  // namespace
 

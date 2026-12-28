@@ -1763,10 +1763,7 @@ void set_keep_aspect_live(bool on) {
     if (g) g->keep_aspect.store(on, std::memory_order_relaxed);
 }
 
-uint64_t timestamp_ns() {
-    static const auto t0 = std::chrono::steady_clock::now();
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()) + 1000000000ull;
-}
+uint64_t timestamp_ns() { return gpu_clock_ns(); }
 
 std::string unsupported_report() {
     std::string out;

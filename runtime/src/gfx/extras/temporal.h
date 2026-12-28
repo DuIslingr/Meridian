@@ -56,6 +56,9 @@ public:
 bool temporal_wanted();   // a temporal mode is selected
 // A G-buffer draw: `words` is the vertex stage's uniform slot 0 (bytes / 4 words). Keeps the first block that holds a valid camera this frame.
 void temporal_note_gbuffer(const uint32_t* words, size_t n_words);
+// The temporal upscaler runs at the tone map, which reads the HDR scene. False: the game enlarges its picture in a compute pass behind the tone map
+// and the upscaler replaces that one ([upscale] in_compute, else nxrt::game::Info::upscale_in_compute).
+bool temporal_at_tonemap();
 bool temporal_camera_ready();   // a camera was kept since the last evaluation
 // The near and far distance and the vertical field of view of the last camera kept, for an upscaler call that does not come with them. False: none
 // yet, or its depth runs the other way than `inverted`. Render thread.
