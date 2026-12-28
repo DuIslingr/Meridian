@@ -165,7 +165,7 @@ std::string bytes_of(char tag, const T& v) {
 // ---- keys: plain zero-initialised structs, compared as bytes ----------------------------------------------------------------------
 struct PreKey { uint64_t vs, gs, layout; uint8_t poly, clamp, neg, pad; uint32_t pad2; };
 struct FsKey { uint64_t fs, layout; };
-struct ViKey { uint32_t count; uint32_t pad; KeyAttr attr[16]; uint8_t instance[16]; uint8_t topology; uint8_t pad2[7]; };
+struct ViKey { uint32_t count; uint32_t pad; KeyAttr attr[kMaxVertexAttrs]; uint8_t instance[16]; uint8_t topology; uint8_t pad2[7]; };
 struct FoKey {
     uint32_t color_format[8], color_count, depth_format, stencil_format, samples;
     uint8_t blend_enable[8], blend_src_rgb[8], blend_dst_rgb[8], blend_src_a[8], blend_dst_a[8], blend_op_rgb[8], blend_op_a[8], write_mask[8];
@@ -190,8 +190,8 @@ std::string fs_key(const StageModules& sm, const ProgLayout& pl) {
 std::string vi_key(const GraphicsKey& key) {
     ViKey k;
     std::memset(&k, 0, sizeof k);
-    k.count = std::min<uint32_t>(key.attr_count, 16);
-    for (uint32_t i = 0; i < k.count; ++i) k.attr[i] = key.attr[i];
+    k.count = std::min<uint32_t>(key.attr_count, kMaxVertexAttrs);
+    for (uint32_t i = 0; i < k.count; ++i) k.attr[i] = key.attr_at(i);
     std::memcpy(k.instance, key.binding_instance, 16);
     k.topology = key.topology;
     return bytes_of('V', k);
@@ -465,8 +465,8 @@ void predict_int_attributes(GraphicsKey& k) {
     }
     const bool sg = g_pred_signed.load(std::memory_order_relaxed);
     for (const SpvIntSlot& sl : slots)
-        if (k.attr_count < 16) {
-            KeyAttr& a = k.attr[k.attr_count++];
+        if (k.attr_count < kMaxVertexAttrs) {
+            KeyAttr& a = k.attr_at(k.attr_count++);
             a.location = static_cast<uint8_t>(sl.location);
             a.format = sg ? VK_FORMAT_R32_SINT : VK_FORMAT_R32_UINT;
         }

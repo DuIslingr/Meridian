@@ -77,7 +77,7 @@ struct GState {
     uint64_t img[6][16] = {};
     Ref<TexturePool> tpool;
     Ref<SamplerPool> spool;
-    VertexAttribInfo attr[16];
+    VertexAttribInfo attr[kMaxVertexAttrs];
     uint32_t attr_count = 0;
     VertexStreamInfo stream[16];
     uint32_t stream_count = 0;
@@ -508,7 +508,7 @@ VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 VkPrimitiveTopology g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 bool g_restart = false, g_restart_valid = false;
 uint32_t g_key_attr_count = 0;
-uint8_t g_key_binding[16] = {};
+uint8_t g_key_binding[kMaxVertexAttrs] = {};
 
 // Vertex data that is not aligned to its components. NVN takes any address and stride; Vulkan wants each attribute at a multiple of its component
 // size, and Radeon cards (RDNA) hang on some that are not: the opening of XC3's Future Redeemed has a model whose vertices start at ...1e and one
@@ -4249,7 +4249,7 @@ bool split_attrs_on() {
 }
 uint32_t unaligned_attrs() {
     uint32_t mask = 0;
-    for (uint32_t i = 0; i < S.attr_count && i < 16; ++i) {
+    for (uint32_t i = 0; i < S.attr_count; ++i) {
         const VertexAttribInfo& at = S.attr[i];
         const uint32_t b = static_cast<uint32_t>(at.stream) & 15;
         const uint64_t first = S.vtx[b].addr + static_cast<uint64_t>(at.relative_offset);
@@ -4290,21 +4290,32 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     // attributes: those the vertex shader reads. An input array takes one location per element. A location the game did not set up
     // (no attribute, or a disabled one) still has to exist in the pipeline; it reads (0, 0, 0, 1) from a dummy binding.
     struct Missing { uint32_t location; ScalarType type; };
-    Missing missing[32];
+    static const uint32_t max_attrs = std::min<uint32_t>(kMaxVertexAttrs, device().properties().limits.maxVertexInputAttributes);
+    Missing missing[kMaxVertexAttrs];
     uint32_t nmissing = 0;
+    // An attribute split into halves takes the location 16 further on too (kSplitLocation), unless the shader reads that one itself.
+    uint32_t split = g_split_attrs & 0xffffu;
+    if (split)
+        for (const ShaderIo& in : vs->refl.inputs)
+            for (uint32_t loc = std::max(in.location, kSplitLocation); loc < in.location + (in.array ? in.array : 1) && loc < kMaxVertexAttrs; ++loc)
+                split &= ~(1u << (loc - kSplitLocation));
+    if (split != g_split_attrs) log_once("attr-unaligned-many", "a vertex attribute off its 4-byte boundary is not split: the shader reads more than 16 attributes");
     for (const ShaderIo& in : vs->refl.inputs) {
         const uint32_t elems = in.array ? in.array : 1;
         for (uint32_t e = 0; e < elems; ++e) {
             const uint32_t loc = in.location + e;
-            if (loc >= 32) break;
+            if (loc >= max_attrs) {
+                log_once("vertex-attributes", "a vertex shader reads more attributes than this GPU has");
+                break;
+            }
             VkFormat f = VK_FORMAT_UNDEFINED;
             const VertexAttribInfo* a = nullptr;
-            if (loc < S.attr_count && loc < 16) {
+            if (loc < S.attr_count) {
                 a = &S.attr[loc];
                 f = vertex_format(a->format);
             }
             if (f == VK_FORMAT_UNDEFINED) {
-                if (nmissing < 32) missing[nmissing++] = {loc, in.type};
+                if (nmissing < kMaxVertexAttrs) missing[nmissing++] = {loc, in.type};
                 continue;
             }
             // a float input fed by an integer attribute gets the raw bits: the integer format stays and the pipeline patches the shader
@@ -4312,9 +4323,9 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
             if (in.type == ScalarType::Float && is_int_format(f) && g_xfb_active) f = scaled_for(f);
             else if ((in.type == ScalarType::Uint || in.type == ScalarType::Sint) && !is_int_format(f))
                 log_once("attr-type-mismatch", "a vertex attribute with a float format feeds an integer shader input (needs a SPIR-V variant)");
-            if (key.attr_count >= 16) break;
-            KeyAttr& k = key.attr[key.attr_count++];
-            k.location = static_cast<uint8_t>(loc | (((g_split_attrs >> loc) & 1u) && in.type == ScalarType::Float && components32(f) ? kAttrSplit : 0u));
+            if (key.attr_count >= kMaxVertexAttrs) break;
+            KeyAttr& k = key.attr_at(key.attr_count++);
+            k.location = static_cast<uint8_t>(loc | (((split >> loc) & 1u) && in.type == ScalarType::Float && components32(f) ? kAttrSplit : 0u));
             k.binding = static_cast<uint8_t>(a->stream & 15);
             k.offset = static_cast<uint16_t>(a->relative_offset);
             k.format = f;
@@ -4326,14 +4337,14 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     }
     if (nmissing) {
         uint32_t used = 0;
-        for (uint32_t i = 0; i < key.attr_count; ++i) used |= 1u << key.attr[i].binding;
+        for (uint32_t i = 0; i < key.attr_count; ++i) used |= 1u << key.attr_at(i).binding;
         uint32_t free_binding = 0;
         while (free_binding < 16 && (used >> free_binding & 1)) ++free_binding;
         if (free_binding < 16) {
             key.dummy_binding = static_cast<uint8_t>(free_binding + 1);
             key.binding_instance[free_binding] = 0;
-            for (uint32_t i = 0; i < nmissing && key.attr_count < 16; ++i) {
-                KeyAttr& k = key.attr[key.attr_count++];
+            for (uint32_t i = 0; i < nmissing && key.attr_count < kMaxVertexAttrs; ++i) {
+                KeyAttr& k = key.attr_at(key.attr_count++);
                 k.location = static_cast<uint8_t>(missing[i].location);
                 k.binding = static_cast<uint8_t>(free_binding);
                 const bool is_float = missing[i].type != ScalarType::Uint && missing[i].type != ScalarType::Sint;
@@ -5528,9 +5539,9 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         g_key_inst_mask = 0;
         for (VbLayout& l : g_key_vb) l = VbLayout();
         for (uint32_t i = 0; i < key.attr_count; ++i) {
-            const uint8_t b = key.attr[i].binding;
+            const uint8_t b = key.attr_at(i).binding;
             g_key_binding[i] = b;
-            if (b < 16) g_key_vb[b].add(key.attr[i].offset, static_cast<VkFormat>(key.attr[i].format));
+            if (b < 16) g_key_vb[b].add(key.attr_at(i).offset, static_cast<VkFormat>(key.attr_at(i).format));
             if (b < 16 && key.binding_instance[b] && !(g_key_dummy_binding && b == static_cast<uint8_t>(g_key_dummy_binding - 1)))
                 g_key_inst_mask |= 1u << b;
         }
@@ -5661,7 +5672,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         // this maps a draw to a model (XC2_MODEL_PROBE prints each ml::Scn::createMdl block address next to its asset path, HANDOVER 19.9).
         {
             std::string vb;
-            for (uint32_t i = 0; i < S.attr_count && i < 16; ++i) {
+            for (uint32_t i = 0; i < S.attr_count; ++i) {
                 const VertexAttribInfo& at = S.attr[i];
                 const VertexStreamInfo& st = S.stream[at.stream];
                 const GState::Bind& b = S.vtx[at.stream];
@@ -6523,7 +6534,7 @@ static void trace_dump_geometry(uint32_t mode, uint32_t count, bool indexed, uin
           << " mode " << mode << " count " << count << " type " << (indexed ? index_type : 0xffffffffu) << " base_vertex " << base_vertex
           << " base_instance " << base_instance << " index_address 0x" << std::hex << index_address << std::dec << "\n";
         m << "attr_count " << S.attr_count << "\n";
-        for (uint32_t i = 0; i < S.attr_count && i < 16; ++i) {
+        for (uint32_t i = 0; i < S.attr_count; ++i) {
             const VertexAttribInfo& at = S.attr[i];
             const VertexStreamInfo& st = S.stream[at.stream];
             const GState::Bind& b = S.vtx[at.stream];
@@ -6538,7 +6549,7 @@ static void trace_dump_geometry(uint32_t mode, uint32_t count, bool indexed, uin
         }
     }
     bool stream_done[16] = {};
-    for (uint32_t i = 0; i < S.attr_count && i < 16; ++i) {
+    for (uint32_t i = 0; i < S.attr_count; ++i) {
         const int stream = S.attr[i].stream;
         if (stream < 0 || stream >= 16 || stream_done[stream]) continue;
         stream_done[stream] = true;
@@ -8205,7 +8216,7 @@ bool same_binds_on() {
 struct RawLast { bool valid = false; uint8_t b[sizeof(P_RawState::bytes)] = {}; };
 RawLast g_raw_state[6], g_raw_blend[8];   // the raw state blocks S was last set from (BindColor .. BindMultisample; BindBlend per target)
 uint32_t g_raw_attr_n = UINT32_MAX, g_raw_stream_n = UINT32_MAX;
-uint32_t g_raw_attr[16] = {};
+uint32_t g_raw_attr[kMaxVertexAttrs] = {};
 uint64_t g_raw_stream[16] = {};
 
 bool raw_same(RawLast& l, const uint8_t* bytes) {
@@ -8214,8 +8225,8 @@ bool raw_same(RawLast& l, const uint8_t* bytes) {
     l.valid = true;
     return same;
 }
-template <typename T> bool raw_list_same(uint32_t& last_n, T* last, uint32_t count, const uint8_t* blob) {
-    const uint32_t n = std::min<uint32_t>(count, 16);
+template <typename T, uint32_t N> bool raw_list_same(uint32_t& last_n, T (&last)[N], uint32_t count, const uint8_t* blob) {
+    const uint32_t n = std::min(count, N);
     const bool same = last_n == count && std::memcmp(last, blob, n * sizeof(T)) == 0;
     last_n = count;
     std::memcpy(last, blob, n * sizeof(T));
@@ -8521,7 +8532,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 g_dirty |= kPipe | kVb;
                 const NVNvertexAttribState* a = reinterpret_cast<const NVNvertexAttribState*>(bl);
-                S.attr_count = std::min<uint32_t>(p.count, 16);
+                S.attr_count = std::min(p.count, kMaxVertexAttrs);
                 for (uint32_t i = 0; i < S.attr_count; ++i) S.attr[i] = decode(&a[i]);
                 break;
             }

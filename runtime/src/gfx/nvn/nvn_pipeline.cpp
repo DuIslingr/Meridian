@@ -317,14 +317,15 @@ void pipeline_cache_flush() {
     if (!g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache();
 }
 
-bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
+size_t GraphicsKey::used_bytes() const { return attr_count > 16 ? sizeof *this : offsetof(GraphicsKey, attr_more); }
+bool GraphicsKey::operator==(const GraphicsKey& o) const { return attr_count == o.attr_count && std::memcmp(this, &o, used_bytes()) == 0; }
 // Word by word: byte by byte it was ~300 dependent multiplies a lookup, and the render thread looks up a key for most draws (~1,700 a
 // frame in Dagsion; rt agent, notes/rt.md). Only the in-memory map g_gfx uses it. Keys are zeroed before they are filled (padding too).
 uint64_t GraphicsKey::hash() const {
-    static_assert(sizeof(GraphicsKey) % 8 == 0, "GraphicsKey is hashed in 8-byte words");
+    static_assert(sizeof(GraphicsKey) % 8 == 0 && offsetof(GraphicsKey, attr_more) % 8 == 0, "GraphicsKey is hashed in 8-byte words");
     const uint8_t* p = reinterpret_cast<const uint8_t*>(this);
     uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < sizeof *this; i += 8) {
+    for (size_t i = 0, n = used_bytes(); i < n; i += 8) {
         uint64_t w;
         std::memcpy(&w, p + i, 8);
         h = (h ^ w) * 0x9e3779b97f4a7c15ull;
@@ -1096,8 +1097,8 @@ void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d) {
     d.nvb = d.nva = 0;
     d.divisors = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT, nullptr, 0, d.div};
     bool seen[16] = {};
-    for (uint32_t i = 0; i < key.attr_count && i < 16; ++i) {
-        const KeyAttr& a = key.attr[i];
+    for (uint32_t i = 0; i < key.attr_count && i < kMaxVertexAttrs; ++i) {
+        const KeyAttr& a = key.attr_at(i);
         const VkFormat f = static_cast<VkFormat>(a.format);
         const uint32_t loc = a.location & ~kAttrSplit, comps = (a.location & kAttrSplit) ? components32(f) : 0;
         auto halves = [](uint32_t n) { return n > 1 ? VK_FORMAT_R16G16B16A16_UINT : VK_FORMAT_R16G16_UINT; };
@@ -1118,10 +1119,10 @@ std::vector<SpvIntSlot> key_int_slots(const GraphicsKey& key) {
     // the float register) but not in Vulkan: the module has to declare the input as uint (spirv_int_attributes).
     // Stream-out draws need it too - xfb_variant applies both transforms - so there is no xfb exception here.
     if (key.stage[0])
-        for (uint32_t k = 0; k < key.attr_count && k < 16; ++k) {
-            const VkFormat f = static_cast<VkFormat>(key.attr[k].format);
-            const bool split = (key.attr[k].location & kAttrSplit) != 0;
-            const uint32_t loc = key.attr[k].location & ~kAttrSplit;
+        for (uint32_t k = 0; k < key.attr_count && k < kMaxVertexAttrs; ++k) {
+            const VkFormat f = static_cast<VkFormat>(key.attr_at(k).format);
+            const bool split = (key.attr_at(k).location & kAttrSplit) != 0;
+            const uint32_t loc = key.attr_at(k).location & ~kAttrSplit;
             if (!split && !vk_format_is_integer(f)) continue;
             for (const ShaderIo& in : key.stage[0]->refl.inputs)
                 if (in.type == ScalarType::Float && loc >= in.location && loc < in.location + (in.array ? in.array : 1)) {

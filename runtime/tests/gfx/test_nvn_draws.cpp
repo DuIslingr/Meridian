@@ -207,6 +207,41 @@ NXTEST(vertices_past_the_end_of_a_stream_are_zero) {
     s.check_valid();
 }
 
+// A Switch 2 game may bind more than 16 attributes.
+NXTEST(more_than_16_vertex_attributes) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("attr17.vert", "varying.frag"));
+    auto& api = s.app.api;
+    struct V { float pos[2]; uint8_t mid[15][4]; uint8_t color[4]; } v[3] = {};
+    const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    for (int i = 0; i < 3; ++i) {
+        std::memcpy(v[i].pos, pos[i], 8);
+        std::memset(v[i].mid, 0xff, sizeof v[i].mid);
+        v[i].color[1] = 0xff;
+        v[i].color[2] = 0x80;
+    }
+    const App::Buf vb = s.app.make_buffer(sizeof v, v);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    NVNvertexAttribState a[17];
+    for (int i = 0; i < 17; ++i) {
+        api.nvnVertexAttribStateSetDefaults(&a[i]);
+        api.nvnVertexAttribStateSetFormat(&a[i], i ? NVN_FORMAT_RGBA8 : NVN_FORMAT_RG32F, i ? 4 + 4 * i : 0);
+        api.nvnVertexAttribStateSetStreamIndex(&a[i], 0);
+    }
+    NVNvertexStreamState st;
+    api.nvnVertexStreamStateSetDefaults(&st);
+    api.nvnVertexStreamStateSetStride(&st, sizeof(V));
+    api.nvnCommandBufferBindVertexAttribState(s.c, 17, a);
+    api.nvnCommandBufferBindVertexStreamState(s.c, 1, &st);
+    api.nvnCommandBufferBindVertexBuffer(s.c, 0, vb.address, vb.size);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    CHECK_EQ(count_other(s.read(t->obj.get()), 0xff80ff00u), size_t{0});
+    s.check_valid();
+}
+
 // What texture.frag reads from a texture of one colour, through a sampler set up by `setup`.
 static std::vector<uint8_t> sample(Scene& s, int format, const void* value, size_t bytes, const std::function<void(NVNsamplerBuilder&)>& setup) {
     auto src = s.app.make_texture_2d(format, 16, 16);
