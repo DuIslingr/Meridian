@@ -143,6 +143,7 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 0aae8f941, 75b49fbec: pipelines made one at a time (here a setting) |
 | [peiikai/LASRecomp](https://github.com/peiikai/LASRecomp) | MIT | f88df7be0: a thread that only yields sleeps a little at each yield (as a setting) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | b3153473: the floating-point mode of game threads put back when host code changed it |
+| [scarletnx/amberlith](https://github.com/scarletnx/amberlith) | GPL-3.0 | docs/cases.tsv: a wait on a handle that cannot be waited on answers InvalidHandle |
 
 ## Ideas, without code
 

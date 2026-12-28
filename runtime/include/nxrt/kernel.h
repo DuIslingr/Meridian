@@ -55,6 +55,7 @@ enum class ObjType { Unknown, Thread, Event, Session, SharedMemory, TransferMemo
 struct KObject {
     virtual ~KObject() = default;
     virtual ObjType type() const { return ObjType::Unknown; }
+    virtual bool waitable() const { return false; }        // WaitSynchronization takes it: threads and the readable end of an event
     virtual bool signaled() const { return false; }        // for WaitSynchronization
     virtual void consume() {}                              // called on the object WaitSynchronization returned
 };
@@ -66,6 +67,7 @@ struct KEvent : KObject {                                  // readable and writa
     std::shared_ptr<EventState> state = std::make_shared<EventState>();
     bool writable = false;
     ObjType type() const override { return ObjType::Event; }
+    bool waitable() const override { return !writable; }   // the console's writable end is no synchronization object
     bool signaled() const override { return state->signaled; }
 };
 
@@ -129,6 +131,7 @@ struct KThread : KObject {
     std::weak_ptr<KThread> self;
     ~KThread() override;                // closes host_handle
     ObjType type() const override { return ObjType::Thread; }
+    bool waitable() const override { return true; }
     bool signaled() const override { return exited; }
 };
 

@@ -1209,6 +1209,14 @@ NXTEST(event_svcs_signal_reset_clear) {
     cl.x[0] = hw;
     CHECK_EQ(svc_rc(&cl, 0x12), k::kOk);                      // ClearEvent
     CHECK_EQ(wait1(hr, 0), k::kTimedOut);
+
+    // The writable end can be signaled and cleared, not waited for or reset.
+    CHECK_EQ(wait1(hw, 0), k::kInvalidHandle);
+    ::Ctx r3{};
+    r3.x[0] = hw;
+    CHECK_EQ(svc_rc(&r3, 0x17), k::kInvalidHandle);
+    // Nor is a shared memory a thing to wait for.
+    CHECK_EQ(wait1(k::handle_add(std::make_shared<k::KSharedMemory>()), 0), k::kInvalidHandle);
     end_case();
 }
 
