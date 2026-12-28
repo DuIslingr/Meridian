@@ -249,6 +249,27 @@ std::string ini_value(const std::string& value) {
     return quote ? "\"" + value + "\"" : value;
 }
 
+// The ini as it is now, the base a write merges into. A file that is not there yet reads as empty; one that is there but cannot be read
+// (held by another program: antivirus, a sync tool, an editor) fails the write, or the rename below would replace every setting in it
+// with the one key written (outside review, Dec 2026).
+bool read_ini_for_update(const std::string& path, std::string* base, std::string* err) {
+    namespace fs = std::filesystem;
+    base->clear();
+    std::error_code ec;
+    const bool there = fs::exists(fs::path(path), ec);   // the path spelled as the rest of this file opens it
+    if (ec) {
+        if (err) *err = "cannot check " + path + ": " + ec.message();
+        return false;
+    }
+    if (!there) return true;
+    std::ifstream in(path, std::ios::binary);
+    if (in) base->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    if (!in.is_open() || in.bad()) {
+        if (err) *err = "cannot read " + path + " (left as it is)";
+        return false;
+    }
+    return true;
+}
 }  // namespace
 
 bool config_write(const char* section, const char* key, const std::string& value, std::string* err) {
@@ -262,11 +283,10 @@ bool config_write_keys(const char* section, const std::vector<std::pair<std::str
         if (err) *err = "no ini file in use";
         return false;
     }
+    static std::mutex file_mu;                       // two writes at once: the second must see what the first wrote
+    std::lock_guard<std::mutex> file_lock(file_mu);
     std::string base;
-    {
-        std::ifstream in(path, std::ios::binary);
-        if (in) base.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    }
+    if (!read_ini_for_update(path, &base, err)) return false;
     const std::string sec = S(section);
     std::string upd = sec.empty() ? std::string() : "[" + sec + "]\n";
     for (const auto& [key, value] : kv) upd += key + " = " + ini_value(value) + "\n";
