@@ -9,6 +9,7 @@
 #endif
 
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -182,6 +183,28 @@ NXTEST(rom_storage_read_out_of_range) {
     CHECK_EQ(st.call(0, Args().i64(total - 8).i64(16).buf_b(buf, 16)).result, kOutOfRange);
     CHECK(st.call(0, Args().i64(total - 16).i64(16).buf_b(buf, 16)).ok());
     CHECK_EQ(st.call(1, Args().i64(0).i64(1).buf_a(buf, 1)).result, 0x313802u);   // writes to the RomFS are refused
+}
+
+// [fs] stream_mb_s: a small read that goes on where the last one ended takes its time; a first read and one elsewhere do not wait.
+NXTEST(rom_storage_streams_take_their_time_when_asked) {
+    Fixture f;
+    const auto ms = [](Session& st, int64_t off) {
+        char buf[200];
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(st.call(0, Args().i64(off).i64(sizeof buf).buf_b(buf, sizeof buf)).ok());
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    for (const bool on : {true, false}) {
+        nxrt::config_set("fs", "stream_mb_s", on ? "0.001" : "0");        // 200 bytes: 200 ms
+        Session s = open_fsp();
+        Session st = s.sub(s.call(200));
+        REQUIRE(st.valid());
+        CHECK(ms(st, 0) < 150);
+        const double next = ms(st, 200);
+        if (on) CHECK(next >= 195);
+        else CHECK(next < 150);
+        CHECK(ms(st, 600) < 150);
+    }
 }
 
 NXTEST(rom_missing_folder_is_target_not_found) {
