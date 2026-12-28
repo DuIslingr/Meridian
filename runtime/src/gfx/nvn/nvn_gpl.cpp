@@ -17,6 +17,11 @@
 // part and teaches the prediction (the flags are added to the set that later programs get ahead).
 //
 // Pipelines whose exact key is in the key file are built whole by the prewarm (nvn_prewarm.cpp) and never reach this file.
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -665,7 +670,9 @@ void set_compile_thread_priority(bool background) {
         SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &st, sizeof st);
     }
 #else
-    (void)background;
+    // Linux: a nice value of the calling thread only. Not as far as the names say: a draw may have to wait for one of these builds.
+    static const std::string mode = config_get_str("nvn", "compile_priority", "below");
+    if (background && mode != "normal") setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), mode == "idle" ? 10 : 5);
 #endif
 }
 
@@ -1106,7 +1113,14 @@ std::string hex16(uint64_t h) {
 
 // The state file next to the program list: which GPU and driver the preparation ran on and whether it finished. The key changes with the
 // GPU, the driver version, the pipeline cache UUID (a driver update changes it) and the version of the part scheme in this file.
-constexpr int kPrepareScheme = 2;
+constexpr int kPrepareScheme = 3;
+// The settings that change a shader's code on its way to the driver: parts prepared with others are of no use (Aionios Native's prepare_options).
+static std::string prepare_options() {
+    std::string s;
+    for (const char* k : {"init_outputs", "nan_safe_minmax", "quad_slopes", "fix_switch_fallthrough", "early_fragment_tests", "early_fragment_tests_fs"})
+        if (config_has("nvn", k)) s += std::string(" ") + k + "=" + config_get_str("nvn", k, "");
+    return s;
+}
 std::string prepare_key(uint64_t programs) {
     const VkPhysicalDeviceProperties& p = device().properties();
     char uuid[40];
@@ -1114,7 +1128,7 @@ std::string prepare_key(uint64_t programs) {
     char b[512];
     std::snprintf(b, sizeof b, "scheme=%d programs=%llu gpu=%s driver=%u api=%u cache=%s salt=%s", kPrepareScheme, static_cast<unsigned long long>(programs),
                   p.deviceName, p.driverVersion, p.apiVersion, uuid, config_get_str("nvn", "spirv_salt", "").c_str());
-    return b;
+    return b + prepare_options();
 }
 
 bool prepare_state_ready(const std::string& path, const std::string& key) {

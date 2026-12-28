@@ -460,6 +460,11 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
             if (link) {
                 j->up = std::make_shared<PipeUpgrade>();
                 *later = j->up;
+                if (j->state == 0) {                             // first in line: it replaces what the draw links (a second place in the queue is skipped)
+                    j->in_queue = true;
+                    g_queue.push_front(j);
+                    g_cv.notify_all();
+                }
                 erase_job_locked(j);
                 ++g_stats.linked_meanwhile;
                 return false;

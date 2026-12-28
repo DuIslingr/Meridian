@@ -1590,7 +1590,10 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, b
     std::shared_ptr<PipeUpgrade> up;
     bool pending = false;
     const bool wait = must || must_run(key);
-    pipe = gpl_link(key, layout, later ? nullptr : &up, wait ? nullptr : &pending); // linked from shader parts compiled ahead (null: not eligible or a part failed)
+    // linked from shader parts compiled ahead (null: not eligible or a part failed). With `later` the parts are known to be there (gpl_ready): asked with
+    // `pending`, gpl_link would send the key to a worker first and answer "not yet", and nothing asks again before the whole pipeline's turn comes, so
+    // the draw was skipped for as long as the queue lasts (Aionios Native cb345c3: a black picture for over a minute on an RX 6600).
+    pipe = gpl_link(key, layout, later ? nullptr : &up, wait || later ? nullptr : &pending);
     if (later) up = later;
     prewarm_record(key);                         // every key a draw asked for: the next run builds it from boot
     if (pending && !later) return VK_NULL_HANDLE;   // its parts are compiling in the background: the draw is skipped, the next one asks again
