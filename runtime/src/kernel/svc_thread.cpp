@@ -198,7 +198,7 @@ void svc_get_current_processor_number(::Ctx* c) { X(c, 0) = static_cast<uint32_t
 
 void svc_signal_event(::Ctx* c) {              // w0 event handle (writable)
     auto e = handle_as<KEvent>(static_cast<uint32_t>(X(c, 0)));
-    if (!e) return svc_ret(c, kInvalidHandle);
+    if (!e || !e->writable) return svc_ret(c, kInvalidHandle);      // the readable end can't signal
     // Name every event signal during a film, by handle and by the state object it flips: the player links specific events into
     // its MultiWait, and this is the list that has to contain the one it is sleeping on (2026-11-22).
     if (nxrt::media::media_film_active()) {
@@ -296,7 +296,7 @@ void svc_wait_pwk(::Ctx* c) {
 }
 void svc_signal_pwk(::Ctx* c) { signal_process_wide_key(X(c, 0), static_cast<int32_t>(X(c, 1))); }   // returns void on Horizon: x0 untouched
 void svc_get_system_tick(::Ctx* c) { X(c, 0) = system_tick(); }
-void svc_wait_for_address(::Ctx* c) { svc_ret(c, wait_for_address(X(c, 0), static_cast<uint32_t>(X(c, 1)), static_cast<int32_t>(X(c, 2)), static_cast<int64_t>(X(c, 3)))); }
+void svc_wait_for_address(::Ctx* c) { svc_ret(c, wait_for_address(X(c, 0), static_cast<uint32_t>(X(c, 1)), static_cast<int64_t>(X(c, 2)), static_cast<int64_t>(X(c, 3)))); }
 void svc_signal_to_address(::Ctx* c) { svc_ret(c, signal_to_address(X(c, 0), static_cast<uint32_t>(X(c, 1)), static_cast<int32_t>(X(c, 2)), static_cast<int32_t>(X(c, 3)))); }
 void svc_nop_ok(::Ctx* c) { svc_ret(c, kOk); }
 void svc_nop_void(::Ctx*) {}

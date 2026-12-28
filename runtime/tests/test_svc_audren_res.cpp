@@ -243,6 +243,28 @@ NXTEST(biquad_pass_through_is_identity) {
     for (size_t i = 0; i < ints.size(); i++) CHECK_EQ(mixed[i], ints[i]);
 }
 
+// A game swaps a playing voice's low-pass for its "no filter" setting (the case of primerecomp issue 107): the sound carries on at its own
+// level. In transposed direct form 2 the old filter's state came out several times as loud as the sound.
+NXTEST(biquad_filters_can_be_swapped_under_a_sound) {
+    BiquadFilterParameter2 low{}, none{};                                   // a low-pass near 300 Hz, and the setting that lets all through
+    const float q = 1.0f / 16384.0f;
+    low.numerator[0] = 6 * q, low.numerator[1] = 12 * q, low.numerator[2] = 6 * q, low.denominator[0] = 31856 * q, low.denominator[1] = -15496 * q;
+    none.numerator[0] = 16382 * q, none.numerator[1] = 32764 * q, none.numerator[2] = 16382 * q;
+    none.denominator[0] = -32764 * q, none.denominator[1] = -16380 * q;
+    std::vector<float> in(4800), out(4800);
+    for (size_t i = 0; i < in.size(); i++) in[i] = 10000.0f * std::sin(static_cast<float>(i) * 2.0f * 3.14159265f * 200.0f / 48000.0f);
+    BiquadFilterState s{};
+    BiquadFilterHelper::ProcessBiquadFilter(low, s, Span<float>(out), Span<const float>(in), 2430);
+    BiquadFilterHelper::ProcessBiquadFilter(none, s, Span<float>(out).Slice(2430, 2370), Span<const float>(in).Slice(2430, 2370), 2370);
+    // The step between the two filters' outputs leaves an alternation at half the sample rate, which nobody hears; the mean of two neighbours is
+    // without it. The old form peaked at 8.9 million here.
+    float peak = 0, off = 0;
+    for (size_t i = 2430; i < out.size(); i++) peak = std::max(peak, std::fabs(out[i]));
+    for (size_t i = 2435; i < out.size(); i++) off = std::max(off, std::fabs(out[i] + out[i - 1] - in[i] - in[i - 1]) / 2);
+    CHECK_MSG(peak < 20001.0f, "no burst at the change");
+    CHECK_MSG(off < 5.0f, "what is heard is the sound itself");
+}
+
 // Fixed point, C# format: coefficient * 2^14, truncated by (int). 0.7f * 16384 = 11468.8 -> 11468; 0.3f * 16384 = 4915.2 -> 4915.
 // Then the converted filter is y[n] = a x[n] + b y[n-1] with a = 11468 / 16384, b = 4915 / 16384 (exact in float).
 // Step input of ones from zero state: y[n] = a (1 - b^(n+1)) / (1 - b), the closed form.

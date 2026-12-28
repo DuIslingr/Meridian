@@ -75,6 +75,9 @@ Authors: leitoga
 | [AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp) | MIT | the idea of unpacking zlib data on the host |
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | bc9cbbf: fewer wake-ups on a crowded Linux lock; more in `THIRD_PARTY_NOTICES.md` |
 | [Duck912/kar-ns2-recomp](https://github.com/Duck912/kar-ns2-recomp) | GPL-3.0-or-later | dbfed22, 0d7aaeb, 6f7be18: registers per fiber, order of unmapping |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX), later commits | GPL-3.0-or-later | 28da5d8, 37010b1, f9f7619, 6795521, fae2c67, 4aadca9, 1657fde, 606fc0f, 3a8dd86, 7170a17, 17383e5, 21cfa34: Opus buffer sizes, bad pointers, 64-bit waits, dock and vibration, service answers (the base of many services, see `runtime/README.md`) |
+| [gminustwo/primerecomp](https://github.com/gminustwo/primerecomp) | MIT | ea484c9: sound filters that can be swapped while they play |
+| [fedebuonco/nxrt](https://github.com/fedebuonco/nxrt) | Unlicense | 0668211: default Miis from the game's own SDK |
 | [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | cd0b9c4: flushed sound buffers that were never sent |
 | [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp), later commits | GPL-3.0-or-later | c06e6b0, cfb0710: sound buffer offset, saves that survive a power cut |
 | [Buguinha0202/SuperstarsRecomp](https://github.com/Buguinha0202/SuperstarsRecomp) | MIT | b27d46a: a random seed per process |

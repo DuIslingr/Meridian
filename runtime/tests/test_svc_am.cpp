@@ -137,6 +137,18 @@ NXTEST(am_message_queue_sequence) {
     CHECK_EQ(common.call(1).result, 0x680u);
     CHECK(!signalled(ev));
 
+    // The default resolution changes with the dock, whatever the guest asked for: its event fires, for a change only.
+    const nxsvc::Reply res = common.call(61);
+    REQUIRE(res.copy.size() == 1);
+    CHECK_EQ(common.call(62).get<uint32_t>(0), 0u);      // no television
+    kernel::handle_as<kernel::KEvent>(res.copy[0])->state->signaled = false;
+    amctl::set_docked(false);
+    CHECK(!signalled(res.copy[0]));
+    amctl::set_docked(true);
+    CHECK(signalled(res.copy[0]));
+    CHECK_EQ(common.call(62).get<uint32_t>(0), 1u);
+    amctl::set_docked(false);
+
     // Enable both notifications: a dock change now queues OperationModeChanged (30) then PerformanceModeChanged (31).
     CHECK_EQ(self.call(11, nxsvc::Args().u8(1)).result, 0u);
     CHECK_EQ(self.call(12, nxsvc::Args().u8(1)).result, 0u);

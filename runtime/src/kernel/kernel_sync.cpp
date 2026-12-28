@@ -367,8 +367,13 @@ std::string sync_wait_report() {
     return out;
 }
 
+// The first pages are never mapped: a null object's member is an error for the game, not a crash of the host. The whole map is not asked, this
+// runs some hundred thousand times a second.
+static bool no_word(uint64_t addr) { return addr < 0x10000; }
+
 uint32_t arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) {
     if (addr & 3) return kInvalidAddress;
+    if (no_word(addr)) return kInvalidCurrentMemory;
     const WaitTuning& wt = wait_tuning();
     if (wt.lock_spin) {
         const int64_t end = qpc_now() + wt.lock_spin;
@@ -390,6 +395,7 @@ uint32_t arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) {
 
 uint32_t arbitrate_unlock(uint64_t addr) {
     if (addr & 3) return kInvalidAddress;
+    if (no_word(addr)) return kInvalidCurrentMemory;
     Guard g;
     unlock_mutex(addr);
     return kOk;
@@ -397,6 +403,7 @@ uint32_t arbitrate_unlock(uint64_t addr) {
 
 uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout_ns) {
     if (mutex & 3 || key & 3) return kInvalidAddress;
+    if (no_word(mutex) || no_word(key)) return kInvalidCurrentMemory;
     wait_tuning();
     Guard g;
     KThread& me = self();
@@ -512,9 +519,11 @@ uint32_t signal_process_wide_key(uint64_t key, int32_t count) {
     return kOk;
 }
 
-uint32_t wait_for_address(uint64_t addr, uint32_t type, int32_t value, int64_t timeout_ns) {
-    if (addr & 3) return kInvalidAddress;
-    if (type > 2) return kInvalidEnum;
+uint32_t wait_for_address(uint64_t addr, uint32_t type, int64_t value64, int64_t timeout_ns) {
+    const int32_t value = static_cast<int32_t>(value64);
+    if (addr & (type == 3 ? 7 : 3)) return kInvalidAddress;
+    if (type > 3) return kInvalidEnum;
+    if (no_word(addr)) return kInvalidCurrentMemory;
     wait_tuning();
     Guard g;
     KThread& me = self();
@@ -534,6 +543,9 @@ uint32_t wait_for_address(uint64_t addr, uint32_t type, int32_t value, int64_t t
         case 2:  // WaitIfEqual
             if (cur != value) return kInvalidState;
             break;
+        case 3:  // WaitIfEqual64 (after ScarletNX fae2c6715)
+            if (__atomic_load_n(reinterpret_cast<int64_t*>(addr), __ATOMIC_SEQ_CST) != value64) return kInvalidState;
+            break;
     }
     if (timeout_ns == 0) return kTimedOut;
     me.wake = false;
@@ -550,6 +562,7 @@ uint32_t wait_for_address(uint64_t addr, uint32_t type, int32_t value, int64_t t
 uint32_t signal_to_address(uint64_t addr, uint32_t type, int32_t value, int32_t count) {
     if (addr & 3) return kInvalidAddress;
     if (type > 2) return kInvalidEnum;
+    if (type != 0 && no_word(addr)) return kInvalidCurrentMemory;     // a plain signal does not read the word
     Guard g;
     int waiters = static_cast<int>(std::count_if(g_addr_waiters.begin(), g_addr_waiters.end(), [&](KThread* t) { return t->wait_addr == addr; }));
     switch (type) {

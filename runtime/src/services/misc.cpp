@@ -31,6 +31,11 @@
 
 #include "nxrt/config.h"
 #include "nxrt/game.h"
+#include "nxrt/abi.h"
+#include "nxrt/dispatch.h"
+#include "nxrt/kernel.h"
+#include "nxrt/memory.h"
+#include "nxrt/module.h"
 #include "nxrt/log.h"
 #include "nxrt/tt.h"
 #include "amiibo.h"
@@ -85,9 +90,22 @@ constexpr uint32_t kAocNotConnected = res(110, 300);
 // Sizes
 constexpr uint64_t kCharInfoSize = 0x58;          // nn::mii::CharInfo (ScarletNX misc.swipc)
 constexpr uint64_t kAocBaseIdOffset = 0x1000;     // add-on content base id = application id + 0x1000
-constexpr uint32_t kOpusWorkBufferSize = 0x8000;  // fixed size reported by GetWorkBufferSize* (page aligned, as Switchbrew says)
 constexpr uint64_t kIrsSharedMemorySize = 0x1000; // size of the IR sensor shared memory handed out by GetIrsensorSharedMemoryHandle
 constexpr size_t kMmSlots = 16;                    // clock requests kept at once (ScarletNX misc.c keeps a fixed table too)
+
+// The console's hwopus work buffer sizes: libopus' decoder state, then the stream and frame buffers. The ExEx commands (8 and 9) leave the
+// state out. A Switch 2 game sizes its sound memory with them, and its sound did not start with a larger answer (ScarletNX 28da5d840).
+// The numbers are those of Ryujinx' HardwareOpusDecoderManager.cs (MIT), in the form ScarletNX audio.c hwopus_work_size (GPL-3.0) gives them.
+// 0: a rate, channel count or stream count the console refuses.
+uint32_t opus_work_size(uint32_t rate, uint32_t channels, uint32_t streams, uint32_t stereo, bool multi, bool large_frames, bool ex_ex) {
+    if (multi ? !channels || channels > 255 : channels != 1 && channels != 2) return 0;
+    if (rate != 8000 && rate != 12000 && rate != 16000 && rate != 24000 && rate != 48000) return 0;
+    if (multi && (!streams || stereo > streams || streams + stereo > channels)) return 0;
+    const auto align64 = [](uint32_t v) { return (v + 63) & ~63u; };
+    const uint32_t frame = align64(channels * (large_frames ? 5760u : 1920u) / (48000u / rate));
+    const uint32_t state = multi ? 0x4564u * (streams - stereo) + 0x6774u * stereo + 0xB920u : channels == 2 ? 0xBF74u : 0x9564u;
+    return (ex_ex ? 0 : state) + (multi ? align64(1500u * streams) : 0x600u) + frame;
+}
 
 // ---- helpers ---------------------------------------------------------------------------------------------------------------------
 void zero_buffer(const ipc::Buffer& b) {
@@ -430,9 +448,20 @@ std::shared_ptr<Service> make_hwopus() {
         s.add_cmd(2, "OpenHardwareOpusDecoderForMultiStream", open_ms(false));
         s.add_cmd(4, "OpenHardwareOpusDecoderEx", open(true));
         s.add_cmd(6, "OpenHardwareOpusDecoderForMultiStreamEx", open_ms(true));
+        // The parameters: packed in the request (1), in a buffer (3), and with flags (bit 0: frames of 120 ms) in the request or a buffer (5 to 9).
         const Handler size = [](Request& req, Response& rsp) -> uint32_t {
-            NXLOG_I("hwopus", "game asked for the Opus work buffer size (cmd %u); reporting %u", req.cmd, kOpusWorkBufferSize);
-            rsp.push<uint32_t>(kOpusWorkBufferSize);
+            const bool multi = req.cmd == 3 || req.cmd == 7 || req.cmd == 9;
+            uint32_t p[5] = {};         // rate, channels, streams, stereo streams, flags
+            const ipc::Buffer b = req.in_buf(0);
+            const size_t want = multi ? (req.cmd == 3 ? 16 : 20) : (req.cmd == 1 ? 8 : 12);
+            if (multi && b.addr && b.size >= want) std::memcpy(p, reinterpret_cast<const void*>(static_cast<uintptr_t>(b.addr)), want);
+            else if (!multi && req.in_size >= want) std::memcpy(p, req.in, want);
+            else if (!multi && b.addr && b.size >= want) std::memcpy(p, reinterpret_cast<const void*>(static_cast<uintptr_t>(b.addr)), want);
+            if (!multi) p[4] = req.cmd == 1 ? 0 : p[2], p[2] = 1, p[3] = p[1] == 2;
+            const uint32_t n = opus_work_size(p[0], p[1], p[2], p[3], multi, p[4] & 1, req.cmd >= 8);
+            NXLOG_I("hwopus", "Opus work buffer size (cmd %u, %u Hz, %u channels, %u/%u streams): 0x%x", req.cmd, p[0], p[1], p[2], p[3], n);
+            if (!n) return p[0] == 8000 || p[0] == 12000 || p[0] == 16000 || p[0] == 24000 || p[0] == 48000 ? res(111, 1002) : res(111, 1001);   // channels, rate (names from Eden)
+            rsp.push<uint32_t>(n);
             return 0;
         };
         s.add_cmd(1, "GetWorkBufferSize", size);
@@ -740,8 +769,45 @@ std::shared_ptr<Service> make_album_app() {
     });
 }
 // ---- mii:u ------------------------------------------------------------------------------------------------------------------------
-// The shared Mii database is empty. Count and get answer zero; the default and random builders return an all-zero CharInfo (the
-// real default Mii data is not reproduced here).
+// The shared Mii database is empty. Count and get answer zero; the default and random builders return the default Miis of
+// the game's own SDK.
+// A CharInfo of all zeros fails nn::mii's own checks (nil id, empty name, fields that must not be 0) and the game reads through a null. The
+// game's SDK has the table of the console's default Miis: it builds them. After fedebuonco/nxrt 066821175a (Unlicense).
+void push_default_mii(Response& rsp, uint32_t index) {
+    static constexpr uint8_t kId[16] = {0x6e, 0x78, 0x72, 0x74, 0x6d, 0x69, 0x40, 0x00, 0x80};      // UUID version and variant bits set
+    uint8_t info[kCharInfoSize] = {}, id[16], nick[0x16] = {};
+    std::memcpy(id, kId, 16);
+    id[15] = static_cast<uint8_t>(index + 1);
+    const char name[] = "no name";                       // what a default Mii is called on the console, UTF-16
+    for (size_t i = 0; name[i]; i++) nick[2 * i] = static_cast<uint8_t>(name[i]);
+    // CharInfoRaw::SetDefaultMii(int index, CreateId by value, FavoriteColor, const Nickname&)
+    const uint64_t fn = module_find_symbol("_ZN2nn3mii6detail11CharInfoRaw13SetDefaultMiiEiNS0_8CreateIdENS0_13FavoriteColorENS0_8NicknameE");
+    ::Ctx* c = kernel::current_ctx();
+    static const uint64_t box = mem::alloc_kernel(0x80, 16);
+    if (fn && c && box) {
+        static std::mutex mu;
+        std::lock_guard<std::mutex> lk(mu);
+        auto* p = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(box));
+        std::memset(p, 0, 0x80);
+        std::memcpy(p + 0x58, nick, sizeof nick);
+        const ::Ctx saved = *c;
+        c->x[0] = box;
+        c->x[1] = index;
+        std::memcpy(&c->x[2], id, 16);
+        c->x[4] = 0;                                     // red
+        c->x[5] = box + 0x58;
+        dispatch_call(c, fn);
+        *c = saved;
+        std::memcpy(info, p, sizeof info);
+    } else {
+        std::memcpy(info, id, 16);
+        std::memcpy(info + 0x10, nick, sizeof nick);
+        info[0x28] = 0;                                  // gender
+        info[0x29] = info[0x2A] = 64;                    // height and build: average
+    }
+    rsp.out.insert(rsp.out.end(), info, info + sizeof info);
+}
+
 std::shared_ptr<Service> make_mii_database() {
     return make_iface("IDatabaseService", [](Service& s) {
         s.add_cmd(0, "IsUpdated", [](Request&, Response& rsp) -> uint32_t {
@@ -778,12 +844,12 @@ std::shared_ptr<Service> make_mii_database() {
         s.add_cmd(5, "UpdateLatest", latest);
         s.add_cmd(10, "UpdateLatest1", latest);
         s.add_cmd(6, "BuildRandom", [](Request&, Response& rsp) -> uint32_t {
-            rsp.out.resize(rsp.out.size() + kCharInfoSize, 0);
+            push_default_mii(rsp, 0);
             return 0;
         });
         s.add_cmd(7, "BuildDefault", [](Request& req, Response& rsp) -> uint32_t {
             if (req.arg<uint32_t>(0) >= 6) return kMiiInvalidArgument;   // six defaults
-            rsp.out.resize(rsp.out.size() + kCharInfoSize, 0);
+            push_default_mii(rsp, req.arg<uint32_t>(0));
             return 0;
         });
         s.add_cmd(11, "FindIndex", refuse(kMiiNotFound, "mii", "FindIndex"));

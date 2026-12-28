@@ -148,6 +148,11 @@ uint32_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint64_t& out) {
             if (sub != 0) return kInvalidCombination;
             out = 0;
             return kernel::kOk;
+        case 26:                                               // IsSvcPermitted: the kernel answers for SynchronizePreemptionState (0x36) only
+            if (handle != 0) return kernel::kInvalidHandle;
+            if (sub != 0x36) return kInvalidCombination;
+            out = 1;
+            return kernel::kOk;
         // Switch 2 kernels (switchbrew SVC, InfoType 29-33, 36-38). The remote region is an address range the SDK builds a
         // 64 KiB-aligned allocator over; nxrt keeps it in the free span below the HLE thunks.
         case 29: if (sub != 0) return kInvalidCombination; out = mem::kRemoteBase; return kernel::kOk;   // RemoteRegionAddress

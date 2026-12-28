@@ -75,6 +75,7 @@ struct AmState {
     ServiceEvent sleep_lock_event{false};
     ServiceEvent launchable_event{true};               // a library applet can always be launched
     ServiceEvent tick_event{true};                     // accumulated suspended tick changed
+    ServiceEvent resolution_event{false};              // the dock was used: another default resolution
     ServiceEvent never_event{false};                   // the events that never fire
     bool docked = true;
     uint8_t focus = kFocusInFocus;
@@ -388,10 +389,14 @@ ServicePtr make_common_state_getter() {
             return 0;
         });
         s.add_cmd(61, "GetDefaultDisplayResolutionChangeEvent", [](Request&, Response& rsp) -> uint32_t {
-            rsp.out_copy.push_back(never_event().new_handle());
+            rsp.out_copy.push_back(st().resolution_event.new_handle());
             return 0;
         });
-        s.add_cmd(62, "GetHdcpAuthenticationState", ignored("GetHdcpAuthenticationState", 4));
+        s.add_cmd(62, "GetHdcpAuthenticationState", [](Request&, Response& rsp) -> uint32_t {
+            std::lock_guard<std::mutex> lk(mu());
+            rsp.push<uint32_t>(st().docked ? 1 : 0);         // a television in the dock is authenticated
+            return 0;
+        });
         s.add_cmd(63, "GetHdcpAuthenticationStateChangeEvent", [](Request&, Response& rsp) -> uint32_t {
             rsp.out_copy.push_back(never_event().new_handle());
             return 0;
@@ -468,6 +473,7 @@ ServicePtr make_self_controller() {
             return 0;
         });
         s.add_cmd(13, "SetFocusHandlingMode", ignored("SetFocusHandlingMode"));
+        s.add_cmd(19, "SetAlbumImageOrientation", ignored("SetAlbumImageOrientation"));
         s.add_cmd(14, "SetRestartMessageEnabled", ignored("SetRestartMessageEnabled"));
         s.add_cmd(16, "SetOutOfFocusSuspendingEnabled", ignored("SetOutOfFocusSuspendingEnabled"));
         s.add_cmd(40, "CreateManagedDisplayLayer", [](Request&, Response& rsp) -> uint32_t {
@@ -1237,11 +1243,17 @@ ServicePtr make_application_functions() {
             return rc;
         });
         s.add_cmd(27, "CreateCacheStorage", ignored("CreateCacheStorage", 16));
-        s.add_cmd(28, "GetSaveDataSizeMax", ignored("GetSaveDataSizeMax", 16));
+        // Zero reads as "no save fits". The values are those of the emulators (Eden, ScarletNX): 256 MiB each for data and journal.
+        const Handler size_max = [](Request&, Response& rsp) -> uint32_t {
+            rsp.push<int64_t>(0xFFFFFFF);
+            rsp.push<int64_t>(0xFFFFFFF);
+            return 0;
+        };
+        s.add_cmd(28, "GetSaveDataSizeMax", size_max);
         s.add_cmd(32, "BeginBlockingHomeButton", ignored("BeginBlockingHomeButton"));
         s.add_cmd(33, "EndBlockingHomeButton", ignored("EndBlockingHomeButton"));
         s.add_cmd(34, "SelectApplicationLicense", ignored("SelectApplicationLicense", 1));
-        s.add_cmd(35, "GetDeviceSaveDataSizeMax", ignored("GetDeviceSaveDataSizeMax", 16));
+        s.add_cmd(35, "GetDeviceSaveDataSizeMax", size_max);
         s.add_cmd(37, "GetLimitedApplicationLicenseUpgradableEvent", [](Request&, Response& rsp) -> uint32_t {
             rsp.out_copy.push_back(never_event().new_handle());
             return 0;
@@ -1433,6 +1445,7 @@ namespace amctl {
 
 void set_docked(bool docked) {
     std::lock_guard<std::mutex> lk(mu());
+    if (st().docked != docked) st().resolution_event.signal();
     st().docked = docked;
     if (st().operation_notify) queue_message(kMsgOperationModeChanged);
     if (st().performance_notify) queue_message(kMsgPerformanceModeChanged);

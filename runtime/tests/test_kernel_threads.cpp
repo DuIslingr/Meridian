@@ -1110,6 +1110,8 @@ NXTEST(event_svcs_signal_reset_clear) {
     CHECK_EQ(wait1(hr, 0), k::kTimedOut);                     // unsignaled, no wait
 
     ::Ctx s{};
+    s.x[0] = hr;
+    CHECK_EQ(svc_rc(&s, 0x11), k::kInvalidHandle);            // the readable end can't signal
     s.x[0] = hw;
     CHECK_EQ(svc_rc(&s, 0x11), k::kOk);                       // SignalEvent
     uint32_t arr[1] = {hr};

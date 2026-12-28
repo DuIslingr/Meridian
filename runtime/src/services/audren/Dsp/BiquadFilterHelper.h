@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Port of Ryujinx.Audio/Renderer/Dsp/BiquadFilterHelper.cs (Ryubing fork, MIT). The C# file has no SIMD variants; every
-// function here is the scalar body of the C# one, with the same float operation order.
+// function here is the scalar body of the C# one, with the same float operation order, but for the two differences noted below.
 //
-// Recurrences (DF2 = ProcessBiquadFilter with one parameter, DF1 = the others), with numerator a0..a2 and denominator b1, b2:
+// Recurrence, in direct form 1 (state: x[n-1], x[n-2], y[n-1], y[n-2]), with numerator a0..a2 and denominator b1, b2:
 //   y[n] = a0 x[n] + a1 x[n-1] + a2 x[n-2] + b1 y[n-1] + b2 y[n-2]
 // Field names come from audren_types.h (BiquadFilterParameter2 / BiquadFilterState use lower_snake names there).
 #pragma once
@@ -33,6 +33,21 @@ class BiquadFilterHelper {
 
     // C# MathF.Round(a * b): round half to even, like std::nearbyint in the default rounding mode.
     static float FloatingPointMultiplyRoundUp(float a, float b) { return std::nearbyint(a * b); }
+
+    struct Coefficients {
+        float a0, a1, a2, b1, b2;
+    };
+
+    // The coefficients as they run. A root at z = -1 or +1 that numerator and denominator share is divided out: a "no filter" setting (a
+    // low-pass opened up to half the sample rate, 16382 32764 16382 / -32764 -16380 in Q14) has a pole exactly at -1 that its zero cancels,
+    // and left in, that pole rings on undamped once a change of coefficients has started it. Also from primerecomp ea484c98.
+    static Coefficients CoefficientsOf(const BiquadFilterParameter2& p) {
+        const float a0 = p.numerator[0], a1 = p.numerator[1], a2 = p.numerator[2], b1 = p.denominator[0], b2 = p.denominator[1];
+        if (a2 != 0.0f || b2 != 0.0f)
+            for (const float r : {-1.0f, 1.0f})
+                if (a0 + r * a1 + a2 == 0.0f && 1.0f - r * b1 - b2 == 0.0f) return {a0, a1 + r * a0, 0.0f, b1 - r, 0.0f};
+        return {a0, a1, a2, b1, b2};
+    }
 
   public:
     static BiquadFilterParameter1 ToBiquadFilterParameter1(const BiquadFilterParameter2& parameter) {
@@ -97,22 +112,22 @@ class BiquadFilterHelper {
         return result;
     }
 
-    // Direct form 2. Apply a single biquad filter.
+    // Direct form 1. Apply a single biquad filter. The C# runs this one in transposed direct form 2, whose state belongs to the coefficients
+    // that made it: a game that swaps a voice's filters outright (coming out of water) got a swing of several times full scale for a
+    // millisecond, and a voice whose second filter was switched on or off got the other form's state. The last two inputs and outputs carry
+    // on under any coefficients. After gminustwo/primerecomp ea484c98 (MIT).
     static void ProcessBiquadFilter(BiquadFilterParameter2& parameter, BiquadFilterState& state, Span<float> outputBuffer,
                                     Span<const float> inputBuffer, uint32_t sampleCount) {
-        float a0 = parameter.numerator[0];
-        float a1 = parameter.numerator[1];
-        float a2 = parameter.numerator[2];
-
-        float b1 = parameter.denominator[0];
-        float b2 = parameter.denominator[1];
+        const auto [a0, a1, a2, b1, b2] = CoefficientsOf(parameter);
 
         for (uint32_t i = 0; i < sampleCount; i++) {
             float input = inputBuffer[i];
-            float output = input * a0 + state.state0;
+            float output = input * a0 + state.state0 * a1 + state.state1 * a2 + state.state2 * b1 + state.state3 * b2;
 
-            state.state0 = input * a1 + output * b1 + state.state1;
-            state.state1 = input * a2 + output * b2;
+            state.state1 = state.state0;
+            state.state0 = input;
+            state.state3 = state.state2;
+            state.state2 = output;
 
             outputBuffer[i] = output;
         }
@@ -121,12 +136,7 @@ class BiquadFilterHelper {
     // Direct form 1. Apply a single biquad filter and mix the result into the output buffer.
     static void ProcessBiquadFilterAndMix(BiquadFilterParameter2& parameter, BiquadFilterState& state, Span<float> outputBuffer,
                                           Span<const float> inputBuffer, uint32_t sampleCount, float volume) {
-        float a0 = parameter.numerator[0];
-        float a1 = parameter.numerator[1];
-        float a2 = parameter.numerator[2];
-
-        float b1 = parameter.denominator[0];
-        float b2 = parameter.denominator[1];
+        const auto [a0, a1, a2, b1, b2] = CoefficientsOf(parameter);
 
         for (uint32_t i = 0; i < sampleCount; i++) {
             float input = inputBuffer[i];
@@ -145,12 +155,7 @@ class BiquadFilterHelper {
     // Returns the last filtered sample value.
     static float ProcessBiquadFilterAndMixRamp(BiquadFilterParameter2& parameter, BiquadFilterState& state, Span<float> outputBuffer,
                                                Span<const float> inputBuffer, uint32_t sampleCount, float volume, float ramp) {
-        float a0 = parameter.numerator[0];
-        float a1 = parameter.numerator[1];
-        float a2 = parameter.numerator[2];
-
-        float b1 = parameter.denominator[0];
-        float b2 = parameter.denominator[1];
+        const auto [a0, a1, a2, b1, b2] = CoefficientsOf(parameter);
 
         float mixState = 0.0f;
 
@@ -180,12 +185,7 @@ class BiquadFilterHelper {
 
             BiquadFilterState& state = states[stageIndex];
 
-            float a0 = parameter.numerator[0];
-            float a1 = parameter.numerator[1];
-            float a2 = parameter.numerator[2];
-
-            float b1 = parameter.denominator[0];
-            float b2 = parameter.denominator[1];
+            const auto [a0, a1, a2, b1, b2] = CoefficientsOf(parameter);
 
             for (uint32_t i = 0; i < sampleCount; i++) {
                 float input = stageIndex != 0 ? outputBuffer[i] : inputBuffer[i];
@@ -205,19 +205,8 @@ class BiquadFilterHelper {
     static void ProcessDoubleBiquadFilterAndMix(BiquadFilterParameter2& parameter0, BiquadFilterParameter2& parameter1,
                                                 BiquadFilterState& state0, BiquadFilterState& state1, Span<float> outputBuffer,
                                                 Span<const float> inputBuffer, uint32_t sampleCount, float volume) {
-        float a00 = parameter0.numerator[0];
-        float a10 = parameter0.numerator[1];
-        float a20 = parameter0.numerator[2];
-
-        float b10 = parameter0.denominator[0];
-        float b20 = parameter0.denominator[1];
-
-        float a01 = parameter1.numerator[0];
-        float a11 = parameter1.numerator[1];
-        float a21 = parameter1.numerator[2];
-
-        float b11 = parameter1.denominator[0];
-        float b21 = parameter1.denominator[1];
+        const auto [a00, a10, a20, b10, b20] = CoefficientsOf(parameter0);
+        const auto [a01, a11, a21, b11, b21] = CoefficientsOf(parameter1);
 
         for (uint32_t i = 0; i < sampleCount; i++) {
             float input = inputBuffer[i];
@@ -244,19 +233,8 @@ class BiquadFilterHelper {
     static float ProcessDoubleBiquadFilterAndMixRamp(BiquadFilterParameter2& parameter0, BiquadFilterParameter2& parameter1,
                                                      BiquadFilterState& state0, BiquadFilterState& state1, Span<float> outputBuffer,
                                                      Span<const float> inputBuffer, uint32_t sampleCount, float volume, float ramp) {
-        float a00 = parameter0.numerator[0];
-        float a10 = parameter0.numerator[1];
-        float a20 = parameter0.numerator[2];
-
-        float b10 = parameter0.denominator[0];
-        float b20 = parameter0.denominator[1];
-
-        float a01 = parameter1.numerator[0];
-        float a11 = parameter1.numerator[1];
-        float a21 = parameter1.numerator[2];
-
-        float b11 = parameter1.denominator[0];
-        float b21 = parameter1.denominator[1];
+        const auto [a00, a10, a20, b10, b20] = CoefficientsOf(parameter0);
+        const auto [a01, a11, a21, b11, b21] = CoefficientsOf(parameter1);
 
         float mixState = 0.0f;
 

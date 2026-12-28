@@ -9,6 +9,8 @@
 // Command ids, argument layouts: Switchbrew "Filesystem services", ScarletNX fs.swipc (GPL-3.0-or-later), Ryujinx IFileSystemProxy (MIT).
 // The commit/recovery design is smo-recomp runtime/fs/nnfs.c (GPL-3.0), see fs_volume.h.
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
+#include <vector>
+#include <set>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -131,6 +133,20 @@ stdfs::path root_of(const std::string& key) {
     p /= stdfs::u8path(key);
     return p;
 }
+
+// The console empties a title's temporary storage when the title starts: the first mount of a run finds it empty.
+void empty_temporary_storage(const std::string& key) {
+    static std::mutex mu;
+    static std::set<std::string> done;
+    std::lock_guard<std::mutex> lk(mu);
+    if (key.find("temporary/") == std::string::npos || !done.insert(root_of(key).string()).second) return;
+    std::error_code ec;
+    std::vector<stdfs::path> old;
+    for (stdfs::directory_iterator it(root_of(key), ec), end; !ec && it != end; it.increment(ec)) old.push_back(it->path());
+    for (const stdfs::path& p : old) stdfs::remove_all(p, ec);
+    if (!old.empty()) NXLOG_I("fs", "%s: %zu entries of an earlier run removed", key.c_str(), old.size());
+}
+
 stdfs::path meta_of(const std::string& key) { return stdfs::path(root_of(key).string() + ".meta"); }
 
 struct SaveMeta {
@@ -585,6 +601,8 @@ std::shared_ptr<Service> make_storage_rom(std::shared_ptr<fs::RomfsImage> img) {
             const ipc::Buffer out = req.out_buf(0);
             if (!out.addr || out.size < static_cast<uint64_t>(size)) return fs::rc::kInvalidArgument;
             if (static_cast<uint64_t>(off) + static_cast<uint64_t>(size) > img->size()) return fs::rc::kOutOfRange;
+            // Games look whether a RomFS is there with a buffer that is not (ScarletNX 679552102): an error, not a crash of the host.
+            if (out.addr >= mem::kMainBase && !mem::is_mapped(out.addr, static_cast<uint64_t>(size))) return fs::rc::kInvalidArgument;
             return img->read(static_cast<uint64_t>(off), reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), static_cast<uint64_t>(size)) ? 0 : fs::rc::kGenericFailure;
         });
         s.add_cmd(1, "Write", [](Request&, Response&) -> uint32_t { return kUnsupportedWrite; });
@@ -800,6 +818,7 @@ uint32_t open_save(uint8_t space, const SaveAttr& a, bool read_only, std::shared
         NXLOG_I("fs", "OpenSaveDataFileSystem %s: no such save data", key.c_str());
         return fs::rc::kTargetNotFound;
     }
+    if (a.type == 4) empty_temporary_storage(key);
     auto v = open_save_volume(key, read_only);
     if (!v) return fs::rc::kGenericFailure;
     diag_note_file("save", key.c_str());

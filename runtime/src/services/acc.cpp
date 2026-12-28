@@ -114,6 +114,16 @@ std::shared_ptr<ipc::Service> make_profile(const Uid& u) {
             rsp.push<uint32_t>(0);
             return 0;
         });
+        // 18.0.0+: the large picture and the picture's id, which no user here has (ScarletNX 606fc0fb4)
+        for (uint32_t id : {20u, 21u})
+            s.add_cmd(id, id == 20 ? "GetLargeImageSize" : "LoadLargeImage", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+                rsp.push<uint32_t>(0);
+                return 0;
+            });
+        s.add_cmd(30, "GetImageId", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+            rsp.out.insert(rsp.out.end(), 16, uint8_t{0});
+            return 0;
+        });
         s.add_cmd(11, "LoadImage", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
             rsp.push<uint32_t>(0);
             return 0;

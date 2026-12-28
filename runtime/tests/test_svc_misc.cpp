@@ -98,8 +98,19 @@ NXTEST(misc_hwopus_size_and_refusal) {
     nxsvc::Reply sz = s.call(1, nxsvc::Args().u64(packed));
     REQUIRE(sz.ok());
     const uint32_t size = sz.get<uint32_t>(0);
-    CHECK(size != 0);
-    CHECK_EQ(size % 0x1000u, 0u);                   // official user processes page-align this size
+    CHECK_EQ(size, 0xBF74u + 0x600u + 2 * 1920u);    // decoder state, stream buffer, one frame of 40 ms
+    CHECK_EQ(s.call(1, nxsvc::Args().u64((uint64_t(1) << 32) | 24000u)).get<uint32_t>(0), 0x9564u + 0x600u + 960u);
+    CHECK_EQ(s.call(1, nxsvc::Args().u64((uint64_t(3) << 32) | 48000u)).result, 111u | 1002u << 9);
+    CHECK_EQ(s.call(1, nxsvc::Args().u64((uint64_t(2) << 32) | 44100u)).result, 111u | 1001u << 9);
+    CHECK_EQ(s.call(5, nxsvc::Args().u32(48000).u32(2).u32(1)).get<uint32_t>(0), 0xBF74u + 0x600u + 2 * 5760u);      // frames of 120 ms
+    // the multistream ExEx command: what a Switch 2 game sizes its sound memory with
+    struct { uint32_t rate, channels, streams, stereo, flags; uint8_t map[256]; } ms{48000, 2, 1, 1, 0, {}};
+    CHECK_EQ(s.call(9, nxsvc::Args().buf_a(&ms, sizeof ms)).get<uint32_t>(0), 0x1500u);
+    ms.streams = 2, ms.stereo = 0;
+    CHECK_EQ(s.call(9, nxsvc::Args().buf_a(&ms, sizeof ms)).get<uint32_t>(0), 0x1AC0u);
+    CHECK_EQ(s.call(7, nxsvc::Args().buf_a(&ms, sizeof ms)).get<uint32_t>(0), 2 * 0x4564u + 0xB920u + 0x1AC0u);
+    ms.stereo = 1;                                  // three channels in two
+    CHECK(s.call(9, nxsvc::Args().buf_a(&ms, sizeof ms)).result != 0u);
     // OpenHardwareOpusDecoder (cmd 0): packed rate/channels, u32 work buffer size, transfer memory handle. No decoder here.
     services::ServiceEvent ev;
     const uint32_t h = ev.new_handle();
@@ -274,6 +285,11 @@ NXTEST(misc_mii_empty_database) {
     nxsvc::Reply def = d.call(7, nxsvc::Args().u32(0));
     REQUIRE(def.ok());
     CHECK(def.out.size() >= 0x58u);                // the reply is padded to 16 bytes; the CharInfo is the first 0x58
+    // Without the game's SDK here: an id, a name and a size, which nn::mii's checks ask for.
+    CHECK_EQ(def.out[6] >> 4, 4u);
+    CHECK_EQ(def.out[8] >> 6, 2u);
+    CHECK_EQ(def.out[0x10], static_cast<uint8_t>('n'));
+    CHECK(def.out[0x29] != 0 && def.out[0x2A] != 0);
 }
 
 NXTEST(misc_nfc_user_no_device) {

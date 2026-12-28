@@ -38,6 +38,7 @@ constexpr uint32_t kTimedOut = 0xEA01;           // 117
 constexpr uint32_t kCancelled = 0xEC01;          // 118
 constexpr uint32_t kOutOfRange = 0xEE01;         // 119
 constexpr uint32_t kInvalidEnum = 0xF001;        // 120
+constexpr uint32_t kInvalidCurrentMemory = 0xD401;   // 106
 constexpr uint32_t kBusy = 0xF401;               // 122
 constexpr uint32_t kNotFound = 0xF201;           // 121
 constexpr uint32_t kSessionClosed = 0xF601;      // 123
@@ -213,7 +214,7 @@ void watch_system_event(uint64_t ev);
 void clear_watched_system_events();   // a movie starting: only what parks after it belongs to the player
 size_t watched_system_events(uint64_t* out, size_t max);
 uint32_t signal_process_wide_key(uint64_t key, int32_t count);
-uint32_t wait_for_address(uint64_t addr, uint32_t arb_type, int32_t value, int64_t timeout_ns);     // 0 less, 1 dec+less, 2 equal
+uint32_t wait_for_address(uint64_t addr, uint32_t arb_type, int64_t value, int64_t timeout_ns);     // 0 less, 1 dec+less, 2 equal
 uint32_t signal_to_address(uint64_t addr, uint32_t signal_type, int32_t value, int32_t count);     // 0 signal, 1 +1 if equal, 2 modify by waiting
 uint32_t wait_synchronization(const uint32_t* handles, int32_t count, int64_t timeout_ns, int32_t* index_out);
 uint32_t cancel_synchronization(uint32_t thread_handle);

@@ -421,6 +421,25 @@ NXTEST(save_delete_by_attribute) {
     CHECK_EQ(s.call(28, args).result, kTargetNotFound);
 }
 
+// Temporary storage starts empty in every run, whatever an earlier one left; within a run it stays.
+NXTEST(temporary_storage_starts_empty) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(4, 0, 0);
+    CHECK(create_save(s, a, 1 << 20, 1 << 18).ok());
+    stdfs::path root;
+    for (const auto& e : stdfs::recursive_directory_iterator(f.save))
+        if (e.is_directory() && e.path().parent_path().filename() == "temporary") root = e.path();
+    REQUIRE(!root.empty());
+    std::ofstream(root / "left.bin") << "x";
+    Session fsys = s.sub(open_save(s, a));
+    REQUIRE(fsys.valid());
+    CHECK(!stdfs::exists(root / "left.bin"));
+    std::ofstream(root / "now.bin") << "x";
+    Session again = s.sub(open_save(s, a));
+    CHECK(stdfs::exists(root / "now.bin"));
+}
+
 NXTEST(save_on_sd_space_has_no_device) {
     Fixture f;
     Session s = open_fsp();

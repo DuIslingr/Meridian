@@ -295,6 +295,7 @@ struct G {
 
     // vibration from the game (hid thread) -> pads (main thread)
     std::atomic<float> vib[2][2] = {};   // [hand][low, high] amplitude
+    std::atomic<float> vib_peak[2] = {};  // [low, high] the strongest since the pads were last looked at
 
     // external input source bridge (the host's LiveInput): lock-free pad config & pad state -> F1 menu/monitor
     std::atomic<bool> pad_cfg_label_abxy{false};
@@ -776,6 +777,16 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
     G& st = g();
     st.vib[hand][0].store(v.amp_low);
     st.vib[hand][1].store(v.amp_high);
+    // A pulse that is on and off again between two looks at the pads must still be felt (after ScarletNX 1657fde82).
+    if (v.amp_low > st.vib_peak[0].load()) st.vib_peak[0].store(v.amp_low);
+    if (v.amp_high > st.vib_peak[1].load()) st.vib_peak[1].store(v.amp_high);
+}
+
+// What the pads should do now: the strongest of both hands, or a pulse that came and went since the last look.
+void take_vibration(float* low, float* high) {
+    G& st = g();
+    *low = std::max({st.vib[0][0].load(), st.vib[1][0].load(), st.vib_peak[0].exchange(0.0f)});
+    *high = std::max({st.vib[0][1].load(), st.vib[1][1].load(), st.vib_peak[1].exchange(0.0f)});
 }
 
 }  // namespace
@@ -1062,7 +1073,8 @@ void poll_pads(uint64_t now) {
     bool have_six = false;
     uint16_t lo = 0, hi = 0;
     {
-        const float l = std::max(st.vib[0][0].load(), st.vib[1][0].load()), h = std::max(st.vib[0][1].load(), st.vib[1][1].load());
+        float l, h;
+        take_vibration(&l, &h);
         map_rumble(l, h, st.settings.pad, &lo, &hi);
     }
     const Ctx cx = st.engine ? st.engine->context() : Ctx::Menu;
@@ -1443,8 +1455,8 @@ void keyboard_service_at(uint64_t t) {
         }
         uint16_t lo = 0, hi = 0;
         {
-            const float l = std::max(st.vib[0][0].load(), st.vib[1][0].load());
-            const float h = std::max(st.vib[0][1].load(), st.vib[1][1].load());
+            float l, h;
+            take_vibration(&l, &h);
             map_rumble(l, h, st.settings.pad, &lo, &hi);
         }
         const bool rumble_changed = lo != st.rumble_lo || hi != st.rumble_hi;

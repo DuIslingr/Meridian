@@ -639,8 +639,28 @@ NXTEST(wait_for_address_conditions) {
     CHECK_EQ(ks::wait_for_address(a, 2, 4, 0), ks::kTimedOut);       // 4 == 4
     CHECK_EQ(w, 4u);                                                 // types 0 and 2 never write the word
     // Invalid arbitration type.
-    CHECK_EQ(ks::wait_for_address(a, 3, 0, 0), ks::kInvalidEnum);
-    CHECK_EQ(ks::wait_for_address(a, 3, 0, 30 * kMs), ks::kInvalidEnum);
+    CHECK_EQ(ks::wait_for_address(a, 4, 0, 0), ks::kInvalidEnum);
+    CHECK_EQ(ks::wait_for_address(a, 4, 0, 30 * kMs), ks::kInvalidEnum);
+    // WaitIfEqual64 (3) compares the whole doubleword, 8-byte aligned.
+    alignas(8) uint64_t d = 0x1'0000'0005ull;
+    const uint64_t b = reinterpret_cast<uint64_t>(&d);
+    CHECK_EQ(ks::wait_for_address(b, 3, 5, 0), ks::kInvalidState);
+    CHECK_EQ(ks::wait_for_address(b, 3, 0x1'0000'0005ll, 0), ks::kTimedOut);
+    CHECK_EQ(ks::wait_for_address(b + 4, 3, 1, 0), ks::kInvalidAddress);
+    end();
+}
+
+// A lock or condition inside a null object is the game's error (InvalidCurrentMemory), not a crash of the host.
+NXTEST(words_in_the_null_pages_are_refused) {
+    begin();
+    CHECK_EQ(ks::wait_for_address(0x10, 2, 0, 0), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::signal_to_address(0x10, 1, 0, 1), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::signal_to_address(0x10, 0, 0, 1), ks::kOk);        // does not read the word
+    CHECK_EQ(ks::arbitrate_lock(1, 0x10, 2), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::arbitrate_unlock(0x10), ks::kInvalidCurrentMemory);
+    alignas(4) uint32_t w = 0;
+    CHECK_EQ(ks::wait_process_wide_key(0x10, addr_of(&w), 1, 0), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::wait_process_wide_key(addr_of(&w), 0x10, 1, 0), ks::kInvalidCurrentMemory);
     end();
 }
 
