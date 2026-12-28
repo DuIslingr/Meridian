@@ -95,6 +95,7 @@ Authors: leitoga
 | [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | 5756970ce: saving a very large pipeline cache |
 | [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | MIT | 8dc6d0c59: Reflex timings on old NVIDIA drivers |
 | [sostenesfreitas/ocarina-recomp](https://github.com/sostenesfreitas/ocarina-recomp) | GPL-3.0-or-later | da26a8726: quarantine of pipelines that crash the driver's compiler |
+| [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | 6918a9e05: a lost GPU reported to the game (as a setting) |
 
 ## Ideas, without code
 

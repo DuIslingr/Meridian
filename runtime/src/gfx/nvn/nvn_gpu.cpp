@@ -1477,6 +1477,12 @@ void finish() {
     });
 }
 
+bool lost_for_game(uint64_t serial) {
+    if (!g || !g->dev->device_lost() || g->completed.load() >= serial) return false;
+    static const bool report = nxrt::config_get_str("nvn", "gpu_lost", "hide") == "report";
+    return report;
+}
+
 bool serial_done(uint64_t serial) {
     if (!g || !serial) return true;
     if (g->dev->device_lost()) return true;

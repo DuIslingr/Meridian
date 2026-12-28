@@ -351,6 +351,7 @@ NVNwindowAcquireTextureResult acquire_texture(be::Window* w, NVNsync* sync, int*
         return on;
     }();
     if (slot_serial && wait_on) be::gpu::wait_serial(slot_serial, UINT64_MAX);
+    if (be::gpu::lost_for_game()) return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR;
     if (index) *index = slot;
     if (be::Sync* s = be::host_of<be::Sync>(sync)) {
         const uint64_t ser = nvn2_sync_scope() ? slot_serial : be::gpu::last_serial();
@@ -412,7 +413,7 @@ NVNqueueAcquireTextureResult nvnQueueAcquireTexture(NVNqueue* queue, NVNwindow* 
 }
 
 NVNqueueGetErrorResult nvnQueueGetError(NVNqueue*, NVNqueueErrorInfo*) {
-    return NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
+    return be::gpu::lost_for_game() ? NVN_QUEUE_GET_ERROR_RESULT_GPU_ERROR_UNKNOWN : NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
 }
 
 size_t nvnQueueGetTotalCommandMemoryUsed(NVNqueue*) { return 0; }
@@ -464,11 +465,13 @@ NVNsyncWaitResult nvnSyncWait(const NVNsync* sync, uint64_t timeout_ns) {
     const be::Sync* s = be::host_of<be::Sync>(sync);
     if (!s || !s->armed.load()) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     const uint64_t serial = s->serial.load();
+    if (serial && be::gpu::lost_for_game(serial)) return NVN_SYNC_WAIT_RESULT_FAILED;
     if (serial == 0 || be::gpu::serial_done(serial)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     const auto t0 = GuestNvnProf::clk::now();
     const bool ok = be::gpu::wait_serial(serial, timeout_ns);
     t_gprof.sync_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(GuestNvnProf::clk::now() - t0).count();
     ++t_gprof.syncs;
+    if (be::gpu::lost_for_game(serial)) return NVN_SYNC_WAIT_RESULT_FAILED;      // lost while it waited
     return ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
 }
 
