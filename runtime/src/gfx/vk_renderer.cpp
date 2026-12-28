@@ -760,8 +760,9 @@ Renderer::~Renderer() {
     }
 }
 
-bool Renderer::begin_frame(FrameInfo* out) {
+bool Renderer::begin_frame(FrameInfo* out, void (*before_wait)()) {
     Impl& s = *impl_;
+    const auto will_wait = [&] { if (before_wait) std::exchange(before_wait, nullptr)(); };
     if (s.in_frame) end_frame();   // a forgotten end_frame must not wedge the slot
     if (s.dev->device_lost() || s.broken) {
         s.st.skipped++;
@@ -791,6 +792,7 @@ bool Renderer::begin_frame(FrameInfo* out) {
     if (s.kind != extras::OutputKind::Sdr8 && extras::hdr_state().metadata_serial != s.md_serial) s.apply_hdr_metadata();   // the game declared new levels
 
     Impl::Slot& slot = s.slots[s.cur_slot];
+    if (vkGetFenceStatus(s.vk(), slot.fence) == VK_NOT_READY) will_wait();
     for (;;) {
         if (s.dev->device_lost()) { s.st.skipped++; return false; }
         const VkResult fr = vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, 2000000000ull);
@@ -809,11 +811,14 @@ bool Renderer::begin_frame(FrameInfo* out) {
         const auto t0 = std::chrono::steady_clock::now();
         uint64_t timeouts = 0;
         VkResult r = VK_TIMEOUT;
+        uint64_t timeout = before_wait ? 0 : 2000000000ull;      // a look first: only a real wait is announced
         for (;;) {
             if (s.dev->device_lost()) { s.st.skipped++; return false; }
-            r = vkAcquireNextImageKHR(s.vk(), s.swapchain, 2000000000ull, slot.acquire, VK_NULL_HANDLE, &idx);
-            if (r != VK_TIMEOUT) break;
-            ++timeouts;
+            r = vkAcquireNextImageKHR(s.vk(), s.swapchain, timeout, slot.acquire, VK_NULL_HANDLE, &idx);
+            if (r != VK_TIMEOUT && r != VK_NOT_READY) break;
+            if (timeout) ++timeouts;
+            will_wait();
+            timeout = 2000000000ull;
         }
         const double acq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (timeouts > 0 || acq_ms >= 100.0) {

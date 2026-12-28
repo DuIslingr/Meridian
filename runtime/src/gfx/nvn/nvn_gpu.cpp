@@ -1560,7 +1560,9 @@ int presents_since(uint64_t serial);   // below, beside the frame history
 bool wait_serial(uint64_t serial, uint64_t timeout_ns) {
     if (!g || !serial || g->dev->device_lost() || serial_done(serial)) return true;
     if (timeout_ns == 0) return false;
-    want_flush(serial);
+    // The render thread flushes at the request of others; its own wait would be for work it still holds.
+    if (!on_render_thread()) want_flush(serial);
+    else if (serial > g->flushed) flush_batch();
     NXFT("sync.wait");
     nxrt::HitchTimer ht(nxrt::kHpGameSyncWait);
     g_wait_serial.store(serial);

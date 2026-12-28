@@ -143,8 +143,9 @@ void present_on_render_thread(Window* w, int index, bool again) {
     // the frame loop instead of depending on a signal only its previous call could have sent (the Switch 1 port's movie_tick).
     { NXFT("present.movie_tick"); media::movie_tick(); }
     if (!again) { NXFT("present.cheats"); nxrt::cheats::tick(); }
-    if (!rend || !pp) return;
-    { NXFT("present.tex"); if (!tex_gpu(t)) return; }
+    // With [nvn] submit_batch = frame the game's work waits for this present: a present that is left out, or has to wait, sends it on its own.
+    if (!rend || !pp) return submit_recorded();
+    { NXFT("present.tex"); if (!tex_gpu(t)) return submit_recorded(); }
     extras::pace_note_present();
     uint64_t frame_wait = 0;
     double frame_rate = 0;
@@ -171,7 +172,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
         }
     }
     gfx::FrameInfo fi;
-    { NXFT("present.acquire"); nxrt::HitchTimer ht(nxrt::kHpRenderAcquire); if (!rend->begin_frame(&fi)) return; }
+    { NXFT("present.acquire"); nxrt::HitchTimer ht(nxrt::kHpRenderAcquire); if (!rend->begin_frame(&fi, &submit_recorded)) return submit_recorded(); }
     ft::frame();
     Frame f;
     f.cb = fi.cmd;
