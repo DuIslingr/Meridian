@@ -168,7 +168,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[upscale] ffx_vk_linux` | empty | `runtime/src/gfx/extras/temporal_ffx.cpp` |
 | `[upscale] fsr4_model` | empty | `runtime/src/gfx/extras/temporal_ffx.cpp` |
 | `[upscale] fsr_dll_dir` | empty | `runtime/src/gfx/extras/temporal_ffx.cpp` |
-| `[upscale] fsr_follow_size` | `false` | `runtime/src/gfx/extras/temporal_ffx.cpp` |
+| `[upscale] fsr_follow_size` | `false` (FSR 4: always on) | `runtime/src/gfx/extras/temporal_ffx.cpp` |
 | `[upscale] fsr_version` | `3.1` | `runtime/src/gfx/extras/temporal_ffx.cpp` |
 | `[upscale] pin_render_scale` | `0` | `runtime/src/services/fs.cpp` |
 | `[upscale] pin_render_size` | `0` | `runtime/src/services/fs.cpp` |

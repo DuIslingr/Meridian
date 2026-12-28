@@ -1476,11 +1476,10 @@ void cmd_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags src_stage, Vk
     g_barrier(cb, src_stage, dst_stage, flags, mem_n, mem, buf_n, bufs, img_n, imgs);
 }
 
-#ifdef _WIN32
-constexpr bool kFsr4AlwaysFollowsSize = true;    // amdvlk (above)
-#else
-constexpr bool kFsr4AlwaysFollowsSize = false;   // RADV: [upscale] fsr_follow_size only
-#endif
+// AMD's FSR 4.1.2 cannot change the input size of a context. Some switches later it records a barrier for an image it never made: amdvlk
+// loses the device, RADV crashes in vkCmdPipelineBarrier. On RADV through ffx-vk-linux, 1280x720 <-> 960x540 into 1920x1080 crashed five runs
+// of five within 1500 frames; one context per size went through 9000 switches. So every system has one context per size with FSR 4.
+constexpr bool kFsr4AlwaysFollowsSize = true;
 
 // The vkDeviceProcAddr handed to FidelityFX. With barrier_check = 0 (the default) every function is passed through
 // (vkCmdPipelineBarrier / vkCreateImage / vkDestroyImage go through a wrapper that only forwards). The amdvlk diagnostics
@@ -1569,9 +1568,8 @@ public:
         // HANDOVER 95.19: the game's dynamic resolution changes the input size every few dozen frames, and FSR 4.1.2 on
         // amdvlk dies on the barrier it records a few milliseconds after such a change (docs/handover/41 95.10). The NS1
         // recomp never sees that because it tears the FidelityFX context down whenever the size changes; [upscale]
-        // fsr_follow_size does the same here. Always enable per-size isolation for FSR 4.x to protect amdvlk.
-        // Linux (RADV through ffx-vk-linux) has no amdvlk: there only the key turns it on, as up to six FSR 4 contexts would
-        // otherwise be alive at once (about 300 MB each at 4K).
+        // fsr_follow_size does the same here, and FSR 4 always has it (kFsr4AlwaysFollowsSize). A context is only made for a size the
+        // game really uses, about 300 MB each at 4K, at most kSlots of them.
         const std::string want_v = effective_want_version();
         const bool fsr4 = (!want_v.empty() && want_v[0] == '4') || version_.rfind("FSR 4", 0) == 0;
         const bool follow_size = nxrt::config_get_bool("upscale", "fsr_follow_size", false) || (kFsr4AlwaysFollowsSize && fsr4);
@@ -1594,7 +1592,11 @@ public:
         if (cur_slot_ < slots_.size()) {
             Slot& cs = slots_[cur_slot_];
             if (cs.fresh) { cs.fresh = false; force_reset = true; }
+            // Back at a size used before: that context's history is from when the game left it, and would show as ghosts.
+            if (cs.used_last + 1 != frame_no_) force_reset = true;
+            cs.used_last = frame_no_;
         }
+        ++frame_no_;
         if (!follow_size && (!ctx_ || f.render.width > max_render_.width || f.render.height > max_render_.height || f.out.width != max_out_.width ||
                              f.out.height != max_out_.height)) {
             if (!make(f.render, f.out)) {
@@ -1604,7 +1606,8 @@ public:
             if (kFsr4AlwaysFollowsSize && version_.rfind("FSR 4", 0) == 0 && !follow_size_active_) {
                 // Provider resolved to FSR 4.x even without an explicit fsr_version = 4*: isolate future resizes immediately.
                 follow_size_active_ = true;
-                slots_.push_back(Slot{ctx_, f.render, f.out, ++slot_tick_});
+                slots_.push_back(Slot{ctx_, f.render, f.out, ++slot_tick_, false, frame_no_ - 1});
+                force_reset = true;
                 ctx_ = nullptr;
                 active_ = &slots_.back().ctx;
             }
@@ -1795,6 +1798,7 @@ private:
         VkExtent2D render = {}, out = {};
         uint64_t used = 0;
         bool fresh = true;   // no history yet: the first dispatch into a new context must reset
+        uint64_t used_last = 0;   // frame_no_ of its last dispatch
     };
     // Which slot the dispatch is about to use, as an index because slots_ can reallocate. -1 = the single ctx_.
     size_t cur_slot_ = static_cast<size_t>(-1);
@@ -1856,6 +1860,7 @@ private:
     }
 
     uint64_t slot_tick_ = 0;
+    uint64_t frame_no_ = 1;     // dispatches so far
     uint32_t seen_gen_ = 0;
     bool follow_size_active_ = false;
     bool inverted_ = true;      // the depth direction the contexts were made for
