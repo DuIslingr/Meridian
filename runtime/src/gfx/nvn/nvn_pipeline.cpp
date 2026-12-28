@@ -2221,8 +2221,12 @@ void pool_textures_to_prepare(TexturePool* tp, std::vector<Texture*>& out) {
         for (const Ref<Texture>& t : r.watch) look(t.get());
     }
     // not ready now (the replay leaves an attachment of the open pass as it is): looked at again next time
-    r.watch.clear();
-    for (size_t i = first; i < out.size(); ++i) r.watch.push_back(Ref<Texture>::share(out[i]));
+    // The new list takes its references before the old one lets go: a texture the game finalized and unregistered can be held by the old list
+    // alone (fefw-recomp 02ed84a: written after the free, heap corruption 20 to 100 minutes in).
+    std::vector<Ref<Texture>> watch;
+    watch.reserve(out.size() - first);
+    for (size_t i = first; i < out.size(); ++i) watch.push_back(Ref<Texture>::share(out[i]));
+    r.watch.swap(watch);
 }
 
 bool pool_state_moved(TexturePool* tp, SamplerPool* sp) {

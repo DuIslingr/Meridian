@@ -2063,7 +2063,8 @@ struct MirrorCapture {
     uint64_t done = 0;                   // completed_serial() before the copies: GPU writes of later submissions are not in the bytes
     std::vector<CapArena*> arenas;
     std::vector<CapRun> runs;
-    std::vector<std::pair<Mirror*, uint64_t>> lost;   // pages that did not fit: no longer current in the copy
+    struct Lost { Mirror* m; uint64_t id, page; };      // by pointer and id: the mirror can be gone by the time the capture is replayed
+    std::vector<Lost> lost;   // pages that did not fit: no longer current in the copy
     int64_t ns = 0;
     ~MirrorCapture() {
         for (CapArena* a : arenas) arena_put(a);
@@ -2109,7 +2110,7 @@ std::shared_ptr<void> mirror_capture_take() {
                 if (a) cap->arenas.push_back(a);
             }
             if (!a) {
-                for (size_t k = i; k < j; ++k) cap->lost.emplace_back(mp, pages[k]);
+                for (size_t k = i; k < j; ++k) cap->lost.push_back({mp, m.cap_id, pages[k]});
                 i = j;
                 continue;
             }
@@ -2201,7 +2202,7 @@ void mirror_capture_begin(Frame& f) {
             g_cap_poll += static_cast<int64_t>(r.hi - r.lo);
         }
         for (const auto& l : cap->lost)
-            if (mirror_alive(l.first, l.first->cap_id)) mem::ww::release_written(l.first->ww, l.second);
+            if (mirror_alive(l.m, l.id)) mem::ww::release_written(l.m->ww, l.page);
         if (!cap->arenas.empty()) {
             auto arenas = std::make_shared<std::vector<CapArena*>>(std::move(cap->arenas));
             defer_destroy([arenas] { for (CapArena* a : *arenas) arena_put(a); });
@@ -2870,6 +2871,7 @@ void mirror_destroy(PoolGpu* p) {
     p->mirror = nullptr;
     out_unregister(m);
     std::erase_if(g_cap_nowb, [m](const CapWrite& w) { return w.m == m; });
+    std::erase_if(g_cap_wr, [m](const CapWrite& w) { return w.m == m; });   // the address may be a new mirror's soon
     std::erase_if(g_shapes, [m](const ShapeRange& s) { return s.m == m; });
     wb_forget(m);
     std::unique_lock<std::mutex> cap_lk(g_cap_mu);
