@@ -592,7 +592,14 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkValidationFeaturesEXT vfeat = {VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
     vfeat.enabledValidationFeatureCount = 1;
     vfeat.pEnabledValidationFeatures = enables;
-    const bool vfeat_ok = validation_ && has_iext(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+    bool vfeat_ok = false;
+    if (validation_) {   // the layer's own extension: the list without a layer name does not have it
+        uint32_t cnt = 0;
+        vkEnumerateInstanceExtensionProperties(kValidationLayer, &cnt, nullptr);
+        std::vector<VkExtensionProperties> lexts(cnt);
+        vkEnumerateInstanceExtensionProperties(kValidationLayer, &cnt, lexts.data());
+        for (const auto& e : lexts) vfeat_ok |= !std::strcmp(e.extensionName, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+    }
     if (vfeat_ok) inst_exts.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
     std::vector<std::string> ngx_iexts;
 #ifndef _WIN32

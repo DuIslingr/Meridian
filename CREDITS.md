@@ -77,6 +77,9 @@ Authors: leitoga
 | [seedds/nxnative](https://github.com/seedds/nxnative) | MIT | Opus handling, used by the Xenoblade game modules |
 | [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp) | GPL-3.0-or-later | 30674ac9e: masked clears built for the pass's real formats |
 | [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0-or-later | 4085c9a: sample count of passes without a first colour target |
+| [OpenSmash-Ultimate/ssbu-recomp](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | GPL-3.0-or-later | edb7f65c: order between a texture clear and what follows |
+| [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 04a8bc894f: ClearTexture keeps to its region and channel mask |
+| [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | 67713f642: vertex strides set again after a pipeline of the back end's own |
 
 ## Ideas, without code
 

@@ -329,7 +329,9 @@ struct BoundDynState {
     }
 };
 BoundDynState g_bound_dyn;
+bool g_vb_bound_in_cb = false;        // the command buffer has vertex strides (vkCmdBindVertexBuffers2): dynamic, and gone after a pipeline without them
 inline void invalidate_bound_state() {
+    g_vb_bound_in_cb = false;
     g_bound_ds_cb = VK_NULL_HANDLE;
     g_bound_ds_layout = VK_NULL_HANDLE;
     for (VkDescriptorSet& d : g_bound_ds) d = VK_NULL_HANDLE;
@@ -598,7 +600,6 @@ VkImageLayout depth_pass_layout(bool depth_ro, bool depth_general) {
            : depth_general ? VK_IMAGE_LAYOUT_GENERAL
                            : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 }
-bool g_vb_bound_in_cb = false;        // vkCmdBindVertexBuffers2 was called in this command buffer (dynamic strides need one)
 
 // [nvn] trace_frame = N (NXRT_NVN_TRACE_FRAME): every draw, clear, copy and dispatch of the frame that is presented as number N is logged
 // at Info ("trace ..." lines): programs, render targets, sampled textures, blend and depth state. For finding out what a frame does.
@@ -7494,6 +7495,16 @@ VkClearRect full_rect() {
     return r;
 }
 
+// A pipeline of the back end's own was bound: the next draw binds its own again, with every dynamic state that pipeline did not have.
+void forget_bound_pipeline() {
+    g_bound_pipeline = VK_NULL_HANDLE;
+    invalidate_bound_state();
+    g_dirty = kAllDirty;
+    g_vb_dirty_mask = 0xFFFF;
+    g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    g_restart_valid = false;
+}
+
 void do_clear_color(const P_ClearColor& p) {
     if (g_trace) {   // the value (as floats for kind 0, else as words) and the rectangle the clear covers (the scissor when one is set)
         char a[96], v[96];
@@ -7521,12 +7532,7 @@ void do_clear_color(const P_ClearColor& p) {
             static bool noted = false;
             if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: ClearColor with a partial channel mask (first): rt%u mask %x, drawn with that colour write mask", p.target, p.mask); }
             counters().clears.fetch_add(1, std::memory_order_relaxed);
-            g_bound_pipeline = VK_NULL_HANDLE;
-            invalidate_bound_state();
-            g_dirty = kAllDirty;
-            g_vb_dirty_mask = 0xFFFF;
-            g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;   // binding a pipeline without these dynamic states invalidates them
-            g_restart_valid = false;
+            forget_bound_pipeline();
             return;
         }
         note_unsupported("ClearColor with a partial channel mask (all channels are cleared)");
@@ -7558,12 +7564,7 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
             static bool noted = false;
             if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: ClearDepthStencil with a partial stencil mask (first): mask %x, drawn with that stencil write mask", p.stencil_mask); }
             counters().clears.fetch_add(1, std::memory_order_relaxed);
-            g_bound_pipeline = VK_NULL_HANDLE;
-            invalidate_bound_state();
-            g_dirty = kAllDirty;
-            g_vb_dirty_mask = 0xFFFF;
-            g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;   // binding a pipeline without these dynamic states invalidates them
-            g_restart_valid = false;
+            forget_bound_pipeline();
             return;
         }
         note_unsupported("ClearDepthStencil with a partial stencil mask (the whole stencil is cleared)");
@@ -7585,6 +7586,59 @@ SubRes sub_of(const TextureViewInfo& v, bool has_view) {
     return s;
 }
 
+// ClearTexture of a rectangle or of some channels: vkCmdClearColorImage knows neither, so the levels' layers are rendered to, one pass each.
+// False (nothing was recorded): the texture cannot be an attachment.
+bool clear_texture_part(Texture* t, uint32_t level, uint32_t first, uint32_t count, VkRect2D rect, uint32_t mask, uint32_t kind, const uint32_t value[4]) {
+    if (!tex_is_attachment(t)) return false;
+    const bool depth = tex_is_depth(t);
+    std::vector<VkImageView> views(count);
+    for (uint32_t i = 0; i < count; ++i)
+        if (!(views[i] = tex_attachment_view(t, level, first + i, 1, VK_FORMAT_UNDEFINED, true))) return false;
+    const VkFormat fmt = tex_attachment_format(t, VK_FORMAT_UNDEFINED, true);
+    const bool stencil = (tex_aspect(t) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    const bool draw = !depth && mask != 0xf;
+    if (draw) {
+        if (!g_mask_ready) { g_mask_ok = g_mask.init(device()); g_mask_ready = true; }
+        if (!g_mask_ok) return false;
+    }
+    const VkExtent3D e = tex_image_extent(t, level);
+    const VkImageLayout layout = depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    tex_transition(t, *F, layout);
+    tex_mark_gpu_written(t);
+    bool done = true;
+    for (VkImageView v : views) {
+        VkRenderingAttachmentInfo at = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        at.imageView = v;
+        at.imageLayout = layout;
+        at.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {e.width, e.height}};
+        ri.layerCount = 1;
+        if (depth) {
+            if (tex_aspect(t) & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &at;
+            if (stencil) ri.pStencilAttachment = &at;
+        } else {
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &at;
+        }
+        vkCmdBeginRendering(F->cb, &ri);
+        if (draw) {
+            done &= g_mask.record(F->cb, &fmt, 1, VK_FORMAT_UNDEFINED, false, 0, mask, kind, value, rect, static_cast<uint32_t>(vk_sample_count(t->b.samples)));
+        } else {
+            VkClearAttachment ca = {};
+            ca.aspectMask = tex_aspect(t);
+            if (depth) std::memcpy(&ca.clearValue.depthStencil.depth, value, 4);
+            else std::memcpy(ca.clearValue.color.uint32, value, 16);
+            const VkClearRect cr = {rect, 0, 1};
+            vkCmdClearAttachments(F->cb, 1, &ca, 1, &cr);
+        }
+        vkCmdEndRendering(F->cb);
+    }
+    if (draw) forget_bound_pipeline();
+    return done;
+}
+
 void do_clear_texture(const P_ClearTexture& p) {
     Texture* t = p.tex;
     if (!t || !tex_gpu(t)) return;
@@ -7600,25 +7654,48 @@ void do_clear_texture(const P_ClearTexture& p) {
         TRACE("clear texture %s kind %u value %s", tex_desc(p.tex, a, sizeof a), p.kind, v);
     }
     end_pass();
+    const bool depth = tex_is_depth(t), volume = t->b.target == NVN_TEXTURE_TARGET_3D;
+    // the channels the format has: a mask with all of them is a whole clear
+    const uint32_t have = depth || !t->fmt || t->fmt->channels >= 4 ? 0xfu : (1u << std::max<uint32_t>(1, t->fmt->channels)) - 1u;
+    const uint32_t mask = depth ? 0xfu : p.mask & have;
+    if (!mask) return;
     SubRes s = sub_of(p.view, p.has_view);
-    tex_ensure_current(t, *F);
-    tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    tex_mark_gpu_written(t);
+    const VkExtent3D ie = tex_image_extent(t, s.level);
+    uint32_t first = s.layer, count;                    // layers, or slices of a 3D texture
+    const uint32_t all = volume ? std::max<uint32_t>(1, ie.depth) : tex_layers(t);
+    if (p.has_view && p.view.has_layers) count = p.view.num_layers == 0 && first < all ? all - first : static_cast<uint32_t>(std::max(1, p.view.num_layers));
+    else count = all;
+    VkRect2D rect = {{0, 0}, {ie.width, ie.height}};
     if (p.has_region) {
-        const VkExtent3D e = tex_extent(t, s.level);
-        if (p.region.x != 0 || p.region.y != 0 || (p.region.w && static_cast<uint32_t>(p.region.w) < e.width) || (p.region.h && static_cast<uint32_t>(p.region.h) < e.height))
-            note_unsupported("ClearTexture of a sub-region (the whole level is cleared)");
+        const float sc = tex_scale(t);
+        const auto edge = [sc](int64_t v, uint32_t max) { return static_cast<int32_t>(std::clamp<int64_t>(std::llround(static_cast<double>(v) * sc), 0, max)); };
+        const int32_t x0 = edge(p.region.x, ie.width), y0 = edge(p.region.y, ie.height);
+        const int32_t x1 = edge(static_cast<int64_t>(p.region.x) + p.region.w, ie.width), y1 = edge(static_cast<int64_t>(p.region.y) + p.region.h, ie.height);
+        if (x1 <= x0 || y1 <= y0) return;
+        rect = {{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
+        first += static_cast<uint32_t>(std::max(0, p.region.z));
+        count = static_cast<uint32_t>(std::max(1, p.region.d));
     }
-    VkImageSubresourceRange rng = {tex_aspect(t), s.level, 1, s.layer, p.has_view && p.view.has_layers ? (p.view.num_layers == 0 && s.layer < tex_layers(t) ? tex_layers(t) - s.layer : static_cast<uint32_t>(std::max(1, p.view.num_layers))) : tex_layers(t)};
-    if (tex_is_depth(t)) {
-        VkClearDepthStencilValue v = {};
-        std::memcpy(&v.depth, &p.value[0], 4);
-        vkCmdClearDepthStencilImage(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rng);
-    } else {
-        VkClearColorValue v = {};
-        std::memcpy(v.uint32, p.value, 16);
-        vkCmdClearColorImage(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rng);
+    if (first >= all) return;
+    count = std::min(count, all - first);
+    const bool whole = rect.offset.x == 0 && rect.offset.y == 0 && rect.extent.width == ie.width && rect.extent.height == ie.height && (!volume || (first == 0 && count == all));
+    tex_ensure_current(t, *F);
+    if ((whole && mask == have) || !clear_texture_part(t, s.level, first, count, rect, mask, p.kind, p.value)) {
+        if (!whole || mask != have) note_unsupported("ClearTexture of a part of a texture that cannot be rendered to (the whole level is cleared)");
+        tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        tex_mark_gpu_written(t);
+        VkImageSubresourceRange rng = {tex_aspect(t), s.level, 1, volume ? 0 : first, volume ? 1 : count};
+        if (depth) {
+            VkClearDepthStencilValue v = {};
+            std::memcpy(&v.depth, &p.value[0], 4);
+            vkCmdClearDepthStencilImage(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rng);
+        } else {
+            VkClearColorValue v = {};
+            std::memcpy(v.uint32, p.value, 16);
+            vkCmdClearColorImage(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rng);
+        }
     }
+    memory_barrier(F->cb);     // what follows may sample, copy or clear it again without a layout change
     counters().clears.fetch_add(1, std::memory_order_relaxed);
     gstamp("clear texture");
 }

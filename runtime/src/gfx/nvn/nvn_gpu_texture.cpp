@@ -1809,6 +1809,7 @@ static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gf
                                     : VK_FILTER_NEAREST;
         vkCmdBlitImage(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ni.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()),
                        regions.data(), filter);
+        memory_barrier(f.cb);      // the image stays in the layout of the blit: a copy or clear that follows needs no layout change
         nl = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     }
     gfx::Image old = g->img;
@@ -2550,6 +2551,11 @@ VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint
 VkFormat tex_attachment_format(Texture* t, VkFormat view_format, bool keep_format) {
     TexGpu* g = tex_or_null(t);
     return g ? attachment_format_of(*g, promoted_view_format(*g, view_format), keep_format) : VK_FORMAT_UNDEFINED;
+}
+
+bool tex_is_attachment(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    return g && (g->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
 }
 
 bool tex_has_storage(Texture* t) {
