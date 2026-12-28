@@ -1506,8 +1506,11 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     if (!any || extent.width == UINT32_MAX) return false;
     P.extent = extent;
     P.game_extent = game_extent;
-    P.samples = std::max<uint32_t>(1, S.color_tex[0] ? static_cast<uint32_t>(S.color_tex[0]->b.samples) : 1);
-    if (P.samples == 0) P.samples = 1;
+    // The attachments of a pass share one sample count: the first one there is says it (a shadow or depth pre-pass has only the depth target).
+    const Texture* sampled = have_depth ? dt : nullptr;
+    for (uint32_t i = S.ncolor; i-- > 0;)
+        if (colors[i].imageView) sampled = S.color_tex[i].get();
+    P.samples = sampled ? static_cast<uint32_t>(vk_sample_count(sampled->b.samples)) : 1u;
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, extent};
     uint32_t layer_count = UINT32_MAX;     // layered rendering: the layers every attachment has in common
@@ -1519,7 +1522,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     uint32_t last = 0;
     for (uint32_t i = 0; i < S.ncolor; ++i)
         if (colors[i].imageView) last = i + 1;
-    ri.colorAttachmentCount = S.ncolor;
+    ri.colorAttachmentCount = P.ncolor;
     ri.pColorAttachments = colors;
     if (have_depth) {
         ri.pDepthAttachment = &depth;
@@ -7514,7 +7517,7 @@ void do_clear_color(const P_ClearColor& p) {
         // vkCmdClearAttachments ignores the colour write mask: a masked clear is a draw with that mask
         if (!g_mask_ready) { g_mask_ok = g_mask.init(device()); g_mask_ready = true; }
         const VkClearRect cr = full_rect();
-        if (g_mask_ok && g_mask.record(F->cb, P.color_fmt[p.target], P.ncolor, p.target, p.mask, p.kind, p.value, cr.rect, P.samples)) {
+        if (g_mask_ok && g_mask.record(F->cb, P.color_fmt, P.ncolor, P.depth_fmt, P.has_stencil, p.target, p.mask, p.kind, p.value, cr.rect, P.samples)) {
             static bool noted = false;
             if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: ClearColor with a partial channel mask (first): rt%u mask %x, drawn with that colour write mask", p.target, p.mask); }
             counters().clears.fetch_add(1, std::memory_order_relaxed);
