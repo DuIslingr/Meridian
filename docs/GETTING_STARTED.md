@@ -48,7 +48,7 @@ recompiler's fixes. Then look at these:
 
 - **Xenoblade games:** call `nxrt::monolith::install_archives()` in `register_game` and link `nxrt_monolith`. The archives are not in the base any more.
 - **`Info::settings_section`:** the ini section of the game's own settings.
-- **`Info::merged_addons`, `Info::other_editions`:** add-on content the edition already contains, and program ids whose saves and mods also count.
+- **`Info::merged_addons`, `Info::other_editions`:** add-on content the edition already contains, and program ids of other editions, whose mods are for this game too.
 - **Sliders of the settings menu** for one game's values come from the port.
 - **A game that uses the Switch 1's texture layout on the Switch 2** (all four Xenoblade games) needs `[nvn] gob_switch1=1`.
 - `nxrt::host::run` replaces the port's own start code. A port can keep its own.
