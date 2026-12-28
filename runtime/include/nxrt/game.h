@@ -63,6 +63,8 @@ struct Info {
                                             // the frame limiter holds it to this rate / the NVN window's present interval (60: interval 2 is
                                             // 30 fps), as the console's display does ([nvn] present_interval_hz, gfx/nvn/nvn_present.cpp). 0 = off
 
+    int scene_lines = 720;                  // the height of the game's 3D scene when it is told the display is 4K: 720 (then enlarged to 1080) or 1080
+                                            // (then enlarged to 2160); [upscale] render_quality scales from it (nxrt/render_quality.h)
     int max_fps = 0;                        // the game module can raise the game's rate up to this at the right speed ([play] max_fps). 0 = it cannot
 
     // MenuHide bits. The default leaves out what only works when the port supports it; a port that does clears the bit.

@@ -1403,9 +1403,9 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                                                      : nvn::render_quality_live_supported());
         if (card_choice("game_res", is_dlss ? "DLSS 模式" : is_off ? "渲染分辨率" : "超分模式",
                         is_dlss ? "DLSS mode" : is_off ? "Render resolution" : "Upscaler mode",
-                        "3D 场景按输出分辨率的百分比渲染，再放大到输出；百分比越低越快、越模糊。分辨率固定，不会动态下降。各固定档位点「应用并保存」后实时生效；「主机原版」= 游戏自己的动态 720p（需重启生效）。",
+                        "3D 场景按输出分辨率的百分比渲染，再放大到输出；百分比越低越快、越模糊。分辨率固定，不会动态下降。各固定档位点「应用并保存」后实时生效；「主机原版」= 游戏自己的动态分辨率（需重启生效）。",
                         "The 3D scene renders at this share of the output and is brought up to it: lower is faster and softer. The resolution "
-                        "stays fixed (no dynamic drops). Fixed presets apply live; Console = the game's own dynamic 720p (restart).",
+                        "stays fixed (no dynamic drops). Fixed presets apply live; Console = the game's own dynamic size (restart).",
                         &g3d.res_preset, mzh, men, kGameResCount, !rq_live, rq_live)) {
             mark(p);
         }
@@ -1419,8 +1419,9 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                 const int in_h = static_cast<int>(std::llround(prev_out_h * share * 0.5) * 2);
                 std::snprintf(line, sizeof line, tr("渲染 %dx%d -> 输出 %dx%d（输出分辨率见「显示」页）", "Renders %dx%d -> output %dx%d (output resolution: Display page)"), in_w, in_h, prev_out_w, prev_out_h);
             } else {
-                std::snprintf(line, sizeof line, "%s", tr("渲染 最高 1280x720（游戏动态分辨率）-> 1920x1080 -> 窗口",
-                                                         "Renders up to 1280x720 (the game's dynamic resolution) -> 1920x1080 -> the window"));
+                const bool big = game::info().scene_lines >= 1080;
+                std::snprintf(line, sizeof line, tr("渲染 最高 %s（游戏动态分辨率）-> %s -> 窗口", "Renders up to %s (the game's dynamic resolution) -> %s -> the window"),
+                              big ? "1920x1080" : "1280x720", big ? "3840x2160" : "1920x1080");
             }
             ImGui::TextDisabled("%s", line);
         }

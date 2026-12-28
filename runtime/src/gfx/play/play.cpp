@@ -492,7 +492,7 @@ namespace {
 Game3dSettings hydrate_game3d_from_config() {
     Game3dSettings r;
     const std::string q = config_get_str("upscale", "render_quality", "");
-    r.res_preset = 0;   // native (100%) default when [upscale] render_quality is unset
+    r.res_preset = kRenderQualityCount - 1;   // unset: nothing scales the game's picture, so it is the console's own size
     for (int i = 0; i < kRenderQualityCount; ++i)
         if (q == kRenderQuality[i].key) r.res_preset = i;
     if (q.empty() && config_get_bool("upscale", "lock_render_size", false)) {   // set by hand: the nearest quality to the ini's scales

@@ -32,6 +32,7 @@
 #include "nxrt/extras.h"
 #include "nxrt/render_quality.h"
 #include "nxrt/ftrace.h"
+#include "nxrt/game.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
@@ -844,7 +845,7 @@ void ensure_quality_init() {
     }
     if (m) {
         double scene_d = 1.0, out_d = 1.0;
-        const bool fixed_tier = nxrt::render_quality_scales(*m, out_h, &scene_d, &out_d);
+        const bool fixed_tier = nxrt::render_quality_scales(*m, out_h, &scene_d, &out_d, nxrt::game::info().scene_lines);
         const float scene = fixed_tier ? normalize_scale(static_cast<float>(scene_d)) : 1.0f;
         const float out = fixed_tier ? normalize_scale(static_cast<float>(out_d)) : 1.0f;
         g_qs_cur_key = m->key;
@@ -1726,7 +1727,7 @@ bool set_render_quality_live_impl(int out_h, const char* quality_key) {
     const int target_h = (out_h >= 720 && out_h <= 2160) ? out_h : (has_pend ? g_qs_pend_out_h : g_qs_cur_out_h);
     if (target_h < 720 || target_h > 2160) return false;
     double scene_d = 1.0, out_d = 1.0;
-    if (!nxrt::render_quality_scales(*m, target_h, &scene_d, &out_d)) return false;
+    if (!nxrt::render_quality_scales(*m, target_h, &scene_d, &out_d, nxrt::game::info().scene_lines)) return false;
     g_qs_pend_bypass = false;
     g_qs_pend_key = m->key;
     g_qs_pend_out_h = target_h;

@@ -24,9 +24,15 @@ inline const RenderQualityMode* render_quality_mode(const char* key) {
     return nullptr;
 }
 
-// The scales a mode implies at output height out_h. False for the console mode (no scaling, no lock).
-inline bool render_quality_scales(const RenderQualityMode& m, int out_h, double* scene, double* out) {
+// The scales a mode implies at output height out_h. False for the console mode (no scaling, no lock). `scene_lines`: the height the game
+// draws its 3D scene at (game::Info::scene_lines). 720: the scene is enlarged to a 1080-line picture. 1080: everything up to 1080 lines is
+// the scene, and the picture it is enlarged to has the output's own height.
+inline bool render_quality_scales(const RenderQualityMode& m, int out_h, double* scene, double* out, int scene_lines = 720) {
     if (m.share <= 0.0 || out_h <= 0) return false;
+    if (scene_lines >= 1080) {
+        *scene = *out = out_h * m.share / scene_lines;
+        return true;
+    }
     *scene = out_h * m.share / 720.0;
     *out = out_h / 1080.0;
     return true;

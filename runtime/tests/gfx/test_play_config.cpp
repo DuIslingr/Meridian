@@ -1901,6 +1901,13 @@ NXTEST(render_quality_tuning_contract) {
     const nxrt::RenderQualityMode* con = nxrt::render_quality_mode("console");
     REQUIRE(con != nullptr);
     CHECK(!nxrt::render_quality_scales(*con, 2160, &scene, &out));
+    // a game that draws its scene at 1080 lines for a 4K display: half of the output is its own size
+    REQUIRE(nxrt::render_quality_scales(*nxrt::render_quality_mode("performance"), 2160, &scene, &out, 1080));
+    CHECK(std::fabs(scene - 1.0) < 1e-9);
+    CHECK(std::fabs(out - 1.0) < 1e-9);
+    REQUIRE(nxrt::render_quality_scales(*nat, 2160, &scene, &out, 1080));
+    CHECK(std::fabs(scene - 2.0) < 1e-9);
+    CHECK(std::fabs(out - 2.0) < 1e-9);
 
     // Regression guard for issue #39: game modules handling render_quality in-engine signal NVN to stay 1.0x.
     auto& t = nxrt::gfx::tuning();
