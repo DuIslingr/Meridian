@@ -1043,6 +1043,11 @@ bool physical_page_granted(uint64_t addr) {
     const uint64_t i = (addr - g) / mem::kPage;
     return (it->second >> i) & 1u;
 }
+
+void with_shared_memory_host(const KSharedMemory& s, const std::function<void(uint64_t host)>& fn) {
+    std::lock_guard lk(g_mu);   // map_shared_memory and unmap_shared_memory change s.host and release views under it
+    fn(s.host);
+}
 }  // namespace kernel
 
 }  // namespace nxrt

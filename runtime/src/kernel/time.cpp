@@ -62,7 +62,10 @@ std::atomic<int> g_tsc_stage{0};      // 0 unmeasured, 1 measuring, 2 first map,
 uint64_t g_cal_tsc = 0;
 int64_t g_cal_ns = 0;
 
+// The counter only reads less than the map's base when it started again (the PC slept, and its firmware reset it) or, by a few cycles, on
+// another core right after the map was made.
 uint64_t map_tick(const TscMap* m, uint64_t tsc) {
+    if (tsc < m->base_tsc) tsc = m->base_tsc;
     return m->base_tick + static_cast<uint64_t>((static_cast<unsigned __int128>(tsc - m->base_tsc) * m->mult) >> 64);
 }
 
@@ -142,6 +145,21 @@ void tsc_refine(const TscMap* m) {
     g_tsc_map.store(r, std::memory_order_release);     // the old map stays allocated: a reader may still hold it
     g_tsc_stage.store(3, std::memory_order_release);
 }
+
+// The TSC started again at a small number: without a new map the difference to the old base wraps, and the console's clock jumps by
+// centuries. The new map goes on from the monotonic clock, which does not count the sleep. A second is added because the two clocks drift
+// apart a little over a long session, and the tick must not go back.
+[[gnu::noinline]] uint64_t tsc_restarted(const TscMap* m, uint64_t tsc) {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    const TscMap* now = g_tsc_map.load(std::memory_order_acquire);
+    if (now != m) return map_tick(now, __rdtsc());        // another thread was first
+    g_tsc_stage.store(3, std::memory_order_release);      // no refinement over a span that holds the restart
+    auto* r = new TscMap{tsc, qpc_tick() + tick_hz(), m->mult};
+    g_tsc_map.store(r, std::memory_order_release);        // the old map stays allocated: a reader may still hold it
+    NXLOG_W("kernel", "system tick: the processor's counter started again (the PC slept): a new map from the monotonic clock");
+    return r->base_tick;
+}
 #endif
 }  // namespace
 
@@ -153,7 +171,9 @@ uint64_t system_tick() {
 uint64_t raw_system_tick() {
 #ifndef _WIN32
     if (const TscMap* m = g_tsc_map.load(std::memory_order_acquire)) {
-        const uint64_t t = map_tick(m, __rdtsc());
+        const uint64_t tsc = __rdtsc();
+        if (tsc < m->base_tsc && m->base_tsc - tsc > 1000000000ull) [[unlikely]] return tsc_restarted(m, tsc);
+        const uint64_t t = map_tick(m, tsc);
         // 60 s past the first map: measure the rate again over the whole span (once)
         if (t - m->base_tick > tick_hz() * 60 && g_tsc_stage.load(std::memory_order_relaxed) == 2) tsc_refine(m);
         return t;
@@ -161,6 +181,18 @@ uint64_t raw_system_tick() {
     return tick_slow();
 #else
     return qpc_tick();
+#endif
+}
+
+bool tsc_restart_for_test() {
+#ifndef _WIN32
+    const TscMap* m = g_tsc_map.load(std::memory_order_acquire);
+    if (!m) return false;
+    // as if the counter had stood far higher when the map was made
+    g_tsc_map.store(new TscMap{m->base_tsc + (uint64_t{1} << 50), m->base_tick, m->mult}, std::memory_order_release);
+    return true;
+#else
+    return false;
 #endif
 }
 

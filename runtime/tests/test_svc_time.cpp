@@ -8,13 +8,19 @@
 // file is still the placeholder they fail for that reason only.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
+#include "../src/services/services_internal.h"
 #include "../src/services/timezone.h"
+#include "nxrt/abi.h"
 #include "nxrt/config.h"
+#include "nxrt/memory.h"
 #include "nxrt/services.h"
+#include "nxrt/svc.h"
 #include "svc_test_util.h"
 
 NXTEST_GROUP(svc_time)
@@ -35,6 +41,10 @@ constexpr uint8_t kSourceId[16] = {'n', 'x', 'r', 't', '-', 's', 't', 'e', 'a', 
 int64_t host_unix() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
+int64_t raw_ticks_ns() {
+    const uint64_t t = kernel::system_tick(), hz = kernel::tick_hz();
+    return static_cast<int64_t>((t / hz) * 1000000000ull + (t % hz) * 1000000000ull / hz);
+}
 int64_t abs64(int64_t v) { return v < 0 ? -v : v; }
 
 // Ryujinx TimeSharedMemory.ReadObjectFromSharedMemory: live slot = off + 4 + pad + (index & 1) * size.
@@ -52,6 +62,30 @@ const uint8_t* shm_of(nxsvc::Session& st, uint64_t* size = nullptr) {
     if (!obj) return nullptr;
     if (size) *size = obj->size;
     return reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(obj->host));
+}
+
+// What XC3's library adds to its tick (src/services/time.cpp write_blocks): the steady clock block's internal offset, in ns.
+int64_t steady_minus_tick(const uint8_t* base) {
+    int64_t v = 0;
+    std::memcpy(&v, live_slot(base, 0x000, 4, 0x18), 8);
+    return v;
+}
+
+// The posix time the SDK's shared-memory reader gets from the clock context block at `off` (0x38 local, 0x80 network).
+int64_t shm_posix(const uint8_t* base, uint32_t off) {
+    int64_t offset = 0;
+    std::memcpy(&offset, live_slot(base, off, 4, 0x20), 8);
+    return offset + (raw_ticks_ns() + steady_minus_tick(base)) / 1000000000;
+}
+
+// Waits up to 5 s (the service checks every second) for that time to read `ahead` seconds ahead of `from()`.
+template <class F>
+bool shm_reaches(const uint8_t* base, uint32_t off, F from, int64_t ahead) {
+    for (int i = 0; i < 250; ++i) {
+        if (abs64(shm_posix(base, off) - from() - ahead) <= 3) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return false;
 }
 
 // Clears a zone override made by a test, so the next test starts from the default config.
@@ -334,6 +368,115 @@ NXTEST(svc_time_snapshot_differences) {
     CHECK_EQ(st.call(500, nxsvc::Args().buf_a(then.data(), 0x40).buf_a(now.data(), now.size())).result, kOutOfRange);
 }
 
+NXTEST(svc_time_shared_memory_follows_host_clock) {
+    nxsvc::Env env;
+    nxsvc::Session st = nxsvc::connect("time:a");
+    nxsvc::Session user = st.sub(st.call(0));
+    // Mapped read-only as the SDK maps it (MapSharedMemory 0x13), so the service has to write into the guest's view.
+    nxsvc::Reply handle = st.call(20);
+    REQUIRE(handle.ok() && handle.copy.size() == 1);
+    const uint64_t view = mem::kAliasBase + 0x40000;
+    ::Ctx map{};
+    map.x[0] = handle.copy[0];
+    map.x[1] = view;
+    map.x[2] = 0x1000;
+    map.x[3] = 1;
+    svc_dispatch(&map, 0x13);
+    REQUIRE(static_cast<uint32_t>(map.x[0]) == 0u);
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(view);
+    // A clock the guest set keeps its distance from the host clock.
+    const int64_t set_back = 1700000000 - host_unix();
+    REQUIRE(user.call(1, nxsvc::Args().i64(1700000000)).ok());
+    // Forward, as after a sleep that stopped the performance counter; then backward, as a clock correction. No guest call in between.
+    for (const int64_t jump : {int64_t{7200}, int64_t{-3600}}) {
+        nxrt::services::time_set_host_skew_for_test(jump * 1000000000);
+        CHECK(shm_reaches(base, 0x38, host_unix, set_back + jump));
+        CHECK(shm_reaches(base, 0x80, host_unix, jump));
+        CHECK(abs64(user.call(0).get<int64_t>(0) - shm_posix(base, 0x38)) <= 3);   // IPC GetCurrentTime agrees
+    }
+    nxrt::services::reset_all();
+    ::Ctx unmap{};
+    unmap.x[0] = handle.copy[0];
+    unmap.x[1] = view;
+    unmap.x[2] = 0x1000;
+    svc_dispatch(&unmap, 0x14);
+    CHECK_EQ(static_cast<uint32_t>(unmap.x[0]), 0u);
+}
+
+NXTEST(svc_time_shared_memory_ignores_small_clock_movement) {
+    nxsvc::Env env;
+    nxsvc::Session st = nxsvc::connect("time:u");
+    const uint8_t* base = shm_of(st);
+    REQUIRE(base != nullptr);
+    uint32_t before = 0, after = 0;
+    std::memcpy(&before, base + 0x38, 4);
+    nxrt::services::time_set_host_skew_for_test(100000000);          // 100 ms, under the 500 ms that rewrites the contexts
+    std::this_thread::sleep_for(std::chrono::milliseconds(2500));    // at least two checks
+    std::memcpy(&after, base + 0x38, 4);
+    CHECK_EQ(after, before);
+    nxrt::services::reset_all();
+}
+
+NXTEST(svc_time_shared_memory_offset_ignores_write_phase) {
+    nxsvc::Env env;
+    nxsvc::Session st = nxsvc::connect("time:a");
+    const uint8_t* base = shm_of(st);
+    REQUIRE(base != nullptr);
+    // Put the host clock's lead over the steady clock half way between two seconds.
+    const int64_t host_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t lead = host_ns - (raw_ticks_ns() + steady_minus_tick(base));
+    const int64_t skew = 500000000 - lead % 1000000000;
+    nxrt::services::time_set_host_skew_for_test(skew);
+    // Writes spread over a second (each flag change rewrites the shared memory) all publish that lead rounded down.
+    for (int i = 0; i < 10; ++i) {
+        REQUIRE(st.call(101, nxsvc::Args().u8(1)).ok());
+        int64_t offset = 0;
+        std::memcpy(&offset, live_slot(base, 0x80, 4, 0x20), 8);   // network clock: no offset of its own
+        CHECK_EQ(offset, (lead + skew) / 1000000000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    nxrt::services::reset_all();
+}
+
+NXTEST(svc_time_shared_memory_writes_survive_remapping) {
+    nxsvc::Env env;
+    nxsvc::Session st = nxsvc::connect("time:a");
+    nxsvc::Reply handle = st.call(20);
+    REQUIRE(handle.ok() && handle.copy.size() == 1);
+    auto obj = kernel::handle_as<kernel::KSharedMemory>(handle.copy[0]);
+    REQUIRE(obj != nullptr);
+    const uint64_t view = mem::kAliasBase + 0x50000;
+    const auto shm_svc = [&](uint32_t num) {
+        ::Ctx c{};
+        c.x[0] = handle.copy[0];
+        c.x[1] = view;
+        c.x[2] = 0x1000;
+        c.x[3] = 1;
+        svc_dispatch(&c, num);
+        return static_cast<uint32_t>(c.x[0]);
+    };
+    // The guest maps and unmaps while another thread makes the service write: no write may hit a released view or be left behind.
+    std::atomic<bool> stop{false};
+    std::thread guest([&] {
+        while (!stop.load()) {
+            if (shm_svc(0x13) != 0 || shm_svc(0x14) != 0) break;
+        }
+    });
+    int lost = 0;
+    for (int i = 0; i < 20000; ++i) {
+        const uint8_t on = static_cast<uint8_t>(i & 1);
+        st.call(101, nxsvc::Args().u8(on));
+        kernel::with_shared_memory_host(*obj, [&](uint64_t host) {
+            if (*live_slot(reinterpret_cast<const uint8_t*>(host), 0xC8, 0, 1) != on) ++lost;
+        });
+    }
+    stop = true;
+    guest.join();
+    CHECK_EQ(lost, 0);
+    nxrt::services::reset_all();
+}
+
 NXTEST(svc_time_automatic_correction_flag) {
     nxsvc::Env env;
     nxsvc::Session st = nxsvc::connect("time:a");
@@ -569,4 +712,22 @@ NXTEST(svc_time_operation_event_handles) {
     nxsvc::Reply tev = zone.call(20);                   // GetDeviceLocationNameOperationEventReadableHandle
     REQUIRE(tev.ok());
     CHECK_EQ(tev.copy.size(), 1u);
+}
+
+// The PC slept and its firmware reset the processor's counter: the tick goes on instead of jumping by centuries.
+NXTEST(tick_survives_a_counter_restart) {
+    using namespace nxrt::kernel;
+    raw_system_tick();                                            // the map needs two readings more than a second apart
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    raw_system_tick();
+    const uint64_t before = raw_system_tick();
+    if (!tsc_restart_for_test()) { nxtest::skip("the tick does not come from the TSC here"); return; }
+    const uint64_t after = raw_system_tick();
+    CHECK(after >= before);
+    CHECK(after - before < tick_hz() * 3);
+    uint64_t last = after;
+    for (int i = 0; i < 1000; ++i) { const uint64_t t = raw_system_tick(); CHECK(t >= last); last = t; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const uint64_t later = raw_system_tick() - after;
+    CHECK(later > tick_hz() / 10 && later < tick_hz() * 2);
 }
