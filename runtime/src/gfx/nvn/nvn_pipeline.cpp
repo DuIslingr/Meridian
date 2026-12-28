@@ -31,6 +31,7 @@
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_spirv_patch.h"
+#include "nvn_spirv_quad_slope.h"
 #include "nvn_subgroup.h"
 #include "vk_gauges.h"
 #include "extras/hdr_nvn.h"
@@ -315,6 +316,17 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
             code = &fixed;
         }
     }
+    // [nvn] quad_slopes = auto (every card but NVIDIA's) | true | false: a fragment shader's own differences between neighbouring pixels
+    // become the driver's derivatives. As a subgroup shuffle they read helper pixels, which Vulkan does not promise and AMD's driver does not
+    // give: lines along triangle edges on water, eyes and polished armour in XC3. From Aionios Native 7d46b6b (GPL-3.0).
+    {
+        static const bool slopes = config_get_str("nvn", "quad_slopes", "auto") == "auto" ? device().properties().vendorID != 0x10deu
+                                                                                          : config_get_bool("nvn", "quad_slopes", true);
+        if (slopes) {
+            if (code != &fixed) fixed = *code;
+            if (quad_slopes(fixed)) code = &fixed;
+        }
+    }
     // Every Location output of a vertex / tessellation evaluation / geometry shader starts at (0,0,0,1) as on the console: a component the
     // shader never writes is undefined in Vulkan, and RADV hands NaN where AMD's Windows driver hands 0 (spirv_init_outputs). Every
     // module goes through here, the ones spirv_add_outputs / spirv_gs_passthrough rewrote included. [nvn] init_outputs = false: off (A/B).
@@ -368,6 +380,16 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     static const bool init_outputs = config_get_bool("nvn", "init_outputs", true);
     std::vector<uint32_t> initialised;
     if (init_outputs && spirv_init_outputs(*code, initialised)) code = &initialised;
+    // [nvn] fix_switch_fallthrough (default true): the last case of a translated switch ran on into the default block, which wiped what the case
+    // had worked out (XC3's particle simulators: particles at the emitter's origin).
+    static const bool fix_switch_ft = config_get_bool("nvn", "fix_switch_fallthrough", true);
+    std::vector<uint32_t> with_switch_fix;
+    if (fix_switch_ft && spirv_fix_switch_fallthrough(*code, with_switch_fix)) {
+        code = &with_switch_fix;
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 20)
+            NXLOG_I(kTag, "switch_fallthrough: patched %s", what ? what : "?");
+    }
     // [nvn] nan_safe_minmax (default true, issue #249): rewrite GLSL.std.450 FMin/FMax/FClamp to NMin/NMax/NClamp so
     // NaN operands are dropped like console FMNMX/.SAT (fixes black hex shield panels on AMD RADV).
     static const bool nan_safe = config_get_bool("nvn", "nan_safe_minmax", true);
