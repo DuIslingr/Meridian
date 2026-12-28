@@ -146,7 +146,7 @@ endif()
     list(REMOVE_DUPLICATES NXRT_GFX_GROUPS)
     foreach(g ${NXRT_GFX_GROUPS})
         add_test(NAME ${g} COMMAND nxrt_gfx_tests ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
-        set_tests_properties(${g} PROPERTIES TIMEOUT 300 ENVIRONMENT "NXRT_GFX_HIDDEN=1")
+        set_tests_properties(${g} PROPERTIES LABELS gpu TIMEOUT 300 ENVIRONMENT "NXRT_GFX_HIDDEN=1")
     endforeach()
     # Timing oracles must not share the machine with another test of this suite.
     foreach(g gfx_limiter gfx_pacing)

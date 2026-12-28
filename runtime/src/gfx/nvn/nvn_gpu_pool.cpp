@@ -1278,6 +1278,7 @@ void out_retire();
 void out_log();
 
 bool mirror_enabled() { return mirror_mode() != MirrorMode::Off; }
+bool pool_copies_possible() { return mirror_cap_bytes() != 0; }
 
 // 12 MiB tail overlap: 4K NV12 video frames (3840x2160x1.5 = 12,441,600 B = 0xBDD800, bound as a read-only fragment SSBO)
 // cross 32 MiB granules by up to 11.87 MiB and must stay inside one mirror chunk instead of escaping to disjoint host chunks.

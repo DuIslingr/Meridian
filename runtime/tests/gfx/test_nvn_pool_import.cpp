@@ -504,13 +504,13 @@ NXTEST(large_block_keeps_the_bytes_of_its_submission) {
     }
     constexpr uint64_t kGranule = 64 * 1024, kBytes = 96 * MiB, kAt = 0x3d0, kBlock = 72 * MiB;
     auto* mem = reinterpret_cast<uint8_t*>(nxrt::mem::alias_base() + 0x40000000ull);
-    bool mapped = r.dev->features().external_memory_host && gpu::mirror_capture_on() && gpu::mirror_enabled();
+    bool mapped = r.dev->features().external_memory_host && gpu::pool_copies_possible() && gpu::mirror_capture_on() && gpu::mirror_enabled();
     for (uint64_t o = 0; mapped && o < kBytes; o += kGranule)
         mapped = VirtualAlloc(mem + o, kGranule, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == mem + o &&
                  VirtualAlloc(mem + o, kGranule, MEM_COMMIT, PAGE_READWRITE);
     if (!mapped) {
         teardown(r);
-        nxtest::skip("needs host imports and mirror_capture from the start of the process");
+        nxtest::skip("needs host imports, memory of the GPU's own and mirror_capture from the start of the process");
         return;
     }
     std::memset(mem, 0x11, kBytes);
@@ -702,13 +702,13 @@ NXTEST(unshared_pool_gets_results_and_captures_without_waiting) {
     }
     constexpr uint64_t kGranule = 64 * 1024, kBytes = 64 * MiB;
     auto* mem = reinterpret_cast<uint8_t*>(nxrt::mem::alias_base() + 0x50000000ull);
-    bool mapped = r.dev->features().external_memory_host && gpu::mirror_capture_on() && gpu::mirror_enabled() && gpu::pools_unshared();
+    bool mapped = r.dev->features().external_memory_host && gpu::pool_copies_possible() && gpu::mirror_capture_on() && gpu::mirror_enabled() && gpu::pools_unshared();
     for (uint64_t o = 0; mapped && o < kBytes; o += kGranule)
         mapped = VirtualAlloc(mem + o, kGranule, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == mem + o &&
                  VirtualAlloc(mem + o, kGranule, MEM_COMMIT, PAGE_READWRITE);
     if (!mapped) {
         teardown(r);
-        nxtest::skip("needs mirror_capture and pool_unshared from the start of the process");
+        nxtest::skip("needs memory of the GPU's own, mirror_capture and pool_unshared from the start of the process");
         return;
     }
     std::memset(mem, 0x11, kBytes);
@@ -855,13 +855,13 @@ NXTEST(a_binding_over_memory_given_back_draws_on) {
     }
     constexpr uint64_t kGranule = 64 * 1024, kBytes = 32 * MiB;
     auto* mem = reinterpret_cast<uint8_t*>(nxrt::mem::alias_base() + 0x60000000ull);
-    bool mapped = r.dev->features().external_memory_host && gpu::mirror_capture_on() && gpu::mirror_enabled() && gpu::pools_unshared();
+    bool mapped = r.dev->features().external_memory_host && gpu::pool_copies_possible() && gpu::mirror_capture_on() && gpu::mirror_enabled() && gpu::pools_unshared();
     for (uint64_t o = 0; mapped && o < kBytes; o += kGranule)
         mapped = VirtualAlloc(mem + o, kGranule, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == mem + o &&
                  VirtualAlloc(mem + o, kGranule, MEM_COMMIT, PAGE_READWRITE);
     if (!mapped) {
         teardown(r);
-        nxtest::skip("needs mirror_capture and pool_unshared from the start of the process");
+        nxtest::skip("needs memory of the GPU's own, mirror_capture and pool_unshared from the start of the process");
         return;
     }
     std::memset(mem, 0x11, kBytes);
