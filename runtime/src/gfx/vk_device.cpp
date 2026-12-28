@@ -823,6 +823,13 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_dbc = want_dbc && add_ext(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME, &adbc);
     const bool x_cbc = add_ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, &acbc);
     const bool x_eds3 = add_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, &aeds3);
+    // Every pipeline has the states of the first extension dynamic. They are core in 1.3, but newer Mesa versions crash in RADV's shader part
+    // cache when the extension's own feature is not enabled next to the third one's.
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT aeds = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    const bool x_eds = add_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME, &aeds);
+    // instanced vertex streams that move on every n-th instance (the KHR and the EXT extension share the feature struct)
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT advd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
+    const bool x_vad = add_ext("VK_KHR_vertex_attribute_divisor", &advd) || add_ext(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, &advd);
     const bool x_vids = add_ext(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, &avids);
     const bool x_drua = add_ext(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME, &adrua);
     const bool x_tfb = add_ext(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, &atfb);
@@ -947,6 +954,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.depth_bias_control_force_unorm = x_dbc && adbc.depthBiasControl && adbc.leastRepresentableValueForceUnormRepresentation;
     features_.custom_border_color = x_cbc && acbc.customBorderColors && acbc.customBorderColorWithoutFormat;
     features_.extended_dynamic_state3 = x_eds3;
+    features_.extended_dynamic_state = x_eds && aeds.extendedDynamicState;
+    features_.vertex_attribute_divisor = x_vad && advd.vertexAttributeInstanceRateDivisor;
     features_.vertex_input_dynamic_state = x_vids && avids.vertexInputDynamicState;
     features_.dynamic_rendering_unused_attachments = x_drua && adrua.dynamicRenderingUnusedAttachments;
     features_.transform_feedback = x_tfb && atfb.transformFeedback;
@@ -972,6 +981,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.anti_lag = x_aal && aal.antiLag;
     features_.device_fault = adf.deviceFault == VK_TRUE;
     features_.ubo_robustness = (x_prb && aprb.pipelineRobustness) ? (rba2 ? 2 : 1) : 0;   // robustBufferAccess itself is a required feature
+    NXLOG_I(kTag, "dynamic state: 1.3 %d, extension 3 %d; vertex divisor %d", features_.extended_dynamic_state, features_.extended_dynamic_state3,
+            features_.vertex_attribute_divisor);
     NXLOG_I(kTag, "texture compression on this GPU: BC %s, ASTC-LDR %s, ETC2 %s", features_.bc ? "yes" : "no",
             features_.astc_ldr ? "yes" : "no", features_.etc2 ? "yes" : "no");
     NXLOG_I(kTag, "features: geometry %d float64 %d int64 %d dualSrc %d logicOp %d multiViewport %d drawParams %d descIndexing %d interlock %d depthClipControl %d depthBiasForceUnorm %d customBorder %d hostMemImport %d pushDesc %d uboRobustness %d deviceFault %d diagCheckpoints %d",

@@ -126,7 +126,8 @@ struct DeviceFeatures {
     bool depth_bias_control_force_unorm = false;   // VK_EXT_depth_bias_control (depthBiasControl + leastRepresentableValueForceUnormRepresentation)
     bool early_and_late_fragment_tests_amd = false;
     bool attachment_feedback_loop_layout = false;
-    bool extended_dynamic_state3 = false, vertex_input_dynamic_state = false;
+    bool extended_dynamic_state = false, extended_dynamic_state3 = false, vertex_input_dynamic_state = false;
+    bool vertex_attribute_divisor = false;    // VK_KHR/EXT_vertex_attribute_divisor
     bool graphics_pipeline_library = false;   // VK_EXT_graphics_pipeline_library (pipelines linked from separately compiled parts, S24)
     bool external_memory_host = false, push_descriptor = false;
     bool full_screen_exclusive = false;       // VK_EXT_full_screen_exclusive (Windows): swapchains say exclusive mode is not allowed

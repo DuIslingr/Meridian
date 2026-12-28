@@ -92,7 +92,7 @@ struct GraphicsKey {
     uint32_t samples = 1;
     uint32_t attr_count = 0;
     KeyAttr attr[16] = {};
-    uint8_t binding_instance[16] = {};          // 1 = per-instance rate
+    uint8_t binding_instance[16] = {};          // 0 = per vertex, n = moves on every n-th instance
     // blend, per colour slot
     uint8_t blend_enable[8] = {};
     uint8_t blend_src_rgb[8] = {}, blend_dst_rgb[8] = {}, blend_src_a[8] = {}, blend_dst_a[8] = {};   // VkBlendFactor
@@ -155,6 +155,12 @@ struct VertexInputDesc {
     VkVertexInputBindingDescription vb[16];
     VkVertexInputAttributeDescription va[32];
     uint32_t nvb = 0, nva = 0;
+    VkVertexInputBindingDivisorDescriptionEXT div[16];        // of the bindings whose divisor is above 1
+    VkPipelineVertexInputDivisorStateCreateInfoEXT divisors;
+    const void* next() const { return divisors.vertexBindingDivisorCount ? &divisors : nullptr; }   // for VkPipelineVertexInputStateCreateInfo::pNext
+    VertexInputDesc() = default;
+    VertexInputDesc(const VertexInputDesc&) = delete;         // `divisors` points into the object
+    VertexInputDesc& operator=(const VertexInputDesc&) = delete;
 };
 void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d);
 // Components of a format made of 32-bit components, 0 for every other format.

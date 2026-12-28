@@ -3665,10 +3665,14 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         const VkFormat ivf = tex_vk_format(r.tex);
                         const bool need_int_nearest = (vr.component == 2 || vr.component == 3 || (!is_depth && vk_format_is_integer(ivf)));
                         const bool need_nearest = depth_nearest && is_depth;
-                        if (!need_clamp && !need_int_nearest && !need_nearest && r.vk_sampler) {
+                        // The console compares only where the shader asks for it. With a comparing sampler a plain sample is undefined in
+                        // Vulkan, and AMD hardware returns 0 or 1 instead of the texel.
+                        const bool drop_compare = !b.image.depth && s0.compare_mode != NVN_COMPARE_MODE_NONE;
+                        if (!need_clamp && !need_int_nearest && !need_nearest && !drop_compare && r.vk_sampler) {
                             ii.sampler = r.vk_sampler;
                         } else {
                             SamplerInfo s = s0;
+                            if (drop_compare) s.compare_mode = NVN_COMPARE_MODE_NONE;
                             if (need_clamp) {
                                 s.wrap_s = s.wrap_t = s.wrap_r = NVN_WRAP_MODE_CLAMP_TO_EDGE;
                                 static std::unordered_set<uint64_t> s_logged_rt_clamp;
@@ -4206,6 +4210,15 @@ uint32_t unaligned_attrs() {
     }
     return mask;
 }
+// A colour blend factor where the target's alpha is 1.
+uint8_t opaque_dst_factor(uint8_t f) {
+    switch (f) {
+        case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_ONE;
+        case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA:
+        case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ZERO;      // min(source alpha, 1 - 1)
+        default: return f;
+    }
+}
 bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     std::memset(&key, 0, sizeof key);
     const bool xfb = g_draw_xfb;
@@ -4249,7 +4262,10 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
             k.binding = static_cast<uint8_t>(a->stream & 15);
             k.offset = static_cast<uint16_t>(a->relative_offset);
             k.format = f;
-            key.binding_instance[k.binding] = S.stream[k.binding].divisor > 0 ? 1 : 0;
+            const int divisor = S.stream[k.binding].divisor;
+            key.binding_instance[k.binding] = static_cast<uint8_t>(std::clamp(divisor, 0, 255));
+            if (divisor > 255 || (divisor > 1 && !device().features().vertex_attribute_divisor))
+                log_once("vertex-divisor", divisor > 255 ? "a vertex stream with a divisor above 255 is read with 255" : "vertex divisors above 1 are read as 1: the GPU driver has no vertex attribute divisors");
         }
     }
     if (nmissing) {
@@ -4293,6 +4309,12 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.blend_dst_rgb[i] = b.dst_rgb ? vk_blend_factor(b.dst_rgb) : VK_BLEND_FACTOR_ZERO;
         key.blend_src_a[i] = b.src_a ? vk_blend_factor(b.src_a) : VK_BLEND_FACTOR_ONE;
         key.blend_dst_a[i] = b.dst_a ? vk_blend_factor(b.dst_a) : VK_BLEND_FACTOR_ZERO;
+        // A target format without alpha (RGBX8) blends as if its alpha were 1; the Vulkan image has a fourth component with anything in it.
+        const FormatInfo* tf = S.color_has_view[i] && S.color_view[i].has_format ? format_info(S.color_view[i].format) : S.color_tex[i] ? S.color_tex[i]->fmt : nullptr;
+        if (key.blend_enable[i] && tf && tf->channels == 3) {
+            key.blend_src_rgb[i] = opaque_dst_factor(key.blend_src_rgb[i]);
+            key.blend_dst_rgb[i] = opaque_dst_factor(key.blend_dst_rgb[i]);
+        }
         key.blend_op_rgb[i] = b.eq_rgb ? vk_blend_op(b.eq_rgb) : VK_BLEND_OP_ADD;
         key.blend_op_a[i] = b.eq_a ? vk_blend_op(b.eq_a) : VK_BLEND_OP_ADD;
         key.write_mask[i] = S.chmask.mask[i] & 0xf;

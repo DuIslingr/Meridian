@@ -80,6 +80,10 @@ Authors: leitoga
 | [OpenSmash-Ultimate/ssbu-recomp](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | GPL-3.0-or-later | edb7f65c: order between a texture clear and what follows |
 | [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 04a8bc894f: ClearTexture keeps to its region and channel mask |
 | [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | 67713f642: vertex strides set again after a pipeline of the back end's own |
+| [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp) | GPL-3.0-or-later | 30674ac9e: alpha of RGBX targets in blending |
+| [didslima/PokeV-Recomp](https://github.com/didslima/PokeV-Recomp) | MIT | vertex divisors above 1 |
+| [CheezerWheezer/CheezyEmu](https://github.com/CheezerWheezer/CheezyEmu) | GPL-3.0-or-later | 45d3b1b84b: comparing samplers in plain samples |
+| [Revivedx/SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) | MIT | 5c5eea3c57: the feature behind the dynamic states, for RADV |
 
 ## Ideas, without code
 

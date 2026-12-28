@@ -291,6 +291,7 @@ VkPipeline build_vi(const GraphicsKey& key) {
     VertexInputDesc in;
     key_vertex_input(key, in);
     VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.pNext = in.next();
     vi.vertexBindingDescriptionCount = in.nvb;
     vi.pVertexBindingDescriptions = in.vb;
     vi.vertexAttributeDescriptionCount = in.nva;

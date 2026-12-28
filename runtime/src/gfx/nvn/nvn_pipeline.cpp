@@ -997,6 +997,8 @@ uint32_t components32(VkFormat f) {
 
 void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d) {
     d.nvb = d.nva = 0;
+    d.divisors = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT, nullptr, 0, d.div};
+    const bool divisors = device().features().vertex_attribute_divisor;
     bool seen[16] = {};
     for (uint32_t i = 0; i < key.attr_count && i < 16; ++i) {
         const KeyAttr& a = key.attr[i];
@@ -1008,6 +1010,7 @@ void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d) {
         if (!seen[a.binding]) {
             seen[a.binding] = true;
             d.vb[d.nvb++] = {a.binding, 0, key.binding_instance[a.binding] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+            if (key.binding_instance[a.binding] > 1 && divisors) d.div[d.divisors.vertexBindingDivisorCount++] = {a.binding, key.binding_instance[a.binding]};
         }
     }
 }
@@ -1291,6 +1294,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     VertexInputDesc in;
     key_vertex_input(key, in);
     VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.pNext = in.next();
     vi.vertexBindingDescriptionCount = in.nvb;
     vi.pVertexBindingDescriptions = in.vb;
     vi.vertexAttributeDescriptionCount = in.nva;
