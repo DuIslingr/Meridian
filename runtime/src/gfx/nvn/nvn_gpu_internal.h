@@ -403,6 +403,7 @@ void snapshot_flush(std::vector<TraceSnap>& ready, bool drain);
 void trace_dump_prepared(Texture* t, const std::string& dir);
 int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_flush writes the bytes
 void tex_destroy(TexGpu* g);      // render thread
+void tex_release(Texture* t);     // render thread: a finalized texture gives up its image, and with the last owner every finalized one drawn through it
 void tex_shutdown();              // frees samplers and dummy resources (device idle)
 // Image formats chosen: bool descriptor for tests and logs
 struct TexStats { uint64_t images = 0, uploads = 0, upload_bytes = 0, transcodes = 0, failed = 0; };

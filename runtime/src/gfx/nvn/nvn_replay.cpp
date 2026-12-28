@@ -1197,23 +1197,25 @@ bool int_outputs_wanted() { return logic_op_active() && S.stage[kFragment] && fs
 Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
     Target tg;
     tg.tex = t;
+    if (has_view && v.has_levels) tg.level = static_cast<uint32_t>(v.min_level);
+    // every layer of an array or cube map, every slice a 3D texture has at this level (oakosb a0eaef3)
+    const uint32_t all_layers = !t ? 1u : t->b.target == NVN_TEXTURE_TARGET_3D ? std::max(1u, static_cast<uint32_t>(std::max(1, t->b.depth)) >> tg.level)
+                                                                               : static_cast<uint32_t>(std::max<int64_t>(1, t->layers));
     if (has_view) {
-        if (v.has_levels) tg.level = static_cast<uint32_t>(v.min_level);
         if (v.has_layers) {
             tg.layer = static_cast<uint32_t>(v.min_layer);
             // a count of zero spans the layers that are left, as for sampled views (fefw-recomp 86a968c: whole cube maps)
-            tg.layers = v.num_layers == 0 && t && tg.layer < static_cast<uint32_t>(t->layers) && t->b.target != NVN_TEXTURE_TARGET_3D
-                ? static_cast<uint32_t>(t->layers) - tg.layer : static_cast<uint32_t>(std::max(1, v.num_layers));
+            tg.layers = v.num_layers == 0 && tg.layer < all_layers ? all_layers - tg.layer : static_cast<uint32_t>(std::max(1, v.num_layers));
         }
-        else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) tg.layers = t->layers;   // a view without layers
+        else tg.layers = all_layers;                    // a view without layers
         if (v.has_format) {
             const FormatInfo* fi = format_info(v.format);
             if (fi && fi->vk != VK_FORMAT_UNDEFINED) tg.view_format = fi->vk;
         }
-    } else if (t && t->layers > 1 && t->b.target != NVN_TEXTURE_TARGET_3D) {
-        // no view: an array or cube map target is attached with all its layers (layered rendering: a geometry shader picks the layer with
+    } else {
+        // no view: an array, cube map or 3D target is attached with all its layers (layered rendering: a geometry shader picks the layer with
         // gl_Layer; without it the shaders draw to layer 0)
-        tg.layers = t->layers;
+        tg.layers = all_layers;
     }
     // the resolved attachment format is part of the target's identity, so a pass is restarted when it changes
     if (tg.tex && int_outputs_wanted()) tg.view_format = tex_attachment_format(tg.tex, tg.view_format, true);

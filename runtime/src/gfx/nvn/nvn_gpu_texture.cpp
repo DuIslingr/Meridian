@@ -90,6 +90,10 @@ struct TexGpu {
     VkImageView last_req_view = VK_NULL_HANDLE;
     bool last_req_valid = false;
     int refs = 1;                                      // texture objects over the same storage share one image (render thread)
+    // Of those, the ones not yet released (tex_release), and the released ones that took the image afterwards to be drawn through it. A
+    // borrower holds the image only while an owner does: the last owner's release takes it from every borrower (render thread).
+    int owners = 1;
+    std::vector<Ref<Texture>> borrowers;
     struct SparseState* sparse = nullptr;               // a sparse-residency image (a big texture of a virtual pool), else null
     // CPU-streamed textures (tex_ensure_current): uploads for CPU writes that came at most kStreamGap presents apart, in a row
     uint32_t cpu_streak = 0, cpu_upload_at = 0;
@@ -737,6 +741,16 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
             // object); what the image holds is as current for this object as for the one it was made for
             t->gpu = ag;
             ++ag->refs;
+            if (t->released && t->destroyed.load()) {
+                // a finalized texture still drawn through a pool entry: it borrows. A borrower nothing else holds any more goes (its
+                // destructor gives the reference back), so a long-lived owner does not collect them.
+                auto& b = ag->borrowers;
+                b.erase(std::remove_if(b.begin(), b.end(), [](const Ref<Texture>& r) { return r->refs.load(std::memory_order_relaxed) == 1; }), b.end());
+                b.push_back(Ref<Texture>::share(t));
+            } else {
+                t->released = false;
+                ++ag->owners;
+            }
             if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
             static int logged = 0;
             if (logged++ < 20) NXLOG_I(kTag, "texture %u shares the image of texture %u (the same storage)", t->id, alias->id);
@@ -2524,7 +2538,7 @@ VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint
     TexGpu* g = tex_or_null(t);
     if (!g) return VK_NULL_HANDLE;
     if (level >= g->levels) return bad_view(*t, "attachment level out of range");
-    const uint32_t total_layers = g->type == VK_IMAGE_TYPE_3D ? g->base.depth : g->layers;
+    const uint32_t total_layers = g->type == VK_IMAGE_TYPE_3D ? std::max<uint32_t>(1, g->base.depth >> level) : g->layers;
     const uint32_t n = layer_count > 1 ? layer_count : 1;
     if (layer >= total_layers || layer + n > total_layers) return bad_view(*t, "attachment layers out of range");
     const VkFormat fmt = attachment_format_of(*g, promoted_view_format(*g, view_format), keep_format);
@@ -2716,6 +2730,27 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     return v;
 }
 
+// The finalized texture t gives up its image. A finalized texture whose pool entry stays registered is drawn through the image of a live
+// texture on the same storage; it took a counted reference after its release had run, so the image outlived every live texture: remade
+// shadow maps piled up until video memory ran out (fefw-recomp #174; metrist38's fix 83538ad as ported in ObeliskChamber cb7ffd92).
+void tex_release(Texture* t) {
+    t->released = true;
+    TexGpu* img = t->gpu;
+    if (!img) return;
+    t->gpu = nullptr;
+    pool_texture_remade(t);
+    const bool last = --img->owners <= 0;
+    std::vector<Ref<Texture>> borrowers;
+    if (last) borrowers.swap(img->borrowers);      // before the image can go
+    destroy_texture_gpu(img);
+    for (const Ref<Texture>& b : borrowers) {
+        if (b->gpu != img) continue;               // took another image meanwhile
+        b->gpu = nullptr;
+        pool_texture_remade(b.get());
+        destroy_texture_gpu(img);
+    }
+}
+
 void tex_destroy(TexGpu* g) {
     if (!g) return;
     if (--g->refs > 0) return;   // another texture object over the same storage still uses the image
@@ -2723,6 +2758,9 @@ void tex_destroy(TexGpu* g) {
         std::lock_guard<std::mutex> lk(g_live_mu);
         if (!g_live_set.erase(g)) return;   // already destroyed by tex_shutdown
     }
+    for (const Ref<Texture>& b : g->borrowers)
+        if (b->gpu == g) b->gpu = nullptr;   // still listed only at shutdown
+    g->borrowers.clear();
     if (g->scale != 1.0f) g_scaled_tex_count.fetch_sub(1, std::memory_order_relaxed);
     g_gauge_textures_live.sub(1);
     for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
