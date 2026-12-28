@@ -99,6 +99,7 @@ Authors: leitoga
 | [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | a5a89cd3e, 2adc9521f: memory budget in the allocator, a nearly full small BAR heap is passed over |
 | [Ivanprestef2/Monado-Reborn](https://github.com/Ivanprestef2/Monado-Reborn) | MIT | 4f6de8f911, c42ab26d4b: caches step down before video memory runs out |
 | [gminustwo/primerecomp](https://github.com/gminustwo/primerecomp) | MIT | b87fa950, 0072a9bd: free, wait and retry when an image finds no video memory; textures without one are tried again |
+| [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | 78c482845e: alpha test as a discard in the fragment shader |
 
 ## Ideas, without code
 

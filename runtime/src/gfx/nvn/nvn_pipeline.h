@@ -114,6 +114,8 @@ struct GraphicsKey {
     // Fragment refl.bindings bitmask (indices < 64) declared Float but fed with unsigned integer colour textures (R8_UINT/R16_UINT/R32_UINT).
     // Kept after tess[] so nvn_prewarm's kRestBytes record layout stays unchanged.
     uint64_t uint_samplers = 0;
+    // Alpha test: NVNalphaFunc (0: none) and the reference's float bits; the fragment shader discards what fails it (spirv_alpha_test).
+    uint32_t alpha_func = 0, alpha_ref = 0;
     bool operator==(const GraphicsKey& o) const;
     uint64_t hash() const;
 };
@@ -145,6 +147,7 @@ inline void key_without_colour_state(GraphicsKey& key) {
     }
     key.logic_op_enable = key.logic_op = 0;
     key.alpha_to_coverage = key.dual_src = key.no_out = key.sdr_tone_map = 0;
+    key.alpha_func = key.alpha_ref = 0;
 }
 struct StageModules { VkShaderModule m[5] = {}; };
 bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);

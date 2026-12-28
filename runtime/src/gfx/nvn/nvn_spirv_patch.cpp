@@ -312,6 +312,76 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
     return true;
 }
 
+bool spirv_alpha_test(const std::vector<uint32_t>& in, uint32_t func, uint32_t ref_bits, std::vector<uint32_t>& out) {
+    enum : uint32_t { OpTypeBool = 20, OpFunctionEnd = 56, OpCompositeExtract = 81, OpFOrdEqual = 180, OpFUnordNotEqual = 183, OpFOrdLessThan = 184, OpFOrdGreaterThan = 186,
+                      OpFOrdLessThanEqual = 188, OpFOrdGreaterThanEqual = 190, OpSelectionMerge = 247, OpLabel = 248, OpBranchConditional = 250, OpKill = 252, OpReturn = 253,
+                      DecorationIndex = 32 };
+    static constexpr uint32_t kCompare[8] = {0, OpFOrdLessThan, OpFOrdLessThan, OpFOrdEqual, OpFOrdLessThanEqual, OpFOrdGreaterThan, OpFUnordNotEqual, OpFOrdGreaterThanEqual};
+    if (in.size() < 5 || func < 1 || func > 7) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    uint32_t bound = in[3], entry = 0, f32 = 0, boolean = 0;
+    std::map<uint32_t, uint32_t> vec4_f32, pointee, location, index;      // vec4 type; pointer type -> type; id -> decoration
+    std::map<uint32_t, uint32_t> outputs;                                 // output variable -> its pointer type
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpEntryPoint && !entry) entry = w[2];
+        else if (n.op == OpTypeFloat && w[2] == 32) f32 = w[1];
+        else if (n.op == OpTypeBool) boolean = w[1];
+        else if (n.op == OpTypeVector && w[3] == 4) vec4_f32[w[1]] = w[2];
+        else if (n.op == OpTypePointer && w[2] == StorageOutput) pointee[w[1]] = w[3];
+        else if (n.op == OpDecorate && n.len >= 4 && w[2] == DecorationLocation) location[w[1]] = w[3];
+        else if (n.op == OpDecorate && n.len >= 4 && w[2] == DecorationIndex) index[w[1]] = w[3];
+        else if (n.op == OpVariable && n.len >= 4 && w[3] == StorageOutput) outputs[w[2]] = w[1];
+    }
+    uint32_t var = 0, vec4 = 0;
+    for (const auto& [id, ptr] : outputs) {
+        const auto loc = location.find(id);
+        if (loc == location.end() || loc->second != 0 || (index.count(id) && index[id] != 0)) continue;
+        const auto t = vec4_f32.find(pointee[ptr]);
+        if (t != vec4_f32.end() && t->second == f32) var = id, vec4 = t->first;
+    }
+    if (!entry || !f32 || !var) return false;
+
+    std::vector<uint32_t> res(in.begin(), in.begin() + 5);
+    res.reserve(in.size() + 64);
+    const auto copy = [&](const Inst& n) { res.insert(res.end(), in.begin() + static_cast<std::ptrdiff_t>(n.at), in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len)); };
+    uint32_t ref = 0;
+    bool in_entry = false;
+    for (const Inst& n : insts) {
+        if (n.op == OpFunction) {
+            if (!ref) {       // before the first function
+                if (!boolean) {
+                    boolean = bound++;
+                    res.insert(res.end(), {(2u << 16) | OpTypeBool, boolean});
+                }
+                ref = bound++;
+                res.insert(res.end(), {(4u << 16) | OpConstant, f32, ref, ref_bits});
+            }
+            in_entry = in[n.at + 2] == entry;
+        }
+        if (n.op == OpReturn && in_entry) {
+            const uint32_t color = bound++, alpha = bound++, pass = bound++, keep = bound++, drop = bound++;
+            res.insert(res.end(), {(4u << 16) | OpLoad, vec4, color, var});
+            res.insert(res.end(), {(5u << 16) | OpCompositeExtract, f32, alpha, color, 3u});
+            res.insert(res.end(), {(5u << 16) | kCompare[func], boolean, pass, alpha, func == 1 ? alpha : ref});       // never: x < x
+            res.insert(res.end(), {(3u << 16) | OpSelectionMerge, keep, 0u});
+            res.insert(res.end(), {(4u << 16) | OpBranchConditional, pass, keep, drop});
+            res.insert(res.end(), {(2u << 16) | OpLabel, drop, (1u << 16) | OpKill});
+            res.insert(res.end(), {(2u << 16) | OpLabel, keep});
+        }
+        copy(n);
+    }
+    res[3] = bound;
+    out = std::move(res);
+    return true;
+}
+
 bool spirv_outputs_to_private(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, uint32_t keep_mask) {
     if (in.size() < 5) return false;
     enum : uint32_t {

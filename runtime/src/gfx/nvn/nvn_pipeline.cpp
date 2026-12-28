@@ -1103,7 +1103,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
                             fs_has_unattached_outputs(fs, keep_mask);
     const bool want_uint_smp = key.uint_samplers != 0;
 
-    if (!want_prune && !want_uint_smp) {
+    if (!want_prune && !want_uint_smp && !key.alpha_func) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
@@ -1125,6 +1125,10 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
             id.push_back(0x20000000u | ((b.set & 0xffu) << 16) | (b.binding & 0xffffu));
         }
     }
+    if (key.alpha_func) {
+        id.push_back(0x60000000u | key.alpha_func);
+        id.push_back(key.alpha_ref);
+    }
     if (id.empty()) return shader_module(fs);
 
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
@@ -1133,6 +1137,10 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     std::vector<uint32_t> cur = fs->spirv;
     std::vector<uint32_t> tmp;
     bool changed = false;
+    if (key.alpha_func) {       // first: the patches below may turn the output it reads into something else
+        if (spirv_alpha_test(cur, key.alpha_func, key.alpha_ref, tmp)) { cur = std::move(tmp); changed = true; }
+        else NXLOG_W(kTag, "alpha test: fragment shader %s has no float output at Location 0 it could test: drawn without", fs->hash.c_str());
+    }
     if (key.no_out) {
         if (spirv_outputs_to_private(cur, tmp, 0)) { cur = std::move(tmp); changed = true; }
     } else if (want_prune) {

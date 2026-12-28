@@ -4393,7 +4393,11 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     if (g_trace && S.stage[kFragment])
         TRACE("    logic: fs %s state %d -> key enable %d op %d (mask0 %x, blend0 %d)", S.stage[kFragment]->hash.c_str(), S.color.logic_op, key.logic_op_enable,
               key.logic_op, key.write_mask[0], key.blend_enable[0]);
-    if (S.color.alpha_test != 0 && S.color.alpha_test != NVN_ALPHA_FUNC_ALWAYS) log_once("alpha-test", "alpha test is enabled by the game: not implemented (needs a shader variant)");
+    // Vulkan has no alpha test. An integer target 0 has no alpha to compare.
+    if (S.color.alpha_test != 0 && S.color.alpha_test != NVN_ALPHA_FUNC_ALWAYS && !vk_format_is_integer(static_cast<VkFormat>(key.color_format[0]))) {
+        key.alpha_func = static_cast<uint32_t>(S.color.alpha_test);
+        std::memcpy(&key.alpha_ref, &S.alpha_ref, 4);
+    }
     key.uint_samplers = xfb ? 0ull : g_draw_uint_samplers;
     if (xfb) {
         // No fragment stage: nothing defined to write, so nothing of the colour state may tell two keys apart. XC3 draws one stream-out
@@ -8508,7 +8512,13 @@ void run_list(const CmdList& list, int depth) {
                 g_dirty |= kDynRaster; S.line_width = v;
                 break;
             }
-            case Op::SetAlphaRef: S.alpha_ref = r.payload<P_Float>().v; break;
+            case Op::SetAlphaRef: {
+                const float v = r.payload<P_Float>().v;
+                if (S.alpha_ref == v) break;
+                if (S.color.alpha_test != 0 && S.color.alpha_test != NVN_ALPHA_FUNC_ALWAYS) g_dirty |= kPipe;
+                S.alpha_ref = v;
+                break;
+            }
             case Op::SetPolygonOffsetClamp: {
                 const auto& p = r.payload<P_PolygonOffsetClamp>();
                 if (sb_on && S.bias_factor == p.factor && S.bias_units == p.units && S.bias_clamp == p.clamp) break;

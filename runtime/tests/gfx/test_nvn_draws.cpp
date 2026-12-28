@@ -351,3 +351,89 @@ NXTEST(submissions_survive_a_short_of_memory_driver) {
     CHECK(!s.app.dev->device_lost());
     s.check_valid();
 }
+
+// Every compare function against a reference below, at and above the alpha the shader writes, with and without a colour target's depth.
+NXTEST(alpha_test_discards_what_fails) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    const float alpha = 0.5f, refs[3] = {0.25f, 0.5f, 0.75f};
+    const auto passes = [&](int func, float ref) {
+        switch (func) {
+            case NVN_ALPHA_FUNC_LESS: return alpha < ref;
+            case NVN_ALPHA_FUNC_EQUAL: return alpha == ref;
+            case NVN_ALPHA_FUNC_LEQUAL: return alpha <= ref;
+            case NVN_ALPHA_FUNC_GREATER: return alpha > ref;
+            case NVN_ALPHA_FUNC_NOTEQUAL: return alpha != ref;
+            case NVN_ALPHA_FUNC_GEQUAL: return alpha >= ref;
+            case NVN_ALPHA_FUNC_ALWAYS: return true;
+            default: return false;
+        }
+    };
+    // Eight functions side by side; the reference changes between draws that share everything else.
+    constexpr int kCell = kW / 8;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    for (const bool reuse : {false, true}) {          // the second round takes the pipelines of the first
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        s.color(1, 0, 0, alpha);
+        for (int func = 1; func <= 8; ++func) {
+            NVNcolorState cs;
+            api.nvnColorStateSetDefaults(&cs);
+            api.nvnColorStateSetAlphaTest(&cs, static_cast<NVNalphaFunc>(func));
+            api.nvnCommandBufferBindColorState(s.c, &cs);
+            for (int r = 0; r < 3; ++r) {
+                api.nvnCommandBufferSetAlphaRef(s.c, refs[r]);
+                api.nvnCommandBufferSetScissor(s.c, (func - 1) * kCell, r * 5, kCell, 5);
+                api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            }
+        }
+        const auto px = s.read(t->obj.get());
+        int wrong = 0;
+        for (int func = 1; func <= 8; ++func)
+            for (int r = 0; r < 3; ++r) {
+                const bool drawn = texel(px, (func - 1) * kCell + 1, r * 5 + 2) != 0;
+                if (drawn != passes(func, refs[r]) && ++wrong < 9) std::printf("    round %d: function %d, reference %.2f: %s\n", reuse ? 2 : 1, func, refs[r], drawn ? "drawn" : "discarded");
+            }
+        CHECK_EQ(wrong, 0);
+    }
+    s.check_valid();
+}
+
+// A shadow pass has no colour target: the test cuts holes into the depth all the same.
+NXTEST(alpha_test_without_a_colour_target) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH);
+    REQUIRE(t != nullptr);
+    s.begin();
+    set_target(s.app, s.c, nullptr, t->obj.get(), kW, kH);
+    api.nvnCommandBufferClearDepthStencil(s.c, 1.0f, 1, 0, 0);
+    NVNdepthStencilState ds;
+    api.nvnDepthStencilStateSetDefaults(&ds);
+    api.nvnDepthStencilStateSetDepthTestEnable(&ds, 1);
+    api.nvnDepthStencilStateSetDepthWriteEnable(&ds, 1);
+    api.nvnCommandBufferBindDepthStencilState(s.c, &ds);
+    NVNcolorState cs;
+    api.nvnColorStateSetDefaults(&cs);
+    api.nvnColorStateSetAlphaTest(&cs, NVN_ALPHA_FUNC_GEQUAL);
+    api.nvnCommandBufferBindColorState(s.c, &cs);
+    api.nvnCommandBufferSetAlphaRef(s.c, 0.5f);
+    s.color(0, 0, 0, 0.75f);
+    api.nvnCommandBufferSetScissor(s.c, 0, 0, kW / 2, kH);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    s.color(0, 0, 0, 0.25f);
+    api.nvnCommandBufferSetScissor(s.c, kW / 2, 0, kW / 2, kH);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    const auto px = s.read(t->obj.get());
+    float kept, cut;
+    std::memcpy(&kept, &px[4 * 2], 4);
+    std::memcpy(&cut, &px[4 * (kW - 2)], 4);
+    CHECK(kept < 1.0f);
+    CHECK_EQ(cut, 1.0f);
+    s.check_valid();
+}
