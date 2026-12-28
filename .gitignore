@@ -27,3 +27,4 @@ prod.keys
 title.keys
 # fetched on demand (tools/textures/scripts/fetch_third_party.ps1)
 tools/textures/third_party/
+driver_cache/
