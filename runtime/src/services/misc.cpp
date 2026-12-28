@@ -31,6 +31,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/game.h"
+#include "nxrt/host_path.h"
 #include "nxrt/abi.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
@@ -501,15 +502,7 @@ static std::string aoc_romfs_dir() { return config_get_str("aoc", "dir", "game/d
 static std::string aoc_romfs_of_id(uint64_t id) {
     char name[17];
     std::snprintf(name, sizeof name, "%016llx", static_cast<unsigned long long>(id));
-#ifndef _WIN32
-    // Case-sensitive file systems: dumps name the folders in upper case (0100E95004039001) as often as in lower case.
-    char upper[17];
-    std::snprintf(upper, sizeof upper, "%016llX", static_cast<unsigned long long>(id));
-    std::error_code ec;
-    if (!std::filesystem::is_directory(aoc_romfs_dir() + "/" + name, ec) && std::filesystem::is_directory(aoc_romfs_dir() + "/" + upper, ec))
-        return aoc_romfs_dir() + "/" + upper + "/romfs";
-#endif
-    return aoc_romfs_dir() + "/" + name + "/romfs";
+    return host_path_any_case(aoc_romfs_dir() + "/" + name + "/romfs");    // dumps name the folders in upper case (0100E95004039001) as often
 }
 
 static std::filesystem::path aoc_path_from_str(const std::string& p) {

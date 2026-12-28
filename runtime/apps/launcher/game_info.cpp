@@ -2,6 +2,7 @@
 #include "game_info.h"
 
 #include "nxrt/game.h"
+#include "nxrt/host_path.h"
 
 #include <filesystem>
 #include <fstream>
@@ -177,8 +178,8 @@ GameStatus check_game_dir(const std::wstring& dir) {
     GameStatus s;
     if (dir.empty()) return s;
     const fs::path root(dir);
-    s.exefs = path_exists(root / L"exefs" / L"main");
-    s.romfs = has_entries(root / L"romfs");
+    s.exefs = path_exists(nxrt::host_path_any_case(root / L"exefs" / L"main"));
+    s.romfs = has_entries(nxrt::host_path_any_case(root / L"romfs"));
     s.textures = has_entries(root / L"bc7_cache");
     s.shaders = has_entries(root / L"shader_cache");
     s.setup_finished = setup_finished_in(root / L"setup_state.tsv");

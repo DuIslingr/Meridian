@@ -39,6 +39,7 @@ bool media_film_active();   // video_codec.cpp: a film's decoder is alive right 
 #include "nxrt/game.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
+#include "nxrt/host_path.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
@@ -664,13 +665,13 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
     std::string name(16, '0');
     for (int i = 0; i < 16; ++i) name[15 - i] = "0123456789abcdef"[static_cast<unsigned>(id >> (4 * i)) & 0xF];
     const std::string base = config_get_str("aoc", "dir", "game/dlc") + "/" + name;
-    std::string dir = base + "/romfs";
+    std::string dir = host_path_any_case(base + "/romfs");
     std::string err;
     auto img = std::make_shared<fs::RomfsImage>();
     if (!img->build(dir, &err)) {
         // Some dumps keep an extra "0" level between the content id and romfs - <aoc>/<id>/0/romfs, as in issue #20.
         // Try that before giving up, and log which one served so a wrong dump is visible in one line.
-        const std::string alt = base + "/0/romfs";
+        const std::string alt = host_path_any_case(base + "/0/romfs");
         std::string err2;
         auto alt_img = std::make_shared<fs::RomfsImage>();
         if (!alt_img->build(alt, &err2)) {
