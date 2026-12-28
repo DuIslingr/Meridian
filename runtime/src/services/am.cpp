@@ -149,11 +149,34 @@ void push_bytes(Response& rsp, const void* src, size_t src_len, size_t n) {
 
 ServicePtr make_accessor(std::shared_ptr<Bytes> data);
 
-// IStorage over a host byte vector (the launch parameters, CreateStorage and the transfer / handle storages). Open is the one
-// command here (IStorage's OpenTransferStorage has no accessor in this model).
+// ITransferStorageAccessor over the transfer memory of a CreateHandleStorage: GetSize, and GetHandle (the size and a handle to the memory).
+ServicePtr make_transfer_accessor(std::shared_ptr<kernel::KTransferMemory> memory, int64_t size) {
+    return make_iface("ITransferStorageAccessor", [memory, size](Service& s) {
+        s.add_cmd(0, "GetSize", [size](Request&, Response& rsp) -> uint32_t {
+            rsp.push<int64_t>(size);
+            return 0;
+        });
+        s.add_cmd(1, "GetHandle", [memory, size](Request&, Response& rsp) -> uint32_t {
+            const uint32_t h = kernel::handle_add(memory);
+            if (!h) return kernel::kOutOfHandles;
+            rsp.push<int64_t>(size);
+            rsp.out_copy.push_back(h);
+            return 0;
+        });
+    });
+}
+
+// IStorage over a host byte vector (the launch parameters, CreateStorage and the transfer / handle storages). OpenTransferStorage opens
+// only the storage of CreateHandleStorage, which gives its transfer memory here.
 class AmStorage : public Service {
 public:
-    explicit AmStorage(std::shared_ptr<Bytes> bytes) : Service("IStorage"), data(std::move(bytes)) {
+    explicit AmStorage(std::shared_ptr<Bytes> bytes, std::shared_ptr<kernel::KTransferMemory> memory = nullptr)
+        : Service("IStorage"), data(std::move(bytes)) {
+        add_cmd(1, "OpenTransferStorage", [memory, size = static_cast<int64_t>(data->size())](Request&, Response& rsp) -> uint32_t {
+            if (!memory) return kInvalidStorage;
+            rsp.push_object(make_transfer_accessor(memory, size));
+            return 0;
+        });
         add_cmd(0, "Open", [d = data](Request&, Response& rsp) -> uint32_t {
             rsp.push_object(make_accessor(d));
             return 0;
@@ -162,7 +185,9 @@ public:
     std::shared_ptr<Bytes> data;
 };
 
-ServicePtr new_storage(std::shared_ptr<Bytes> data) { return std::make_shared<AmStorage>(std::move(data)); }
+ServicePtr new_storage(std::shared_ptr<Bytes> data, std::shared_ptr<kernel::KTransferMemory> memory = nullptr) {
+    return std::make_shared<AmStorage>(std::move(data), std::move(memory));
+}
 
 // IStorageAccessor: GetSize, Write (guest -> storage), Read (storage -> guest). Ranges past the end are refused, not cut.
 ServicePtr make_accessor(std::shared_ptr<Bytes> data) {
@@ -404,6 +429,10 @@ ServicePtr make_common_state_getter() {
         s.add_cmd(66, "SetCpuBoostMode", ignored("SetCpuBoostMode"));
         s.add_cmd(67, "CancelCpuBoostMode", ignored("CancelCpuBoostMode"));
         s.add_cmd(68, "GetBuiltInDisplayType", ignored("GetBuiltInDisplayType", 4));
+        s.add_cmd(91, "GetCurrentPerformanceConfiguration", [](Request&, Response& rsp) -> uint32_t {   // apm's, of the mode in effect
+            rsp.push<uint32_t>(apm_current_configuration());
+            return 0;
+        });
         // 21.0.0+: the start-up logo is gone at once (there is none here), so the message is queued when it is asked for.
         s.add_cmd(130, "EnableStartupLogoDisappearedMessage", [](Request&, Response&) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
@@ -942,6 +971,36 @@ void error_applet_start(AppletState& a) {
     applet_finish(a);
 }
 
+// The browser applets: online pages, offline pages (the game's own), the share page and the Wi-Fi sign-in. No page is shown: the player has
+// closed it (exit reason 0). In data 0 is CommonArguments, 1 the arguments: WebArgHeader {u16 entries, u16 0, u32 ShimKind}, then entries.
+constexpr uint32_t kAppletIdWeb = 0x13, kAppletIdOfflineWeb = 0x17, kAppletIdLoginShare = 0x18, kAppletIdWifiWebAuth = 0x19;
+constexpr size_t kWebReturnValueSize = 0x1010;                // WebCommonReturnValue: u32 exit reason, u32 0, last URL [0x1000], u64 its size
+constexpr size_t kWebTlvSize = 0x2000;                        // the newer answer: a WebArgHeader and {u16 type, u16 size, u32 0, data} entries
+constexpr uint32_t kWebShimShare = 4, kWebShimWeb = 5;
+constexpr uint16_t kWebOutExitReason = 1;                     // u32 WebExitReason
+
+bool is_web_applet(uint32_t id) {
+    return id == kAppletIdWeb || id == kAppletIdOfflineWeb || id == kAppletIdLoginShare || id == kAppletIdWifiWebAuth;
+}
+
+void web_applet_start(AppletState& a) {
+    const uint32_t version = a.in_data.empty() ? 0 : read_at<uint32_t>(*a.in_data[0], kCommonArgsLibraryVersion, 0);
+    const uint32_t shim = a.in_data.size() > 1 ? read_at<uint32_t>(*a.in_data[1], 4, 0) : 0;
+    // The SDK reads entries for a web page from 8.0.0 on and for the share page from 3.0.0 on, and aborts on any other size.
+    const bool tlv = (shim == kWebShimWeb && version >= 0x80000) || (shim == kWebShimShare && version >= 0x30000);
+    auto out = std::make_shared<Bytes>(tlv ? kWebTlvSize : kWebReturnValueSize, uint8_t{0});
+    if (tlv) {
+        const uint16_t entries = 1, type = kWebOutExitReason, size = 4;
+        std::memcpy(out->data(), &entries, 2);
+        std::memcpy(out->data() + 4, &shim, 4);
+        std::memcpy(out->data() + 8, &type, 2);
+        std::memcpy(out->data() + 10, &size, 2);
+    }
+    NXLOG_I("am", "web applet 0x%x (kind %u, library version 0x%x): no page is shown, answering that the player closed it", a.full_id, shim, version);
+    push_out(a, out);
+    applet_finish(a);
+}
+
 // The bytes of the storage handed in (an IStorage this file made). Null when there is none or it is not one.
 std::shared_ptr<Bytes> storage_bytes(const Request& req) {
     if (req.in_services.empty() || !req.in_services[0]) return nullptr;
@@ -993,6 +1052,8 @@ ServicePtr make_library_applet_accessor(uint32_t full_id, uint32_t mode) {
                 error_applet_start(*a);
             } else if (a->id == kAppletIdController) {
                 controller_applet_start(*a);
+            } else if (is_web_applet(a->id)) {
+                web_applet_start(*a);
             } else if (const char* why = cancelled_applet(a->id)) {
                 NXLOG_I("am", "library applet 0x%x started (%s): it ends as cancelled by the player", a->full_id, why);
                 applet_finish(*a);
@@ -1121,7 +1182,9 @@ ServicePtr make_library_applet_creator() {
         s.add_cmd(12, "CreateHandleStorage", [](Request& req, Response& rsp) -> uint32_t {
             const int64_t size = req.arg<int64_t>(0);
             if (!storage_size_ok(size)) return kOutOfMemory;
-            rsp.push_object(new_storage(transfer_memory_bytes(req, size)));
+            auto memory = req.in_copy.empty() ? nullptr : kernel::handle_as<kernel::KTransferMemory>(req.in_copy[0]);
+            if (memory && static_cast<uint64_t>(size) > memory->size) memory = nullptr;
+            rsp.push_object(new_storage(transfer_memory_bytes(req, size), std::move(memory)));
             close_copies(req);
             return 0;
         });
@@ -1151,6 +1214,58 @@ Language desired_language() {
     for (uint32_t i = 0; i < static_cast<uint32_t>(Language::Count); ++i)
         if ((mask >> i) & 1u) return static_cast<Language>(i);
     return p.language;
+}
+
+// nn::grcsrv::IMovieMaker, what nn::album::InitializeMovieMaker opens: a video of what the game draws in an offscreen layer. No video is made
+// here. Everything the SDK aborts without is answered, and a recording is refused with capsrv's NotSupported, which the game is told.
+ServicePtr make_grc_movie_maker() {
+    return make_iface("nn::grcsrv::IMovieMaker", [](Service& s) {
+        s.add_cmd(2, "CreateVideoProxy", [](Request&, Response& rsp) -> uint32_t {
+            rsp.push_object(vi_binder_driver());
+            return 0;
+        });
+        s.add_cmd(9, "SetAlbumShimLibraryVersion", ignored("SetAlbumShimLibraryVersion"));
+        s.add_cmd(10, "OpenOffscreenLayer", [](Request& req, Response& rsp) -> uint32_t {   // (layer handle) -> i32 binder id
+            const uint32_t binder = vi_offscreen_layer_open(req.arg<uint64_t>(0));
+            if (!binder) return res(114, 1);                                                 // vi OperationFailed
+            rsp.push<int32_t>(static_cast<int32_t>(binder));
+            return 0;
+        });
+        s.add_cmd(11, "CloseOffscreenLayer", [](Request& req, Response&) -> uint32_t {
+            vi_offscreen_layer_close(req.arg<uint64_t>(0));
+            return 0;
+        });
+        static constexpr struct { uint32_t id; const char* name; } kRecording[] = {
+            {20, "StartOffscreenRecording"}, {21, "AbortOffscreenRecording"}, {22, "RequestOffscreenRecordingFinishReady"},
+            {23, "CompleteOffscreenRecordingFinish"}, {24, "StartOffscreenRecordingEx"}, {25, "CompleteOffscreenRecordingFinishEx0"},
+            {26, "CompleteOffscreenRecordingFinishEx1"}, {41, "EncodeOffscreenLayerAudioSample"}};
+        for (const auto& c : kRecording)
+            s.add_cmd(c.id, c.name, [name = c.name](Request&, Response&) -> uint32_t {
+                NXLOG_W("am", "movie maker: %s refused, videos are not recorded here", name);
+                return res(206, 1023);
+            });
+        s.add_cmd(30, "GetOffscreenLayerError", ignored("GetOffscreenLayerError"));          // no recording, no error
+        for (uint32_t id : {50u, 52u})
+            s.add_cmd(id, id == 50 ? "GetOffscreenLayerRecordingFinishReadyEvent" : "GetOffscreenLayerAudioEncodeReadyEvent",
+                      [](Request&, Response& rsp) -> uint32_t {
+                          rsp.out_copy.push_back(never_event().new_handle());
+                          return 0;
+                      });
+    });
+}
+
+// nn::am::service::IMovieMaker: grc's movie maker and the layer made for it.
+ServicePtr make_movie_maker(uint64_t layer) {
+    return make_iface("IMovieMaker", [layer](Service& s) {
+        s.add_cmd(0, "GetGrcMovieMaker", [](Request&, Response& rsp) -> uint32_t {
+            rsp.push_object(make_grc_movie_maker());
+            return 0;
+        });
+        s.add_cmd(1, "GetLayerHandle", [layer](Request&, Response& rsp) -> uint32_t {
+            rsp.push<uint64_t>(layer);
+            return 0;
+        });
+    });
 }
 
 // IApplicationFunctions: launch parameters, save data sizes, the language and display version, and the events that never fire.
@@ -1331,6 +1446,17 @@ ServicePtr make_application_functions() {
         s.add_cmd(170, "SetHdcpAuthenticationActivated", ignored("SetHdcpAuthenticationActivated"));
         s.add_cmd(210, "GetUnknownEvent210", [](Request&, Response& rsp) -> uint32_t {
             rsp.out_copy.push_back(never_event().new_handle());
+            return 0;
+        });
+        // CreateMovieMaker(u64 size, transfer memory): the memory is the encoder's, which there is none of.
+        s.add_cmd(1000, "CreateMovieMaker", [](Request& req, Response& rsp) -> uint32_t {
+            if (req.in_copy.empty() || !kernel::handle_as<kernel::KTransferMemory>(req.in_copy[0])) return kernel::kInvalidHandle;
+            uint64_t layer;
+            {
+                std::lock_guard<std::mutex> lk(mu());
+                layer = st().next_layer++;
+            }
+            rsp.push_object(make_movie_maker(layer));
             return 0;
         });
     });

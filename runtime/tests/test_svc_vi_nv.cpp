@@ -330,3 +330,15 @@ NXTEST(nvdrv_query_event_on_ctrl_gpu) {
     CHECK_EQ(bad.get<uint32_t>(0), 11u);
     CHECK_EQ(bad.copy.size(), 0u);
 }
+
+// SetLayerVisibility (IManagerDisplayService 6002: bool, layer id) is accepted; the layer is always shown.
+NXTEST(vi_nv_set_layer_visibility) {
+    nxsvc::Env env;
+    nxsvc::Session app = open_app_display();
+    REQUIRE(app.valid());
+    nxsvc::Session manager = app.sub(app.call(102));
+    REQUIRE(manager.valid());
+    const uint64_t layer = manager.call(2010, nxsvc::Args().u32(1).align(8).u64(0).u64(1)).get<uint64_t>(0);
+    nxsvc::Reply r = manager.call(6002, nxsvc::Args().u8(1).align(8).u64(layer));
+    CHECK_EQ(r.result, 0u);
+}

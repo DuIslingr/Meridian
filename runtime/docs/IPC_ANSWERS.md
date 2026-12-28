@@ -25,6 +25,16 @@ has the id, otherwise from the SDK client proxy (address given).
 | IManagerForApplication | 3 LoadIdTokenCacheDeprecated, 4 LoadIdTokenCache | 124-200 NetworkServiceAccountRegistrationRequired | no NSA token; SDK wrapper returns it to the game |
 | IManagerForApplication | 170 LoadNetworkServiceLicenseKindAsync | async context: done, GetResult fails (110-300) | offline, no Switch Online licence |
 | IAsyncNetworkServiceLicenseKindContext | 100 GetNetworkServiceLicenseKind | success, u32 0 (none) | SDK aborts if it fails (0x750018c634) |
+| `set` | 7 GetKeyCodeMap, 9 GetKeyCodeMap2 | the 0x1000-byte map of the language's keyboard layout | Switchbrew; tables in `services/key_code_map.inc` |
+| IManagerDisplayService | 6002 SetLayerVisibility | success; the layer stays visible | one layer is shown here |
+| ICommonStateGetter | 91 GetCurrentPerformanceConfiguration | the configuration apm answers for the current mode | Switchbrew |
+| nn::hid::IHidServer | 135, 136 (capture button assignment) | success, no effect | the capture button goes to the host |
+| IAccountServiceForApplication | 6 GetProfileDigest | 16 bytes that change with the profile | what the console hashes is not known; games only compare it |
+| IAccountServiceForApplication | 60, 131 (users with a stored open context) | the open user after IManagerForApplication 160 StoreOpenContext, else none | Switchbrew |
+| IManagerForApplication | 130 GetNintendoAccountUserResourceCacheForApplication | success, no linked Nintendo Account: zeros | offline |
+| `acc:u1` | 102 GetBaasAccountManagerForSystemService, 401 | the manager with its offline answers; 0 | Switchbrew |
+| IStorage | 1 OpenTransferStorage | the accessor of a storage made by CreateHandleStorage, else 128-511 | Switchbrew |
+| IApplicationFunctions | 1000 CreateMovieMaker | the object; starting a recording is refused with 206-1023 | recording is not modelled |
 
 ## Library applets Pokopia can launch
 
@@ -43,8 +53,9 @@ line. "Cancelled" = Start ends the applet at once and GetResult answers 128-22 (
 | 0x100000D data erase | `nn::fs::EnsureSaveData`, `ExtendSaveData`, only when IApplicationFunctions 20/25 report a required size above 0 (they answer 0 here, so not reached) | cancelled | fs returns 0x3E02 (not enough space) |
 | 0x0F net connect | `nn::nifm::HandleNetworkRequestErrorResult` | both imports are replaced in core/switch2.cpp (not resolved) before the SDK runs; cancelled if reached | stays offline |
 | 0x1000024 / 0x1030024 GameShare matchmaking | `nn::streamplay::OpenSessionWithMatchmakeSupport` (main 0x7101132f60) | cancelled | the SDK returns 0x3D1F, which main 0x7101133704 treats as backing out (no error). Reached once stpl:u answers the host path (see the stpl:u rows) |
+| 0x13, 0x17, 0x18, 0x19 (low byte) web pages | not launchable from Pokopia | a page closed at once: the reply storage with exit reason 0 and an empty last URL, as fields of the TLV form from the shim versions that use it | the game goes on as after a closed page |
 | any other id | not launchable from Pokopia | ends at once, no output, GetResult success; logged at Warn | — |
 
-Not launchable from Pokopia (no import reaches them): controller support / strap guide / firmware update (nn::hid), web, offline web,
+Not launchable from Pokopia (no import reaches them): controller support / strap guide / firmware update (nn::hid), web pages,
 album / photo viewer, Mii edit, amiibo settings, parental controls (nn::la::auth), chat, save data backup, inline (modeless) keyboard.
 The inline keyboard is still refused with 128-712.

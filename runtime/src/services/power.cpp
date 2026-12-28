@@ -233,6 +233,8 @@ std::shared_ptr<ipc::Service> make_psm() {
 
 }  // namespace
 
+uint32_t apm_current_configuration() { return current_config(); }
+
 void register_power() {
     add("apm", [] { return make_apm_manager("apm", true); });
     add("apm:am", [] { return make_apm_manager("apm:am", true); });

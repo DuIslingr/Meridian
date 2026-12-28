@@ -654,3 +654,107 @@ NXTEST(am_resolution_follows_mode_and_override) {
     CHECK_EQ(common.call(60).get<int32_t>(4), 1440);
     clear_config();
 }
+
+// GetCurrentPerformanceConfiguration (91) answers apm's configuration of the mode: Boost in the dock, Normal without.
+NXTEST(am_performance_configuration) {
+    nxsvc::Env env;
+    nxsvc::Session proxy = open_proxy();
+    REQUIRE(proxy.valid());
+    nxsvc::Session getter = proxy.sub(proxy.call(0));
+    REQUIRE(getter.valid());
+    amctl::set_docked(false);
+    CHECK_EQ(getter.call(91).get<uint32_t>(0), 0x00020003u);
+    amctl::set_docked(true);
+    CHECK_EQ(getter.call(91).get<uint32_t>(0), 0x00020004u);
+}
+
+// CreateHandleStorage (12) keeps its transfer memory: OpenTransferStorage (1) gives the size and a handle to it. Another storage has none.
+NXTEST(am_transfer_storage) {
+    nxsvc::Env env;
+    nxsvc::Session proxy = open_proxy();
+    REQUIRE(proxy.valid());
+    nxsvc::Session creator = proxy.sub(proxy.call(11));
+    REQUIRE(creator.valid());
+    std::vector<uint8_t> bytes(0x2000, 7);
+    auto tm = std::make_shared<kernel::KTransferMemory>();
+    tm->addr = reinterpret_cast<uint64_t>(bytes.data());
+    tm->size = bytes.size();
+    const uint32_t h = kernel::handle_add(tm);
+    nxsvc::Session storage = creator.sub(creator.call(12, nxsvc::Args().i64(0x1800).hcopy(h)));
+    REQUIRE(storage.valid());
+    nxsvc::Session acc = storage.sub(storage.call(1));
+    REQUIRE(acc.valid());
+    CHECK_EQ(acc.call(0).get<int64_t>(0), 0x1800ll);
+    nxsvc::Reply r = acc.call(1);
+    CHECK_EQ(r.result, 0u);
+    CHECK_EQ(r.get<int64_t>(0), 0x1800ll);
+    REQUIRE(r.copy.size() == 1);
+    CHECK(kernel::handle_as<kernel::KTransferMemory>(r.copy[0]) == tm);
+    // ResultInvalidStorageType, 128-511 = 0x3FE80
+    nxsvc::Session plain = creator.sub(creator.call(10, nxsvc::Args().i64(0x20)));
+    REQUIRE(plain.valid());
+    CHECK_EQ(plain.call(1).result, 0x3FE80u);
+}
+
+// A browser applet answers that the player closed the page, in the form the caller's library version reads (nn::web).
+NXTEST(am_web_applet_output) {
+    nxsvc::Env env;
+    nxsvc::Session proxy = open_proxy();
+    REQUIRE(proxy.valid());
+    nxsvc::Session creator = proxy.sub(proxy.call(11));
+    REQUIRE(creator.valid());
+    const auto run = [&](uint32_t id, uint32_t version, uint32_t shim) {
+        std::vector<uint8_t> common(0x20, 0), arg(0x2000, 0);
+        std::memcpy(&common[8], &version, 4);
+        std::memcpy(&arg[4], &shim, 4);
+        nxsvc::Session a = creator.sub(creator.call(0, nxsvc::Args().u32(id).u32(0)));
+        a.call(100, nxsvc::Args().hmove(make_storage(creator, common)));
+        a.call(100, nxsvc::Args().hmove(make_storage(creator, arg)));
+        a.call(10);
+        CHECK_EQ(a.call(30).result, 0u);
+        nxsvc::Session out = a.sub(a.call(101));
+        std::vector<uint8_t> data;
+        if (!out.valid()) return data;
+        nxsvc::Session acc = out.sub(out.call(0));
+        data.resize(static_cast<size_t>(acc.call(0).get<int64_t>(0)));
+        acc.call(11, nxsvc::Args().i64(0).buf_b(data.data(), data.size()));
+        return data;
+    };
+    std::vector<uint8_t> d = run(0x13, 0x80000, 5);            // ShowWebPage of SDK 8: a header of one entry, the exit reason 0
+    REQUIRE(d.size() == 0x2000);
+    const uint8_t want[20] = {1, 0, 0, 0, 5, 0, 0, 0, 1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(std::memcmp(d.data(), want, sizeof want) == 0);
+    CHECK_EQ(run(0x1000018, 0x30000, 4).size(), size_t{0x2000});   // the share page
+    CHECK_EQ(run(0x13, 0x30000, 5).size(), size_t{0x1010});        // an older ShowWebPage: WebCommonReturnValue
+    d = run(0x17, 0x80000, 3);                                     // an offline page
+    REQUIRE(d.size() == 0x1010);
+    CHECK(std::all_of(d.begin(), d.end(), [](uint8_t v) { return v == 0; }));
+}
+
+// CreateMovieMaker (1000): the interfaces nn::album::InitializeMovieMaker opens are there, a recording is refused (capsrv 206-1023).
+NXTEST(am_movie_maker_refuses_recording) {
+    nxsvc::Env env;
+    nxsvc::Session proxy = open_proxy();
+    REQUIRE(proxy.valid());
+    nxsvc::Session app = proxy.sub(proxy.call(20));
+    REQUIRE(app.valid());
+    CHECK_EQ(app.call(1000, nxsvc::Args().u64(0x1000)).result, kernel::kInvalidHandle);   // no transfer memory
+    const uint32_t h = kernel::handle_add(std::make_shared<kernel::KTransferMemory>());
+    nxsvc::Session maker = app.sub(app.call(1000, nxsvc::Args().u64(0x1000).hcopy(h)));
+    REQUIRE(maker.valid());
+    const uint64_t layer = maker.call(1).get<uint64_t>(0);
+    CHECK(layer != 0);
+    nxsvc::Session grc = maker.sub(maker.call(0));
+    REQUIRE(grc.valid());
+    nxsvc::Session binder = grc.sub(grc.call(2));
+    CHECK(binder.valid());
+    CHECK_EQ(grc.call(9, nxsvc::Args().u64(0x80000)).result, 0u);
+    nxsvc::Reply r = grc.call(10, nxsvc::Args().u64(layer));
+    CHECK_EQ(r.result, 0u);
+    CHECK(r.get<int32_t>(0) > 0);
+    CHECK_EQ(binder.call(2, nxsvc::Args().i32(r.get<int32_t>(0)).u32(0)).result, 0u);     // the layer is there: its event
+    CHECK_EQ(grc.call(50, nxsvc::Args().u64(layer)).copy.size(), size_t{1});
+    CHECK_EQ(grc.call(20, nxsvc::Args().u64(layer)).result, 206u | (1023u << 9));
+    CHECK_EQ(grc.call(30, nxsvc::Args().u64(layer)).result, 0u);
+    CHECK_EQ(grc.call(11, nxsvc::Args().u64(layer)).result, 0u);
+}

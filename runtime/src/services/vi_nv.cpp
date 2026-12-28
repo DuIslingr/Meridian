@@ -526,6 +526,7 @@ void setup_manager_display(ipc::Service& s) {
     s.add_cmd(2303, "GetDisplayModeChangedEvent", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
         return fresh_event_handle(rsp);
     });
+    accept_cmd(s, 6002, "SetLayerVisibility", kTagVi);   // (bool, layer id): the one layer is always shown
 }
 
 std::shared_ptr<ipc::Service> make_manager_display() {
@@ -1297,6 +1298,16 @@ void setup_nvdrv(ipc::Service& s) {
 }  // namespace
 
 // ============================================================ registration
+
+uint32_t vi_offscreen_layer_open(uint64_t layer_id) {
+    std::lock_guard<std::mutex> g(vi().mu);
+    return layer_open_locked(layer_id);
+}
+void vi_offscreen_layer_close(uint64_t layer_id) {
+    std::lock_guard<std::mutex> g(vi().mu);
+    layer_close_locked(layer_id);
+}
+std::shared_ptr<ipc::Service> vi_binder_driver() { return make_binder_driver(); }
 
 void register_vi_nv() {
     add("vi:u", [] { return make_iface("nn::visrv::sf::IApplicationRootService", setup_vi_u); });
