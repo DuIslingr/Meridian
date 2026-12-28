@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "nxrt/extras.h"
+#include "nxrt/play_defaults.h"
 #include "nxrt/render_quality.h"
 #include "play_fastboot.h"
 #include "play_tweaks.h"
@@ -331,59 +332,6 @@ struct GameDefaultChange {
     const char* to;
 };
 struct GameVocabulary;
-// A live boolean nxrt.ini toggle contributed by the title layer to the F1 Gameplay / Extras tab.
-struct GameToggle {
-    const char* id = nullptr;             // unique ImGui widget id ("party_sw")
-    const char* section = nullptr;        // nxrt.ini section ("xc2")
-    const char* key = nullptr;            // nxrt.ini key ("party_switch")
-    bool default_val = false;             // fallback when key is absent
-    const char* label_zh = nullptr;       // Chinese row label (UTF-8)
-    const char* label_en = nullptr;       // English row label (UTF-8)
-    const char* desc_zh = nullptr;        // Chinese description (UTF-8)
-    const char* desc_en = nullptr;        // English description (UTF-8)
-    const char* on_notice_zh = nullptr;   // optional toast when turned on
-    const char* on_notice_en = nullptr;   // optional toast when turned on
-    const char* off_notice_zh = nullptr;  // optional toast when turned off
-    const char* off_notice_en = nullptr;  // optional toast when turned off
-    bool experimental = true;             // true = gameplay-altering / experimental; false = read-only UX enhancement
-    void (*draw_custom)(bool lang_zh) = nullptr;  // optional custom ImGui block rendered indented under the toggle while on
-};
-
-// One value of a GameChoice row.
-struct GameChoiceOption {
-    const char* value = nullptr;     // written to nxrt.ini
-    const char* label_zh = nullptr;  // Chinese label (UTF-8)
-    const char* label_en = nullptr;  // English label (UTF-8)
-};
-
-// A live multi-value nxrt.ini setting, drawn as a cycling row under its parent GameToggle while that toggle is on; without a parent, after
-// the toggles.
-struct GameChoice {
-    const char* id = nullptr;          // unique ImGui widget id
-    const char* section = nullptr;     // nxrt.ini section, shared with the parent toggle
-    const char* key = nullptr;         // nxrt.ini key
-    const char* parent_key = nullptr;  // the GameToggle key this row belongs to; null: a row of its own
-    const char* label_zh = nullptr;
-    const char* label_en = nullptr;
-    const char* desc_zh = nullptr;
-    const char* desc_en = nullptr;
-    const GameChoiceOption* options = nullptr;  // options[0] is the default (used when the key is absent or unknown)
-    unsigned option_count = 0;
-};
-
-struct GameDefaults {
-    const char* settings_text = "";                  // the factory settings file
-    int defaults_rev = 0;                            // the [meta] defaults_rev this build writes; bump it together with a new addition
-    const GameDefaultAddition* additions = nullptr;
-    unsigned addition_count = 0;
-    const GameVocabulary* vocabulary = nullptr;      // the names of the action and context slots (below)
-    const struct GameDefaultChange* changes = nullptr;
-    unsigned change_count = 0;
-    const GameToggle* toggles = nullptr;             // title-registered live toggles for F1 Gameplay / Extras tab
-    unsigned toggle_count = 0;
-    const GameChoice* choices = nullptr;             // rows shown under their parent toggle while it is on
-    unsigned choice_count = 0;
-};
 const GameDefaults* game_defaults();                 // the registered game's, or nullptr
 
 // The game's words for the generic slots (Info::play_defaults->vocabulary). Every part is optional: a null table keeps the generic names.
