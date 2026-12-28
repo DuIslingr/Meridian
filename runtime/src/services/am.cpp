@@ -1583,6 +1583,20 @@ void set_focus(bool in_focus) {
     queue_message(kMsgFocusStateChanged);
 }
 
+void follow_window_focus(bool focused, uint64_t now_ms) {
+    constexpr uint64_t kLossMs = 500;
+    static std::atomic<uint64_t> lost_at{0};                 // 0: the window has the focus
+    if (!nxrt::config_get_bool("am", "follow_focus", false)) return;
+    if (focused) {
+        lost_at = 0;
+        if (!in_focus()) set_focus(true);
+        return;
+    }
+    uint64_t none = 0;
+    if (lost_at.compare_exchange_strong(none, now_ms ? now_ms : 1)) return;
+    if (now_ms - none >= kLossMs && in_focus()) set_focus(false);
+}
+
 bool docked() {
     std::lock_guard<std::mutex> lk(mu());
     return st().docked;

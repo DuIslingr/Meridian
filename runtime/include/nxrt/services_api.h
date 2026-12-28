@@ -36,6 +36,9 @@ const char* debug_last_file_read();            // "" when this thread has not re
 namespace amctl {
 void set_docked(bool docked);          // OperationModeChanged (30) + PerformanceModeChanged (31); GetOperationMode/GetPerformanceMode follow
 void set_focus(bool in_focus);         // FocusStateChanged (15); GetCurrentFocusState: 1 = InFocus, 2 = OutOfFocus
+// [am] follow_focus (off by default): the window's focus, told once a frame, becomes the game's. The loss counts after half a second, so that a
+// notification or a task switcher that takes the focus for a moment does not pause the game; the return counts at once.
+void follow_window_focus(bool focused, uint64_t now_ms);
 bool docked();
 bool in_focus();
 }  // namespace amctl

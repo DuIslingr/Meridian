@@ -758,3 +758,25 @@ NXTEST(am_movie_maker_refuses_recording) {
     CHECK_EQ(grc.call(30, nxsvc::Args().u64(layer)).result, 0u);
     CHECK_EQ(grc.call(11, nxsvc::Args().u64(layer)).result, 0u);
 }
+
+// [am] follow_focus: a lost focus reaches the game after half a second, the return at once, and nothing happens with the setting off.
+NXTEST(am_follows_the_window_focus_when_asked) {
+    nxsvc::Env env;
+    amctl::follow_window_focus(false, 1000);
+    amctl::follow_window_focus(false, 9000);
+    CHECK(amctl::in_focus());
+    nxrt::config_set("am", "follow_focus", "1");
+    amctl::follow_window_focus(true, 10000);
+    amctl::follow_window_focus(false, 10010);
+    amctl::follow_window_focus(false, 10400);
+    CHECK(amctl::in_focus());
+    amctl::follow_window_focus(true, 10410);                 // it was only a moment
+    amctl::follow_window_focus(false, 10420);
+    amctl::follow_window_focus(false, 10900);
+    CHECK(amctl::in_focus());
+    amctl::follow_window_focus(false, 10920);
+    CHECK(!amctl::in_focus());
+    amctl::follow_window_focus(true, 10921);
+    CHECK(amctl::in_focus());
+    nxrt::config_set("am", "follow_focus", "0");
+}

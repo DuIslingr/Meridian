@@ -148,6 +148,7 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c9dddf655, 6d56d8c35, d1d517dac, 77dd78230, 08601a04b, 4f79b18a2: transfer storages, stored open contexts, acc:u1, the movie maker, key code maps and small commands |
 | [sostenesfreitas/ocarina-recomp](https://github.com/sostenesfreitas/ocarina-recomp) | GPL-3.0 | 1e41f464c: a settings file that may come from somebody else cannot name a library to load |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | a823c7b9, dd07d8b5: sound goes on after the output device was unplugged |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | a002612e: the game hears of the window's focus (idea; as a setting) |
 
 ## Ideas, without code
 

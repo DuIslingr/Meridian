@@ -661,9 +661,11 @@ void request_auto_live_resolution(int w, int h) {
         NXLOG_I(kTag, "output resolution -> auto follows the window %dx%d (applied live)", w, h);
 }
 
-void apply_unfocused_mute() {
+void apply_window_focus() {
     G& st = g();
-    audio::set_muted(st.window && st.settings.audio.mute_unfocused && !platform::focused());
+    const bool focused = !st.window || platform::focused();
+    audio::set_muted(st.settings.audio.mute_unfocused && !focused);
+    services::amctl::follow_window_focus(focused, GetTickCount64());
 }
 
 // The game's own dynamic resolution: the file's choice becomes [play] dynamic_resolution, which the game module's hook reads, unless the ini
@@ -1241,7 +1243,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
     // settings queued by the page
     apply_pending_settings(now);
 
-    apply_unfocused_mute();
+    apply_window_focus();
 
     // events
     input::Event buf[128];
@@ -1413,7 +1415,7 @@ void keyboard_service_at(uint64_t t) {
     if (st.window && st.quit_on_close && platform::quit_requested()) quit_now("exit requested");
     if (st.window) g_last_pump_ms.store(t, std::memory_order_relaxed);
     apply_pending_settings(now);
-    apply_unfocused_mute();
+    apply_window_focus();
     if (st.window) {
         // The navigator picker types as well; it is not the software keyboard, so it used to be switched off here
         // one pump after Overlay::toggle_picker had switched it on (issue #211).
