@@ -42,13 +42,15 @@ border.
 
 | | Status |
 |---|---|
-| Linux (x86_64) | Builds; all 192 tests pass, as a Switch 1 and as a Switch 2 title. |
+| Linux (x86_64) | Builds; all 216 tests pass, as a Switch 1 and as a Switch 2 title. |
 | Windows (x64) | **Not built from this repository yet.** The code comes from ports that run on Windows, but nobody has checked it here. |
 | macOS, ARM64 | Not supported. |
+| Shader converter | Its own test programs give the console's results bit for bit on an AMD card and on Mesa's software driver. |
 | Example program | `examples/hello`, a small Switch program, runs from start to end. |
 | Xenoblade Chronicles 1, 2, 3 and X | Their existing ports compile and link with Meridian in place of their own runtime (X with one small change). Not played on it yet. |
 | Some graphics files | Still hold cases for single games; they are moving to the ports. |
 | Interfaces | Can still change. |
+| Known gaps | [docs/ROADMAP.md](docs/ROADMAP.md) lists what is missing, with where it can be found. |
 
 ## What you need
 
@@ -81,7 +83,7 @@ usually swap its runtime folder for Meridian. What a port has to look at is in
 ## Settings
 
 A port reads its settings from an ini file, or from the environment as `NXRT_<SECTION>_<KEY>`. Every one is listed in
-[runtime/docs/CONFIG.md](runtime/docs/CONFIG.md).
+[runtime/docs/CONFIG.md](runtime/docs/CONFIG.md); switches for finding faults are in [CONFIG_MORE.md](runtime/docs/CONFIG_MORE.md).
 
 ## Reporting a problem
 

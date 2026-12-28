@@ -6,7 +6,7 @@
 #     [BASE <0x...>]               guest address the module is mapped at (default: by its name, nxrecomp/config.py)
 #     [INDEX <n>]                  NxModule.index / import-id module number: different for every module of a program
 #     [CONFIG <file.py>]           the game's lifter config (class Config, nxrecomp/config.py); most games need none
-#     [GAME <name>]                the same by name: recomp/games/<name>/config.py
+#     [GAME <name>]                the same by name: games/<name>/config.py beside nxrecomp/, for a port that keeps it there
 #     [KIND nso|nx_elf|static_elf] default: guessed from the file's magic
 #     [SHARDS <n>]                 exactly n translation units c_000.cpp ... (default: by the size of the module)
 #     [JOBS <n>]                   lifter processes (default: all cores)

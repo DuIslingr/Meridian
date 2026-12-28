@@ -1,8 +1,7 @@
 # Third-party notices
 
 Meridian is GPL-3.0-or-later as a whole (`LICENSE`). Where its own code comes from, project by project, is in `CREDITS.md`; this file lists
-the parts under other licences. `runtime/THIRD_PARTY_NOTICES.md` has the full notices of the runtime. The folders `third_party/amd_ffx_api`,
-`third_party/ffx_fsr1` and `third_party/dav1d` it names are not in this repository.
+the parts under other licences. `runtime/THIRD_PARTY_NOTICES.md` has the full notices of the runtime. 
 
 ## In this repository
 
@@ -12,6 +11,7 @@ the parts under other licences. `runtime/THIRD_PARTY_NOTICES.md` has the full no
 | nxnative, Opus handling | the idea; its code is in the Xenoblade ports | MIT: `LICENSE.nxnative.MIT` |
 | zlib 1.3.1, `inffast.c`, altered | `runtime/src/core/zlib_fast.cpp` | Zlib, Copyright (C) 1995-2017 Mark Adler (the text is in the file) |
 | `nvn.h` | `runtime/src/gfx/nvn/third_party/nvn` | MIT, Copyright (c) 2020 h1k421 |
+| AMD FidelityFX API headers, FSR SDK 2.4.0 | `runtime/third_party/amd_ffx_api` | MIT (its `LICENSE.txt`) |
 | AMD FidelityFX API headers, frame generation | `runtime/third_party/amd_ffx_api_fg` | MIT (its `LICENSE.txt`) |
 | NVIDIA Image Scaling | `runtime/third_party/nvidia_nis` | MIT (its `LICENSE.txt`) |
 | NVIDIA Streamline headers | `runtime/third_party/nvidia_streamline` | MIT (its `license.txt`) |

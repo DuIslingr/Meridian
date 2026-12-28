@@ -40,7 +40,7 @@ add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WI
 
 option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, src/gfx, cmake/gfx.cmake)" ON)
 # Game modules (docs/GAME_BOUNDARY.md) live with their port. Folders listed here are built with the runtime; each has a CMakeLists.txt that
-# makes nxrt_game_<id> (and _core, _data). examples/fefw is one with every kind of hook.
+# makes nxrt_game_<id> (and _core, _data). tests/fixture_game is a small one.
 set(NXRT_GAME_DIRS "" CACHE STRING "folders of game modules to build along with the runtime, a list")
 # The tests register one game. fixture = a made-up one (tests/fixture_game); else the id of a module from NXRT_GAME_DIRS.
 set(NXRT_TEST_GAME "fixture" CACHE STRING "id of the game module the tests register (empty: none)")
