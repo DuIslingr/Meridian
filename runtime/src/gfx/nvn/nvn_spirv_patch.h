@@ -149,6 +149,11 @@ bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<
 // RADV may drop the guard in max(0, sqrt(1 - x*x - y*y)) and leak NaN into colour targets (black shield panels).
 // Rewrites FMin/FMax/FClamp (37/40/43) to NMin/NMax/NClamp (79/80/81), keeping identical operands and module size.
 bool spirv_nan_safe_minmax(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
+// spirv_exact_pack_half: every PackHalf2x16 becomes a call of a function that does the conversion with integers: round to nearest even, too
+// large becomes infinity, a NaN stays one, small values become denormal halves. What the instruction gives for those is the driver's own.
+// False (out untouched): the module has none.
+bool spirv_exact_pack_half(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 // spirv_fix_switch_fallthrough: fixes a Maxwell-to-SPIR-V CFG structurizer bug in switch loops where the last
 // predicated case (typically case 0: `if (!flag) { pred = (sel != 0); if (!pred) { ... } }`) unconditionally
 // falls through into the `default:` merge block (`flag = false; out0 = 0; out1 = 0; ...`), wiping the outputs

@@ -1109,7 +1109,7 @@ constexpr int kPrepareScheme = 3;
 // The settings that change a shader's code on its way to the driver: parts prepared with others are of no use (Aionios Native's prepare_options).
 static std::string prepare_options() {
     std::string s;
-    for (const char* k : {"init_outputs", "nan_safe_minmax", "quad_slopes", "fix_switch_fallthrough", "early_fragment_tests", "early_fragment_tests_fs",
+    for (const char* k : {"init_outputs", "nan_safe_minmax", "exact_pack_half", "quad_slopes", "fix_switch_fallthrough", "early_fragment_tests", "early_fragment_tests_fs",
                           "fragcoord_pixel_centre", "gather_weights_real_size", "dither_per_pixel", "blur_history", "smooth_menu_blur", "exact_depth"})
         if (config_has("nvn", k)) s += std::string(" ") + k + "=" + config_get_str("nvn", k, "");
     return s;
