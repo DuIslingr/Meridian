@@ -43,6 +43,7 @@
 #include "nvn_enums.h"
 #include "nvn_hudless.h"
 #include "nvn_format.h"
+#include "nvn_guest_read.h"
 #include "nvn_mask_clear.h"
 #include "nvn_depth_copy.h"
 #include "nvn_gpu_internal.h"
@@ -553,7 +554,14 @@ BufRef aligned_vertex_buffer(const VbLayout& l, uint64_t addr, uint64_t size, ui
     BufRef out{dummy_buffer(), 0, 65536, true, true};   // no memory: no picture of it, but no hang either
     if (u) {
         uint8_t* to = u.ptr + shift;
-        if (!recs) std::memcpy(to, host, static_cast<size_t>(n));
+        static std::vector<uint8_t> whole;
+        if (recs) {
+            whole.resize(static_cast<size_t>(n));
+            guest_read(whole.data(), host, static_cast<size_t>(n));
+            host = whole.data();
+        } else {
+            guest_read(to, host, static_cast<size_t>(n));
+        }
         for (uint64_t i = 0; i < recs; ++i) {
             const uint64_t have = std::min<uint64_t>(ns, n - i * stride);
             std::memcpy(to + i * ns, host + i * stride, static_cast<size_t>(have));
@@ -2002,7 +2010,7 @@ uint32_t read_handle_word(int stage, int bank, int word) {
     const GState::Bind& b = S.ubo[stage][ub];
     if (!b.addr || static_cast<uint64_t>(word) * 4 + 4 > b.size) return 0;
     uint32_t v = 0;
-    std::memcpy(&v, host_ptr(b.addr) + static_cast<size_t>(word) * 4, 4);
+    guest_read(&v, host_ptr(b.addr) + static_cast<size_t>(word) * 4, 4);
     return v;
 }
 
@@ -3457,7 +3465,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const VkDeviceSize n = std::min<VkDeviceSize>({want, br.avail, 65536});
                             UploadAlloc u = F->upload(n, std::max<VkDeviceSize>(align, 256));
                             if (u) {
-                                std::memcpy(u.ptr, host_ptr(bind.addr), n);
+                                guest_read(u.ptr, host_ptr(bind.addr), n);
                                 if (tsr && n >= 272) replay_tsr_jitter_block(reinterpret_cast<uint32_t*>(u.ptr), static_cast<size_t>(n / 4));   // temporal upscaling
                                 const uint32_t mask = ufs != 1.0f ? nxrt::gfx::tuning().ufs_mask.load(std::memory_order_relaxed) : 0u;
                                 for (uint32_t i = 0; i < 32; ++i) {
@@ -3476,7 +3484,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const VkDeviceSize n = std::min<VkDeviceSize>({want, br.avail, 65536});
                             UploadAlloc u = F->upload(n, std::max<VkDeviceSize>(align, 256));
                             if (u) {
-                                std::memcpy(u.ptr, host_ptr(bind.addr), n);
+                                guest_read(u.ptr, host_ptr(bind.addr), n);
                                 bi = {u.buffer, u.offset, n};
                             }
                         }
@@ -6090,6 +6098,8 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
     const uint8_t* base = vb.addr ? static_cast<const uint8_t*>(host_ptr(vb.addr)) : nullptr;
     if (!base) return false;
     const size_t stride = static_cast<size_t>(si.stride);
+    for (uint32_t k = 0; k < quads * 4; ++k)
+        if (!guest_there(base + uint64_t(corner[k]) * stride + at.relative_offset, 12)) return false;
     // For 1..3 quads, skip flat screen-space quads (constant Z across all 4 corners, e.g. z=0.5 NDC quads).
     if (quads < 4) {
         bool has_3d_z = false;
@@ -6408,7 +6418,7 @@ void snapshot_instances(uint32_t first_instance, uint32_t instances) {
         if (bytes > (4ull << 20)) { ++g_snap_big; continue; }
         UploadAlloc u = F->upload(bytes, 16);
         if (!u) continue;
-        std::memcpy(u.ptr, host, static_cast<size_t>(bytes));
+        guest_read(u.ptr, host, static_cast<size_t>(bytes));
         const VkDeviceSize off = u.offset, size = bytes, vstride = stride;
         vkCmdBindVertexBuffers2(F->cb, b, 1, &u.buffer, &off, &size, &vstride);
         g_bound_vb[b].valid = false;
@@ -6665,8 +6675,11 @@ void do_draw_elements(const P_DrawElements& p) {
     const uint32_t isz = index_size_bytes(static_cast<int>(p.type));
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
     if (conv != PrimConversion::None || isz == 1) {
-        const uint8_t* src = host_ptr(p.index_address);
         // widen to 32 bit and/or convert the primitive
+        static std::vector<uint8_t> raw;
+        raw.resize(static_cast<size_t>(p.count) * isz);
+        guest_read(raw.data(), host_ptr(p.index_address), raw.size());
+        const uint8_t* src = raw.data();
         std::vector<uint32_t> in(p.count);
         for (uint32_t i = 0; i < p.count; ++i) {
             uint32_t v = 0;
@@ -6727,6 +6740,7 @@ const uint8_t* cpu_view(uint64_t addr, uint64_t size) {
         out_fetch(addr, size, false);
         if (out_overlaps(addr, size)) return nullptr;
     }
+    if (!guest_there(host_ptr(addr), static_cast<size_t>(size))) return nullptr;
     return host_ptr(addr);
 }
 
@@ -7221,8 +7235,7 @@ bool report_counter(uint64_t address, uint64_t* out) {
     }
     const PoolHit hit = pool_lookup(address);
     if (!hit.pool || hit.pool->is_virtual || !hit.pool->base || hit.offset + 8 > hit.pool->size) return false;
-    std::memcpy(out, host_ptr(address), 8);
-    return true;
+    return guest_read(out, host_ptr(address), 8);
 }
 
 void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size);

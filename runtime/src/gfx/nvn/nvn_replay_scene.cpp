@@ -12,6 +12,7 @@
 #include "extras/hdr_nvn.h"
 #include "extras/spatial_upscaler.h"
 #include "extras/temporal.h"
+#include "nvn_guest_read.h"
 #include "nvn_replay_hooks.h"
 
 namespace nxrt::nvn::be::gpu {
@@ -107,7 +108,7 @@ void temporal_gbuffer_note() {
     const ReplayUboBind u = replay_host_ubo(kVertex, 0);
     if (!u.addr || u.size < 272) return;
     uint32_t w[68];
-    std::memcpy(w, host_ptr(u.addr), sizeof w);
+    guest_read(w, host_ptr(u.addr), sizeof w);
     replay_tsr_jitter_block(w, 68);                                       // the camera as the draw sees it (the bound copy is jittered the same way)
     extras::temporal_note_gbuffer(w, 68);
     if (extras::temporal_camera_ready()) g_tsr_depth = replay_host_depth_tex_ref();
@@ -237,7 +238,7 @@ bool replay_tsr_try_bind_ubo(const BindingDesc& d, int idx, const ReplayUboBind&
     const uint8_t* src = host_ptr(bind.addr);
     if (!src) return false;
     uint32_t hdr[68];
-    std::memcpy(hdr, src, sizeof hdr);
+    guest_read(hdr, src, sizeof hdr);
     const bool did_jit = extras::temporal_jitter_block(hdr, 68, de.width, de.height, g_tsr_frame);
     UploadAlloc u;
     bool bound_tsr = false;
@@ -246,7 +247,7 @@ bool replay_tsr_try_bind_ubo(const BindingDesc& d, int idx, const ReplayUboBind&
         u = F->upload(n, std::max<VkDeviceSize>(align, 256));
         if (u) {
             std::memcpy(u.ptr, hdr, sizeof hdr);
-            if (n > sizeof hdr) std::memcpy(u.ptr + sizeof hdr, src + sizeof hdr, static_cast<size_t>(n - sizeof hdr));
+            if (n > sizeof hdr) guest_read(u.ptr + sizeof hdr, src + sizeof hdr, static_cast<size_t>(n - sizeof hdr));
             *out_bi = {u.buffer, u.offset, n};
             bound_tsr = true;
         }
@@ -276,7 +277,7 @@ void replay_scene_before_draw() {
             for (uint32_t bi = 0; bi < 16; ++bi) {
                 const ReplayUboBind u = replay_host_ubo(kVertex, bi);
                 if (u.addr && u.size >= 176) {
-                    if (const void* hp = host_ptr(u.addr)) {
+                    if (const void* hp = host_ptr(u.addr); hp && guest_there(hp, u.size)) {
                         if (try_extract_scene_vp(reinterpret_cast<const uint32_t*>(hp), u.size / 4, g_scene_vp)) {
                             g_scene_vp_valid = true;
                             g_scene_vp_captured = true;
