@@ -170,6 +170,43 @@ NXTEST(vertex_stream_divisor) {
     s.check_valid();
 }
 
+// Six vertices, their colours from a stream that ends after three: the last three are zero, whatever lies behind the stream.
+NXTEST(vertices_past_the_end_of_a_stream_are_zero) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("attr.vert", "varying.frag"));
+    if (s.app.dev->features().ubo_robustness < 2) { nxtest::skip("no robustBufferAccess2 per pipeline on this GPU"); return; }
+    auto& api = s.app.api;
+    const float pos[6][2] = {{-1, -1}, {0, -1}, {-1, 3}, {0, -1}, {1, -1}, {0, 3}};      // a triangle in each half
+    uint32_t colors[64];
+    for (uint32_t& c : colors) c = 0xffffffffu;
+    const App::Buf p = s.app.make_buffer(sizeof pos, pos), c = s.app.make_buffer(sizeof colors, colors);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    const float red[4] = {1, 0, 0, 1};
+    api.nvnCommandBufferClearColor(s.c, 0, red, NVN_CLEAR_COLOR_MASK_RGBA);
+    NVNvertexAttribState a[2];
+    NVNvertexStreamState st[2];
+    for (int i = 0; i < 2; ++i) {
+        api.nvnVertexAttribStateSetDefaults(&a[i]);
+        api.nvnVertexAttribStateSetFormat(&a[i], i ? NVN_FORMAT_RGBA8 : NVN_FORMAT_RG32F, 0);
+        api.nvnVertexAttribStateSetStreamIndex(&a[i], i);
+        api.nvnVertexStreamStateSetDefaults(&st[i]);
+        api.nvnVertexStreamStateSetStride(&st[i], i ? 4 : 8);
+    }
+    api.nvnCommandBufferBindVertexAttribState(s.c, 2, a);
+    api.nvnCommandBufferBindVertexStreamState(s.c, 2, st);
+    api.nvnCommandBufferBindVertexBuffer(s.c, 0, p.address, sizeof pos);
+    api.nvnCommandBufferBindVertexBuffer(s.c, 1, c.address, 3 * 4);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 6);
+    const auto px = s.read(t->obj.get());
+    for (const int y : {1, kH - 2}) std::printf("    row %d: %08x %08x\n", y, texel(px, 1, y), texel(px, kW / 2 + 1, y));
+    CHECK_EQ(texel(px, 1, kH - 2), 0xffffffffu);
+    CHECK_EQ(texel(px, kW / 2 + 1, kH - 2) & 0xffffffu, 0u);
+    s.check_valid();
+}
+
 // What texture.frag reads from a texture of one colour, through a sampler set up by `setup`.
 static std::vector<uint8_t> sample(Scene& s, int format, const void* value, size_t bytes, const std::function<void(NVNsamplerBuilder&)>& setup) {
     auto src = s.app.make_texture_2d(format, 16, 16);

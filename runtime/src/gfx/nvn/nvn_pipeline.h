@@ -171,8 +171,9 @@ void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d);
 uint32_t components32(VkFormat f);
 // The dynamic state list every graphics pipeline and pipeline library uses.
 const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state();
-// The pNext of every translated shader stage: robust uniform buffer access ([nvn] robust_ubo), or null when off or not supported.
-const void* ubo_robustness();
+// The pNext of every translated shader stage and of the vertex input: which reads past a buffer's end give zero ([nvn] robust_ubo, robust_vertex,
+// robust_ssbo). Null: the device cannot.
+const void* stage_robustness();
 VkPipelineCache pipeline_cache_handle();
 VkPipelineCache pipeline_library_cache_handle();
 void note_pipeline_created(double ms, const char* what, bool persisted = true);   // counters and the dirty flag of the cache file

@@ -1222,19 +1222,25 @@ const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state() {
 
 // A constant bank read past its bound size gives zero on the console; translated shaders index banks with values read from them (the
 // light loops of the game's lighting compute shaders run past their 896-byte block), and without robust access those reads go anywhere.
-const void* ubo_robustness() {
-    auto make = [](VkPipelineRobustnessBufferBehaviorEXT ubo) {
-        VkPipelineRobustnessCreateInfoEXT r = {VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT};
-        r.storageBuffers = r.vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
-        r.uniformBuffers = ubo;
+//
+// A vertex stream read past its end gives zero there too ([nvn] robust_vertex): the fetch hardware checks the bound size anyway. Storage buffers
+// ([nvn] robust_ssbo) are off: the check costs time in shaders that work on large buffers.
+const void* stage_robustness() {
+    static const VkPipelineRobustnessCreateInfoEXT* const info = []() -> const VkPipelineRobustnessCreateInfoEXT* {
+        static VkPipelineRobustnessCreateInfoEXT r = {VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT};
+        const int level = device().features().ubo_robustness;
+        if (!level) return nullptr;
+        const auto pick = [&](const char* key, bool def) {
+            if (!nxrt::config_get_bool("nvn", key, def)) return VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT;
+            return level == 2 ? VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT : VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+        };
+        r.uniformBuffers = pick("robust_ubo", true);
+        r.vertexInputs = pick("robust_vertex", true);
+        r.storageBuffers = pick("robust_ssbo", false);
         r.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
-        return r;
-    };
-    static const VkPipelineRobustnessCreateInfoEXT v1 = make(VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT),
-                                                   v2 = make(VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT);
-    static const bool on = nxrt::config_get_bool("nvn", "robust_ubo", true);
-    const int level = on ? device().features().ubo_robustness : 0;
-    return level == 2 ? &v2 : level == 1 ? &v1 : nullptr;
+        return &r;
+    }();
+    return info;
 }
 
 VkPipelineCache pipeline_cache_handle() {
@@ -1395,7 +1401,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     if (!resolve_stage_modules(key, &sm)) return VK_NULL_HANDLE;
     for (int i = 0; i < 5; ++i) {
         if (!sm.m[i]) continue;
-        stages[ns] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
+        stages[ns] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stage_robustness()};
         stages[ns].stage = bits[i];
         stages[ns].module = sm.m[i];
         stages[ns].pName = "main";
@@ -1462,6 +1468,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     ri.depthAttachmentFormat = static_cast<VkFormat>(key.depth_format);
     ri.stencilAttachmentFormat = static_cast<VkFormat>(key.stencil_format);
 
+    ri.pNext = stage_robustness();
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
     if (device().features().attachment_feedback_loop_layout)
         gi.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
@@ -1625,8 +1632,8 @@ void async_stop() {
 VkPipeline build_compute_pipeline(const ShaderInfo* cs, VkPipelineLayout layout) {
     VkShaderModule m = shader_module(cs);
     if (!m) return VK_NULL_HANDLE;
-    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, ubo_robustness()};
-    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, stage_robustness()};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, stage_robustness()};
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.module = m;
     ci.stage.pName = "main";

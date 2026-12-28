@@ -107,6 +107,8 @@ Authors: leitoga
 | [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | no licence: idea only | 815865fc9: the render thread sends its own batch before waiting for it |
 | [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | edcb13d044: game barriers that order nothing in Vulkan |
 | [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp) | GPL-3.0-or-later | 3732d6b25: storage images that are only read do not count as written |
+| [BluetufieBugado/SuperMarioWonderRecomp](https://github.com/BluetufieBugado/SuperMarioWonderRecomp) | MIT | 4a992630: zeros past the end of a vertex stream |
+| [CheezerWheezer/CheezyEmu](https://github.com/CheezerWheezer/CheezyEmu) | GPL-3.0-or-later | c08bd7432b: robust storage reads (as a setting) |
 
 ## Ideas, without code
 
