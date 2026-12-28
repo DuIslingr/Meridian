@@ -13,6 +13,7 @@
 #include "nvn_app.h"
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
+#include "nxrt/config.h"
 NXTEST_GROUP(gfx_nvn_dlss)
 
 using namespace nvnapp;
@@ -354,6 +355,25 @@ NXTEST(optimal_settings_are_the_consoles) {
         std::printf("    %dx%d method %d: optimal %dx%d, min %dx%d, max %dx%d\n", c.w, c.h, c.method, o[0], o[1], o[2], o[3], o[4], o[5]);
         for (int i = 0; i < 6; ++i) CHECK_EQ(o[i], c.want[i]);
     }
+    // [dlss] min_scale raises the floor, optimal_scale moves the optimal size and its range
+    auto ask = [&](int* o) {
+        d.b_set_out(b, 2560, 1440);
+        d.b_set_method(b, 0);
+        d.b_optimal(b, &o[0], &o[1], &o[2], &o[3], &o[4], &o[5], nullptr);
+    };
+    int o[6] = {};
+    nxrt::config_set("dlss", "min_scale", "0.75");
+    ask(o);
+    CHECK_EQ(o[2], 1920);
+    CHECK_EQ(o[3], 1080);
+    CHECK_EQ(o[0], 1485);
+    nxrt::config_set("dlss", "min_scale", "0");
+    nxrt::config_set("dlss", "optimal_scale", "0.5");
+    ask(o);
+    CHECK_EQ(o[0], 1280);
+    CHECK_EQ(o[2], 1152);
+    CHECK_EQ(o[4], 2560);
+    nxrt::config_set("dlss", "optimal_scale", "0");
 }
 
 NXTEST(parameters_behave_as_the_driver) {

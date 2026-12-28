@@ -15,6 +15,7 @@
 #include "nxrt/fast_start.h"
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
+#include "nxrt/game.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 
@@ -76,8 +77,8 @@ struct Camera {
     double fwd[3] = {}, pos[3] = {}, right[3] = {}, up[3] = {};
 };
 
-bool parse_camera_xcx(const uint32_t* w, size_t n, Camera& cam) {
-    // XCX Switch 2 Edition G-buffer vertex slot 0 (vp_c3, row-major):
+bool parse_camera_rows(const uint32_t* w, size_t n, Camera& cam) {
+    // The row-major camera block, told apart by its data (a rotation, a projection, and their product behind them):
     //   v[0..2]  (floats  0..11): 3x4 View matrix (row-major, row 3 = 0 0 0 1)
     //   v[3..6]  (floats 12..27): 4x4 Projection matrix (row-major)
     //   v[7..10] (floats 28..43): 4x4 ViewProj = Proj * View (row-major)
@@ -147,10 +148,10 @@ bool parse_camera_xcx(const uint32_t* w, size_t n, Camera& cam) {
     return true;
 }
 
-bool parse_camera(const uint32_t* w, size_t n, Camera& cam, bool* is_xcx = nullptr) {
-    if (is_xcx) *is_xcx = false;
-    if (n >= 44 && parse_camera_xcx(w, n, cam)) {
-        if (is_xcx) *is_xcx = true;
+bool parse_camera(const uint32_t* w, size_t n, Camera& cam, bool* row_major = nullptr) {
+    if (row_major) *row_major = false;
+    if (n >= 44 && parse_camera_rows(w, n, cam)) {
+        if (row_major) *row_major = true;
         return true;
     }
     if (n < 68) return false;
@@ -426,6 +427,7 @@ void temporal_note_game_jitter(float x_ndc, float y_ndc) {
 }
 
 bool temporal_wanted() { return upscale_temporal(); }
+bool temporal_at_tonemap() { return !config_get_bool("upscale", "in_compute", game::info().upscale_in_compute); }
 
 namespace {
 double radical_inverse(uint32_t i, uint32_t base) {
@@ -444,14 +446,14 @@ bool temporal_jitter_block(uint32_t* words, size_t n_words, uint32_t width, uint
     static const int mode = static_cast<int>(config_get_int("upscale", "jitter", 1));   // 0 never, 1 when the projection has no jitter of its own
     if (mode == 0 || !words || n_words < 44 || width < 16 || height < 16) return false;
     Camera c;
-    bool is_xcx = false;
-    if (!parse_camera(words, n_words, c, &is_xcx)) return false;
+    bool row_major = false;
+    if (!parse_camera(words, n_words, c, &row_major)) return false;
     if (std::fabs(c.jit[0]) * width > 0.01 || std::fabs(c.jit[1]) * height > 0.01) return false;   // already jittered (by the game)
-    const uint32_t phases = is_xcx ? 16u : 8u;
+    const uint32_t phases = row_major ? 16u : 8u;
     const uint32_t idx = static_cast<uint32_t>(frame % phases) + 1;
     const double jx = (2.0 * radical_inverse(idx, 2) - 1.0) / width, jy = (2.0 * radical_inverse(idx, 3) - 1.0) / height;
-    if (is_xcx) {
-        // XCX row-major: Proj at floats 12..27, ViewProj at floats 28..43
+    if (row_major) {
+        // Proj at floats 12..27, ViewProj at floats 28..43
         float f[44];
         std::memcpy(f, words, sizeof f);
         for (int col = 0; col < 4; ++col) {
@@ -473,7 +475,7 @@ bool temporal_jitter_block(uint32_t* words, size_t n_words, uint32_t width, uint
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true))
         NXLOG_I(kTag, "jitter injected into the scene camera (%s, Halton 2/3, %u phases, %ux%u): first %+.4f %+.4f px",
-                is_xcx ? "XCX row-major" : "column-major", phases, width, height, jx * width * 0.5, -jy * height * 0.5);
+                row_major ? "row-major" : "column-major", phases, width, height, jx * width * 0.5, -jy * height * 0.5);
     return true;
 }
 

@@ -6,7 +6,6 @@
 #include <cstring>
 
 #include "nxrt/extras.h"
-#include "nxrt/game.h"
 #include "nxrt/log.h"
 #include "extras/fsr1_spatial.h"
 #include "extras/hdr_live.h"
@@ -308,9 +307,9 @@ void replay_scene_upscale_for_draw(const ProgLayout& pl) {
 
     Frame* F = replay_host_frame();
     Texture* cur_depth = replay_host_depth_tex();
-    // XCX runs its 1080p->4K upscale in a dedicated compute pass (try_temporal_upscaled_output_compute); don't consume the frame camera at tonemap.
-    const bool is_xcx = std::strcmp(nxrt::game::info().id, "xcxns2") == 0;
-    if (!is_xcx && extras::temporal_wanted()) {
+    // A game that enlarges its picture in a compute pass behind the tone map gets the temporal upscaler there
+    // (try_temporal_upscaled_output_compute): the frame's camera must be left for it.
+    if (extras::temporal_at_tonemap() && extras::temporal_wanted()) {
         temporal_for_draw(pl);
         return;
     }
