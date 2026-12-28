@@ -1032,13 +1032,15 @@ namespace kernel {
 // Diagnostics (diag/crash.cpp): was this guest page ever granted by MapPhysicalMemory? Answers, for a faulting address,
 // whether the port believes the page is backed - the fastest way to tell "our bookkeeping says mapped" from "nobody
 // ever mapped it".
-bool physical_page_granted(uint64_t addr) {
-    std::lock_guard lk(g_mu);
+// 1 granted, 0 not, -1 unknown: a thread is in one of these SVCs (perhaps the one that crashed, so this never waits).
+int physical_page_granted(uint64_t addr) {
+    std::unique_lock lk(g_mu, std::try_to_lock);
+    if (!lk.owns_lock()) return -1;
     const uint64_t g = addr & ~(kGranule - 1);
     auto it = g_phys.find(g);
-    if (it == g_phys.end()) return false;
+    if (it == g_phys.end()) return 0;
     const uint64_t i = (addr - g) / mem::kPage;
-    return (it->second >> i) & 1u;
+    return static_cast<int>(it->second >> i & 1u);
 }
 
 void with_shared_memory_host(const KSharedMemory& s, const std::function<void(uint64_t host)>& fn) {

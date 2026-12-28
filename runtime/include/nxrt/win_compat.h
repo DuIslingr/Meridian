@@ -639,6 +639,11 @@ bool nxrt_ww_page_written(const void* page);
 // Since the last call: how often GetWriteWatch protected written pages that a GPU import holds (the driver waits for the GPU then), and for how long.
 void nxrt_ww_held_stats(uint64_t* n, uint64_t* ns);
 
+// The exception code of a signal that somebody sent (kill, raise) and of abort(): parameters {signal number, sender's pid or 0}.
+#define NXRT_EXCEPTION_SIGNAL 0xE0000004u
+// How writes to memory with a write watch are found, and why not the fast way if so. For the log.
+const char* nxrt_write_watch_method();
+
 // ---- memory a GPU import holds (gfx/nvn/nvn_gpu_pool.cpp) --------------------------------------------------------------
 // The driver takes no submission at all while an import (VK_EXT_external_memory_host) has pages it cannot reach: the device is lost. From
 // nxrt_gpu_hold until nxrt_gpu_drop the pages of [base, base + size) therefore stay mapped and writable for the kernel, also when they are

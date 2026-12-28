@@ -14,7 +14,7 @@
 
 namespace nxrt::kernel {
 // diag/crash.cpp: whether MapPhysicalMemory granted the page (see svc_memory.cpp).
-bool physical_page_granted(uint64_t addr);
+int physical_page_granted(uint64_t addr);
 
 // ---- result codes (module | description << 9; the low 9 bits are the module, kernel = 1) ----------------------------------
 constexpr uint32_t make_result(uint32_t module, uint32_t desc) { return module | (desc << 9); }

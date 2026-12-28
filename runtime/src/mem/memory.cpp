@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1170,10 +1172,89 @@ bool heap_offset_of(uint64_t addr, uint64_t* offset) {
 // ---------------------------------------------------------------------------------------------------------------------
 // vm map (svcQueryMemory)
 
+namespace {
+// The last changes of the map, for a crash report: written under g_vm_mu.
+struct VmChange {
+    int64_t ns = 0;
+    uint64_t addr = 0, size = 0;
+    uint32_t state = 0, perm = 0, tid = 0;
+};
+constexpr size_t kVmChanges = 1024;
+VmChange g_vm_changes[kVmChanges];
+uint64_t g_vm_change_n = 0;
+
+int64_t vm_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+const char* state_name(uint32_t s) {
+    switch (s) {
+        case kMemFree: return "free";
+        case kMemIo: return "io";
+        case kMemStatic: return "static";
+        case kMemCode: return "code";
+        case kMemCodeData: return "code data";
+        case kMemHeap: return "heap";
+        case kMemShared: return "shared";
+        case kMemStack: return "stack";
+        case kMemThreadLocal: return "thread local";
+        case kMemTransfer: return "transfer";
+        case kMemAlias: return "alias";
+        case kMemInaccessible: return "inaccessible";
+    }
+    return "?";
+}
+std::string range_text(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
+    char b[128];
+    std::snprintf(b, sizeof b, "0x%llx..0x%llx %s %c%c%c", static_cast<unsigned long long>(addr), static_cast<unsigned long long>(addr + size),
+                  state_name(state), perm & 1 ? 'r' : '-', perm & 2 ? 'w' : '-', perm & 4 ? 'x' : '-');
+    return b;
+}
+}  // namespace
+
+std::string vm_describe(uint64_t addr) {
+    constexpr int kEachSide = 6;                    // blocks below and above the one at addr
+    constexpr size_t kMaxChanges = 24;
+    constexpr uint64_t kNear = 16ull << 20;
+    std::unique_lock lk(g_vm_mu, std::try_to_lock);
+    if (!lk.owns_lock()) return "  (the map is locked: a thread is changing it)\n";
+    std::string out;
+    auto it = g_vm.upper_bound(addr);
+    if (it != g_vm.begin()) --it;                   // the block at addr, or the last one before it
+    for (int i = 0; i < kEachSide && it != g_vm.begin(); i++) --it;
+    uint64_t at = it == g_vm.end() ? 0 : it->first;
+    for (int i = 0; i < 2 * kEachSide + 1 && it != g_vm.end(); ++i, ++it) {
+        const VmInfo& b = it->second;
+        if (b.addr > at) {
+            const bool here = addr >= at && addr < b.addr;
+            out += (here ? "  > " : "    ") + range_text(at, b.addr - at, kMemFree, 0) + "\n";
+        }
+        out += (addr >= b.addr && addr < b.addr + b.size ? "  > " : "    ") + range_text(b.addr, b.size, b.state, b.perm) + "\n";
+        at = b.addr + b.size;
+    }
+    if (g_vm.empty()) out += "    (nothing is mapped)\n";
+    else if (it == g_vm.end() && addr >= at) out += "  > free from 0x" + [&] { char b[24]; std::snprintf(b, sizeof b, "%llx", static_cast<unsigned long long>(at)); return std::string(b); }() + " on\n";
+    out += "  last changes within 16 MiB, newest first:\n";
+    const int64_t now = vm_now_ns();
+    size_t shown = 0;
+    for (uint64_t k = 0; k < std::min<uint64_t>(g_vm_change_n, kVmChanges); k++) {
+        const VmChange& c = g_vm_changes[(g_vm_change_n - 1 - k) % kVmChanges];
+        if (c.addr > addr && c.addr - addr > kNear) continue;
+        if (c.addr + c.size <= addr && addr - (c.addr + c.size) > kNear) continue;
+        if (++shown > kMaxChanges) break;
+        char b[64];
+        std::snprintf(b, sizeof b, "    %.3f s ago, tid %u: ", static_cast<double>(now - c.ns) / 1e9, c.tid);
+        out += b + range_text(c.addr, c.size, c.state, c.perm) + "\n";
+    }
+    if (!shown) out += "    (none among the last " + std::to_string(std::min<uint64_t>(g_vm_change_n, kVmChanges)) + ")\n";
+    return out;
+}
+
 void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
     if (size == 0 || addr + size < addr) return;
     const uint64_t end = addr + size;
     std::lock_guard lk(g_vm_mu);
+    g_vm_changes[g_vm_change_n++ % kVmChanges] = {vm_now_ns(), addr, size, state, perm, static_cast<uint32_t>(GetCurrentThreadId())};
     // Cut every block that overlaps [addr, end); the parts outside the new range stay.
     auto it = g_vm.lower_bound(addr);
     if (it != g_vm.begin()) {

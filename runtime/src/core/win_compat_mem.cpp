@@ -273,26 +273,43 @@ struct WwRecordCache {
 struct UffdTracker {
     int uffd = -1, pagemap = -1;
     bool on = false;
+    std::string method;                 // for the log (nxrt_write_watch_method)
     UffdTracker() {
+        const char* why = open_tracker();
+        if (on) method = "userfaultfd with asynchronous write protection";
+        else method = std::string("page protection and faults, slower (") + why + ")";
+    }
+    // Sets `on`, or returns why not.
+    const char* open_tracker() {
+        static char msg[160];
+        const auto failed = [](const char* what) {
+            std::snprintf(msg, sizeof msg, "%s: %s; it needs Linux 6.7", what, std::strerror(errno));
+            return msg;
+        };
         const char* e = std::getenv("NXRT_WW_UFFD");
-        if (e && *e == '0') return;
+        if (e && *e == '0') return "NXRT_WW_UFFD=0";
         uffd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
-        if (uffd < 0) return;
+        if (uffd < 0) return failed("userfaultfd refused");
         uffdio_api api {};
         api.api = UFFD_API;
         api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED | UFFD_FEATURE_WP_HUGETLBFS_SHMEM;
         if (ioctl(uffd, UFFDIO_API, &api) != 0) {
             close(uffd);
             uffd = static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY));
-            if (uffd < 0) return;
+            if (uffd < 0) return failed("userfaultfd refused");
             api = {};
             api.api = UFFD_API;
             api.features = UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED;
-            if (ioctl(uffd, UFFDIO_API, &api) != 0) { close(uffd); uffd = -1; return; }
+            if (ioctl(uffd, UFFDIO_API, &api) != 0) {
+                failed("userfaultfd without asynchronous write protection");
+                close(uffd);
+                uffd = -1;
+                return msg;
+            }
         }
         pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
         on = pagemap >= 0;
-        std::fprintf(stderr, "win_compat: write watch through %s\n", on ? "userfaultfd async write-protect + PAGEMAP_SCAN" : "page protection");
+        return on ? "" : failed("/proc/self/pagemap");
     }
     bool add(uintptr_t base, size_t size) const {
         if (!on) return false;
@@ -1289,6 +1306,7 @@ bool close_section_obj(void* h) {
 // Whether write watch runs on the kernel tracker (native GetWriteWatch on Windows, userfaultfd on Linux).
 #ifndef _WIN32
 bool nxrt_ww_fast() { return uffd_ww().on; }
+const char* nxrt_write_watch_method() { return uffd_ww().method.c_str(); }
 #else
 bool nxrt_ww_fast() { return true; }
 #endif

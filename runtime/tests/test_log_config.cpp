@@ -14,6 +14,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <cstring>
 #include <string>
 #include <thread>
@@ -291,6 +295,42 @@ NXTEST(log_prev_rotation_on_second_init) {
     CHECK(!file_exists(p));
     CHECK(!file_exists(prev));
 }
+
+#ifndef _WIN32
+// A stderr on /dev/null is joined to the log file, once each: what a driver writes there is kept, and the log's own lines are not doubled.
+NXTEST(log_keeps_what_goes_to_an_unseen_stderr) {
+    const std::string p = temp_path("stderr");
+    std::fflush(stderr);
+    const int seen = dup(2), null = open("/dev/null", O_WRONLY);
+    REQUIRE(seen >= 0 && null >= 0);
+    dup2(null, 2);
+    clear_env();
+    config_clear();
+    LogOptions o;
+    o.path = p.c_str();
+    o.to_stderr = true;
+    o.keep_previous = false;
+    log_init(o);
+    const bool joined = log_holds_stderr();
+    NXLOG_W("t", "one of ours");
+    const char line[] = "radv: the driver says why\n";
+    const bool wrote = write(2, line, sizeof line - 1) == static_cast<ssize_t>(sizeof line - 1);
+    NXLOG_W("t", "another of ours");
+    log_shutdown();
+    dup2(seen, 2);
+    close(seen);
+    close(null);
+    quiet_init();
+    CHECK(joined && wrote);
+    CHECK(!log_holds_stderr());                          // the stderr of before is there again
+    const std::string text = read_file(p);
+    const size_t a = text.find("one of ours"), b = text.find("radv: the driver says why"), c = text.find("another of ours");
+    CHECK(a != std::string::npos && b != std::string::npos && c != std::string::npos);
+    CHECK(a < b && b < c);
+    CHECK(text.find("one of ours", a + 1) == std::string::npos);
+    std::remove(p.c_str());
+}
+#endif
 
 NXTEST(log_env_level_overrides_options) {
     quiet_init(LogLevel::Error);

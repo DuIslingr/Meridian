@@ -28,6 +28,9 @@
 #include "nxrt/symbols.h"
 #include "nxrt/timestep.h"
 #include "nxrt/tt.h"
+#ifndef _WIN32
+#include "nxrt/win_compat.h"
+#endif
 
 namespace nxrt {
 void install_switch2_hle();   // src/core/switch2.cpp
@@ -79,6 +82,9 @@ bool init(const InitOptions& opt) {
         NXLOG_E("runtime", "address-space layout could not be reserved");
         ok = false;
     }
+#ifndef _WIN32
+    NXLOG_I("runtime", "memory writes are found through %s", nxrt_write_watch_method());
+#endif
     svc_init();
     kernel::install_spin_hint();
     kernel::starvation_guard_start();

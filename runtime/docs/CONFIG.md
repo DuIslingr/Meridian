@@ -14,6 +14,7 @@ Rules:
 | Section | Key | Default | Environment variable | Read by | Meaning |
 |---|---|---|---|---|---|
 | `log` | `path` | `nxrt.log` | `NXRT_LOG_PATH` | `src/diag/log.cpp` | Log file. An empty value writes no file. |
+| `log` | `driver_messages` | `true` | `NXRT_LOG_DRIVER_MESSAGES` | `src/diag/log.cpp` | Linux: when stderr goes nowhere (`/dev/null`, as in a game started from a desktop entry or a launcher), it is joined to the log file, so that the graphics driver's own messages are kept. A stderr on a terminal or in a file is left alone. |
 | `log` | `level` | `info` | `NXRT_LOG_LEVEL` | `src/diag/log.cpp` | Lowest level written: `error`, `warn`, `info`, `debug`, `trace`, or `0` to `4`. An unrecognised value keeps the level set in code. |
 | `NXRT_MENUMOUSE_LOG` | `src/gfx/play/menu_mouse.cpp` | Menu pointer debugging: `1` logs what the pointer hits and does, `2` also every widget it looks at, `3` also the parts of each button's box. |
 | `NXRT_MENUMOUSE_DUMP` | `src/gfx/play/menu_mouse.cpp` | Logs every widget of each older GUI frame (pause screen, options, map) once: type, name, position, size and where the frame's camera puts it. |
