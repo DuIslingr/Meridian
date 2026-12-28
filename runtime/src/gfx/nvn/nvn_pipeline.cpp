@@ -377,6 +377,47 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         if (logged.fetch_add(1) < 20)
             NXLOG_I(kTag, "frag_image_atomic_scale: patched fs %s to raw gl_FragCoord.xy", what ? what : "?");
     }
+    // [nvn] fragcoord_pixel_centre = "c43c0661,...": in those fragment shaders (hash prefixes) gl_FragCoord.xy / render_scale becomes
+    // the console's pixel centre, floor(q) + 0.5 (spirv_snap_fragcoord). For shaders that filter by hand in console pixels; XC3 lists
+    // its ambient occlusion, which drew vertical lines on rock at 4K (scale 3). Empty: none. Bit-identical at scale 1.
+    std::vector<uint32_t> with_snapped;
+    if (what && *what) {
+        static const std::string list = config_get_str("nvn", "fragcoord_pixel_centre", "");
+        bool want = false;
+        const std::string h(what);
+        for (size_t k = 0; k < list.size() && !want;) {
+            size_t j = list.find(',', k);
+            if (j == std::string::npos) j = list.size();
+            if (j > k) want = h.compare(0, j - k, list, k, j - k) == 0;
+            k = j + 1;
+        }
+        if (want && spirv_snap_fragcoord(*code, with_snapped)) {
+            code = &with_snapped;
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 20) NXLOG_I(kTag, "fragcoord_pixel_centre: patched fs %s", what);
+        }
+    }
+    // [nvn] gather_weights_real_size = "c43c0661,...": in those fragment shaders the hand-made bilinear weights of a textureGather come
+    // from the gathered texture's real size instead of the console size the game keeps in a uniform (spirv_gather_weights_real_size).
+    // XC3 lists its ambient occlusion: at a render scale that is not a whole number (4K balanced: 1.74) it drew dark bands across distant
+    // grass. Empty: none. Same value at scale 1.
+    std::vector<uint32_t> with_real_weights;
+    if (what && *what) {
+        static const std::string list = config_get_str("nvn", "gather_weights_real_size", "");
+        bool want = false;
+        const std::string h(what);
+        for (size_t k = 0; k < list.size() && !want;) {
+            size_t j = list.find(',', k);
+            if (j == std::string::npos) j = list.size();
+            if (j > k) want = h.compare(0, j - k, list, k, j - k) == 0;
+            k = j + 1;
+        }
+        if (want && spirv_gather_weights_real_size(*code, with_real_weights)) {
+            code = &with_real_weights;
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 20) NXLOG_I(kTag, "gather_weights_real_size: patched fs %s", what);
+        }
+    }
     static const bool init_outputs = config_get_bool("nvn", "init_outputs", true);
     std::vector<uint32_t> initialised;
     if (init_outputs && spirv_init_outputs(*code, initialised)) code = &initialised;

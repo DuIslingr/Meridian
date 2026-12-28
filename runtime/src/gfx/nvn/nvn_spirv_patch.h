@@ -139,4 +139,19 @@ bool spirv_nan_safe_minmax(const std::vector<uint32_t>& in, std::vector<uint32_t
 // Propagates `flag = pred` at the end of the case body and guards the default block on `if (flag)`.
 bool spirv_fix_switch_fallthrough(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 
+// spirv_snap_fragcoord: every gl_FragCoord.x / render_scale[0] and gl_FragCoord.y / render_scale[0] of a fragment shader (an OpFDiv of
+// a load of one FragCoord component by a load of support buffer member 5 element 0) becomes floor(q) + 0.5, the console's pixel centre.
+// For shaders that filter by hand in console pixels (XC3's ambient occlusion: textureGather plus fract() weights): at a scale that is
+// not even, q's fractions shift the weights against the scaled texels in a repeating pattern, drawn as vertical lines on rock.
+// Bit-identical at scale 1. False (out untouched): no such divide, or not a fragment shader.
+bool spirv_snap_fragcoord(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
+// spirv_gather_weights_real_size: a fragment shader that blends the four texels of a textureGather by hand takes the weights from
+// fract(uv * size + 0.501953125), with the size read from a uniform block: the console's size. Against a scaled texture those weights
+// (all but 0 at a console pixel centre) pick one scaled texel, whose distance to the wanted point changes from pixel to pixel unless
+// the scale is a whole number; XC3's ambient occlusion then finds occlusion on flat distant ground, row by row. Every such Fma takes
+// textureSize(gathered texture, 0).x or .y instead, so the four texels are blended at the wanted point. Same value at scale 1.
+// False (out untouched): no such Fma, the gathers read more than one texture, or not a fragment shader.
+bool spirv_gather_weights_real_size(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
 }  // namespace nxrt::nvn::be::gpu

@@ -10,6 +10,10 @@
 // neither the names nor the numbers carry is the c[0] offset a storage buffer's address was loaded from; that comes
 // from the harness's results.tsv (apply_harness).
 #include "nvn_shaders.h"
+#include "nvn_spirv_blur_history.h"
+#include "nvn_spirv_dither.h"
+#include "nvn_spirv_exact_depth.h"
+#include "nvn_spirv_menu_blur.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -885,6 +889,28 @@ int pool_binding_of(const DescriptorBinding& b) {
 }
 
 bool move_pool_arrays(std::vector<uint32_t>& w, ShaderReflection& refl, std::string* error) {
+    // Changes to what a shader does, each off unless the game or the player asks for it. From Aionios Native (Puddz, GPL-3.0).
+    static const bool fine_dither = nxrt::config_get_bool("nvn", "dither_per_pixel", false);
+    if (fine_dither && refl.stage == ShaderStage::Fragment && nxrt::nvn::dither_per_pixel(w))
+        for (DescriptorBinding& b : refl.bindings)
+            if (b.nvn.source == NvnSource::SupportBuffer) b.used = true;   // declared by every translated shader, read by this one from now on
+    static const float history = static_cast<float>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "blur_history", 1), 1, 60));
+    if (history > 1.0f && refl.stage == ShaderStage::Fragment) nxrt::nvn::blur_history(w, history);
+    static const bool menu_blur = nxrt::config_get_bool("nvn", "smooth_menu_blur", false);
+    if (menu_blur && refl.stage == ShaderStage::Fragment) nxrt::nvn::smooth_menu_blur(w);
+    // "near:far" pairs in metres, up to four, with spaces between them
+    static const std::vector<nxrt::nvn::DepthPlanes> planes = [] {
+        std::vector<nxrt::nvn::DepthPlanes> v;
+        const std::string s = nxrt::config_get_str("nvn", "exact_depth", "");
+        float n = 0, f = 0;
+        int used = 0;
+        for (const char* p = s.c_str(); v.size() < 4 && std::sscanf(p, " %f:%f%n", &n, &f, &used) == 2; p += used)
+            if (n > 0 && f > n) v.push_back({n, f});
+        return v;
+    }();
+    if (!planes.empty() && refl.stage == ShaderStage::Vertex) {
+        const bool split = split_depth_on();
+        refl.split_depth = nxrt::nvn::exact_depth(w, planes.data(), planes.size(), 1e-6f, split) && split;
     auto fail = [&](std::string why) {
         if (error) *error = std::move(why);
         return false;

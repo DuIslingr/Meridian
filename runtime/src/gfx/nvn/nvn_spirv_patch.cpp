@@ -2046,4 +2046,177 @@ bool spirv_fix_switch_fallthrough(const std::vector<uint32_t>& in, std::vector<u
     return true;
 }
 
+// The next ones are from Aionios Native (Puddz, GPL-3.0): aa4f857, 6d2c657.
+// ---- gl_FragCoord / render_scale snapped to the console's pixel centre ([nvn] fragcoord_pixel_centre) ------------------------------
+bool spirv_snap_fragcoord(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        OpExtInstImportOp = 11, OpExtInstOp = 12, OpMemoryModelOp = 14, OpEntryPointOp = 15, OpTypeIntOp = 21, OpTypeFloatOp = 22,
+        OpConstantOp = 43, OpFunctionOp = 54, OpLoadOp = 61, OpAccessChainOp = 65, OpDecorateOp = 71, OpFAddOp = 129, OpFDivOp = 136,
+        ModelFragment = 4, DecorationBuiltIn = 11, DecorationBinding = 33, DecorationDescriptorSet = 34, BuiltInFragCoord = 15,
+        GlslFloor = 8,
+    };
+    if (in.size() < 5) return false;
+    bool fragment = false;
+    uint32_t frag_var = 0, f32 = 0, glsl = 0, half = 0;
+    size_t memory_model_at = 0, first_function_at = 0;
+    std::map<uint32_t, uint32_t> set_of, binding_of;        // variable -> descriptor set / binding
+    std::map<uint32_t, uint32_t> int_const;                 // id -> value of a 32-bit integer constant
+    std::set<uint32_t> int32_ty;
+    std::map<uint32_t, std::vector<uint32_t>> chain;        // access chain result -> base, indices
+    std::map<uint32_t, uint32_t> load_of;                   // load result -> pointer
+    std::vector<size_t> divides;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) return false;
+        if (op == OpEntryPointOp && len >= 3 && in[i + 1] == ModelFragment) fragment = true;
+        else if (op == OpExtInstImportOp && len >= 3 &&
+                 std::strncmp(reinterpret_cast<const char*>(&in[i + 2]), "GLSL.std.450", (len - 2) * 4) == 0) glsl = in[i + 1];
+        else if (op == OpMemoryModelOp && !memory_model_at) memory_model_at = i;
+        else if (op == OpFunctionOp && !first_function_at) first_function_at = i;
+        else if (op == OpDecorateOp && len >= 4) {
+            if (in[i + 2] == DecorationBuiltIn && in[i + 3] == BuiltInFragCoord) frag_var = in[i + 1];
+            else if (in[i + 2] == DecorationDescriptorSet) set_of[in[i + 1]] = in[i + 3];
+            else if (in[i + 2] == DecorationBinding) binding_of[in[i + 1]] = in[i + 3];
+        } else if (op == OpTypeIntOp && len >= 4 && in[i + 2] == 32) int32_ty.insert(in[i + 1]);
+        else if (op == OpTypeFloatOp && len >= 3 && in[i + 2] == 32) f32 = in[i + 1];
+        else if (op == OpConstantOp && len == 4) {
+            if (int32_ty.count(in[i + 1])) int_const[in[i + 2]] = in[i + 3];
+            else if (f32 && in[i + 1] == f32 && in[i + 3] == 0x3f000000u && !half) half = in[i + 2];
+        } else if (op == OpAccessChainOp && len >= 5) {
+            chain[in[i + 2]] = std::vector<uint32_t>(in.begin() + static_cast<std::ptrdiff_t>(i + 3), in.begin() + static_cast<std::ptrdiff_t>(i + len));
+        } else if (op == OpLoadOp && len >= 4) load_of[in[i + 2]] = in[i + 3];
+        else if (op == OpFDivOp && len == 5 && f32 && in[i + 1] == f32) divides.push_back(i);
+        i += len;
+    }
+    if (!fragment || !frag_var || !f32 || !memory_model_at || !first_function_at) return false;
+    auto const_is = [&](uint32_t id, uint32_t v) { auto c = int_const.find(id); return c != int_const.end() && c->second == v; };
+    auto is_support = [&](uint32_t var) {   // the support buffer: set 0, binding 0
+        auto s = set_of.find(var), b = binding_of.find(var);
+        return s != set_of.end() && b != binding_of.end() && s->second == 0 && b->second == 0;
+    };
+    auto chain_of_load = [&](uint32_t id) -> const std::vector<uint32_t>* {
+        auto l = load_of.find(id);
+        if (l == load_of.end()) return nullptr;
+        auto c = chain.find(l->second);
+        return c == chain.end() ? nullptr : &c->second;
+    };
+    std::set<size_t> hits;
+    for (size_t at : divides) {
+        const std::vector<uint32_t>* a = chain_of_load(in[at + 3]);
+        const std::vector<uint32_t>* b = chain_of_load(in[at + 4]);
+        if (!a || !b || a->size() != 2 || b->size() != 3) continue;
+        if ((*a)[0] != frag_var || !(const_is((*a)[1], 0) || const_is((*a)[1], 1))) continue;   // gl_FragCoord.x or .y
+        if (!is_support((*b)[0]) || !const_is((*b)[1], 5) || !const_is((*b)[2], 0)) continue;   // render_scale[0]
+        hits.insert(at);
+    }
+    if (hits.empty()) return false;
+
+    uint32_t bound = in[3];
+    const bool add_glsl = glsl == 0, add_half = half == 0;
+    if (add_glsl) glsl = bound++;
+    if (add_half) half = bound++;
+    out.clear();
+    out.reserve(in.size() + 10 + hits.size() * 11);
+    out.insert(out.end(), in.begin(), in.begin() + 5);
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16;
+        if (add_glsl && i == memory_model_at) {
+            uint32_t name[4] = {0, 0, 0, 0};   // "GLSL.std.450": 12 characters and the terminating zero
+            std::memcpy(name, "GLSL.std.450", 12);
+            out.insert(out.end(), {(6u << 16) | OpExtInstImportOp, glsl, name[0], name[1], name[2], name[3]});
+        }
+        if (add_half && i == first_function_at) out.insert(out.end(), {(4u << 16) | OpConstantOp, f32, half, 0x3f000000u});
+        if (hits.count(i)) {
+            const uint32_t q = bound++, fl = bound++;
+            out.insert(out.end(), {(5u << 16) | OpFDivOp, f32, q, in[i + 3], in[i + 4]});
+            out.insert(out.end(), {(6u << 16) | OpExtInstOp, f32, fl, glsl, static_cast<uint32_t>(GlslFloor), q});
+            out.insert(out.end(), {(5u << 16) | OpFAddOp, f32, in[i + 2], fl, half});
+        } else {
+            out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(i), in.begin() + static_cast<std::ptrdiff_t>(i + len));
+        }
+        i += len;
+    }
+    out[3] = bound;
+    return true;
+}
+
+// ---- hand-made bilinear weights of a textureGather taken from the texture's real size ([nvn] gather_weights_real_size) -------------
+bool spirv_gather_weights_real_size(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        OpExtInstImportOp = 11, OpExtInstOp = 12, OpEntryPointOp = 15, OpTypeIntOp = 21, OpTypeFloatOp = 22, OpTypeVectorOp = 23,
+        OpTypeSampledImageOp = 27, OpConstantOp = 43, OpLoadOp = 61, OpAccessChainOp = 65, OpCompositeExtractOp = 81,
+        OpImageGatherOp = 96, OpImageOp = 100, OpImageQuerySizeLodOp = 103, OpConvertSToFOp = 111,
+        ModelFragment = 4, GlslFma = 50, kWeightBias = 0x3f008000u,   // 0.501953125
+    };
+    if (in.size() < 5) return false;
+    bool fragment = false;
+    uint32_t f32 = 0, i32 = 0, v2i = 0, glsl = 0, zero = 0, bias = 0, gather_var = 0, gather_ty = 0;
+    bool one_texture = true;
+    std::map<uint32_t, uint32_t> int_const;                 // id -> value of a signed 32-bit constant
+    std::map<uint32_t, uint32_t> image_of;                  // sampled image type -> image type
+    std::map<uint32_t, std::vector<uint32_t>> chain;        // access chain result -> base, indices
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> load; // load result -> type, pointer
+    std::vector<size_t> fmas;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) return false;
+        if (op == OpEntryPointOp && len >= 3 && in[i + 1] == ModelFragment) fragment = true;
+        else if (op == OpExtInstImportOp && len >= 3 &&
+                 std::strncmp(reinterpret_cast<const char*>(&in[i + 2]), "GLSL.std.450", (len - 2) * 4) == 0) glsl = in[i + 1];
+        else if (op == OpTypeIntOp && len >= 4 && in[i + 2] == 32 && in[i + 3] == 1 && !i32) i32 = in[i + 1];
+        else if (op == OpTypeFloatOp && len >= 3 && in[i + 2] == 32 && !f32) f32 = in[i + 1];
+        else if (op == OpTypeVectorOp && len == 4 && i32 && in[i + 2] == i32 && in[i + 3] == 2 && !v2i) v2i = in[i + 1];
+        else if (op == OpTypeSampledImageOp && len == 3) image_of[in[i + 1]] = in[i + 2];
+        else if (op == OpConstantOp && len == 4) {
+            if (i32 && in[i + 1] == i32) { int_const[in[i + 2]] = in[i + 3]; if (in[i + 3] == 0 && !zero) zero = in[i + 2]; }
+            else if (f32 && in[i + 1] == f32 && in[i + 3] == kWeightBias && !bias) bias = in[i + 2];
+        } else if (op == OpAccessChainOp && len >= 5) {
+            chain[in[i + 2]] = std::vector<uint32_t>(in.begin() + static_cast<std::ptrdiff_t>(i + 3), in.begin() + static_cast<std::ptrdiff_t>(i + len));
+        } else if (op == OpLoadOp && len >= 4) load[in[i + 2]] = {in[i + 1], in[i + 3]};
+        else if (op == OpImageGatherOp && len >= 5) {
+            auto l = load.find(in[i + 3]);
+            if (l == load.end()) one_texture = false;
+            else if (!gather_var) { gather_var = l->second.second; gather_ty = l->second.first; }
+            else if (gather_var != l->second.second) one_texture = false;
+        } else if (op == OpExtInstOp && len == 8 && glsl && in[i + 3] == glsl && in[i + 4] == GlslFma && bias && in[i + 7] == bias) fmas.push_back(i);
+        i += len;
+    }
+    auto img = image_of.find(gather_ty);
+    if (!fragment || !f32 || !i32 || !v2i || !zero || !bias || !gather_var || !one_texture || img == image_of.end()) return false;
+    std::map<size_t, uint32_t> hits;                        // the Fma -> 0 for the width, 1 for the height
+    for (size_t at : fmas) {
+        auto l = load.find(in[at + 6]);                     // the factor: a size the game keeps in a uniform block, .x or .y
+        if (l == load.end()) continue;
+        auto c = chain.find(l->second.second);
+        if (c == chain.end() || c->second.size() < 2) continue;
+        auto comp = int_const.find(c->second.back());
+        if (comp == int_const.end() || comp->second > 1) continue;
+        hits[at] = comp->second;
+    }
+    if (hits.empty()) return false;
+
+    uint32_t bound = in[3];
+    out.clear();
+    out.reserve(in.size() + hits.size() * 22);
+    out.insert(out.end(), in.begin(), in.begin() + 5);
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16;
+        auto h = hits.find(i);
+        if (h != hits.end()) {
+            const uint32_t ld = bound++, im = bound++, sz = bound++, c = bound++, f = bound++;
+            out.insert(out.end(), {(4u << 16) | OpLoadOp, gather_ty, ld, gather_var});
+            out.insert(out.end(), {(4u << 16) | OpImageOp, img->second, im, ld});
+            out.insert(out.end(), {(5u << 16) | OpImageQuerySizeLodOp, v2i, sz, im, zero});
+            out.insert(out.end(), {(5u << 16) | OpCompositeExtractOp, i32, c, sz, h->second});
+            out.insert(out.end(), {(4u << 16) | OpConvertSToFOp, f32, f, c});
+            out.insert(out.end(), {in[i], in[i + 1], in[i + 2], in[i + 3], in[i + 4], in[i + 5], f, in[i + 7]});
+        } else {
+            out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(i), in.begin() + static_cast<std::ptrdiff_t>(i + len));
+        }
+        i += len;
+    }
+    out[3] = bound;
+    return true;
+}
+
 }  // namespace nxrt::nvn::be::gpu
