@@ -287,7 +287,7 @@ VkFormat promoted_view_format(const TexGpu& g, VkFormat f) {
     // An image made in its format's fallback (D24S8 as D32_SFLOAT_S8_UINT on GPUs without D24S8, e.g. AMD) answers views of the
     // NVN format with its own: before, every shader sampling such a depth buffer got the dummy view.
     if (g.fmt && f == g.fmt->vk && g.format == g.fmt->vk_fallback && f != g.format) return g.format;
-    if (g.promoted && (f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_R8G8B8A8_UNORM)) return g.format;
+    if (g.promoted && (f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)) return g.format;
     // An ASTC view (a texture view naming its ASTC format, sRGB or not) of an image stored transcoded (BC7, or the disk cache's RGBA8/BC5)
     // reads the image's own format, as its sRGB or UNORM partner like the view asks. Mario Kart World's character and course materials
     // name their format in the view; before, they sampled the black dummy.
@@ -597,6 +597,7 @@ bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* w
 
 
 // ---- creation -------------------------------------------------------------------------------------------------------------
+bool g_no_rgb9e5_targets = false;               // tests: as on a GPU that cannot render to RGB9E5
 std::vector<Ref<Texture>> g_no_memory;          // textures whose image found no memory (render thread; tex_retry_failed)
 
 // Makes the image of t (or the failed marker when no format works). Stores the result in t->gpu, which is never null afterwards.
@@ -695,7 +696,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     add(VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     add(VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     if (!g->depth && !is_block_format(chosen)) {
-        add(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        if (chosen != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 || !g_no_rgb9e5_targets) add(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
         if (device().features().attachment_feedback_loop_layout)
             add(VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
     }
@@ -1918,6 +1919,41 @@ bool tex_promote_float(Texture* t, Frame& f, const char* why) {
     g->last_sampled_fmt = VK_FORMAT_MAX_ENUM;
     return true;
 }
+
+// The console renders to RGB9E5; some GPUs cannot (an RTX 3070 for one), and the pass would draw nothing. The image becomes R11G11B10F,
+// which has nearly the same range and also no alpha, once the game renders to it. Its texels no longer match the storage's: as with the other
+// remade targets, what the CPU writes to it afterwards is not uploaded. (ocarina-recomp 297d8a87d found the lost passes.)
+bool tex_make_renderable(Texture* t, Frame& f) {
+    TexGpu* g = tex_or_null(t);
+    if (!g || g->promoted || g->float_tried || g->format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 || (g->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        g->type != VK_IMAGE_TYPE_2D || g->sparse)
+        return false;
+    constexpr VkFormat kTarget = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    Shape s = shape_of(*t);
+    s.base = g->base;
+    const VkImageCreateFlags flags = base_flags(s, kTarget);
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    for (const VkImageUsageFlags bit : {VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_STORAGE_BIT})
+        if (device().image_supported(make_desc(s, kTarget, usage | bit, flags))) usage |= bit;
+    gfx::Image ni;
+    std::string err;
+    if (!device().image_supported(make_desc(s, kTarget, usage, flags)) || device().create_image(make_desc(s, kTarget, usage, flags), &ni, &err) != VK_SUCCESS) {
+        NXLOG_W(kTag, "texture %u: RGB9E5 render target and no format to replace it (%s): its passes draw nothing", t->id, err.empty() ? "not supported" : err.c_str());
+        g->float_tried = true;
+        return false;
+    }
+    NXLOG_I(kTag, "texture %u: RGB9E5F %ux%u rendered as R11G11B10F: this GPU does not render to RGB9E5", t->id, s.base.width, s.base.height);
+    swap_image(t, g, f, s, ni, kTarget);
+    g->format = kTarget;
+    g->usage = usage;
+    g->promoted = true;
+    g->mutable_fmt = srgb_partner(kTarget) != VK_FORMAT_UNDEFINED || bit_alias_class(kTarget);
+    g->sampled_formats.clear();
+    g->last_sampled_fmt = VK_FORMAT_MAX_ENUM;
+    return true;
+}
+
+void test_no_rgb9e5_targets(bool on) { g_no_rgb9e5_targets = on; }
 
 void tex_poll_cpu_writes() {
     if (!g_tex_ww) return;

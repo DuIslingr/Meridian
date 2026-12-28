@@ -1294,6 +1294,7 @@ float attach_targets(bool fix) {
     const bool console_size = fix && console_size_targets_wanted();
     for (uint32_t i = 0; i < n; ++i) {
         if (!tex_gpu_attachment(ts[i])) continue;
+        if (fix && !tex_is_attachment(ts[i])) tex_make_renderable(ts[i], *F);
         if (console_size && tex_scale(ts[i]) != 1.0f) tex_rescale(ts[i], *F, 1.0f, "[nvn] console_size_targets");   // for good
         if (fix) {
             const float want = tex_scale_wanted(ts[i]);
@@ -7817,7 +7818,7 @@ SubRes sub_of(const TextureViewInfo& v, bool has_view) {
 // ClearTexture of a rectangle or of some channels: vkCmdClearColorImage knows neither, so the levels' layers are rendered to, one pass each.
 // False (nothing was recorded): the texture cannot be an attachment.
 bool clear_texture_part(Texture* t, uint32_t level, uint32_t first, uint32_t count, VkRect2D rect, uint32_t mask, uint32_t kind, const uint32_t value[4]) {
-    if (!tex_is_attachment(t)) return false;
+    if (!tex_is_attachment(t) && !tex_make_renderable(t, *F)) return false;
     const bool depth = tex_is_depth(t);
     std::vector<VkImageView> views(count);
     for (uint32_t i = 0; i < count; ++i)

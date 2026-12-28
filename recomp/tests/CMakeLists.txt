@@ -36,6 +36,9 @@ add_custom_command(OUTPUT "${_gen}/half_values.inc"
 add_custom_command(OUTPUT "${_gen}/flag_programs.inc"
   COMMAND "${NX_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/flag_programs.py" "${_gen}/flag_programs.inc" DEPENDS flag_programs.py ${NX_LIFTER_SOURCES} VERBATIM)
 nx_lifter_test(flag_programs "${_gen}/flag_programs.inc")
+add_custom_command(OUTPUT "${_gen}/wait_programs.inc"
+  COMMAND "${NX_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/wait_programs.py" "${_gen}/wait_programs.inc" DEPENDS wait_programs.py ${NX_LIFTER_SOURCES} VERBATIM)
+nx_lifter_test(wait_programs "${_gen}/wait_programs.inc")
 nx_lifter_test(a64_cases "${_gen}/a64_steps.inc")
 nx_lifter_test(a78_cases "${_gen}/a78_steps.inc" "${_gen}/half_values.inc")
 add_test(NAME lifter_nso_lz4 COMMAND "${NX_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/test_nso_lz4.py")
