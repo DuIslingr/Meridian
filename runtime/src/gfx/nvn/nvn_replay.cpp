@@ -4070,8 +4070,53 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
 
 // ---- draws -------------------------------------------------------------------------------------------------------------------
 const ShaderInfo* tcs_now();   // the program's control shader, or the generated pass-through one (below)
-bool fs_list_matches(const char* key);   // defined with the dynamic state below
 const ShaderInfo* xfb_gs() { return xfb_geometry(S.stage[kGeometry]) ? S.stage[kGeometry] : nullptr; }
+// One [nvn] setting that lists fragment shaders (hash prefixes): read once, and the answer for the current shader is kept until the shader
+// changes. One object a setting: these are asked several times a draw, and in one table two settings kept pushing each other out.
+struct FsList {
+    const char* key;
+    bool read = false;
+    bool all = false;                        // "auto" or "*": every shader
+    std::vector<std::string> prefixes = {};
+    const std::string* last = nullptr;       // the shader the answer below is for
+    bool hit = false;
+    bool matches() { return (!read || all || !prefixes.empty()) && S.stage[kFragment] && (last == &S.stage[kFragment]->hash ? hit : ask()); }
+    bool ask();
+};
+FsList g_wireframe_fs{"wireframe_fs"}, g_cull_off_fs{"cull_off_fs"}, g_depth_off_fs{"depth_off_fs"}, g_depth_write_fs{"depth_write_fs"},
+    g_depth_func_flip_fs{"depth_func_flip_fs"}, g_earlyz_fs{"earlyz_fs"};
+// Vertex attributes of 32-bit components that lie on 2-byte boundaries. The console reads them; Vulkan wants every fetch aligned to the
+// component, and only NVIDIA's driver reads them anyway: an AMD card reads from the address rounded down, two bytes off. Future Redeemed has
+// meshes whose buffer starts at an address of 4n + 2 and meshes with a stride of 34. A set bit: the attribute is fetched as 16-bit halves,
+// which are aligned, and the vertex shader joins them (KeyAttr's kAttrSplit).
+uint32_t g_split_attrs = 0;            // bit per attribute, for the current vertex buffers and strides
+bool split_attrs_on() {
+    // [nvn] split_unaligned_attributes = auto (every card but NVIDIA's) | true | false
+    static const bool on = [] {
+        const bool a = nxrt::config_get_str("nvn", "split_unaligned_attributes", "auto") == "auto";
+        return a ? device().gpu().vendor_id != 0x10DE : nxrt::config_get_bool("nvn", "split_unaligned_attributes", true);
+    }();
+    return on;
+}
+uint32_t unaligned_attrs() {
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < S.attr_count && i < 16; ++i) {
+        const VertexAttribInfo& at = S.attr[i];
+        const uint32_t b = static_cast<uint32_t>(at.stream) & 15;
+        const uint64_t first = S.vtx[b].addr + static_cast<uint64_t>(at.relative_offset);
+        const uint64_t low = (first | static_cast<uint64_t>(S.stream[b].stride)) & 3;
+        if (!low || !S.vtx[b].addr) continue;
+        const VkFormat f = vertex_format(at.format);
+        if (low == 2 && components32(f)) {
+            mask |= 1u << i;
+            continue;
+        }
+        const bool packed = (f >= VK_FORMAT_A8B8G8R8_UNORM_PACK32 && f <= VK_FORMAT_A2B10G10R10_SINT_PACK32) || f == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+        const bool half = f >= VK_FORMAT_R16_UNORM && f <= VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (packed || components32(f) || (half && (low & 1))) log_once("attr-unaligned-other", "a vertex attribute lies on a boundary its format cannot be split for");
+    }
+    return mask;
+}
 bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     std::memset(&key, 0, sizeof key);
     const bool xfb = g_draw_xfb;
@@ -4111,7 +4156,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
                 log_once("attr-type-mismatch", "a vertex attribute with a float format feeds an integer shader input (needs a SPIR-V variant)");
             if (key.attr_count >= 16) break;
             KeyAttr& k = key.attr[key.attr_count++];
-            k.location = static_cast<uint8_t>(loc);
+            k.location = static_cast<uint8_t>(loc | (((g_split_attrs >> loc) & 1u) && in.type == ScalarType::Float && components32(f) ? kAttrSplit : 0u));
             k.binding = static_cast<uint8_t>(a->stream & 15);
             k.offset = static_cast<uint16_t>(a->relative_offset);
             k.format = f;
@@ -4181,7 +4226,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     // [nvn] wireframe_fs = "8f50dea8" (comma list of fragment shader hash prefixes): draw those with lines. The probe for "the
     // draw has sane state and data but covers no pixel" - lines show where its triangles actually are and whether they are
     // degenerate or edge-on (HANDOVER 23).
-    if (fs_list_matches("wireframe_fs")) key.polygon_mode = VK_POLYGON_MODE_LINE;
+    if (g_wireframe_fs.matches()) key.polygon_mode = VK_POLYGON_MODE_LINE;
     if (key.polygon_mode != VK_POLYGON_MODE_FILL && !device().features().fill_mode_non_solid) key.polygon_mode = VK_POLYGON_MODE_FILL;
     key.depth_clamp = S.depth_clamp && device().features().depth_clamp;
     key.alpha_to_coverage = S.ms.alpha_to_coverage && S.ms.enable ? 1 : 0;
@@ -4240,54 +4285,27 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
 // [nvn] depth_write_fs = "8f50dea8" (same shape): those draws get depth writes. Monolith's engine draws the eye layers with
 // depth EQUAL and no depth write, relying on the depth prepass to have written the eye card's own depth; a layer that only
 // shows up once it writes depth itself says the prepass and the fill disagree about that depth (HANDOVER 23).
-bool fs_list_matches(const char* key) {
-    // Fast path: empty config lists (depth_write_fs, depth_func_flip_fs, etc.) return false in O(1) with zero map/string work.
-    static const char* empty_keys[8] = {};
-    const size_t eslot = (reinterpret_cast<uintptr_t>(key) >> 4) & 7u;
-    if (empty_keys[eslot] == key) return false;
-    const std::string* h = S.stage[kFragment] ? &S.stage[kFragment]->hash : nullptr;
-    if (!h) return false;
-    static const char* last_key[8] = {};
-    static const std::string* last_hash[8] = {};
-    static unsigned char last_res[8] = {};
-    const size_t slot = eslot;
-    if (last_key[slot] == key && last_hash[slot] == h) return last_res[slot] != 0;
-    static std::map<std::string, std::vector<std::string>> cache;
-    auto it = cache.find(key);
-    if (it == cache.end()) {
-        std::vector<std::string> v;
-        const std::string s = nxrt::config_get_str("nvn", key, std::strcmp(key, "earlyz_fs") == 0 ? kEarlyzDefaultFs : "");
-        size_t i = 0;
-        while (i < s.size()) {
-            size_t j = s.find(',', i);
-            if (j == std::string::npos) j = s.size();
-            if (j > i) v.push_back(s.substr(i, j - i));
+bool FsList::ask() {
+    const std::string& h = S.stage[kFragment]->hash;
+    if (!read) {
+        read = true;
+        const std::string s = nxrt::config_get_str("nvn", key, this == &g_earlyz_fs ? kEarlyzDefaultFs : "");
+        for (size_t i = 0; i < s.size();) {
+            const size_t j = std::min(s.find(',', i), s.size());
+            if (j > i) prefixes.push_back(s.substr(i, j - i));
             i = j + 1;
         }
-        it = cache.emplace(key, std::move(v)).first;
+        // "auto" (or "*"): every shader matches. Used by earlyz_fs, whose real gate is the format test in earlyz_mask_rebuild (the
+        // light list is an R32G32_UINT colour target with an R32_UINT mask), so a build whose writer hashes differ from the ones
+        // this list was written for still gets its mask rebuilt (HANDOVER 90: 3.0.1 binds the list in 281 shaders).
+        all = prefixes.size() == 1 && (prefixes[0] == "auto" || prefixes[0] == "*");
     }
-    if (it->second.empty()) {
-        empty_keys[eslot] = key;
-        return false;
-    }
-    const std::vector<std::string>& list = it->second;
-    // "auto" (or "*"): every shader matches. Used by earlyz_fs, whose real gate is the format test in earlyz_mask_rebuild (the
-    // light list is an R32G32_UINT colour target with an R32_UINT mask), so a build whose writer hashes differ from the ones
-    // this list was written for still gets its mask rebuilt (HANDOVER 90: 3.0.1 binds the list in 281 shaders).
-    if (list.size() == 1 && (list[0] == "auto" || list[0] == "*")) {
-        last_key[slot] = key; last_hash[slot] = h; last_res[slot] = 1;
-        return true;
-    }
-    bool res = false;
-    for (const std::string& p : list)
-        if (!p.empty() && h->compare(0, p.size(), p) == 0) { res = true; break; }
-    last_key[slot] = key;
-    last_hash[slot] = h;
-    last_res[slot] = res ? 1 : 0;
-    return res;
+    last = &h;
+    hit = all || std::any_of(prefixes.begin(), prefixes.end(), [&](const std::string& p) { return h.compare(0, p.size(), p) == 0; });
+    return hit;
 }
 
-bool cull_off_for_current_draw() { return fs_list_matches("cull_off_fs"); }
+bool cull_off_for_current_draw() { return g_cull_off_fs.matches(); }
 
 // ---- [nvn] trace: the state a draw really runs with ---------------------------------------------------------------------
 // The trace used to print the guest's request (the depth-stencil word's bits) and a "depth mode" that is a property of the
@@ -4374,8 +4392,8 @@ struct EffectiveDepth { bool test; bool write; int func; };
 EffectiveDepth effective_depth(const Pass& P) {
     const bool have_depth = P.depth_fmt != VK_FORMAT_UNDEFINED;
     EffectiveDepth e;
-    e.test = have_depth && S.ds.depth_test && !fs_list_matches("depth_off_fs");
-    e.write = have_depth && (fs_list_matches("depth_write_fs") || (!P.depth_ro && S.ds.depth_test && S.ds.depth_write));
+    e.test = have_depth && S.ds.depth_test && !g_depth_off_fs.matches();
+    e.write = have_depth && (g_depth_write_fs.matches() || (!P.depth_ro && S.ds.depth_test && S.ds.depth_write));
     e.func = effective_depth_func();
     return e;
 }
@@ -4504,14 +4522,14 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
         for (const std::string& p : depth_off_fs)
             if (!p.empty() && S.stage[kFragment]->hash.compare(0, p.size(), p) == 0) { depth_off = true; break; }
     static bool depth_off_prev = false;
-    const bool depth_write_on = fs_list_matches("depth_write_fs");
+    const bool depth_write_on = g_depth_write_fs.matches();
     static bool depth_write_prev = false;
     // [nvn] depth_func_flip_fs = "48b8ee56" (comma list of fragment shader hash prefixes, default empty): those draws get the
     // depth comparison mirrored (LESS<->GREATER, LEQUAL<->GEQUAL; EQUAL, NOTEQUAL, ALWAYS and NEVER stay). The experiment for
     // "this pass draws nothing while the console lights the same place": a light-volume pass that marks a 640x360 list with
     // "GEQUAL" against the half-res depth (HANDOVER 42.12) is rejected by depth exactly where our depth direction differs from
     // the console's, and the region it should have marked stays dark.
-    const bool depth_flip = fs_list_matches("depth_func_flip_fs");
+    const bool depth_flip = g_depth_func_flip_fs.matches();
     static bool depth_flip_prev = false;
     if ((dirty & kDynDepth) || depth_off != depth_off_prev || depth_write_on != depth_write_prev || depth_flip != depth_flip_prev) {
         depth_off_prev = depth_off;
@@ -4663,7 +4681,7 @@ void earlyz_init() {
 // Can this draw be emulated? Every condition is checked against the state that would be submitted; false keeps the draw as it is.
 bool earlyz_wants(const ProgLayout& pl) {
     earlyz_init();
-    if (!g_earlyz_on || !S.stage[kFragment] || !fs_list_matches("earlyz_fs")) return false;
+    if (!g_earlyz_on || !S.stage[kFragment] || !g_earlyz_fs.matches()) return false;
     if (!P.open || !P.has_stencil || P.depth_fmt == VK_FORMAT_UNDEFINED || P.ncolor == 0) return false;
     const EffectiveDepth ed = effective_depth(P);
     if (P.depth_ro || !ed.test || !S.ds.stencil_test) return false;   // nothing is rejected, or the game's ops cannot be reproduced
@@ -4713,7 +4731,7 @@ void earlyz_depth_state(bool prepass) {
         vkCmdSetDepthTestEnable(cb, ed.test ? VK_TRUE : VK_FALSE);
         vkCmdSetDepthWriteEnable(cb, ed.write ? VK_TRUE : VK_FALSE);
         const int fn = effective_depth_func();
-        vkCmdSetDepthCompareOp(cb, vk_compare_op(fs_list_matches("depth_func_flip_fs") ? mirrored_depth_func(fn) : fn));
+        vkCmdSetDepthCompareOp(cb, vk_compare_op(g_depth_func_flip_fs.matches() ? mirrored_depth_func(fn) : fn));
     } else {         // the decision was taken by the pre-pass: the depth test must not reject anything a second time
         vkCmdSetDepthTestEnable(cb, VK_FALSE);
         vkCmdSetDepthWriteEnable(cb, VK_FALSE);
@@ -4863,7 +4881,7 @@ void earlyz_mask_plan(const ProgLayout& pl) {
         if (r.tex) { img = r.tex; break; }
     }
     if (!img) return;
-    if (!fs_list_matches("earlyz_fs")) {
+    if (!g_earlyz_fs.matches()) {
         static std::unordered_set<const ShaderInfo*> s_ezm_miss;
         if (s_ezm_miss.insert(S.stage[kFragment]).second)
             NXLOG_W(kTag, "earlyz_mask: fs %s writes a storage image but is not in earlyz_fs, so the mask is not rebuilt for it",
@@ -5126,7 +5144,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     // question is whether that registration is a real light. Skipping it costs nothing else: it is the last draw of the pass, so the
     // stencil bit its ZERO ops would have cleared has no consumer left.
     static const bool skip_light0 = nxrt::config_get_bool("nvn", "skip_light0", false);   // once: this runs for every draw
-    if (skip_light0 && S.stage[kFragment] && fs_list_matches("earlyz_fs") && S.ubo[kFragment][1].addr &&
+    if (skip_light0 && S.stage[kFragment] && g_earlyz_fs.matches() && S.ubo[kFragment][1].addr &&
         S.ubo[kFragment][1].size >= 4 && *reinterpret_cast<const uint32_t*>(S.ubo[kFragment][1].addr) == 0) {
         if (first_time_key("skip-light0 " + S.stage[kFragment]->hash)) NXLOG_I(kTag, "skip_light0: dropping light-list draws whose block carries index 0");
         ++counters().draws_skipped;
@@ -5190,6 +5208,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (g_dirty & kDescUbo) {
         ubo_fast = !(g_dirty & kDesc) && pl->ubo_only && pl == g_sets_pl && F->cb == g_sets_cb && !g_fb_seen && ubo_only_rebind_on();
         if (!ubo_fast) g_dirty |= kDesc;
+    }
+    if ((g_dirty & (kVb | kPipe)) && split_attrs_on()) {      // the vertex buffers decide it, the pipeline carries it
+        const uint32_t m = unaligned_attrs();
+        if (m != g_split_attrs) {
+            g_split_attrs = m;
+            g_dirty |= kPipe;
+            if (first_time_key("split-unaligned")) NXLOG_I(kTag, "split_unaligned_attributes: vertex data on 2-byte boundaries, read as 16-bit halves (first with vs %s)", vs->hash.c_str());
+        }
     }
     replay_scene_before_draw();
     rs_mark(kRsHead);
@@ -5362,7 +5388,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             const EffectiveDepth ed = effective_depth(P);
             TRACE("    depth eff test %d write %d func %d(%s) | guest test %d write %d func %d | pass has depth %d%s%s", ed.test ? 1 : 0, ed.write ? 1 : 0, ed.func,
                   nvn_compare_name(ed.func), S.ds.depth_test ? 1 : 0, S.ds.depth_write ? 1 : 0, S.ds.depth_func, P.depth_fmt != VK_FORMAT_UNDEFINED ? 1 : 0,
-                  P.depth_ro ? " (read-only)" : "", fs_list_matches("depth_off_fs") ? " (depth_off_fs)" : "");
+                  P.depth_ro ? " (read-only)" : "", g_depth_off_fs.matches() ? " (depth_off_fs)" : "");
             TraceDrawRec rec;
             rec.n = g_trace_n;
             rec.rt = S.color_tex[0] ? static_cast<int>(S.color_tex[0]->id) : -1;

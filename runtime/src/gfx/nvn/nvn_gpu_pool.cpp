@@ -34,6 +34,7 @@
 #include "nvn_gpu_internal.h"
 #include "nvn_bind_plan.h"
 #include "nvn_mirror_cap.h"
+#include "nvn_range_memo.h"
 #include "nvn_pool_policy.h"
 #ifndef _WIN32
 #include <sys/uio.h>
@@ -777,7 +778,11 @@ struct Mirror {
         cpu_wr_at[page] = stamp;
         const size_t blk = page >> 6;
         if (stamp > cpu_wr_blk[blk]) cpu_wr_blk[blk] = stamp;
+        ++cpu_wr_gen;
     }
+    uint64_t cpu_wr_gen = 0;            // goes up with every stamp above
+    KnownPages known;                   // render thread, long bindings: valid and touched. forget() after a touched bit is cleared
+    LateWrites late_writes;             // render thread, long bindings: cpu_wr_at
     std::vector<uint64_t> gpu_wr;       // serial of the submission that last wrote the page on the GPU (0: never): CPU snapshots wait for it
     bool unshared = false;              // [nvn] pool_unshared: results go back through wb_apply, commands use the copy
     std::unordered_map<uint64_t, std::array<uint8_t, 4096>> self_wr;   // g_wb_mu: pages only wb_apply wrote since the last capture, as it left them
@@ -1151,10 +1156,12 @@ void sweep_stale_pages(uint32_t now) {
                     if (!page_valid(m, p)) {
                         m.copied_at[static_cast<size_t>(p)] = 0;
                         bit_put(m.touched, p, false);
+                        m.known.forget();
                     } else {
                         ++valid;
                         if (bit_get(m.touched, p)) {
                             bit_put(m.touched, p, false);
+                            m.known.forget();
                             m.copied_at[static_cast<size_t>(p)] = touch_stamp;
                         } else if (bit_get(m.used, p)) {
                             ++used;
@@ -1187,6 +1194,7 @@ void sweep_stale_pages(uint32_t now) {
             }
             mp->copied_at[static_cast<size_t>(p)] = 0;
             bit_put(mp->touched, p, false);
+            mp->known.forget();
             bit_put(mp->used, p, false);
         }
     }
@@ -1681,7 +1689,11 @@ void cap_excl_for(const Mirror* m, uint64_t done, uint64_t lo, uint64_t hi, std:
 }
 
 bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
-    if (range_valid(m, first, last - first + 1)) {
+    if (last - first >= kLongPageRange) {
+        const uint64_t losses = mem::ww::valid_losses(m.ww);   // before the pages
+        if (m.known.all(losses, first, last, [&](uint64_t p, uint64_t n) { return range_valid(m, p, n); },
+                        [&](uint64_t a, uint64_t b) { bit_set_range(m.touched, a, b); })) return true;
+    } else if (range_valid(m, first, last - first + 1)) {
         bit_set_range(m.touched, first, last);
         return true;
     }
@@ -1692,6 +1704,7 @@ bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
 }
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
     if (!g_cur_frame) { g_cap_esc[kEscNoFrame]++; return false; }
+    m.known.forget();
     bool any_copied = false;
     // GPU writes whose submission may still run: the pool does not have their bytes yet, the copies do
     static std::vector<std::pair<uint64_t, uint64_t>> excl, parts;
@@ -1863,6 +1876,28 @@ bool vb_overlaps(Mirror& m, uint64_t sub_lo, uint64_t sub_hi, uint64_t ser) {
     return hit;
 }
 
+// True when a page of [first, end) was written by the CPU in the last kSubpageInteriorCpuWindow presents (cpu_stamp: now). A run of 64
+// pages whose highest stamp is already outside the window has no page inside it and is skipped whole.
+bool cpu_wrote_lately(Mirror& m, uint64_t first, uint64_t end, uint32_t cpu_stamp) {
+    const auto quiet_run = [&](uint64_t p) {
+        const uint32_t b = m.cpu_wr_blk[static_cast<size_t>(p >> 6)];
+        return b == 0 || (cpu_stamp >= b && cpu_stamp - b > kSubpageInteriorCpuWindow);
+    };
+    const auto recent = [&](uint64_t p) {
+        const uint32_t w = m.cpu_wr_at[static_cast<size_t>(p)];
+        return w != 0 && cpu_stamp >= w && cpu_stamp - w <= kSubpageInteriorCpuWindow;
+    };
+    if (end - first < kLongPageRange) {
+        for (uint64_t p = first; p < end;) {
+            if ((p & 63) == 0 && p + 64 <= end && quiet_run(p)) { p += 64; continue; }
+            if (recent(p)) return true;
+            ++p;
+        }
+        return false;
+    }
+    return m.late_writes.any(m.cpu_wr_gen, cpu_stamp, first, end, quiet_run, recent);
+}
+
 void cap_note_gfx_vb_subpage(Mirror* m, uint64_t lo, uint64_t hi) {
     if (lo >= hi) return;
     const uint64_t p_first = lo / kPageBytes, p_last = (hi - 1) / kPageBytes;
@@ -1870,32 +1905,15 @@ void cap_note_gfx_vb_subpage(Mirror* m, uint64_t lo, uint64_t hi) {
     const bool tail_partial = (p_last > p_first) && (hi % kPageBytes != 0);
     if (!head_partial && !tail_partial) return;
 
-    struct SeenKey { uint64_t cap_id, lo, hi; };
-    static uint64_t seen_ser = 0;
-    static std::vector<SeenKey> seen;
     const uint64_t ser = current_serial();
-    if (ser != seen_ser) { seen_ser = ser; seen.clear(); }
-    for (const SeenKey& k : seen)
-        if (k.cap_id == m->cap_id && k.lo == lo && k.hi == hi) return;
-    seen.push_back({m->cap_id, lo, hi});
+    static SeenRanges seen;
+    if (!seen.first(ser, m->cap_id, lo, hi)) return;
 
     // Skip CPU+GPU hybrid buffers whose interior full pages are actively written by the CPU (e.g. particle spawn rings).
     // Check 64-page block maxima first so wide clean spans skip up to 64 pages per iteration (REP-02).
     if (p_last >= p_first + 2) {
         const uint32_t now = presents_now();
-        const uint32_t cpu_stamp = now ? now : 1;
-        for (uint64_t p = p_first + 1; p < p_last;) {
-            const uint32_t bm = m->cpu_wr_blk[static_cast<size_t>(p >> 6)];
-            if (bm == 0 || (cpu_stamp >= bm && cpu_stamp - bm > kSubpageInteriorCpuWindow)) {
-                p = (p + 64) & ~uint64_t{63};
-                continue;
-            }
-            const uint64_t blk_end = std::min<uint64_t>(p_last, (p + 64) & ~uint64_t{63});
-            for (; p < blk_end; ++p) {
-                const uint32_t w = m->cpu_wr_at[static_cast<size_t>(p)];
-                if (w != 0 && cpu_stamp >= w && cpu_stamp - w <= kSubpageInteriorCpuWindow) return;
-            }
-        }
+        if (cpu_wrote_lately(*m, p_first + 1, p_last, now ? now : 1)) return;
     }
 
     if (g_sub_gfx_ser != ser) { g_sub_gfx_ser = ser; g_sub_gfx_partials.clear(); }
