@@ -184,6 +184,9 @@ public:
     VkQueue queue() const { return queue_; }
     uint32_t queue_family() const { return queue_family_; }
     std::mutex& queue_mutex() { return queue_mutex_; }              // hold while calling vkQueueSubmit / vkQueuePresentKHR
+    // [gfx] present_queue: a queue of its own for vkQueuePresentKHR, with its own lock; else null (presents go to queue()).
+    VkQueue present_queue() const { return present_queue_; }
+    std::mutex& present_queue_mutex() { return present_queue_mutex_; }
     VmaAllocator allocator() const { return vma_; }
     VkSurfaceKHR surface() const { return surface_; }              // null when headless
     bool headless() const { return surface_ == VK_NULL_HANDLE; }
@@ -256,6 +259,8 @@ private:
     uint32_t queue_family_ = 0;
     uint32_t timestamp_valid_bits_ = 0;
     mutable std::mutex queue_mutex_;
+    std::mutex present_queue_mutex_;                                // lock order: queue_mutex_ first
+    VkQueue present_queue_ = VK_NULL_HANDLE;
     VmaAllocator vma_ = nullptr;
     VmaPool stream_tex_pool_ = nullptr;   // [gfx] vma_tex_pool; null when off or unsupported
     VkPhysicalDeviceProperties props_ = {};
@@ -315,6 +320,7 @@ class Renderer {
 public:
     static std::unique_ptr<Renderer> create(Device& dev, const RendererDesc& desc, std::string* error = nullptr);
     ~Renderer();
+    Device& device() const;
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 

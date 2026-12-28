@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "gfx_test_util.h"
+#include "nxrt/config.h"
 #include "swapchain_retry.h"
 #include "vk_fault.h"
 NXTEST_GROUP(gfx_present)
@@ -245,4 +246,56 @@ NXTEST(swapchain_retry_pace) {
     r.succeeded();
     CHECK(r.due(30001));
     CHECK(r.failed(30001) == Say::Line);
+}
+
+namespace {
+Device* g_present_dev = nullptr;
+PFN_vkQueuePresentKHR g_real_present = nullptr;
+int g_presents = 0, g_presents_apart = 0, g_queue_free = 0;
+VkResult VKAPI_PTR watched_present(VkQueue q, const VkPresentInfoKHR* pi) {
+    ++g_presents;
+    g_presents_apart += q != g_present_dev->queue();
+    std::thread([] {                                     // could another thread submit now?
+        if (g_present_dev->queue_mutex().try_lock()) {
+            ++g_queue_free;
+            g_present_dev->queue_mutex().unlock();
+        }
+    }).join();
+    return g_real_present(q, pi);
+}
+}  // namespace
+
+// [gfx] present_queue: submissions do not wait for a present. A GPU with one graphics queue presents on it as before.
+NXTEST(presents_on_a_queue_of_their_own) {
+    nxrt::config_set("gfx", "present_queue", "true");
+    SceneRunDesc d = base_desc();
+    d.headless = false;
+    d.width = 320;
+    d.height = 180;
+    d.frames = 40;
+    bool apart = false;
+    g_presents = g_presents_apart = g_queue_free = 0;
+    d.per_frame = [&](uint64_t frame, Renderer& r) {
+        if (frame == 1 && !g_real_present) {
+            g_present_dev = &r.device();
+            apart = r.device().present_queue() != VK_NULL_HANDLE;
+            g_real_present = vkQueuePresentKHR;
+            vkQueuePresentKHR = &watched_present;
+        }
+        if (frame == 20) platform::set_window_size(400, 200);        // a rebuilt swapchain waits for both queues
+        if (frame == 39 && g_real_present) {
+            vkQueuePresentKHR = g_real_present;
+            g_real_present = nullptr;
+        }
+    };
+    const SceneRunResult r = run_scene(d);
+    nxrt::config_set("gfx", "present_queue", "false");
+    std::printf("    a queue of its own: %s; %d presents, %d on it, %d with the submission queue free\n", apart ? "yes" : "no (one graphics queue)", g_presents,
+                g_presents_apart, g_queue_free);
+    REQUIRE(r.ok);
+    CHECK_EQ(r.frames, 40ull);
+    CHECK_EQ(r.validation.errors, 0ull);
+    CHECK(g_presents > 30);
+    CHECK_EQ(g_presents_apart, apart ? g_presents : 0);
+    CHECK_EQ(g_queue_free, apart ? g_presents : 0);
 }

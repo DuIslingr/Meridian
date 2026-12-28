@@ -110,6 +110,7 @@ Authors: leitoga
 | [BluetufieBugado/SuperMarioWonderRecomp](https://github.com/BluetufieBugado/SuperMarioWonderRecomp) | MIT | 4a992630: zeros past the end of a vertex stream |
 | [CheezerWheezer/CheezyEmu](https://github.com/CheezerWheezer/CheezyEmu) | GPL-3.0-or-later | c08bd7432b: robust storage reads (as a setting) |
 | [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | b1f1bb3b0: small dispatches work in the pool |
+| [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | 1da87a642d: presents on a queue of their own (as a setting) |
 
 ## Ideas, without code
 

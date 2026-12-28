@@ -1040,17 +1040,23 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 #endif
     // [dlss] frame_gen = fsr3: the FSR 3 swapchain presents and acquires on queues of its own (extras/framegen_ffx.h)
     uint32_t fg_queues = 0;
+    bool present_queue = false;
     if (!headless) {
         uint32_t nfam = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nfam, nullptr);
         std::vector<VkQueueFamilyProperties> fams(nfam);
         vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nfam, fams.data());
         if (queue_family_ < nfam) fg_queues = extras::ffx_fg_extra_queues(fams[queue_family_].queueCount);
+        // [gfx] present_queue. Frame generation and Streamline bring presents of their own.
+        if (nxrt::config_get_bool("gfx", "present_queue", false)) {
+            present_queue = !fg_queues && !sl_gipa && queue_family_ < nfam && fams[queue_family_].queueCount >= 2;
+            NXLOG_I(kTag, "present_queue: %s", present_queue ? "presents have a queue of their own" : fg_queues || sl_gipa ? "not with frame generation or Streamline" : "this GPU has one graphics queue");
+        }
     }
     const float prio[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = queue_family_;
-    qci.queueCount = 1 + fg_queues;
+    qci.queueCount = 1 + fg_queues + (present_queue ? 1 : 0);
     qci.pQueuePriorities = prio;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en};
     dci.queueCreateInfoCount = 1;
@@ -1069,6 +1075,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     volkLoadDevice(device_);
     count_view_destroys();
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+    if (present_queue) vkGetDeviceQueue(device_, queue_family_, 1, &present_queue_);
     if (fg_queues) extras::ffx_fg_install(*this, fg_queues);
 
     uint32_t nq = 0;
@@ -1542,7 +1549,7 @@ void Device::wait_idle() {
     if (!device_ || device_lost()) return;
     VkResult r = VK_SUCCESS;
     {
-        std::lock_guard<std::mutex> ql(queue_mutex_);
+        std::scoped_lock ql(queue_mutex_, present_queue_mutex_);     // it uses every queue
         r = vkDeviceWaitIdle(device_);
     }
     note_device_lost(r, "Device::wait_idle");

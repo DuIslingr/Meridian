@@ -760,6 +760,8 @@ Renderer::~Renderer() {
     }
 }
 
+Device& Renderer::device() const { return *impl_->dev; }
+
 bool Renderer::begin_frame(FrameInfo* out, void (*before_wait)()) {
     Impl& s = *impl_;
     const auto will_wait = [&] { if (before_wait) std::exchange(before_wait, nullptr)(); };
@@ -1059,10 +1061,12 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             }
             VkResult pr;
             {
-                // Present shares the queue with uploads and device-idle waits.
+                // Present shares the queue with uploads and device-idle waits, unless it has its own: a driver that blocks here then holds up no
+                // submission. Low latency modes use the swapchain from other threads under the queue's lock, so they keep the shared one.
                 // Keep diagnostics outside the lock, as for vkQueueSubmit2.
-                std::lock_guard<std::mutex> lk(s.dev->queue_mutex());
-                pr = s.dev->device_lost() ? VK_ERROR_DEVICE_LOST : vkQueuePresentKHR(s.dev->queue(), &pi);
+                const bool own = s.dev->present_queue() && !(s.latency && s.latency->enabled());
+                std::lock_guard<std::mutex> lk(own ? s.dev->present_queue_mutex() : s.dev->queue_mutex());
+                pr = s.dev->device_lost() ? VK_ERROR_DEVICE_LOST : vkQueuePresentKHR(own ? s.dev->present_queue() : s.dev->queue(), &pi);
             }
             s.st.presents++;
             if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
