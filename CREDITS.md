@@ -123,13 +123,14 @@ Authors: leitoga
 | [AngeloAscheri/mario-tennis-fever-recomp](https://github.com/AngeloAscheri/mario-tennis-fever-recomp) | MIT | 4266589 (from totk-pc-recomp and nxnative): that loops waiting on memory need care; the lifter's own search is new (nxrecomp/polls.py) |
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp), by way of [Ivanprestef2/Monado-Reborn](https://github.com/Ivanprestef2/Monado-Reborn) 874d4e6e03 | MIT | recomp/flags.py: the condition flags of a lifted function in a local |
 | [fedebuonco/nxrt](https://github.com/fedebuonco/nxrt) | Unlicense | c41d913a27, f82b856258: 32-bit programs recognised; exception tables in other encodings or without a header |
-| [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) | no licence: idea only | ef897891d: held submissions go out before a present that waits or is left out |
+| [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) | GPL-3.0-or-later | ef897891d: held submissions go out before a present that waits or is left out |
 | [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | no licence: idea only | 815865fc9: the render thread sends its own batch before waiting for it |
 | [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | edcb13d044: game barriers that order nothing in Vulkan |
 | [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp) | GPL-3.0-or-later | 3732d6b25: storage images that are only read do not count as written |
 | [BluetufieBugado/SuperMarioWonderRecomp](https://github.com/BluetufieBugado/SuperMarioWonderRecomp) | MIT | 4a992630: zeros past the end of a vertex stream |
 | [CheezerWheezer/CheezyEmu](https://github.com/CheezerWheezer/CheezyEmu) | GPL-3.0-or-later | c08bd7432b: robust storage reads (as a setting) |
 | [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | b1f1bb3b0: small dispatches work in the pool |
+| [masagrator/xc3fsr](https://github.com/masagrator/xc3fsr), [xc1fsr](https://github.com/masagrator/xc1fsr), [xc2fsr](https://github.com/masagrator/xc2fsr) | GPL-2.0: ideas only | which parts of the Xenoblade games count frames instead of time (`addons/monolith`, and the ports) |
 | [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | 1da87a642d: presents on a queue of their own (as a setting) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | db1432ec, 4748053b: memory the game has given back reads as zeros |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 1792baba, 5c5043c3, d4e946eb: the pipelines at the driver are named in reports; compiles that hang or allocate without end are remembered |

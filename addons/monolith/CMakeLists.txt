@@ -6,7 +6,7 @@ target_link_libraries(nxrt_monolith PUBLIC nxrt)
 target_compile_features(nxrt_monolith PUBLIC cxx_std_20)
 
 if(NXRT_BUILD_TESTS)
-    add_executable(nxrt_monolith_tests tests/test_archives.cpp tests/test_picture.cpp ${NXRT_SOURCE_DIR}/tests/test_main.cpp)
+    add_executable(nxrt_monolith_tests tests/test_archives.cpp tests/test_picture.cpp tests/test_game_settings.cpp ${NXRT_SOURCE_DIR}/tests/test_main.cpp)
     target_include_directories(nxrt_monolith_tests PRIVATE ${NXRT_SOURCE_DIR}/tests ${NXRT_SOURCE_DIR}/src)
     target_link_libraries(nxrt_monolith_tests PRIVATE nxrt_monolith $<TARGET_NAME_IF_EXISTS:nxrt_gfx>)
     if(MSVC)

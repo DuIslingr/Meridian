@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Shadow sizes, frame rates above 60, texture limits, and the graphics-file page working on made-up game objects.
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <memory>
+
+#include "nxrt/monolith/frame_rate.h"
+#include "nxrt/monolith/graphics_config.h"
+#include "nxrt/monolith/shadows.h"
+#include "nxrt/monolith/textures.h"
+#include "test_framework.h"
+
+NXTEST_GROUP(addon_monolith_settings)
+
+namespace {
+namespace sh = nxrt::monolith::shadows;
+namespace fr = nxrt::monolith::frame_rate;
+namespace tx = nxrt::monolith::textures;
+namespace gc = nxrt::monolith::graphics_config;
+constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+}  // namespace
+
+NXTEST(shadow_sizes) {
+    CHECK(sh::factor_of(1.7, 2) == 1.5f && sh::factor_of(9, 2) == 2.0f && sh::factor_of(0, 2) == 1.0f && sh::factor_of(kNan, 2) == 1.0f);
+    CHECK(sh::factor_of(2, 1.5) == 1.5f);
+    CHECK(sh::scaled(2048, 1.5f, 2048) == 3072 && sh::scaled(1024, 2, 2048) == 2048);
+    CHECK(sh::scaled(0, 2, 2048) == 0 && sh::scaled(128, 2, 2048) == 128 && sh::scaled(3072, 2, 2048) == 3072);
+    auto c = std::make_unique<::Ctx>();
+    sh::g_factor = 1.5f;
+    sh::g_most = 2048;
+    sh::Place two{0, 2, 3, true}, one{0, 9, 0, false};
+    c->x[2] = c->x[3] = 1024, c->x[9] = 2048, c->x[0] = 1024;
+    sh::at_place(c.get(), 0, &two);
+    sh::at_place(c.get(), 0, &one);
+    CHECK(c->x[2] == 1536 && c->x[3] == 1536 && c->x[9] == 3072 && c->x[0] == 1024);
+}
+
+NXTEST(rates_for_a_limit) {
+    CHECK_EQ(fr::rate_for_limit(-1, 120), 60);       // automatic
+    CHECK_EQ(fr::rate_for_limit(30, 120), 60);
+    CHECK_EQ(fr::rate_for_limit(60, 120), 60);
+    CHECK_EQ(fr::rate_for_limit(75, 120), 90);
+    CHECK_EQ(fr::rate_for_limit(90, 120), 90);
+    CHECK_EQ(fr::rate_for_limit(120, 120), 120);
+    CHECK_EQ(fr::rate_for_limit(0, 120), 120);       // none
+    CHECK_EQ(fr::rate_for_limit(0, 90), 90);
+    CHECK_EQ(fr::rate_for_limit(0, 60), 60);
+    CHECK_EQ(fr::rate_for_limit(120, 0), 60);        // a game that stays at 60
+}
+
+NXTEST(what_counts_frames_keeps_its_speed) {
+    CHECK(fr::ease(0.1f, 1.0f) == 0.1f && fr::ease(0.1f, 2.0f) == 0.1f && fr::ease(0.1f, kNan) == 0.1f && fr::ease(0.1f, 0.0f) == 0.1f);
+    const float half = fr::ease(0.1f, 0.5f);
+    CHECK(std::fabs((1 - half) * (1 - half) - 0.9f) < 1e-5f);
+    const auto counted = [](float frames, int n) {
+        fr::Tick t;
+        int k = 0;
+        for (int i = 0; i < n; ++i) k += t.next(frames);
+        return k;
+    };
+    CHECK_EQ(counted(1.0f, 100), 100);
+    CHECK_EQ(counted(2.0f, 100), 100);               // 30 fps
+    CHECK_EQ(counted(0.5f, 100), 50);
+    CHECK(std::abs(counted(2.0f / 3, 90) - 60) <= 1);
+    CHECK_EQ(counted(kNan, 10), 10);
+}
+
+NXTEST(texture_budget) {
+    alignas(8) uint8_t streamer[0x400] = {};
+    auto c = std::make_unique<::Ctx>();
+    const auto ask = [&](uint32_t limit, uint32_t used) {
+        std::memcpy(streamer + 0x3e4, &limit, 4);
+        std::memcpy(streamer + 0x3e8, &used, 4);
+        c->x[0] = reinterpret_cast<uint64_t>(streamer);
+        CHECK_EQ(tx::on_budget(c.get(), 0, nullptr), 1);
+        return c->x[0];
+    };
+    tx::g_limit = 1000;
+    CHECK(ask(10, 11) == 1 && ask(10, 1000) == 1 && ask(10, 1001) == 0);
+    CHECK(ask(5000, 4000) == 1 && ask(5000, 5001) == 0);
+    c->x[1] = 0;
+    CHECK(tx::on_room(c.get(), 0, nullptr) == 0 && c->x[1] == 1);
+}
+
+namespace {
+using nxrt::settings::Kind;
+constexpr nxrt::settings::Group kGroups[] = {{"a", "a"}};
+const nxrt::settings::Row kRows[] = {
+    {"glow", nxrt::settings::hash_of("glow"), Kind::Switch, 0, false, 0, 1, "", true},
+    {"sharp", nxrt::settings::hash_of("sharp"), Kind::Number, 0, false, 0, 100, "", false},
+    {"table", nxrt::settings::hash_of("table"), Kind::Whole, 0, false, 0, 100, "", false},
+};
+constexpr gc::Place kWithManager[] = {
+    {gc::In::View, 0x10, gc::As::Byte, gc::When::OffOnly}, {gc::In::View, 0x14, gc::As::Float, gc::When::Always}, {gc::In::Manager, 0x8, gc::As::Int, gc::When::Always}};
+constexpr gc::Place kWithout[] = {
+    {gc::In::View, 0x10, gc::As::Byte, gc::When::OffOnly}, {gc::In::View, 0x14, gc::As::Float, gc::When::Always}, {gc::In::None, 0, gc::As::Int, gc::When::Always}};
+
+struct Game {
+    alignas(8) uint8_t renderer[0x200] = {}, manager[0x100] = {}, view[2][0x40] = {};
+    static void put(uint8_t* p, const void* v, size_t n) { std::memcpy(p, v, n); }
+    static float f(const uint8_t* p) { float v; std::memcpy(&v, p, 4); return v; }
+    static int32_t i(const uint8_t* p) { int32_t v; std::memcpy(&v, p, 4); return v; }
+    void link(uint8_t* r, uint32_t at, uint8_t* to) { std::memcpy(r + at, &to, 8); }
+};
+void use(const gc::Layout& l) {     // what install() does, without hooks
+    gc::g_layout = &l;
+    delete gc::g_s;
+    gc::g_s = new gc::State(l);
+}
+}  // namespace
+
+NXTEST(graphics_page_with_a_manager) {
+    std::filesystem::remove_all(std::filesystem::path(nxrt::config_file_path()).parent_path() / "graphics_config");
+    static constexpr gc::Layout l = {.section = "gctest", .rows = kRows, .places = kWithManager, .count = 3, .groups = kGroups, .group_count = 1, .note = "# t\n",
+                                     .manager = 0x70, .view = 0x80, .views = 0x1a0, .read = 1, .read_has_manager = false, .new_view = 1, .new_view_reg = 19,
+                                     .new_view_offset = 0x30, .prepare = 1, .after_scene = 1, .after_scene_view = 0};
+    use(l);
+    Game g;
+    const float sharp = 2.5f, scene = 7.0f;
+    const int32_t whole = 3;
+    g.manager[0x80 + 0x10] = 1;
+    Game::put(g.manager + 0x80 + 0x14, &sharp, 4);
+    Game::put(g.manager + 0x8, &whole, 4);
+    g.link(g.renderer, 0x70, g.manager);
+    auto c = std::make_unique<::Ctx>();
+    c->x[19] = reinterpret_cast<uint64_t>(g.renderer);
+    gc::on_read(c.get(), 0, nullptr);
+    auto& t = gc::g_s->table;
+    REQUIRE(t.ready());
+    CHECK(t.game_value(0)[0] == 1 && t.game_value(1)[0] == 2.5f && t.game_value(2)[0] == 3);
+
+    std::memcpy(g.view[0], g.manager + 0x80, 0x40);     // the game makes a view
+    g.link(g.renderer, 0x1a0, g.view[0]);
+    c->x[0] = c->x[19], c->x[1] = 0, c->x[20] = 0;
+    const auto frame = [&] {
+        gc::on_prepare(c.get(), 0, nullptr);
+        Game::put(g.view[0] + 0x14, &scene, 4);          // the scene has its own value
+        gc::after_scene(c.get(), 0, nullptr);
+    };
+    frame();
+    CHECK(Game::f(g.view[0] + 0x14) == 7.0f && g.view[0][0x10] == 1);
+    CHECK(t.set(0, {0}) && t.set(1, {9}) && t.set(2, {5}));
+    frame();
+    CHECK(Game::f(g.view[0] + 0x14) == 9.0f && g.view[0][0x10] == 0 && Game::i(g.manager + 8) == 5);
+    CHECK(g.manager[0x80 + 0x10] == 1);                  // new views still get the effect's buffers
+    CHECK(t.reset_all());
+    frame();
+    CHECK(Game::f(g.view[0] + 0x14) == 7.0f && g.view[0][0x10] == 1 && Game::i(g.manager + 8) == 3 && Game::f(g.manager + 0x80 + 0x14) == 2.5f);
+}
+
+NXTEST(graphics_page_of_the_older_engine) {
+    std::filesystem::remove_all(std::filesystem::path(nxrt::config_file_path()).parent_path() / "graphics_config");
+    static constexpr gc::Layout l = {.section = "gctest", .rows = kRows, .places = kWithout, .count = 3, .groups = kGroups, .group_count = 1, .note = "# t\n",
+                                     .manager = 0, .view = 0, .views = 0x128, .read = 1, .read_has_manager = false, .new_view = 0, .new_view_reg = 0,
+                                     .new_view_offset = 0, .prepare = 0, .after_scene = 1, .after_scene_view = 0x30};
+    use(l);
+    Game g;
+    const float sharp = 2.5f, other = 4.0f;
+    g.view[0][0x10] = g.view[1][0x10] = 1;
+    Game::put(g.view[0] + 0x14, &sharp, 4);
+    Game::put(g.view[1] + 0x14, &other, 4);
+    g.link(g.renderer, 0x128, g.view[0]);
+    g.link(g.renderer, 0x130, g.view[1]);
+    auto c = std::make_unique<::Ctx>();
+    c->x[19] = reinterpret_cast<uint64_t>(g.renderer);
+    gc::on_read(c.get(), 0, nullptr);
+    auto& t = gc::g_s->table;
+    CHECK(t.game_value(1)[0] == 2.5f);
+    const auto frame = [&] {
+        for (uint32_t v : {0u, 1u}) {
+            Game::put(g.renderer + 0x30, &v, 4);
+            gc::after_scene(c.get(), 0, nullptr);
+        }
+    };
+    CHECK(t.set(0, {0}) && t.set(1, {9}));
+    frame();
+    for (const auto& v : g.view) CHECK(Game::f(v + 0x14) == 9.0f && v[0x10] == 0);
+    CHECK(t.reset_all());
+    frame();
+    CHECK(Game::f(g.view[0] + 0x14) == 2.5f && Game::f(g.view[1] + 0x14) == 4.0f && g.view[0][0x10] == 1);
+    const uint32_t far = 99;                             // a number that is no view
+    Game::put(g.renderer + 0x30, &far, 4);
+    gc::after_scene(c.get(), 0, nullptr);
+    nxrt::settings::set_table(nullptr);
+}
