@@ -1440,7 +1440,7 @@ namespace nxrt::nvn::be::gpu {
 // depends on that - its OR shaders register the tile in t51 and write the index in the same branch, and a registration that comes from a
 // fragment the depth test rejects fills the per-tile slot with nothing (HANDOVER 42.21: the black rectangle). EarlyFragmentTests makes
 // the tests run before the fragment shader, which is the console's order.
-bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool amd, bool only_light_list) {
+bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, bool amd, bool only_light_list, bool asked) {
     enum : uint32_t {
         OpExtensionOp = 10, OpEntryPointOp = 15, OpExecutionModeOp = 16, OpCapabilityOp = 17, OpDecorateOp = 71,
         OpImageTexelPointerOp = 60, OpImageWriteOp = 99, OpBitCountOp = 205, OpAtomicOrOp = 241,
@@ -1478,10 +1478,10 @@ bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector
         i += len;
     }
     const bool is_light_list = has_texel_ptr && has_atomic_or && has_bitcount;
-    if (!fragment || !image_write || writes_depth || already || !entry_at) return false;
+    if (!fragment || (!image_write && !asked) || writes_depth || already || !entry_at) return false;
     if (only_light_list) {
         if (!is_light_list) return false;
-    } else if (has_discard && !is_light_list) {
+    } else if (has_discard && !is_light_list && !asked) {
         return false;
     }
     // AMD's mode also wants the extension declared: a null-terminated literal, padded to whole words, after the capabilities

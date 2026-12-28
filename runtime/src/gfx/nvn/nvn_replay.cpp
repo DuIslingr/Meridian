@@ -5054,7 +5054,7 @@ void earlyz_mask_plan(const ProgLayout& pl) {
         return;
     }
     const ShaderInfo* ezm_fs = S.stage[kFragment];
-    if (ezm_fs->early_ft_cached < 0) ezm_fs->early_ft_cached = early_fragment_tests_patched(ezm_fs->hash) ? 1 : 0;
+    if (ezm_fs->early_ft_cached < 0) ezm_fs->early_ft_cached = early_fragment_tests_patched(ezm_fs->hash) || program_early_tests(*ezm_fs) != EarlyTests::Off ? 1 : 0;
     if (ezm_fs->early_ft_cached != 0) {
         static std::unordered_set<const ShaderInfo*> s_ezm_hw;
         if (s_ezm_hw.insert(S.stage[kFragment]).second)

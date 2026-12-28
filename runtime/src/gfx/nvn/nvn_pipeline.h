@@ -303,6 +303,9 @@ using PrepareResult = nxrt::nvn::ShaderPrepareResult;
 bool gpl_prepare(const PrepareOptions& o, PrepareResult* r);       // false: nothing could be done (see r->error)
 void module_cache_clear();                                          // destroys every cached shader module and variant (nothing may be creating pipelines)
 
+// What becomes of a fragment shader's own request for early tests (ShaderControl::early_tests); [nvn] program_early_tests.
+enum class EarlyTests : uint8_t { Off, On, Amd };
+EarlyTests program_early_tests(const ShaderInfo& s);
 bool early_fragment_tests_active();   // true when hardware EarlyFragmentTests is injected for all storage-image fragment shaders
 void pipeline_shutdown();
 size_t pipeline_count();

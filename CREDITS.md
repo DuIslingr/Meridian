@@ -132,6 +132,7 @@ Authors: leitoga
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 16d24cee: PackHalf2x16 done with integers for AMD cards (a setting here, as a SPIR-V rewrite) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | e25df87a: shader modules given back to the driver (idea; here the words are packed and a module exists only during a compile) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | cad4e42b: a missing mailbox present mode becomes fifo, not immediate |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | ee6e9c235: a fragment shader itself asks for early depth and stencil tests in its control section |
 
 ## Ideas, without code
 

@@ -124,6 +124,19 @@ NXTEST(read_control_fields) {
     CHECK_EQ(c.local_size[0], 8u);
     CHECK_EQ(c.local_size[1], 4u);
     CHECK_EQ(c.local_size[2], 2u);
+    CHECK(!c.early_tests);
+    ctrl[0x718] = 1;
+    CHECK(!read_control(ctrl).early_tests);       // a vertex shader's byte there is something else
+    ctrl[0x714] = 1;
+    CHECK(read_control(ctrl).early_tests);
+    // The section of a Switch 2 program is 0xd8 bytes long: nothing beyond may be read.
+    std::vector<uint8_t> small(0xd8);
+    const uint32_t head[2] = {kShaderControlMagic, 201};
+    std::memcpy(small.data(), head, 8);
+    small[0x5b] = 1;
+    CHECK(!read_control(small.data()).early_tests);
+    small[0x56] = 1;
+    CHECK(read_control(small.data()).early_tests);
     std::memset(ctrl, 0, sizeof ctrl);
     CHECK(!read_control(ctrl).valid);
 }

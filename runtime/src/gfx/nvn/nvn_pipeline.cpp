@@ -349,6 +349,21 @@ bool early_fragment_tests_patched(const std::string& fs_hash) {
     return g_early_ft_hashes.find(fs_hash) != g_early_ft_hashes.end();
 }
 
+// AMD's own compiler (amdvlk and the Windows driver) crashed on EarlyFragmentTests in shaders that write images; its extension's mode is taken.
+EarlyTests program_early_tests(const ShaderInfo& s) {
+    if (!s.control.early_tests || s.stage != ShaderStage::Fragment) return EarlyTests::Off;
+    static const EarlyTests mode = [] {
+        const std::string v = config_get_str("nvn", "program_early_tests", "auto");
+        if (v != "auto") return config_get_bool("nvn", "program_early_tests", true) ? EarlyTests::On : EarlyTests::Off;
+        VkPhysicalDeviceDriverProperties drv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+        vkGetPhysicalDeviceProperties2(device().physical(), &p2);
+        if (drv.driverID != VK_DRIVER_ID_AMD_PROPRIETARY && drv.driverID != VK_DRIVER_ID_AMD_OPEN_SOURCE) return EarlyTests::On;
+        return device().features().early_and_late_fragment_tests_amd ? EarlyTests::Amd : EarlyTests::Off;
+    }();
+    return mode;
+}
+
 static bool keep_shader_modules() {
     static const bool on = config_get_bool("nvn", "keep_shader_modules", true);
     return on;
@@ -356,7 +371,8 @@ static bool keep_shader_modules() {
 
 // A module for SPIR-V words. The translator declares OpCapability Float64 in every module although no module uses a 64-bit float;
 // devices without shaderFloat64 (Intel iGPUs) reject that, so the capability is dropped when no OpTypeFloat 64 exists.
-static VkShaderModule create_module(const std::vector<uint32_t>& words, const char* what) {
+static VkShaderModule create_module(const std::vector<uint32_t>& words, const ShaderInfo& of) {
+    const char* what = of.hash.c_str();
     std::vector<uint32_t> fixed;
     const std::vector<uint32_t>* code = &words;
     {
@@ -419,7 +435,15 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
                 }
             }
         }
-        if (want && spirv_add_early_fragment_tests(*code, with_early, amd, list == "auto")) {
+        // The shader's own request, which the console's driver passes on to the GPU: exact, so it needs no list.
+        const EarlyTests own = program_early_tests(of);
+        if (own != EarlyTests::Off && spirv_add_early_fragment_tests(*code, with_early, own == EarlyTests::Amd, false, true)) {
+            code = &with_early;
+            note_early_fragment_tests_patched(what);
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 20)
+                NXLOG_I(kTag, "fs %s asks for depth and stencil tests before it runs%s", what, own == EarlyTests::Amd ? " (EarlyAndLateFragmentTestsAMD)" : "");
+        } else if (want && spirv_add_early_fragment_tests(*code, with_early, amd, list == "auto")) {
             code = &with_early;
             note_early_fragment_tests_patched(what);
             static std::atomic<int> logged{0};
@@ -564,7 +588,7 @@ VkShaderModule shader_module(const ShaderInfo* s) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     auto it = g_modules.find(s);
     if (it != g_modules.end()) return it->second;
-    VkShaderModule m = create_module(s->spirv, s->hash.c_str());
+    VkShaderModule m = create_module(s->spirv, *s);
     g_modules[s] = m;
     return m;
 }
@@ -601,7 +625,7 @@ static const std::pair<VkShaderModule, uint32_t>& xfb_variant(const ShaderInfo* 
                         vs->hash.c_str());
             }
         }
-        m = create_module(patched, vs->hash.c_str());
+        m = create_module(patched, *vs);
         std::string desc;
         for (const SpvXfbOutput& o : lay) desc += " loc" + std::to_string(o.location) + "x" + std::to_string(o.components) + "@" + std::to_string(o.offset);
         NXLOG_I(kTag, "%s: transform feedback variant%s, %u bytes per vertex:%s", vs->hash.c_str(), geometry ? " (geometry shader)" : "", stride, desc.c_str());
@@ -622,7 +646,7 @@ static VkShaderModule no_output_module(const ShaderInfo* fs) {
     if (it != g_no_out.end()) return it->second.first;
     std::vector<uint32_t> patched;
     std::pair<VkShaderModule, bool> e = {VK_NULL_HANDLE, false};
-    if (spirv_outputs_to_private(fs->spirv, patched)) e = {create_module(patched, fs->hash.c_str()), true};
+    if (spirv_outputs_to_private(fs->spirv, patched)) e = {create_module(patched, *fs), true};
     else e = {shader_module(fs), false};
     g_no_out[fs] = e;
     return e.first;
@@ -637,7 +661,7 @@ static VkShaderModule hdr_fragment_module(const ShaderInfo* fs) {
     auto it = g_hdr_mod.find(fs);
     if (it != g_hdr_mod.end()) return it->second;
     std::vector<uint32_t> patched;
-    VkShaderModule m = extras::hdr_tonemap_variant(fs->spirv, fs->hash, patched) ? create_module(patched, fs->hash.c_str()) : shader_module(fs);
+    VkShaderModule m = extras::hdr_tonemap_variant(fs->spirv, fs->hash, patched) ? create_module(patched, *fs) : shader_module(fs);
     g_hdr_mod[fs] = m;
     return m;
 }
@@ -653,7 +677,7 @@ VkShaderModule fs_int_output_module(const ShaderInfo* fs) {
     auto it = g_int_out_mod.find(fs);
     if (it != g_int_out_mod.end()) return it->second;
     std::vector<uint32_t> patched;
-    VkShaderModule m = spirv_outputs_to_uint(fs->spirv, patched) ? create_module(patched, fs->hash.c_str()) : VK_NULL_HANDLE;
+    VkShaderModule m = spirv_outputs_to_uint(fs->spirv, patched) ? create_module(patched, *fs) : VK_NULL_HANDLE;
     if (!m) NXLOG_W(kTag, "%s: no integer-output variant (%s; the integer target is written through its float alias instead)",
                         fs->hash.c_str(), spirv_outputs_to_uint_reason());
     else {
@@ -696,7 +720,7 @@ static VkShaderModule dual_source_module(const ShaderInfo* fs) {
     VkShaderModule m = VK_NULL_HANDLE;
     std::vector<uint32_t> patched;
     if (spirv_dual_source_output(fs->spirv, patched)) {
-        m = create_module(patched, fs->hash.c_str());
+        m = create_module(patched, *fs);
     } else {
         NXLOG_W(kTag, "%s: dual-source blending is on but the fragment shader has no second output; the unpatched module is used", fs->hash.c_str());
         m = shader_module(fs);
@@ -767,7 +791,7 @@ static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderIn
         words = &base_words;
     }
     if (missing.empty()) {
-        m = (gs_patched || !ints.empty()) ? create_module(*words, producer->hash.c_str()) : shader_module(producer);
+        m = (gs_patched || !ints.empty()) ? create_module(*words, *producer) : shader_module(producer);
         g_variants[{producer, id}] = m;
         return m;
     }
@@ -775,11 +799,11 @@ static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderIn
     // a passthrough geometry shader: the hardware forwards the attributes of the input vertices, the translation has no code for it
     const bool pass = producer->stage == ShaderStage::Geometry && spirv_gs_passthrough(*words, missing, patched);
     if (pass || spirv_add_outputs(*words, missing, patched)) {
-        m = create_module(patched, producer->hash.c_str());
+        m = create_module(patched, *producer);
         NXLOG_D(kTag, "%s: %zu outputs added for the next stage%s", producer->hash.c_str(), missing.size(), pass ? " (copied from the input vertices)" : "");
     } else {
         NXLOG_W(kTag, "%s: the %zu varyings the next stage reads could not be added; the unpatched module is used", producer->hash.c_str(), missing.size());
-        m = (gs_patched || !ints.empty()) ? create_module(*words, producer->hash.c_str()) : shader_module(producer);
+        m = (gs_patched || !ints.empty()) ? create_module(*words, *producer) : shader_module(producer);
     }
     g_variants[{producer, id}] = m;
     return m;
@@ -1197,7 +1221,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
         if (spirv_uint_samplers(cur, slots, tmp)) { cur = std::move(tmp); changed = true; }
     }
 
-    VkShaderModule m = changed ? create_module(cur, fs->hash.c_str()) : shader_module(fs);
+    VkShaderModule m = changed ? create_module(cur, *fs) : shader_module(fs);
     g_variants[{fs, id}] = m;
     return m;
 }

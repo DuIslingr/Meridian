@@ -133,6 +133,7 @@ ShaderControl read_control(const uint8_t* control) {
         c.shared_size = rd32(control + 0x50);
         c.stage = static_cast<int>(*reinterpret_cast<const uint16_t*>(control + 0x56));
         c.program_start = 0;   // graphics: 0x80-byte SPH v4 at +0, instructions from +0x80; compute: instructions from +0
+        c.early_tests = c.stage == 1 && control[0x5b] != 0;
         if (c.stage == 5) {
             for (int i = 0; i < 3; i++) c.local_size[i] = rd32(control + 0x58 + 4 * i);
             c.c0_ubos = control[0xb1];
@@ -149,6 +150,7 @@ ShaderControl read_control(const uint8_t* control) {
     c.const_offset = rd32(control + 0x700);
     c.code_size = rd32(control + 0x704);
     c.program_start = rd32(control + 0x708);
+    c.early_tests = c.valid && rd32(control + 0x714) == 1 && control[0x718] != 0;       // +0x714: the stage, 1 = fragment
     for (int i = 0; i < 3; i++) c.local_size[i] = rd32(control + 0x748 + 4 * i);
     c.shared_size = rd32(control + 0x754);
     return c;
