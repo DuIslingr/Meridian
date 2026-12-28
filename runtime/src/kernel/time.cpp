@@ -19,6 +19,8 @@
 #include <cstring>
 #include <ctime>
 #ifndef _WIN32
+#include <cerrno>
+#include <sys/prctl.h>
 #include <x86intrin.h>
 #endif
 
@@ -166,6 +168,7 @@ uint64_t raw_system_tick() {
 // 1 ms or 15.6 ms grid, so the wait runs on a high-resolution waitable timer (100 ns units); Sleep() is only the fallback.
 // A zero or negative span yields, as on the console.
 namespace {
+#ifdef _WIN32
 void sleep_once(int64_t ns) {
     static thread_local HANDLE timer = nullptr;
     static thread_local bool no_timer = false;
@@ -197,6 +200,22 @@ void sleep_once(int64_t ns) {
     else
         WaitForSingleObject(timer, INFINITE);
 }
+#else
+// The kernel's own timer: no yielding until the deadline (short sleeps in a poll loop kept a processor busy) and no process-wide condition
+// variable behind the timer shim. A new thread's timers may fire 50 us late (the default slack); 1 us here.
+// After Dittobyte/Recompia (Pokopia) b4da4b9b and c8ffeaa7, which measured 0.75 processors against 1.6 at the same frame rate.
+void sleep_once(int64_t ns) {
+    if (ns <= 0) {
+        yield_host();
+        return;
+    }
+    static thread_local const int slack = prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);
+    (void)slack;
+    const int64_t until = mono_ns() + ns;
+    const timespec ts{static_cast<time_t>(until / 1000000000), static_cast<long>(until % 1000000000)};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+}
+#endif
 }  // namespace
 
 // On the thread set_blocked_hook names, a sleep longer than 10 ms is cut into 10 ms slices with the hook run between them, as in the kernel

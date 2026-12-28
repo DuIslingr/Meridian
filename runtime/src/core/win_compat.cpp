@@ -6,6 +6,7 @@
 
 #include "win_compat_internal.h"
 
+#include <climits>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -574,7 +576,6 @@ struct CsImpl {
     uint32_t owner = 0;
     uint32_t depth = 0;
 };
-struct SrwImpl { pthread_mutex_t m; };
 }  // namespace
 
 static pthread_mutex_t* mutex_of(CRITICAL_SECTION* cs) {
@@ -617,100 +618,115 @@ void LeaveCriticalSection(CRITICAL_SECTION* cs) {
     pthread_mutex_unlock(&c->m);
 }
 
-static pthread_mutex_t* srw_mutex(SRWLOCK* l) {
-    SrwImpl* s = static_cast<SrwImpl*>(l->impl);
-    if (!s) {
-        s = new SrwImpl();
-        pthread_mutexattr_t at;
-        pthread_mutexattr_init(&at);
-        pthread_mutexattr_settype(&at, PTHREAD_MUTEX_NORMAL);
-        pthread_mutex_init(&s->m, &at);
-        pthread_mutexattr_destroy(&at);
-        l->impl = s;
-    }
-    return &s->m;
+// The main thread runs the game's main thread, and translated code nests deeply; Linux lets its stack grow to RLIMIT_STACK (8 MiB on most
+// systems). Raised before main(); glibc sized the other threads' default from the limit before this. Dittobyte/Recompia (Pokopia) 8588ea8b.
+[[gnu::constructor]] static void raise_main_stack() {
+    constexpr rlim_t kMainStack = 128ull << 20;
+    rlimit rl {};
+    if (getrlimit(RLIMIT_STACK, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= kMainStack) return;
+    rl.rlim_cur = rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= kMainStack ? kMainStack : rl.rlim_max;
+    setrlimit(RLIMIT_STACK, &rl);
 }
-void InitializeSRWLock(SRWLOCK* l) { l->impl = nullptr; srw_mutex(l); }
-void AcquireSRWLockExclusive(SRWLOCK* l) { pthread_mutex_lock(srw_mutex(l)); }
-BOOL TryAcquireSRWLockExclusive(SRWLOCK* l) { return pthread_mutex_trylock(srw_mutex(l)) == 0 ? TRUE : FALSE; }
-void ReleaseSRWLockExclusive(SRWLOCK* l) { pthread_mutex_unlock(srw_mutex(l)); }
-// Shared modes map onto the exclusive mutex: correctness-preserving, a bit conservative (nxrt's SRW use is short).
-void AcquireSRWLockShared(SRWLOCK* l) { pthread_mutex_lock(srw_mutex(l)); }
-BOOL TryAcquireSRWLockShared(SRWLOCK* l) { return pthread_mutex_trylock(srw_mutex(l)) == 0 ? TRUE : FALSE; }
-void ReleaseSRWLockShared(SRWLOCK* l) { pthread_mutex_unlock(srw_mutex(l)); }
 
-// CONDITION_VARIABLE: the Windows pattern is wait(cv, lock) with Wake called from another thread, typically holding
-// the same outer lock. A private pthread mutex + cond gives that without polling: the private lock pairs Wake with
-// the wait (seq keeps them ordered) while the outer lock is released around the sleep. The private lock is dropped
-// BEFORE the outer lock is retaken: waiters here sleep with the kernel lock held by wakers, so holding both across
-// the re-acquire would invert that lock order.
+// SRWLOCK and CONDITION_VARIABLE straight on the futex, in the object's own pointer of storage (zeroed storage is a valid unlocked lock /
+// empty condition variable, as on Windows). The version before made a pthread mutex at the first use without synchronisation: two threads
+// that used a lock for the first time at once could each get their own mutex. It also ran shared holders one at a time.
+// From Dittobyte/Recompia (Pokopia) b1d4b6d3, os_posix_futex_sync.cpp, GPL-3.0-or-later. The lock follows musl's pthread_rwlock (MIT,
+// THIRD_PARTY_NOTICES.md): word 0 is the lock (0 free, kSrwWriter one exclusive holder, n that many shared holders, bit 31 a thread is
+// about to sleep), word 1 counts the threads in a sleep loop. An uncontended acquire or release is one compare-and-swap.
+// Condition variable: word 0 is a sequence, word 1 counts sleepers. A sleeper counts itself and reads the sequence while it still holds the
+// lock, so a wake after the release moves the word first and the futex returns at once. Returns without a wake are allowed (Win32 contract).
 namespace {
-struct CvImpl { pthread_mutex_t m; pthread_cond_t cv; uint64_t seq = 0; };
-}  // namespace
-void InitializeConditionVariable(CONDITION_VARIABLE* cv) {
-    CvImpl* c = new CvImpl();
-    pthread_mutex_init(&c->m, nullptr);
-    pthread_condattr_t at;
-    pthread_condattr_init(&at);
-    pthread_condattr_setclock(&at, CLOCK_MONOTONIC);   // timed waits use monotonic deadlines
-    pthread_cond_init(&c->cv, &at);
-    pthread_condattr_destroy(&at);
-    cv->impl = c;
+constexpr uint32_t kSrwWriter = 0x7fffffffu, kSrwSleeper = 0x80000000u;
+static_assert(sizeof(void*) == 8);
+uint32_t* sync_word(void** p, int i) { return reinterpret_cast<uint32_t*>(p) + i; }
+uint32_t sync_ld(const uint32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
+bool sync_cas(uint32_t* w, uint32_t* expected, uint32_t want) {
+    return __atomic_compare_exchange_n(w, expected, want, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
-static BOOL wake_cv(CONDITION_VARIABLE* cv, bool all) {
-    if (!cv->impl) return FALSE;   // zero-initialized cv: no thread ever slept on it
-    CvImpl* c = static_cast<CvImpl*>(cv->impl);
-    pthread_mutex_lock(&c->m);
-    c->seq++;
-    if (all) pthread_cond_broadcast(&c->cv);
-    else pthread_cond_signal(&c->cv);
-    pthread_mutex_unlock(&c->m);
+void sync_add(uint32_t* w, int32_t d) { __atomic_fetch_add(w, static_cast<uint32_t>(d), __ATOMIC_SEQ_CST); }
+long sync_futex_wait(uint32_t* w, uint32_t expected, const timespec* rel) {
+    return syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, expected, rel, nullptr, 0);
+}
+void sync_futex_wake(uint32_t* w, int n) { syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, n, nullptr, nullptr, 0); }
+
+template <bool kShared> bool srw_try(uint32_t* l) {
+    uint32_t v = 0;
+    if constexpr (!kShared) return sync_cas(l, &v, kSrwWriter);
+    v = sync_ld(l);
+    for (;;) {
+        const uint32_t c = v & kSrwWriter;
+        if (c == kSrwWriter || c == kSrwWriter - 1) return false;
+        if (sync_cas(l, &v, v + 1)) return true;
+    }
+}
+template <bool kShared> void srw_acquire(SRWLOCK* lock) {
+    uint32_t* const l = sync_word(&lock->impl, 0);
+    uint32_t* const waiters = sync_word(&lock->impl, 1);
+    if (srw_try<kShared>(l)) return;
+    for (int spins = 100; spins-- && sync_ld(l) && !sync_ld(waiters);) __builtin_ia32_pause();
+    while (!srw_try<kShared>(l)) {
+        uint32_t r = sync_ld(l);
+        if (kShared ? (r & kSrwWriter) != kSrwWriter : r == 0) continue;   // free for this kind of holder again
+        const uint32_t t = r | kSrwSleeper;
+        sync_add(waiters, 1);
+        sync_cas(l, &r, t);
+        sync_futex_wait(l, t, nullptr);
+        sync_add(waiters, -1);
+    }
+}
+void srw_release(SRWLOCK* lock) {
+    uint32_t* const l = sync_word(&lock->impl, 0);
+    uint32_t v, n, c;
+    do {
+        v = sync_ld(l);
+        c = v & kSrwWriter;
+        n = (c == kSrwWriter || c == 1) ? 0 : v - 1;
+    } while (!sync_cas(l, &v, n));
+    if (!n && (sync_ld(sync_word(&lock->impl, 1)) || (v & kSrwSleeper))) sync_futex_wake(l, c == kSrwWriter ? INT_MAX : 1);
+}
+template <class Unlock, class Relock> BOOL cv_sleep(CONDITION_VARIABLE* cv, DWORD ms, Unlock&& unlock, Relock&& relock) {
+    uint32_t* const seq = sync_word(&cv->impl, 0);
+    uint32_t* const sleepers = sync_word(&cv->impl, 1);
+    sync_add(sleepers, 1);
+    const uint32_t s = sync_ld(seq);
+    unlock();
+    timespec rel{};
+    if (ms != INFINITE) {
+        rel.tv_sec = static_cast<time_t>(ms / 1000);
+        rel.tv_nsec = static_cast<long>(ms % 1000) * 1000000L;
+    }
+    const long r = sync_futex_wait(seq, s, ms == INFINITE ? nullptr : &rel);
+    const bool timed_out = r == -1 && errno == ETIMEDOUT;
+    sync_add(sleepers, -1);
+    relock();
+    if (timed_out) SetLastError(0);   // the timeout return: callers check their own condition, not the last error
+    return timed_out ? FALSE : TRUE;
+}
+BOOL cv_wake(CONDITION_VARIABLE* cv, int n) {
+    if (!sync_ld(sync_word(&cv->impl, 1))) return FALSE;   // nobody sleeps
+    sync_add(sync_word(&cv->impl, 0), 1);
+    sync_futex_wake(sync_word(&cv->impl, 0), n);
     return TRUE;
 }
-BOOL WakeConditionVariable(CONDITION_VARIABLE* cv) { return wake_cv(cv, false); }
-BOOL WakeAllConditionVariable(CONDITION_VARIABLE* cv) { return wake_cv(cv, true); }
-static BOOL sleep_cv(CONDITION_VARIABLE* cv, void (*unlock)(), void (*relock)(), DWORD ms) {
-    if (!cv->impl) InitializeConditionVariable(cv);   // tolerate the Win32 INIT_CONDITION_VARIABLE zero init
-    CvImpl* c = static_cast<CvImpl*>(cv->impl);
-    pthread_mutex_lock(&c->m);
-    const uint64_t seen = c->seq;
-    unlock();
-    BOOL ok = TRUE;
-    if (ms == INFINITE) {
-        while (c->seq == seen) pthread_cond_wait(&c->cv, &c->m);
-    } else {
-        for (;;) {
-            if (c->seq != seen) break;
-            struct timespec abst;
-            clock_gettime(CLOCK_MONOTONIC, &abst);
-            abst.tv_sec += ms / 1000;
-            abst.tv_nsec += (long)(ms % 1000) * 1000000L;
-            if (abst.tv_nsec >= 1000000000L) { abst.tv_sec++; abst.tv_nsec -= 1000000000L; }
-            if (pthread_cond_timedwait(&c->cv, &c->m, &abst) == ETIMEDOUT && c->seq == seen) { ok = FALSE; break; }
-        }
-    }
-    pthread_mutex_unlock(&c->m);
-    relock();
-    if (!ok) SetLastError(0);   // the timeout return: callers check their own condition, not the last error
-    return ok;
-}
-// Trampolines: SleepConditionVariable* takes unlock/relock callbacks; the context differs per call (CS vs SRW), so we
-// stash it in thread-locals that the static trampolines read (one sleep_cv call at a time per thread).
-static thread_local CRITICAL_SECTION* tls_cv_cs = nullptr;
-static thread_local SRWLOCK* tls_cv_srw = nullptr;
-static void do_unlock() { if (tls_cv_cs) LeaveCriticalSection(tls_cv_cs); else if (tls_cv_srw) ReleaseSRWLockExclusive(tls_cv_srw); }
-static void do_relock() { if (tls_cv_cs) EnterCriticalSection(tls_cv_cs); else if (tls_cv_srw) AcquireSRWLockExclusive(tls_cv_srw); }
+}  // namespace
+
+void InitializeSRWLock(SRWLOCK* l) { __atomic_store_n(&l->impl, nullptr, __ATOMIC_SEQ_CST); }
+void AcquireSRWLockExclusive(SRWLOCK* l) { srw_acquire<false>(l); }
+BOOL TryAcquireSRWLockExclusive(SRWLOCK* l) { return srw_try<false>(sync_word(&l->impl, 0)) ? TRUE : FALSE; }
+void ReleaseSRWLockExclusive(SRWLOCK* l) { srw_release(l); }
+void AcquireSRWLockShared(SRWLOCK* l) { srw_acquire<true>(l); }
+BOOL TryAcquireSRWLockShared(SRWLOCK* l) { return srw_try<true>(sync_word(&l->impl, 0)) ? TRUE : FALSE; }
+void ReleaseSRWLockShared(SRWLOCK* l) { srw_release(l); }
+
+void InitializeConditionVariable(CONDITION_VARIABLE* cv) { __atomic_store_n(&cv->impl, nullptr, __ATOMIC_SEQ_CST); }
+BOOL WakeConditionVariable(CONDITION_VARIABLE* cv) { return cv_wake(cv, 1); }
+BOOL WakeAllConditionVariable(CONDITION_VARIABLE* cv) { return cv_wake(cv, INT_MAX); }
 BOOL SleepConditionVariableCS(CONDITION_VARIABLE* cv, CRITICAL_SECTION* cs, DWORD ms) {
-    tls_cv_cs = cs;
-    BOOL r = sleep_cv(cv, do_unlock, do_relock, ms);
-    tls_cv_cs = nullptr;
-    return r;
+    return cv_sleep(cv, ms, [&] { LeaveCriticalSection(cs); }, [&] { EnterCriticalSection(cs); });
 }
 BOOL SleepConditionVariableSRW(CONDITION_VARIABLE* cv, SRWLOCK* l, DWORD ms, DWORD) {
-    tls_cv_srw = l;
-    BOOL r = sleep_cv(cv, do_unlock, do_relock, ms);
-    tls_cv_srw = nullptr;
-    return r;
+    return cv_sleep(cv, ms, [&] { srw_release(l); }, [&] { srw_acquire<false>(l); });
 }
 
 // ============================================================================
