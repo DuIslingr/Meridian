@@ -1,0 +1,29 @@
+# build output
+build/
+build-*/
+out/
+CMakeUserPresets.json
+__pycache__/
+.venv/
+*.log
+*.log.prev*
+# what a running game writes
+bc7_cache/
+shader_cache/
+pipeline_cache.bin
+pipeline_keys.bin
+save/
+save_backups/
+# never commit anything taken from a game
+exefs/
+romfs/
+dump/
+*.nso
+*.nsp
+*.nup
+*.xci
+*.nca
+prod.keys
+title.keys
+# fetched on demand (tools/textures/scripts/fetch_third_party.ps1)
+tools/textures/third_party/

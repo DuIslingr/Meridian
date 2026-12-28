@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# nxrt: game-independent runtime skeleton (OS/HLE layer) for the Metroid Prime Remastered static recompilation.
-# Build: scripts\build.ps1   (clang-cl + Ninja, Release)   Test: ctest --test-dir build\release
+# nxrt: the runtime for recompiled Switch and Switch 2 games: Horizon OS, graphics, sound and input on Windows and Linux. It knows no game.
 cmake_minimum_required(VERSION 3.25)
 # Static MSVC runtime (/MT): players need no Visual C++ Redistributable. Set before project() so every target below, third-party code
 # included, uses it; the libraries this one links must agree (a mismatch is a link error).
@@ -9,6 +8,7 @@ if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
 endif()
 project(nxrt C CXX)
 
+set(NXRT_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL "the runtime's own folder, for game modules")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -39,14 +39,18 @@ endif()
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
 
 option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, src/gfx, cmake/gfx.cmake)" ON)
-# Game modules (games/<id>/, docs/GAME_BOUNDARY.md): the title-specific code a game exe links. The test executables register one of them, so
-# the tests of the base run against that game's tables (title facts, sites, probes, hooks) as the game exe does.
-option(NXRT_BUILD_GAMES "Build the game modules in games/" ON)
-set(NXRT_GAMES "fefw" CACHE STRING "ids of the game modules to build (games/<id>/), a list")
-set(NXRT_TEST_GAME "fefw" CACHE STRING "id of the game module the test executables register (empty: none)")
-if(NOT NXRT_BUILD_GAMES OR NOT NXRT_TEST_GAME IN_LIST NXRT_GAMES)
-    set(NXRT_TEST_GAME "")      # the test game must be one of the modules built
-endif()
+# Game modules (docs/GAME_BOUNDARY.md) live with their port. Folders listed here are built with the runtime; each has a CMakeLists.txt that
+# makes nxrt_game_<id> (and _core, _data). examples/fefw is one with every kind of hook.
+set(NXRT_GAME_DIRS "" CACHE STRING "folders of game modules to build along with the runtime, a list")
+# The tests register one game. fixture = a made-up one (tests/fixture_game); else the id of a module from NXRT_GAME_DIRS.
+set(NXRT_TEST_GAME "fixture" CACHE STRING "id of the game module the tests register (empty: none)")
+set(NXRT_TEST_GAME_DIR "")
+foreach(_dir ${NXRT_GAME_DIRS})
+    get_filename_component(_id "${_dir}" NAME)
+    if(_id STREQUAL NXRT_TEST_GAME)
+        get_filename_component(NXRT_TEST_GAME_DIR "${_dir}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    endif()
+endforeach()
 
 file(GLOB_RECURSE NXRT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/gfx/")   # the graphics shell is its own library (cmake/gfx.cmake)
@@ -86,10 +90,12 @@ if(NXRT_BUILD_TESTS)
     if(NOT WIN32)
         # tests/test_movie_mf.cpp drives the Media Foundation decoder backend (Windows Media Foundation + bcrypt).
         list(REMOVE_ITEM NXRT_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_movie_mf.cpp")
+        # tests/test_svc_xaudio2.cpp drives the XAudio2 sink; Linux plays through the paced SDL sink (test_svc_audio.cpp).
+        list(REMOVE_ITEM NXRT_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_svc_xaudio2.cpp")
     endif()
     # The tests of the test game's own runtime-side code (games/<id>/tests/core) run in the same executable.
-    if(NXRT_TEST_GAME)
-        file(GLOB NXRT_GAME_CORE_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/games/${NXRT_TEST_GAME}/tests/core/*.cpp")
+    if(NXRT_TEST_GAME_DIR)
+        file(GLOB NXRT_GAME_CORE_TEST_SOURCES CONFIGURE_DEPENDS "${NXRT_TEST_GAME_DIR}/tests/core/*.cpp")
         list(APPEND NXRT_TEST_SOURCES ${NXRT_GAME_CORE_TEST_SOURCES})
     endif()
     add_executable(nxrt_tests ${NXRT_TEST_SOURCES})
@@ -143,25 +149,31 @@ if(NXRT_BUILD_GFX)
     target_compile_definitions(nxrt PRIVATE NXRT_WITH_GFX=1)
 endif()
 
-if(NXRT_BUILD_GAMES)
-    foreach(_game ${NXRT_GAMES})
-        add_subdirectory(games/${_game})
-    endforeach()
+foreach(_dir ${NXRT_GAME_DIRS})
+    get_filename_component(_dir "${_dir}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    get_filename_component(_id "${_dir}" NAME)
+    add_subdirectory("${_dir}" "${CMAKE_BINARY_DIR}/games/${_id}")
+endforeach()
+if(NXRT_BUILD_TESTS AND NXRT_TEST_GAME STREQUAL "fixture")
+    add_subdirectory(tests/fixture_game)
 endif()
 # The launcher's branding and factory settings: the data part of one game module and its launcher.rc (version info, manifest). Without that
 # module the launcher builds unbranded, with no resources.
-if(TARGET mpr_launcher AND TARGET nxrt_game_${NXRT_LAUNCHER_GAME}_data)
-    target_sources(mpr_launcher PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/games/${NXRT_LAUNCHER_GAME}/launcher.rc")
-    target_link_libraries(mpr_launcher PRIVATE nxrt_game_${NXRT_LAUNCHER_GAME}_data)
-    target_compile_definitions(mpr_launcher PRIVATE NXRT_LAUNCHER_GAME_REGISTER=nxrt_register_game_${NXRT_LAUNCHER_GAME}_data)
-    target_link_options(mpr_launcher PRIVATE /MANIFEST:NO)   # launcher.rc carries the manifest
+if(TARGET nxrt_launcher AND NXRT_LAUNCHER_GAME AND TARGET nxrt_game_${NXRT_LAUNCHER_GAME}_data)
+    get_target_property(_nxrt_lg nxrt_game_${NXRT_LAUNCHER_GAME}_data SOURCE_DIR)
+    if(EXISTS "${_nxrt_lg}/launcher.rc")
+        target_sources(nxrt_launcher PRIVATE "${_nxrt_lg}/launcher.rc")
+        target_link_options(nxrt_launcher PRIVATE /MANIFEST:NO)   # launcher.rc carries the manifest
+    endif()
+    target_link_libraries(nxrt_launcher PRIVATE nxrt_game_${NXRT_LAUNCHER_GAME}_data)
+    target_compile_definitions(nxrt_launcher PRIVATE NXRT_LAUNCHER_GAME_REGISTER=nxrt_register_game_${NXRT_LAUNCHER_GAME}_data)
 endif()
 # Each test executable registers the most of the test game it links: the data part (launcher tests), the core part (runtime tests), the whole
 # module (graphics tests). tests/test_main.cpp calls NXRT_TEST_GAME_REGISTER before the first test.
 if(NXRT_BUILD_TESTS AND NXRT_TEST_GAME)
     set(_g "${NXRT_TEST_GAME}")
     foreach(pair "nxrt_tests;nxrt_game_${_g}_core;nxrt_register_game_${_g}_core" "nxrt_gfx_tests;nxrt_game_${_g};nxrt_register_game_${_g}"
-                 "mpr_launcher_tests;nxrt_game_${_g}_data;nxrt_register_game_${_g}_data")
+                 "nxrt_launcher_tests;nxrt_game_${_g}_data;nxrt_register_game_${_g}_data")
         list(GET pair 0 exe)
         list(GET pair 1 lib)
         list(GET pair 2 fn)

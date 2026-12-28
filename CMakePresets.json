@@ -1,0 +1,20 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {"major": 3, "minor": 25, "patch": 0},
+  "configurePresets": [
+    {"name": "base", "hidden": true, "generator": "Ninja", "binaryDir": "${sourceDir}/build/${presetName}",
+     "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}},
+    {"name": "linux", "inherits": "base", "displayName": "Linux x64, clang",
+     "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux"},
+     "cacheVariables": {"CMAKE_C_COMPILER": "clang", "CMAKE_CXX_COMPILER": "clang++",
+                        "CMAKE_CXX_FLAGS": "-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer"}},
+    {"name": "windows", "inherits": "base", "displayName": "Windows x64, clang-cl",
+     "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows"},
+     "cacheVariables": {"CMAKE_C_COMPILER": "clang-cl", "CMAKE_CXX_COMPILER": "clang-cl"}}
+  ],
+  "buildPresets": [{"name": "linux", "configurePreset": "linux"}, {"name": "windows", "configurePreset": "windows"}],
+  "testPresets": [
+    {"name": "linux", "configurePreset": "linux", "output": {"outputOnFailure": true}},
+    {"name": "windows", "configurePreset": "windows", "output": {"outputOnFailure": true}}
+  ]
+}

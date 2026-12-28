@@ -35,8 +35,8 @@ using nxrt::play::load_settings;
 using nxrt::play::save_settings;
 
 constexpr wchar_t kClassName[] = L"MprLauncherWindow";
-#ifndef MPR_VERSION
-#define MPR_VERSION "dev"
+#ifndef NXRT_VERSION
+#define NXRT_VERSION "dev"
 #endif
 constexpr int kLogicalW = 680;
 constexpr int kLogicalH = 650;
@@ -52,7 +52,7 @@ enum ControlId : int {
 
 // "v0.1.0" for a release build, "dev build" for a local one.
 std::wstring version_text() {
-    const char* v = MPR_VERSION;
+    const char* v = NXRT_VERSION;
     std::wstring w(v, v + std::strlen(v));
     return (v[0] >= '0' && v[0] <= '9') ? L"v" + w : L"dev build";
 }

@@ -1,0 +1,6 @@
+{
+  "name": "meridian",
+  "version-string": "0",
+  "description": "Libraries the Windows build takes from vcpkg (triplet x64-windows-static). All but opus are optional.",
+  "dependencies": ["opus", "libvpx", "libvorbis", "dav1d"]
+}

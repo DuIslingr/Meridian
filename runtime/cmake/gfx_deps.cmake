@@ -3,7 +3,17 @@
 # SHA256. The archives are cached in NXRT_DEPS_DIR (shared by checkouts and worktrees, survives a clean build); the
 # extracted sources and the SDL build live in the build directory. Licences and pins are listed in THIRD_PARTY_NOTICES.md and README.md.
 include(FetchContent)
-set(NXRT_DEPS_DIR "$ENV{LOCALAPPDATA}/nxrt/deps" CACHE PATH "Where the pinned third-party sources are downloaded to")
+if(DEFINED ENV{NXRT_DEPS_DIR})
+    set(_nxrt_deps "$ENV{NXRT_DEPS_DIR}")
+elseif(WIN32)
+    set(_nxrt_deps "$ENV{LOCALAPPDATA}/nxrt/deps")
+elseif(DEFINED ENV{XDG_CACHE_HOME})
+    set(_nxrt_deps "$ENV{XDG_CACHE_HOME}/nxrt/deps")
+else()
+    set(_nxrt_deps "$ENV{HOME}/.cache/nxrt/deps")
+endif()
+file(TO_CMAKE_PATH "${_nxrt_deps}" _nxrt_deps)
+set(NXRT_DEPS_DIR "${_nxrt_deps}" CACHE PATH "Where the pinned third-party sources are downloaded to")
 set(FETCHCONTENT_QUIET OFF)
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)   # extracted files take the time of extraction
 
@@ -43,6 +53,17 @@ FetchContent_Declare(zstd
     DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
     URL_HASH SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
     SOURCE_SUBDIR none)
+
+# astc-encoder 5.7.0 (Apache-2.0): the ASTC decoder of the texture transcoder (tools/textures). A checkout made by
+# tools/textures/scripts/fetch_third_party.ps1 is used when there is one; FETCHCONTENT_SOURCE_DIR_ASTC_ENCODER points at another copy.
+if(NXRT_ASTC2BC7 AND NOT EXISTS "${NXRT_TOOLS_DIR}/textures/third_party/astc-encoder/Source/astcenc.h")
+    FetchContent_Declare(astc_encoder
+        GIT_REPOSITORY https://github.com/ARM-software/astc-encoder.git
+        GIT_TAG baff485b0ff36d2f95d28961605106502c653966
+        SOURCE_SUBDIR none)
+    FetchContent_MakeAvailable(astc_encoder)
+    set(A2B_ASTC_DIR "${astc_encoder_SOURCE_DIR}" CACHE INTERNAL "astc-encoder sources")
+endif()
 
 # SDL: static, only what a game needs.
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)

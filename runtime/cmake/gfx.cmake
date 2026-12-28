@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Graphics shell (S4b): SDL3 platform + input queue, Vulkan 1.3 device layer, NVN front end, ImGui overlay.
 # Built as the static library nxrt_gfx (links nxrt) and the test executable nxrt_gfx_tests (CTest groups gfx_*).
-include(${CMAKE_CURRENT_LIST_DIR}/gfx_deps.cmake)
 
 # The offline tiling library of the tools repository is compiled in as source (tools/tiling, tegra_tiling.h): found at
 # ../tools or, from a worktree under runtime-wt/<name>, at ../../tools.
@@ -13,6 +12,9 @@ endif()
 if(NOT EXISTS "${NXRT_TOOLS_DIR}/tiling/src/tegra_tiling.cpp")
     message(FATAL_ERROR "tools/tiling not found: set NXRT_TOOLS_DIR to the tools repository (looked in ${NXRT_TOOLS_DIR})")
 endif()
+option(NXRT_ASTC2BC7 "Link the ASTC -> BC7 transcoder of tools/textures (OFF: ASTC textures are not prepared)" ON)
+include(${CMAKE_CURRENT_LIST_DIR}/gfx_deps.cmake)
+
 add_library(nxrt_tiling STATIC "${NXRT_TOOLS_DIR}/tiling/src/tegra_tiling.cpp")
 target_include_directories(nxrt_tiling PUBLIC "${NXRT_TOOLS_DIR}/tiling/include")
 
@@ -20,7 +22,6 @@ target_include_directories(nxrt_tiling PUBLIC "${NXRT_TOOLS_DIR}/tiling/include"
 # and the decoder DLLs that astc2bc7 loads at run time (copied next to every executable that links nxrt_gfx). Without that build it is
 # compiled here from source: bc7e translated to C++ and the astcenc decoder linked in (tools/textures/cmake/a2b_cpp.cmake; no ISPC, no DLLs).
 # NXRT_ASTC2BC7=OFF builds without it (src/gfx/nvn/nvn_a2b_off.cpp): for a machine without tools/textures/third_party; ASTC textures then fail.
-option(NXRT_ASTC2BC7 "Link the ASTC -> BC7 transcoder of tools/textures (OFF: ASTC textures are not prepared)" ON)
 set(NXRT_A2B_DIR "${NXRT_TOOLS_DIR}/textures/build/release" CACHE PATH "Build folder of tools/textures (astc2bc7.lib, bc7e_ispc.lib, astcdec-*.dll)")
 set(NXRT_A2B_DLLS "")
 if(NXRT_ASTC2BC7)
@@ -98,19 +99,21 @@ target_compile_definitions(nxrt_gfx PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYN
 
 add_executable(nxrt_gfx_demo apps/gfx_demo.cpp)
 target_link_libraries(nxrt_gfx_demo PRIVATE nxrt_gfx)
-target_link_options(nxrt_gfx_demo PRIVATE /MAP /DEBUG /STACK:8388608)
+if(MSVC)
+    target_link_options(nxrt_gfx_demo PRIVATE /MAP /DEBUG /STACK:8388608)
+endif()
 foreach(dll ${NXRT_A2B_DLLS})
     add_custom_command(TARGET nxrt_gfx_demo POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:nxrt_gfx_demo>")
 endforeach()
 
 if(NXRT_BUILD_TESTS)
     file(GLOB_RECURSE NXRT_GFX_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/*.cpp")
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/mpr")   # the prompt icon test reads Metroid's paks through games/mpr's pak reader
+    if(NOT NXRT_TEST_GAME STREQUAL "mpr")   # the prompt icon test reads Metroid's files through that game's module
         list(FILTER NXRT_GFX_TEST_SOURCES EXCLUDE REGEX "test_prompts[.]cpp$")
     endif()
     # The tests of the registered test game's own code (games/<id>/tests) run in the same executable (docs/GAME_BOUNDARY.md).
-    if(NXRT_TEST_GAME)
-        file(GLOB NXRT_GAME_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/games/${NXRT_TEST_GAME}/tests/*.cpp")
+    if(NXRT_TEST_GAME_DIR)
+        file(GLOB NXRT_GAME_TEST_SOURCES CONFIGURE_DEPENDS "${NXRT_TEST_GAME_DIR}/tests/*.cpp")
         list(APPEND NXRT_GFX_TEST_SOURCES ${NXRT_GAME_TEST_SOURCES})
     endif()
     add_executable(nxrt_gfx_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_main.cpp" ${NXRT_GFX_TEST_SOURCES})
@@ -125,7 +128,9 @@ if(NXRT_BUILD_TESTS)
         target_include_directories(nxrt_gfx_tests PRIVATE "${NXRT_BC7_REF_DIR}")
         target_compile_definitions(nxrt_gfx_tests PRIVATE NXRT_HAVE_BC7_REF=1)
     endif()
+    if(MSVC)
     target_link_options(nxrt_gfx_tests PRIVATE /MAP /STACK:8388608 /DEBUG)
+endif()
     foreach(dll ${NXRT_A2B_DLLS})
         add_custom_command(TARGET nxrt_gfx_tests POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:nxrt_gfx_tests>")
     endforeach()
@@ -156,4 +161,7 @@ if(NXRT_BUILD_TESTS)
 endif()
 
 # The launcher (apps/launcher).
-include(${CMAKE_CURRENT_LIST_DIR}/launcher.cmake)
+option(NXRT_BUILD_LAUNCHER "Build the Win32 launcher (apps/launcher)" ON)
+if(WIN32 AND NXRT_BUILD_LAUNCHER)
+    include(${CMAKE_CURRENT_LIST_DIR}/launcher.cmake)
+endif()
