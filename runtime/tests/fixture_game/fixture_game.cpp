@@ -53,7 +53,8 @@ const nxrt::game::Info& fixture_game_info() {
 }
 
 void nxrt_register_game_fixture() { nxrt::game::set_current(&fixture_game_info()); }
-#ifndef NXRT_FIXTURE_PLAY
-void nxrt_register_game_fixture_core() { nxrt_register_game_fixture(); }
+#ifdef NXRT_FIXTURE_DATA
 void nxrt_register_game_fixture_data() { nxrt_register_game_fixture(); }
+#elif !defined(NXRT_FIXTURE_PLAY)
+void nxrt_register_game_fixture_core() { nxrt_register_game_fixture(); }
 #endif

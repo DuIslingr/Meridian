@@ -11,7 +11,7 @@ add_library(nxrt_launcher_core STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/play/play_types.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/play/play_config.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/play/play_fastboot.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/diag/ini_merge.cpp")
 target_include_directories(nxrt_launcher_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx" "${NXRT_LAUNCHER_DIR}")
-target_compile_definitions(nxrt_launcher_core PUBLIC UNICODE _UNICODE)
+target_compile_definitions(nxrt_launcher_core PUBLIC UNICODE _UNICODE NXRT_LAUNCHER=1)
 target_link_libraries(nxrt_launcher_core PUBLIC SDL3::SDL3-static shell32 shlwapi)
 
 add_executable(nxrt_launcher WIN32

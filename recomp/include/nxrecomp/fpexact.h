@@ -288,6 +288,21 @@ static inline double fp_sqrt64(double a) { double r = sqrt(a); return FP_NUM(r) 
 static inline double fp_neg64(double a) { return fp_from_bits64(fp_bits64(a) ^ 0x8000000000000000ull); }
 static inline double fp_abs64(double a) { return fp_from_bits64(fp_bits64(a) & 0x7fffffffffffffffull); }
 
+/* The C library's fmaf. Microsoft's, on a processor level without the instruction, rounds twice (0x80045285 for 0x80045284), so there the sum is
+ * made here: the product of two floats is exact as a double, and the sum is rounded to odd, which the second rounding cannot spoil. */
+#if defined(_WIN32) && !defined(__FMA__)
+static inline float fp_fmaf(float n, float m, float a) {
+    double p = (double)n * (double)m, s = p + (double)a;
+    if (!(fabs(s) <= 1.7976931348623157e308) || (_mm_getcsr() & 0x6000)) return (float)s;   /* not finite, or not round to nearest */
+    double b = s - p, e = (p - (s - b)) + ((double)a - b);
+    uint64_t u = fp_bits64(s);
+    if (e != 0 && !(u & 1)) u += (e > 0) == (s > 0) ? 1 : (uint64_t)-1;
+    return (float)fp_from_bits64(u);
+}
+#else
+static inline float fp_fmaf(float n, float m, float a) { return fmaf(n, m, a); }
+#endif
+
 /* Fused n * m + a. NaN order is addend, n, m (measured on Unicorn, not the order of the operands in the encoding). A quiet
  * NaN addend with an invalid product (inf * 0) gives the default NaN, not the addend. */
 FP_COLD float fp_fma_nan32(float n, float m, float a) {
@@ -297,7 +312,7 @@ FP_COLD float fp_fma_nan32(float n, float m, float a) {
         return fp_from_bits32(0x7fc00000u);
     return fp_nan_result32(3, a, n, m);       /* the addend has the first place (Unicorn, probed), then n, then m */
 }
-static inline float fp_fma32(float n, float m, float a) { float r = fmaf(n, m, a); return FP_NUM(r) ? r : fp_fma_nan32(n, m, a); }
+static inline float fp_fma32(float n, float m, float a) { float r = fp_fmaf(n, m, a); return FP_NUM(r) ? r : fp_fma_nan32(n, m, a); }
 FP_COLD double fp_fma_nan64(double n, double m, double a) {
     uint64_t bn = fp_bits64(n), bm = fp_bits64(m), ba = fp_bits64(a);
     if (fp_nan64b(ba) && !fp_snan64b(ba) &&
@@ -320,8 +335,8 @@ static inline float fp_rsqrts32(float a, float b) {
      * cannot overflow in the intermediate product (a = 1.5, b = FLT_MAX has the finite result -0.75 * FLT_MAX). */
     float na = fp_neg32(a);
     if (a == a && b == b) {
-        if (fabsf(a) >= 2.0f * 1.17549435e-38f) return fmaf(na * 0.5f, b, 1.5f);
-        if (fabsf(b) >= 2.0f * 1.17549435e-38f) return fmaf(na, b * 0.5f, 1.5f);
+        if (fabsf(a) >= 2.0f * 1.17549435e-38f) return fp_fmaf(na * 0.5f, b, 1.5f);
+        if (fabsf(b) >= 2.0f * 1.17549435e-38f) return fp_fmaf(na, b * 0.5f, 1.5f);
     }
     return fp_fma32(na, b, 3.0f) * 0.5f;
 }

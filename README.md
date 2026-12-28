@@ -43,7 +43,7 @@ border.
 | | Status |
 |---|---|
 | Linux (x86_64) | Builds; all 216 tests pass, as a Switch 1 and as a Switch 2 title. |
-| Windows (x64) | **Not built from this repository yet.** The code comes from ports that run on Windows, but nobody has checked it here. |
+| Windows (x64) | Builds, with a cross-build from Linux ([cmake/windows-from-linux.cmake](cmake/windows-from-linux.cmake)); most tests pass under Wine. **Not tried on a real Windows PC yet.** |
 | macOS, ARM64 | Not supported. |
 | Shader converter | Its own test programs give the console's results bit for bit on an AMD card and on Mesa's software driver. |
 | Example program | `examples/hello`, a small Switch program, runs from start to end. |
@@ -57,6 +57,7 @@ border.
 - **Linux:** clang and lld, CMake 3.25 or later, Ninja, Python 3 with `capstone`, `lz4` and `pyelftools`
   ([recomp/requirements.txt](recomp/requirements.txt)), and the development files of FFmpeg, Opus, libvpx, dav1d and libvorbis.
 - **Windows:** the Visual Studio Build Tools, LLVM (clang-cl), CMake, Ninja, and the libraries of [vcpkg.json](vcpkg.json).
+  From Linux it can be built with [cmake/windows-from-linux.cmake](cmake/windows-from-linux.cmake), which says what it needs.
 - A GPU with Vulkan 1.3. The .NET SDK if you want the shader converter.
 
 SDL, Dear ImGui, zstd, the Vulkan headers and a few more are downloaded by the first configure.

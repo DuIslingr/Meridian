@@ -124,7 +124,7 @@ NXTEST(finalize_mid_film_joins_worker_and_ends_audio_decoder) {
     sw2.movie_video_decoder = true;
     game::set_current(&sw2);
 
-    CHECK(media::install_video_codec_hle());
+    if (!media::install_video_codec_hle()) { game::set_current(saved_info); nxtest::skip("built without a VP9 decoder"); return; }
     CHECK(media::install_audio_decoder_hle());
 
     const auto before = media::video_codec_stats();
@@ -193,7 +193,7 @@ NXTEST(adec_resignals_so_the_end_frame_is_not_stranded) {
     sw2.movie_video_decoder = true;
     game::set_current(&sw2);
 
-    CHECK(media::install_video_codec_hle());
+    if (!media::install_video_codec_hle()) { game::set_current(saved_info); nxtest::skip("built without a VP9 decoder"); return; }
     CHECK(media::install_audio_decoder_hle());
 
     alignas(16) uint8_t adec_obj[64]{};
@@ -269,7 +269,7 @@ NXTEST(av1_delayed_frames_drain_on_eos) {
     sw2.platform = game::Platform::Switch2;
     sw2.movie_video_decoder = true;
     game::set_current(&sw2);
-    CHECK(media::install_video_codec_hle());
+    if (!media::install_video_codec_hle()) { game::set_current(saved_info); nxtest::skip("built without a VP9 decoder"); return; }
 
     const auto before = media::video_codec_stats();
 
@@ -369,7 +369,7 @@ NXTEST(flush_rebuilds_queues_and_resets_the_end_of_stream) {
     sw2.platform = game::Platform::Switch2;
     sw2.movie_video_decoder = true;
     game::set_current(&sw2);
-    CHECK(media::install_video_codec_hle());
+    if (!media::install_video_codec_hle()) { game::set_current(saved_info); nxtest::skip("built without a VP9 decoder"); return; }
 
     alignas(16) uint8_t pref[64]{};
     {

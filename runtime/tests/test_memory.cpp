@@ -80,6 +80,14 @@ bool host_mapped(uint64_t addr, uint64_t size) {
     return true;
 }
 
+// A heap with a section, which the alias views need. Under Wine the runtime takes private memory unless told otherwise.
+bool section_heap(uint64_t bytes) {
+    nxrt::config_set("memory", "heap_section", "1");
+    const bool ok = mem::heap_create(bytes);
+    nxrt::config_set("memory", "heap_section", "auto");
+    return ok;
+}
+
 }  // namespace
 
 NXTEST(init_is_idempotent_and_reinitialises) {
@@ -249,7 +257,7 @@ NXTEST(heap_commit_counts_each_page_once) {
 NXTEST(alias_commit_through_alias_view_is_seen_by_primary) {
     mem::shutdown();
     CHECK(mem::init());
-    CHECK(mem::heap_create(kHeapSmall));
+    CHECK(section_heap(kHeapSmall));
     const uint64_t a = mem::heap_alias(0, kGr, 0, mem::Prot::RW);
     CHECK(a != 0);
     // Commit the range through the alias view itself, bypassing heap_commit.
@@ -276,7 +284,7 @@ NXTEST(heap_create_rounding_second_call_and_limit) {
 NXTEST(alias_sees_primary_writes_and_back) {
     mem::shutdown();
     CHECK(mem::init());
-    CHECK(mem::heap_create(kHeapSmall));
+    CHECK(section_heap(kHeapSmall));
     CHECK(mem::heap_commit(0, kGr));
     uint32_t* prim = word_at(mem::kHeapBase);
     for (uint32_t i = 0; i < 4096; i++) prim[i] = 0xA5A50000u + i;
@@ -304,7 +312,7 @@ NXTEST(alias_sees_primary_writes_and_back) {
 NXTEST(alias_of_nonzero_offset_maps_right_pages) {
     mem::shutdown();
     CHECK(mem::init());
-    CHECK(mem::heap_create(kHeapSmall));
+    CHECK(section_heap(kHeapSmall));
     CHECK(mem::heap_commit(kGr, kGr));  // second granule of the section
     word_at(mem::kHeapBase + kGr)[0] = 0xBEEF0001u;
     word_at(mem::kHeapBase + kGr + kPg)[0] = 0xBEEF0002u;
@@ -321,7 +329,7 @@ NXTEST(alias_of_nonzero_offset_maps_right_pages) {
 NXTEST(unmapping_one_alias_keeps_the_others) {
     mem::shutdown();
     CHECK(mem::init());
-    CHECK(mem::heap_create(kHeapSmall));
+    CHECK(section_heap(kHeapSmall));
     CHECK(mem::heap_commit(0, kGr));
     word_at(mem::kHeapBase)[0] = 0x77u;
     const uint64_t a1 = mem::heap_alias(0, kGr, 0, mem::Prot::RW);
@@ -341,7 +349,7 @@ NXTEST(unmapping_one_alias_keeps_the_others) {
 NXTEST(heap_offset_of_primary_alias_and_unrelated) {
     mem::shutdown();
     CHECK(mem::init());
-    CHECK(mem::heap_create(kHeapSmall));
+    CHECK(section_heap(kHeapSmall));
     const uint64_t a = mem::heap_alias(kGr, kGr, 0, mem::Prot::RW);
     CHECK(a != 0);
     uint64_t off = 0xFFFFFFFFull;
@@ -376,7 +384,7 @@ NXTEST(heap_private_memory_without_section) {
     CHECK(!mem::heap_exists());
     nxrt::config_set("memory", "heap_section", "auto");
     CHECK(mem::init());
-    CHECK(mem::heap_create(kHeapSmall));                         // the region was released: a section fits again
+    CHECK(section_heap(kHeapSmall));                             // the region was released: a section fits again
     CHECK(mem::heap_has_section());
     mem::shutdown();
 }
@@ -384,7 +392,7 @@ NXTEST(heap_private_memory_without_section) {
 NXTEST(heap_alias_rejects_misaligned_arguments) {
     mem::shutdown();
     CHECK(mem::init());
-    CHECK(mem::heap_create(kHeapSmall));
+    CHECK(section_heap(kHeapSmall));
     CHECK_EQ(mem::heap_alias(kPg, kGr, 0, mem::Prot::RW), 0ull);    // misaligned offset
     CHECK_EQ(mem::heap_alias(0, kPg, 0, mem::Prot::RW), 0ull);      // misaligned size
     CHECK_EQ(mem::heap_alias(0, 0, 0, mem::Prot::RW), 0ull);        // empty

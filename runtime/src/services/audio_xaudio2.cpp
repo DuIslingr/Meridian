@@ -36,6 +36,7 @@ namespace {
 // the voice, so the pool holds far more buffers than the queue normally needs.
 constexpr uint32_t kSlots = 64;          // buffers in the pool
 constexpr uint32_t kSlotFrames = 1024;   // frames per buffer (about 21 ms at 48 kHz)
+constexpr int kRoomWaitMs = 50;          // how long write() waits for a full queue: one buffer plays for 21 ms, and the device takes them in 10 ms steps
 constexpr auto kLookAgain = std::chrono::seconds(5);   // between two looks for the chosen device while the default one stands in
 constexpr UINT32 kMaxQueued = 60;        // beyond this many queued buffers write() drops the new frames (below XAUDIO2_MAX_QUEUED_BUFFERS)
 
@@ -347,10 +348,10 @@ uint32_t XAudio2Sink::submit(const int16_t* pcm, uint32_t frames) {
         if (state.BuffersQueued >= kMaxQueued) {
             // Handover 63 §234: the movie's audio arrives in batches, and breaking out here dropped whole batches at once
             // (1.9 million frames in one night), which broke the player's A/V sync and stopped it from fetching video
-            // frames. Wait for room instead - a few milliseconds buys a continuous timeline, and the guest's own thread
+            // frames. Wait for room instead - some milliseconds buy a continuous timeline, and the guest's own thread
             // is the one waiting, which is what audout's pacing expects.
             bool room = false;
-            for (int ms = 0; ms < 5 && accepted < frames; ++ms) {
+            for (int ms = 0; ms < kRoomWaitMs && accepted < frames; ++ms) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 source_->GetState(&state);
                 if (state.BuffersQueued < kMaxQueued) { room = true; break; }

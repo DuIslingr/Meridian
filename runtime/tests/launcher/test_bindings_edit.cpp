@@ -70,7 +70,7 @@ Binding binding(const char* key_name, Ctx ctx, Act act) {
 }  // namespace
 
 NXTEST(every_row_has_an_action_name) {
-    CHECK_EQ(key_rows().size(), 26u);
+    CHECK_EQ(key_rows().size(), 10u);   // the test game names no rows, so these are the generic ones
     for (const mprl::KeyRow& r : key_rows()) {
         CHECK(r.label != nullptr && r.label[0] != L'\0');
         CHECK(r.group != nullptr && r.group[0] != L'\0');
@@ -80,7 +80,7 @@ NXTEST(every_row_has_an_action_name) {
 }
 
 NXTEST(factory_fire_is_left_mouse_only) {
-    // The factory layer has one key for fire: Mouse1 (the registered game's factory controls.ini: games/mpr/mpr_defaults.cpp, [bindings.all]).
+    // The factory layer has one key for fire: Mouse1 (tests/fixture_game/fixture_play.cpp, [bindings.all]).
     const Settings s = nxrt::play::default_settings();
     const std::vector<InputId> in = inputs_for(s, Act::Primary);
     CHECK_EQ(in.size(), 1u);
@@ -254,7 +254,7 @@ NXTEST(inputs_for_without_bindings_is_empty) {
 }
 
 NXTEST(act_label_comes_from_the_rows) {
-    CHECK(act_label(Act::Jump) == L"Jump");
-    CHECK(act_label(Act::AltForm) == L"Morph ball");
+    CHECK(act_label(Act::MoveForward) == L"Move forward");
+    CHECK(act_label(Act::Map) == L"Map");
     CHECK(act_label(Act::BtnA).empty());
 }

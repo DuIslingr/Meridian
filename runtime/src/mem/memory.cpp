@@ -955,9 +955,10 @@ bool heap_commit(uint64_t offset, uint64_t size) {
         if (!commit_pages_locked(start / kPage, eager_end / kPage)) return false;
         // commit_pages_locked skips pages whose host pages are already charged, so a recommit after heap_decommit (which
         // leaves the real bit set behind the PAGE_NOACCESS it applied) has to restore the protection itself, like Windows.
-        if (!VirtualProtect(reinterpret_cast<void*>(kHeapBase + start), eager_end - start, PAGE_READWRITE, nullptr)) {
-            NXLOG_E(kTag, "heap_commit: [%llx, +%llx) could not be made read-write", static_cast<unsigned long long>(start),
-                    static_cast<unsigned long long>(eager_end - start));
+        DWORD old = 0;   // Windows fails the call without a place for the old protection
+        if (!VirtualProtect(reinterpret_cast<void*>(kHeapBase + start), static_cast<SIZE_T>(eager_end - start), PAGE_READWRITE, &old)) {
+            NXLOG_E(kTag, "heap_commit: [%llx, +%llx) could not be made read-write, error %lu", static_cast<unsigned long long>(start),
+                    static_cast<unsigned long long>(eager_end - start), static_cast<unsigned long>(GetLastError()));
             return false;
         }
     }

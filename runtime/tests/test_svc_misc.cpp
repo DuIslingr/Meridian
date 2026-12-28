@@ -14,9 +14,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
-#include "nxrt/game.h"
 #include "nxrt/win_compat.h"
 #endif
+#include "nxrt/game.h"
 
 #include "svc_test_util.h"
 

@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "nxrt/config.h"
 #include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
 #include "test_framework.h"
@@ -38,7 +39,10 @@ DWORD prot_of(uint64_t addr) {
 // A fresh heap with kPages committed pages at offset 0 and a region over them.
 ww::Region* setup() {
     mem::shutdown();
-    if (!mem::init() || !mem::heap_create(kHeap) || !mem::heap_commit(0, kPages * kPg)) return nullptr;
+    nxrt::config_set("memory", "heap_section", "1");   // alias views, under Wine too
+    const bool ok = mem::init() && mem::heap_create(kHeap) && mem::heap_commit(0, kPages * kPg);
+    nxrt::config_set("memory", "heap_section", "auto");
+    if (!ok) return nullptr;
     return ww::region_create(mem::kHeapBase, kPages * kPg);
 }
 

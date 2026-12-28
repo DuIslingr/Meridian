@@ -115,7 +115,7 @@ static void scalars(uint32_t a, uint32_t b, uint32_t c, uint64_t p, uint64_t q, 
     // Fused: an invalid product (infinity times zero) beside a quiet NaN addend gives the default NaN.
     const bool bad32 = (fp_inf32b(a) && fp_zero32b(b)) || (fp_zero32b(a) && fp_inf32b(b));
     const bool bad64 = (fp_inf64b(p) && fp_zero64b(q)) || (fp_zero64b(p) && fp_inf64b(q));
-    scalar32("fp_fma32", bad32 && fp_nan32b(c) && !fp_snan32b(c) ? 0x7fc00000 : NUM32(fmaf(x, y, z), f, 3), fp_fma32(x, y, z));
+    scalar32("fp_fma32", bad32 && fp_nan32b(c) && !fp_snan32b(c) ? 0x7fc00000 : NUM32(fp_fmaf(x, y, z), f, 3), fp_fma32(x, y, z));
     scalar64("fp_fma64", bad64 && fp_nan64b(s) && !fp_snan64b(s) ? 0x7ff8000000000000 : NUM64(fma(u, v, w), F, 3), fp_fma64(u, v, w));
     V128 want{}, got;
     std::memset(&got, 0xaa, sizeof got); want.w[0] = a; vlow32(&got, a); same("vlow32", 0, 0, 1, want, got);

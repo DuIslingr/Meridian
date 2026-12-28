@@ -764,7 +764,8 @@ SymbolInfo symbols_lookup(uint64_t host_addr) {
     SymbolInfo info;
 #ifdef _WIN32
     HMODULE mod = nullptr;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    if (host_addr == 0 ||   // a null address asks GetModuleHandleEx for the program itself
+        !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCSTR>(static_cast<uintptr_t>(host_addr)), &mod) ||
         mod == nullptr) {
         info.module = "?";

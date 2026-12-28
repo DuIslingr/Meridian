@@ -926,16 +926,6 @@ bool install_movie_decoder_hle() {
     return g_enabled;
 }
 
-// True when [media] movies = skip: core/switch2.cpp fails the movie open even when the default nn::codec path is installed,
-// so "skip" means the same thing in both paths. Without this the skip only returned from the CPU-frame installer while the
-// library's own decoder kept playing, with no host AudioDecoder for the placeholder track to end.
-bool movies_skip_requested() {
-    const game::Info& gi = game::info();
-    if (gi.platform != game::Platform::Switch2 || !gi.movie_video_decoder) return false;
-    return config_get_str("media", "movies", "host") == "skip";
-}
-
-
 // The same delivery, run on the guest thread that presents (nvnQueuePresentTexture): the console's player signals its events from
 // guest code, and the SDK's SignalSystemEvent takes the event's own critical section - a wake from a host thread can land in the
 // window between the waiter's check and its sleep and be lost (that is what the Switch 1 ports avoid by signalling on the
@@ -1053,6 +1043,15 @@ bool install_movie_decoder_hle() {
 }
 
 #endif
+
+// True when [media] movies = skip: core/switch2.cpp fails the movie open even when the default nn::codec path is installed,
+// so "skip" means the same thing in both paths. Without this the skip only returned from the CPU-frame installer while the
+// library's own decoder kept playing, with no host AudioDecoder for the placeholder track to end.
+bool movies_skip_requested() {
+    const game::Info& gi = game::info();
+    if (gi.platform != game::Platform::Switch2 || !gi.movie_video_decoder) return false;
+    return config_get_str("media", "movies", "host") == "skip";
+}
 
 bool movie_decoder_enabled() { return g_enabled; }
 

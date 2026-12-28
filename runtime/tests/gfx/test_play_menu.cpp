@@ -20,7 +20,9 @@
 #include "nxrt/stick.h"
 #include "test_framework.h"
 
+#ifndef _WIN32
 namespace nxrt::audio { void ensure_sdl_audio_sink_registered(); }
+#endif
 
 NXTEST_GROUP(play_menu)
 
@@ -252,6 +254,7 @@ NXTEST(output_device_unplugged_and_back) {
     CHECK(!nxrt::audio::chosen_device_moved(with, "default", true, false));
 }
 
+#ifndef _WIN32   // Windows plays through XAudio2 (test_svc_xaudio2.cpp)
 NXTEST(output_devices_are_listed_and_a_missing_one_falls_back) {
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");   // no sound
     nxrt::audio::ensure_sdl_audio_sink_registered();
@@ -270,3 +273,4 @@ NXTEST(output_devices_are_listed_and_a_missing_one_falls_back) {
     }
     nxrt::config_clear();
 }
+#endif

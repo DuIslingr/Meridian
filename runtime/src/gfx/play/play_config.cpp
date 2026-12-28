@@ -1077,6 +1077,7 @@ std::string format_settings(const Settings& s) {
     return o;
 }
 
+#ifndef NXRT_LAUNCHER   // the launcher edits this file and loads no such library; it has no runtime to ask for settings either
 // controls.ini is a file players pass on to each other (bindings, presets), so it cannot name a library to load: those paths come from the
 // player's own ini or the environment. A path left in the file is reported when it is not the one in force.
 static void take_library_paths_from_config(extras::UpscaleSettings& u, const std::string& path) {
@@ -1089,6 +1090,7 @@ static void take_library_paths_from_config(extras::UpscaleSettings& u, const std
         *l.value = mine;
     }
 }
+#endif
 
 bool load_settings(const std::string& path, Settings* out, std::string* err) {
     namespace fs = std::filesystem;
@@ -1121,7 +1123,9 @@ bool load_settings(const std::string& path, Settings* out, std::string* err) {
         if (err) *err = path + ": " + perr;
         return false;
     }
+#ifndef NXRT_LAUNCHER
     take_library_paths_from_config(s.extras.upscale, path);
+#endif
     *out = s;
     return true;
 }

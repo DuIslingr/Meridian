@@ -7,7 +7,7 @@ ideas, and some of these projects allow no more than that.
 ## First
 
 - **Play the existing ports on it.** Only then is it known whether the pieces work together.
-- **Windows.** The code comes from ports that run there, but this repository has not been compiled on it. Two faults of the platform to look at
+- **Windows on a real PC.** It builds from Linux and its tests ran under Wine, on software Vulkan and without films. Two faults of the platform to look at
   with it: a page fault that loses the upper halves of the ymm registers (OpenSmash-Ultimate 8bd2425a), and NVIDIA's shader compiler reading
   past the stack on RTX 50 cards (OpenSmash-Ultimate 83612818, 9b844c9c).
 - **ThreadSanitizer and AddressSanitizer builds** of the runtime (HK47196/xcx-switch2-port 6d0bf04d82, fedebuonco/nxrt `tests/run-tsan.sh`).
