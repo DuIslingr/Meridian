@@ -46,9 +46,15 @@ The log names every call that has no answer yet. That list is the work of a new 
 Lifted modules keep their format (`NXRECOMP_ABI_VERSION` 3), so a port links with the modules it already has. Lift them again to get the
 recompiler's fixes. Then look at these:
 
+- **A port with its own `main()`:** `nxrt_add_game(... NO_MAIN ...)`. Such a port keeps its start code, or moves to `nxrt::host::run`.
 - **Xenoblade games:** call `nxrt::monolith::install_archives()` in `register_game` and link `nxrt_monolith`. The archives are not in the base any more.
+- **Lifter settings of a game** (`recomp/games/<name>/config.py`) belong to the port: pass the file as `CONFIG`.
 - **`Info::settings_section`:** the ini section of the game's own settings.
 - **`Info::merged_addons`, `Info::other_editions`:** add-on content the edition already contains, and program ids of other editions, whose mods are for this game too.
+- **`Info::upscale_in_compute`:** the game computes its picture's last pass in a compute shader, and the upscaler has to look there (Xenoblade X).
+- **`Info::no_movies_default`:** films are off until the player asks for them.
 - **Sliders of the settings menu** for one game's values come from the port.
 - **A game that uses the Switch 1's texture layout on the Switch 2** (all four Xenoblade games) needs `[nvn] gob_switch1=1`.
-- `nxrt::host::run` replaces the port's own start code. A port can keep its own.
+- **Renamed:** `XC2_DLSS_MIN_SCALE` is `[dlss] min_scale`, `XC2_DLSS_SCALE` is `[dlss] optimal_scale`.
+- **GPU timestamps** a game reads count at the console's 614.4 MHz.
+- Saves, settings, shader caches and pipeline caches of the old runtime are read as they are.

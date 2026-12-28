@@ -1,0 +1,49 @@
+# Builds Meridian and runs its tests. The graphics tests use Mesa's software Vulkan driver on Linux; the Windows machines have none.
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  NXRT_DEPS_DIR: ${{ github.workspace }}/.deps
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel        # a recent clang and Mesa
+    timeout-minutes: 90
+    steps:
+      - run: >
+          pacman -Syu --noconfirm --needed git cmake ninja clang lld llvm python python-pip ffmpeg opus libvpx dav1d libvorbis
+          vulkan-swrast vulkan-icd-loader libx11 libxext libxrandr libxcursor libxi libxss libxtst libxkbcommon wayland wayland-protocols pipewire
+          libpulse alsa-lib systemd-libs dbus
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: {path: .deps, key: "deps-${{ hashFiles('runtime/cmake/gfx_deps.cmake') }}"}
+      - run: python -m venv .venv && .venv/bin/pip install -r recomp/requirements.txt
+      - run: cmake --preset linux -DNX_PYTHON="$PWD/.venv/bin/python" -DNXRT_FFMPEG_SYSTEM=ON
+      - run: cmake --build --preset linux
+      - run: ctest --preset linux -j 2 --timeout 300
+      - run: NXRT_TEST_PLATFORM=Switch1 ctest --preset linux -j 2 --timeout 300
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with: {path: .deps, key: "deps-${{ hashFiles('runtime/cmake/gfx_deps.cmake') }}"}
+      - uses: ilammy/msvc-dev-cmd@v1
+        with: {arch: x64}
+      - shell: bash
+        run: python -m venv .venv && .venv/Scripts/pip install -r recomp/requirements.txt
+      - shell: bash
+        run: >
+          cmake --preset windows -DNX_PYTHON="$PWD/.venv/Scripts/python.exe"
+          -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+      - run: cmake --build --preset windows
+      - run: ctest --preset windows -j 2 --timeout 300 -LE gpu
