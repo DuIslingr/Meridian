@@ -707,6 +707,48 @@ NXTEST(depth_outside_the_range) {
     s.check_valid();
 }
 
+// A sync fenced by a command buffer (or by one that buffer calls) can be waited for as soon as the submit returns, and the wait covers the work.
+NXTEST(command_buffer_fences_are_armed_by_the_submit) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf out = s.app.make_buffer(kW * kH * 4);
+    NVNsync sync{};
+    REQUIRE(api.nvnSyncInitialize(&sync, s.app.device.get()));
+    int failed = 0, early = 0;
+    for (int i = 0; i < 40; ++i) {
+        std::memset(out.ptr, 0, out.size);
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(1, 1, 1, 1);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const NVNcopyRegion all{0, 0, 0, kW, kH, 1};
+        api.nvnCommandBufferCopyTextureToBuffer(s.c, t->obj.get(), nullptr, &all, out.address, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferFenceSync(s.c, &sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        if (i & 1) {
+            const NVNcommandHandle inner = api.nvnCommandBufferEndRecording(s.c);
+            auto outer = s.app.make_cmdbuf();
+            api.nvnCommandBufferBeginRecording(outer->obj.get());
+            api.nvnCommandBufferCallCommands(outer->obj.get(), 1, &inner);
+            s.app.end_and_submit(*outer);
+        } else {
+            s.app.end_and_submit(*s.cb);
+        }
+        const NVNsyncWaitResult w = api.nvnSyncWait(&sync, 5000000000ull);
+        failed += w != NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED && w != NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        uint32_t px;
+        std::memcpy(&px, out.ptr + out.size - 4, 4);
+        early += px != 0xffffffffu;
+        s.app.finish();
+    }
+    CHECK_EQ(failed, 0);
+    CHECK_EQ(early, 0);
+    api.nvnSyncFinalize(&sync);
+    s.check_valid();
+}
+
 // A shadow pass has no colour target: the test cuts holes into the depth all the same.
 NXTEST(alpha_test_without_a_colour_target) {
     NEED_SYNTH();

@@ -9023,11 +9023,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 break;
             }
-            case Op::FenceSync: {
-                const auto& p = r.payload<P_Sync>();
-                if (p.sync) { p.sync->serial.store(F->serial); p.sync->armed.store(true); }
-                break;
-            }
+            case Op::FenceSync: break;          // armed at the submit (nvnQueueSubmitCommands)
             case Op::WaitSync: break;
             case Op::SignalEvent: {
                 const auto& p = r.payload<P_Event>();

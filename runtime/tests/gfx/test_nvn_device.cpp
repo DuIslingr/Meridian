@@ -334,7 +334,7 @@ NXTEST(sync_arm_by_queue_fence_and_wait) {
     NVNsync s{};
     CHECK(P<NVNboolean(NVNsync*, NVNdevice*)>("nvnSyncInitialize")(&s, &dev) == 1);
     auto wait = P<NVNsyncWaitResult(const NVNsync*, uint64_t)>("nvnSyncWait");
-    CHECK(static_cast<int>(wait(&s, 0)) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED);   // unarmed
+    for (const uint64_t timeout : {uint64_t{0}, UINT64_MAX}) CHECK_EQ(static_cast<int>(wait(&s, timeout)), static_cast<int>(NVN_SYNC_WAIT_RESULT_FAILED));   // nothing fenced it
 
     CHECK(P<NVNboolean(NVNqueue*, const NVNsync*)>("nvnQueueWaitSync")(&q, &s) == 1);
 

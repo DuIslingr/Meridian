@@ -163,6 +163,8 @@ public:
     CmdList() : Obj(kKind) {}
     CmdBytes bytes;
     std::vector<Ref<Obj>> held;           // objects the payloads point to
+    std::vector<Sync*> fences;            // of FenceSync records (held): armed when the list is submitted
+    std::vector<uint64_t> called;         // handles of CallCommands records
     uint64_t handle = 0;                  // NVNcommandHandle (0 until EndRecording)
     uint32_t record_count = 0;
     uint32_t draw_count = 0;
@@ -213,7 +215,7 @@ public:
         o->ref();
         held.emplace_back(o);
     }
-    void reset() { bytes.clear(); held.clear(); record_count = draw_count = gpu_draw_count = 0; handle = 0; }
+    void reset() { bytes.clear(); held.clear(); fences.clear(); called.clear(); record_count = draw_count = gpu_draw_count = 0; handle = 0; }
 
 private:
     inline void charge_fast(Op op, uint32_t blob_size);
