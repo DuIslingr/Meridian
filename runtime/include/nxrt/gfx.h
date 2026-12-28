@@ -217,6 +217,12 @@ public:
 
     // Sticky device-lost state shared across NVN and Renderer. The first VK_ERROR_DEVICE_LOST logs fault info (if VK_EXT_device_fault is enabled).
     bool device_lost() const;
+    // Asked when no video memory is left for an image or a buffer, before system memory is used: step 0 frees what is no longer needed, step 1 also
+    // waits for the GPU. True when it is worth another try. Called on the thread that wanted the memory; null: nobody to ask.
+    using MemoryRelief = bool (*)(int step);
+    void set_memory_relief(MemoryRelief fn);
+    // Use and budget of the largest device-local heap, read from the driver now. False without a budget to read.
+    bool vram_usage(uint64_t* used, uint64_t* budget) const;
     bool note_device_lost(VkResult r, const char* where);
     std::string query_device_fault() const;
     void cmd_checkpoint(VkCommandBuffer cb, const char* tag) const;

@@ -213,6 +213,10 @@ std::shared_ptr<void> mirror_capture_take();          // game thread, in the sub
 void mirror_capture_set(std::shared_ptr<void> cap);   // render thread: the capture of the submission about to start
 void mirror_capture_end(VkCommandBuffer cb);
 uint64_t mirror_capture_no_chunk_escapes();           // render thread: cumulative kEscNoChunk escape counter
+bool vram_is_tight();                                 // the video memory is nearly used up, as of the last sample ([nvn] vram_step_down)
+void vram_sample();                                   // thread-safe: reads the budget, at most twice a second
+bool reserve_drop();                                  // frees the pool copies' chunks made ahead; true when there were some
+uint64_t mirror_room();                               // bytes the pool copies may still take
 void vram_log_periodic();                             // thread-safe: periodic VRAM + pool copy usage log line
 uint64_t staging_overflow_count();                    // render thread: upload overflow allocations since start
 
@@ -412,6 +416,7 @@ void snapshot_flush(std::vector<TraceSnap>& ready, bool drain);
 void trace_dump_prepared(Texture* t, const std::string& dir);
 int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_flush writes the bytes
 void tex_destroy(TexGpu* g);      // render thread
+void tex_retry_failed();          // render thread, once per present
 void tex_release(Texture* t);     // render thread: a finalized texture gives up its image, and with the last owner every finalized one drawn through it
 void tex_shutdown();              // frees samplers and dummy resources (device idle)
 // Image formats chosen: bool descriptor for tests and logs

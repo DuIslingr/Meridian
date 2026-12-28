@@ -5,6 +5,7 @@
 // the checks and the GPU rule are written from scratch, see docs/S4b.md.
 #include <cstdlib>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -28,6 +29,7 @@
 #include "nxrt/platform.h"
 #include "vk_gauges.h"
 #include "vk_fault.h"
+#include "vk_memory.h"
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
@@ -328,6 +330,8 @@ struct Device::Impl {
 
     // sticky device-lost latch + cached VK_EXT_device_fault string + interned NV checkpoint tags
     std::atomic<bool> device_lost{false};
+    std::atomic<Device::MemoryRelief> memory_relief{nullptr};
+    mutable std::atomic<uint32_t> budget_reads{0};
     std::mutex fault_mu;
     std::string fault_text;
     bool fault_queried = false;
@@ -1092,6 +1096,18 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     // [gfx] vma_block_mb (default 64): the size of the memory blocks VMA gets from the driver. Its own default is 256 MiB; on an RX 9070 XT one of
     // those took up to 150 ms now and then, and the render thread waited for it even when another thread asked. 0: VMA's default.
     if (const int64_t mb = config_get_int("gfx", "vma_block_mb", 64); mb > 0) aci.preferredLargeHeapBlockSize = static_cast<VkDeviceSize>(std::clamp<int64_t>(mb, 16, 1024)) << 20;
+    if (features_.memory_budget) aci.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+    // [gfx] vram_limit_mb (tests, and to see how a game does on a small card): no more than this from each device-local heap.
+    VkPhysicalDeviceMemoryProperties heaps = {};
+    vkGetPhysicalDeviceMemoryProperties(physical_, &heaps);
+    std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heap_limit;
+    heap_limit.fill(VK_WHOLE_SIZE);
+    if (const int64_t mb = config_get_int("gfx", "vram_limit_mb", 0); mb > 0) {
+        for (uint32_t i = 0; i < heaps.memoryHeapCount; ++i)
+            if (heaps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) heap_limit[i] = static_cast<VkDeviceSize>(mb) << 20;
+        aci.pHeapSizeLimit = heap_limit.data();
+        NXLOG_W(kTag, "video memory held to %lld MiB ([gfx] vram_limit_mb)", static_cast<long long>(mb));
+    }
     r = vmaCreateAllocator(&aci, &vma_);
     if (r != VK_SUCCESS) return fail("vmaCreateAllocator failed (" + std::to_string(r) + ")");
     register_vma_gauges(vma_, props_.deviceType);
@@ -1261,6 +1277,45 @@ const char* image_trace_describe(uint64_t handle) {
     return buf;
 }
 
+namespace {
+bool out_of_memory(VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; }
+
+// Runs `make` (VkResult(const VmaAllocationCreateInfo&)) for device-local memory, then after each step of relief, then for any memory the resource
+// can use: slower for the GPU, but the picture is whole.
+template <class Make> VkResult make_device_local(VmaAllocationCreateInfo ai, Device::MemoryRelief relief, const char* name, Make&& make) {
+    const VmaAllocationCreateInfo any = ai;
+    ai.requiredFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const auto attempt = [&](const VmaAllocationCreateInfo& a) { return fault_hit(Fault::DeviceMemory) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : make(a); };
+    VkResult r = attempt(ai);
+    for (int step = 0; step < 2 && out_of_memory(r) && relief; ++step)
+        if (relief(step)) r = attempt(ai);
+    if (r == VK_SUCCESS) return r;
+    const bool short_of = out_of_memory(r);
+    r = attempt(any);
+    static std::atomic<int> logged{0};
+    if (short_of && r == VK_SUCCESS && logged.fetch_add(1) < 20) NXLOG_W(kTag, "'%s' is in system memory: no video memory is left", name ? name : "?");
+    return r;
+}
+}  // namespace
+
+void Device::set_memory_relief(MemoryRelief fn) { impl_->memory_relief.store(fn, std::memory_order_release); }
+
+bool Device::vram_usage(uint64_t* used, uint64_t* budget) const {
+    if (!vma_ || !features_.memory_budget) return false;
+    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+    vmaGetMemoryProperties(vma_, &mp);
+    int heap = -1;
+    for (uint32_t i = 0; i < mp->memoryHeapCount; ++i)
+        if ((mp->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && (heap < 0 || mp->memoryHeaps[i].size > mp->memoryHeaps[heap].size)) heap = static_cast<int>(i);
+    if (heap < 0) return false;
+    vmaSetCurrentFrameIndex(vma_, impl_->budget_reads.fetch_add(1) + 1);     // this is what makes VMA ask the driver
+    VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
+    vmaGetHeapBudgets(vma_, b);
+    *used = b[heap].usage;
+    *budget = std::min<uint64_t>(b[heap].budget, mp->memoryHeaps[heap].size);
+    return true;
+}
+
 VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) {
     std::string reason;
     if (!image_supported(d, &reason)) {
@@ -1287,7 +1342,8 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     Image img;
     VkImage handle = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
-    VkResult r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (ai.pool && !fault_hit(Fault::DeviceMemory)) r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
     if (r != VK_SUCCESS && ai.pool) {
         // The dedicated pool is an optimisation and must never be why a texture fails: its memory type need not cover
         // every image's requirements, and an image larger than one 64 MiB block does not fit it at all. Both cases fall
@@ -1295,8 +1351,10 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
         NXLOG_D(kTag, "image '%s' (%ux%u, format %d) does not fit the streaming texture pool: using the default pools",
                 d.name ? d.name : "?", d.width, d.height, static_cast<int>(d.format));
         ai.pool = nullptr;
-        r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
     }
+    if (r != VK_SUCCESS)
+        r = make_device_local(ai, impl_->memory_relief.load(std::memory_order_acquire), d.name,
+                              [&](const VmaAllocationCreateInfo& a) { return vmaCreateImage(vma_, &ci, &a, &handle, &alloc, nullptr); });
     if (r != VK_SUCCESS) {
         if (why) *why = "vmaCreateImage failed (" + std::to_string(r) + ")";
         return r;
@@ -1369,19 +1427,32 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     // [gfx] upload_memory = system: upload buffers go to system memory instead of device-local host-visible memory (video
     // memory mapped through the resizable BAR), so the CPU's writes stay off the PCIe link and the GPU fetches the bytes itself.
     static const bool upload_system = config_get_str("gfx", "upload_memory", "auto") == "system";
-    if (upload_system && use == MemoryUse::Upload) {
+    const bool mapped = use == MemoryUse::Upload || use == MemoryUse::Readback;
+    if (mapped) {
         const VkPhysicalDeviceMemoryProperties* mp = nullptr;
         vmaGetMemoryProperties(vma_, &mp);
-        uint32_t bits = 0;
-        for (uint32_t i = 0; mp && i < mp->memoryTypeCount; ++i) {
-            const VkMemoryPropertyFlags f = mp->memoryTypes[i].propertyFlags;
-            if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) bits |= 1u << i;
-        }
-        if (bits) ai.memoryTypeBits = bits;
+        VmaBudget hb[VK_MAX_MEMORY_HEAPS] = {};
+        vmaGetHeapBudgets(vma_, hb);
+        uint64_t used[VK_MAX_MEMORY_HEAPS], budget[VK_MAX_MEMORY_HEAPS];
+        for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; ++i) used[i] = hb[i].usage, budget[i] = hb[i].budget;
+        ai.memoryTypeBits = mapped_buffer_types(*mp, used, budget, size, upload_system && use == MemoryUse::Upload);
     }
     VmaAllocationInfo info = {};
     Buffer b;
-    VkResult r = vmaCreateBuffer(vma_, &bi, &ai, &b.buffer, &b.allocation, &info);
+    const auto make = [&](const VmaAllocationCreateInfo& a) { return vmaCreateBuffer(vma_, &bi, &a, &b.buffer, &b.allocation, &info); };
+    VkResult r;
+    if (use == MemoryUse::GpuOnly) {
+        r = make_device_local(ai, impl_->memory_relief.load(std::memory_order_acquire), name, make);
+    } else if (use == MemoryUse::GpuOnlyDedicated) {      // a copy that is only worth having in video memory: its maker does without
+        ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        r = fault_hit(Fault::DeviceMemory) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : make(ai);
+    } else {
+        r = make(ai);
+        if (r != VK_SUCCESS && ai.memoryTypeBits) {       // the types left out are better than no buffer
+            ai.memoryTypeBits = 0;
+            r = make(ai);
+        }
+    }
     if (r != VK_SUCCESS) return r;
     vk_gauge_buffers().add(1);
     if (use == MemoryUse::Upload || use == MemoryUse::Readback) {      // S34: where host-visible buffers live (device-local host-visible = resizable BAR, else system memory)

@@ -303,7 +303,7 @@ void retire(int64_t budget_ns = 0) {
     }
     // Reclaim completed slots' upload_overflow and extra staging buffers immediately (~2 frames) instead of waiting 72 slots (~2s)
     // for the ring to wrap, preventing multi-GB host-visible memory accumulation during map switches.
-    constexpr size_t kUploadPoolMax = 8;
+    const size_t kUploadPoolMax = vram_is_tight() ? 1 : 8;
     for (Slot& s : g->slots) {
         if (!s.serial || s.serial > done) continue;
         if (!s.upload_overflow.empty()) {
@@ -897,6 +897,23 @@ VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
 
 // ---- general helpers ---------------------------------------------------------------------------------------------------
 bool on_render_thread() { return g && t_render_thread; }
+// Device::set_memory_relief. Off the render thread nothing can be freed: the command buffers and the deferred releases are the render thread's.
+bool relieve_memory(int step) {
+    if (!g || !on_render_thread()) return false;
+    if (step == 1) {
+        // The wait is a hitch, and what the GPU can free is freed by the first: at most one a second.
+        static std::chrono::steady_clock::time_point next{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next || g->dev->device_lost()) return false;
+        next = now + std::chrono::seconds(1);
+        wait_serial_blocking(g->flushed);
+    }
+    reserve_drop();
+    retire();
+    for (auto& b : g->upload_pool) g->dev->destroy_buffer(b);
+    g->upload_pool.clear();
+    return true;
+}
 gfx::Device& device() { return *g->dev; }
 VkDevice vkdev() { return g->dev->device(); }
 Counters& counters() { return g->ctr; }
@@ -1618,6 +1635,7 @@ void present(Window* window, int index) {
     NXFT("present.call");
     nxrt::hitch_note_game_present();
     gpu::vram_log_periodic();
+    gpu::vram_sample();
     {
         std::lock_guard<std::mutex> lk(g->pmu);
         g->last_window = Ref<Window>::share(window);
@@ -1766,6 +1784,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     if (g) return g->dev == &dev;
     auto* gp = new Gpu();
     gp->dev = &dev;
+    dev.set_memory_relief(&relieve_memory);
     gp->rend = rend;
     gp->limiter = limiter;
     gp->keep_aspect.store(keep_aspect, std::memory_order_relaxed);

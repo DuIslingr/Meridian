@@ -577,6 +577,8 @@ bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* w
 
 
 // ---- creation -------------------------------------------------------------------------------------------------------------
+std::vector<Ref<Texture>> g_no_memory;          // textures whose image found no memory (render thread; tex_retry_failed)
+
 // Makes the image of t (or the failed marker when no format works). Stores the result in t->gpu, which is never null afterwards.
 TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     auto* g = new TexGpu();
@@ -720,8 +722,13 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         }
     }
     std::string why2;
-    if (device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2) != VK_SUCCESS) {
+    if (const VkResult r = device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2); r != VK_SUCCESS) {
         g->scale = 1.0f;
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            g_no_memory.push_back(Ref<Texture>::share(t));
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) >= 20) { g->failed = true; return g; }      // the same textures come back once a second
+        }
         return fail("create_image: " + why2);
     }
     if (g->scale != 1.0f) g_scaled_tex_count.fetch_add(1, std::memory_order_relaxed);
@@ -2757,6 +2764,22 @@ void tex_release(Texture* t) {
     }
 }
 
+// Once per presented frame, between submissions. Memory runs short for a while (an area change holds the old and the new one), so once a second the
+// textures that got none lose their failed marker, and the next use makes the image.
+void tex_retry_failed() {
+    static uint32_t frames = 0;
+    if (g_no_memory.empty() || ++frames % 60 != 0) return;
+    std::vector<Ref<Texture>> list;
+    list.swap(g_no_memory);
+    for (const Ref<Texture>& t : list) {
+        TexGpu* g = t->gpu;
+        if (!g || !g->failed || t->destroyed.load()) continue;
+        t->gpu = nullptr;
+        tex_destroy(g);
+        pool_texture_remade(t.get());
+    }
+}
+
 void tex_destroy(TexGpu* g) {
     if (!g) return;
     if (--g->refs > 0) return;   // another texture object over the same storage still uses the image
@@ -2795,6 +2818,7 @@ TexStats tex_stats() {
 void tex_shutdown() {
     texup::shutdown();                // the cache upgrade threads stop (their work is dropped, never half written)
     texprep::release_staging();       // upload buffers of finished background results belong to the device that is going away
+    g_no_memory.clear();
     std::vector<TexGpu*> left;
     {
         std::lock_guard<std::mutex> lk(g_live_mu);

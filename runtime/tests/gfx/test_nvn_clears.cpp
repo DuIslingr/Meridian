@@ -7,6 +7,7 @@
 #include <functional>
 #include <vector>
 
+#include "../../src/gfx/vk_fault.h"
 #include "nvn_app.h"
 #include "synth_shader.h"
 NXTEST_GROUP(gfx_nvn_clears)
@@ -245,4 +246,21 @@ NXTEST(depth_stencil_copies_have_the_console_layout) {
     }
     CHECK_EQ(app.validation().errors, 0ull);
     if (!app.validation().first_error.empty()) std::printf("    %s\n", app.validation().first_error.c_str());
+}
+
+NXTEST(texture_without_memory_gets_its_image_later) {
+    App app;
+    REQUIRE(app.init());
+    auto t = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    REQUIRE(t != nullptr);
+    NVNtexture* tex = t->obj.get();
+    const auto red = [&](NVNcommandBuffer* c) { app.api.nvnCommandBufferClearTexture(c, tex, nullptr, nullptr, kRed, NVN_CLEAR_COLOR_MASK_RGBA); };
+    const auto want = [](int, int) { return kRedPx; };
+    app.present_and_capture(app.acquire(), nullptr);              // the window's own textures exist
+    nxrt::gfx::fault_arm(nxrt::gfx::Fault::DeviceMemory, 1, 1000);
+    CHECK(wrong_texels(run(app, tex, 0, red), want) != 0);         // no memory anywhere
+    nxrt::gfx::fault_disarm_all();
+    for (int i = 0; i < 61; ++i) app.present_and_capture(app.acquire(), nullptr);
+    CHECK_EQ(wrong_texels(run(app, tex, 0, red), want), size_t(0));
+    check_validation(app);
 }
