@@ -283,6 +283,7 @@ NXTEST(guest_names_rename_the_maps_lifted_entries) {
 // all, so the DLL's map is the only table that can name the runtime frames of a freeze dump. kernel32 stands in for it:
 // a real module at a real address, with a map a test can fabricate.
 
+#ifdef _WIN32   // linker maps of other modules; ELF modules carry their own symbols
 NXTEST(image_map_names_frames_in_another_module) {
     HMODULE k = GetModuleHandleA("kernel32.dll");
     REQUIRE(k != nullptr);
@@ -335,6 +336,8 @@ NXTEST(image_map_leaves_the_exe_table_alone) {
     nxrt::symbols_load_image_map_text(k, std::string());
     CHECK_EQ(nxrt::symbols_image_count(), 0u);
 }
+
+#endif
 
 NXTEST(image_map_of_another_build_is_refused) {
     HMODULE k = GetModuleHandleA("kernel32.dll");

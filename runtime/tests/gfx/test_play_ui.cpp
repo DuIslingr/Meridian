@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -72,6 +73,7 @@ struct Headless {
         ImGuiIO& io = ImGui::GetIO();
         io.DisplaySize = ImVec2(1280, 720);
         io.DeltaTime = 1.0f / 60.0f;
+        io.BackendFlags |= ImGuiBackendFlags_HasGamepad;   // without it ImGui drops gamepad keys
         io.IniFilename = nullptr;   // no imgui.ini in the working directory
         io.LogFilename = nullptr;
         unsigned char* px = nullptr;
@@ -92,45 +94,19 @@ void run_frames(play::UiHost& host, int n) {
     }
 }
 
-// The tab bar of the settings page inside the Controls window, or nullptr before the first frame.
-ImGuiTabBar* settings_tab_bar() {
-    ImGuiWindow* win = ImGui::FindWindowByName("Controls");
-    return win ? ImGui::TabBarFindByID(win->GetID("settings_tabs")) : nullptr;
-}
-
-// Asks the tab bar to open the named tab at the next frame. A tab's id is its label hashed with the tab bar's id as the seed (the tab
-// bar is on the ID stack while its tabs are drawn). TabBarQueueFocus by name needs a current window, which there is not between frames.
-void open_tab(const char* name) {
-    ImGuiWindow* win = ImGui::FindWindowByName("Controls");
-    ImGuiTabBar* bar = settings_tab_bar();
-    if (win && bar) bar->NextSelectedTabId = ImHashStr(name, 0, win->GetID("settings_tabs"));
-}
-
-// Returns true when the open tab has this name. Checked through the tab bar's selected id.
-bool tab_open(const char* name) {
-    ImGuiTabBar* bar = settings_tab_bar();
-    if (!bar) return false;
-    for (int i = 0; i < bar->Tabs.Size; ++i) {
-        if (bar->Tabs[i].ID == bar->SelectedTabId) return std::strcmp(ImGui::TabBarGetTabName(bar, &bar->Tabs[i]), name) == 0;
-    }
-    return false;
-}
-
-// Draws every tab: one frame so the tabs exist, then each tab is opened in turn with two frames, and checked to be the open one.
-// Returns false when a tab did not open.
+// Draws every tab: R1 steps through the page's own tab bar, one more press than there are tabs, two frames each.
 bool draw_all_tabs(play::UiHost& host) {
-    static const char* const kTabs[] = {"Mouse", "Controller", "Display", "Bindings", "Switch layout", "Status"};
-    bool ok = true;
     run_frames(host, 1);
-    for (const char* t : kTabs) {
-        open_tab(t);
+    const int first = play::ui_active_tab();
+    std::set<int> seen{first};
+    for (int i = 0; i < play::ui_tab_count(); ++i) {
+        ImGui::GetIO().AddKeyEvent(ImGuiKey_GamepadR1, true);
+        run_frames(host, 1);
+        ImGui::GetIO().AddKeyEvent(ImGuiKey_GamepadR1, false);
         run_frames(host, 2);
-        if (!tab_open(t)) {
-            std::printf("    tab did not open: %s\n", t);
-            ok = false;
-        }
+        seen.insert(play::ui_active_tab());
     }
-    return ok;
+    return play::ui_active_tab() == first && static_cast<int>(seen.size()) == play::ui_tab_count();
 }
 
 }  // namespace

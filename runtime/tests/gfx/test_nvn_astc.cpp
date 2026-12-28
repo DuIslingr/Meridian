@@ -29,6 +29,9 @@
 #endif
 #include "tegra_tiling.h"
 #include "test_framework.h"
+#ifndef _WIN32
+#include "nxrt/win_compat.h"   // _putenv_s, _aligned_malloc
+#endif
 NXTEST_GROUP(gfx_nvn_astc)
 
 using namespace nxrt;

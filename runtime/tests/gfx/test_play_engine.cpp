@@ -202,7 +202,7 @@ NXTEST(wheel_non_select_action_is_pulse) {
     Engine e(settings_from("[bindings.all]\nWheelUp = dpad_up\n"));
     to_gameplay(e);
     e.wheel(1, ms(3000));
-    CHECK(has(e.output(ms(3040)), hid::kBtnUp));
+    CHECK(has(e.output(ms(3020)), hid::kBtnUp));   // a notch pulses 40 ms
     CHECK(!has(e.output(ms(3100)), hid::kBtnUp));
 }
 

@@ -90,10 +90,10 @@ struct ButtonCase {
 }  // namespace
 
 NXTEST(every_sdl_button_maps) {
-    // Default settings: label mode, labels {0,1,2,3}, so SOUTH is Switch A, EAST B, WEST X, NORTH Y.
+    // Default settings: by position, so SOUTH is Switch B, EAST A, WEST Y, NORTH X.
     const ButtonCase cases[] = {
-        {kSouth, hid::btn(hid::kBtnA)},        {kEast, hid::btn(hid::kBtnB)},        {kWest, hid::btn(hid::kBtnX)},
-        {kNorth, hid::btn(hid::kBtnY)},        {kBack, hid::btn(hid::kBtnMinus)},    {kGuide, 0},
+        {kSouth, hid::btn(hid::kBtnB)},        {kEast, hid::btn(hid::kBtnA)},        {kWest, hid::btn(hid::kBtnY)},
+        {kNorth, hid::btn(hid::kBtnX)},        {kBack, hid::btn(hid::kBtnMinus)},    {kGuide, 0},
         {kStart, hid::btn(hid::kBtnPlus)},     {kLeftStick, hid::btn(hid::kBtnStickL)},
         {kRightStick, hid::btn(hid::kBtnStickR)}, {kLeftShoulder, hid::btn(hid::kBtnL)},
         {kRightShoulder, hid::btn(hid::kBtnR)}, {kDpadUp, hid::btn(hid::kBtnUp)},
@@ -334,7 +334,7 @@ NXTEST(remapped_face_button_presses_the_remap) {
     // South remapped to X: the bottom button gives X only, and East keeps its built-in B.
     const play::PadSettings cfg = remapped(play::PadSrc::South, hid::btn(hid::kBtnX));
     CHECK_EQ(run(xbox_buttons(1u << kSouth), cfg).buttons, hid::btn(hid::kBtnX));
-    CHECK_EQ(run(xbox_buttons(1u << kEast), cfg).buttons, hid::btn(hid::kBtnB));
+    CHECK_EQ(run(xbox_buttons(1u << kEast), cfg).buttons, hid::btn(hid::kBtnA));
 }
 
 NXTEST(remapped_source_drops_its_built_in_buttons) {

@@ -8,6 +8,9 @@
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 #include "test_framework.h"
+#ifndef _WIN32
+#include "nxrt/win_compat.h"   // _putenv_s, _aligned_malloc
+#endif
 NXTEST_GROUP(gfx_device)
 
 using namespace nxrt::gfx;

@@ -40,6 +40,7 @@ NXTEST(environment_switches_force_headless_and_capture) {
     CHECK_EQ(r.renderer.screenshots, 1ull);
     std::vector<uint8_t> px;
     uint32_t w = 0, h = 0;
+    wait_screenshot_writes();
     CHECK(load_png_rgba("env_shot.png", &px, &w, &h));
     CHECK_EQ(w, 640u);
     CHECK_EQ(h, 360u);

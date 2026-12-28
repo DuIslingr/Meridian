@@ -41,6 +41,9 @@
 #include "play_hints.h"
 
 namespace nxrt::play {
+constexpr int kMenuTabs = 7;
+int ui_tab_count() { return kMenuTabs - (settings::table() ? 0 : 1); }
+
 
 namespace {
 
@@ -241,7 +244,7 @@ struct Page {
     double monitors_at = -1e9;
     std::vector<std::string> audio_devices;
     bool audio_loaded = false;
-    int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Gameplay, 5 Overlay (XC3 has no Character tab), 6 Advanced (settings::table())
+    int active_tab = 0;   // 0 Display, 1 Graphics, 2 Audio, 3 Controls, 4 Gameplay, 5 Overlay, 6 Advanced (settings::table())
 };
 
 gfx::Overlay* g_menu_ov = nullptr;
@@ -2498,8 +2501,9 @@ void draw_category_tabs(Page& p) {
         {"玩法", "Gameplay", UiIcon::Bolt},
         {"界面", "Overlay", UiIcon::Layers},
         {"高级", "Advanced", UiIcon::Sliders},   // only with a table of the game's own settings
-    };   // XC3: sin la pestaña de personaje (los ajustes de busto y cadera son del XCX y en este juego no hacen nada)
-    const int kTabCount = static_cast<int>(sizeof kTabs / sizeof kTabs[0]) - (settings::table() ? 0 : 1);
+    };
+    static_assert(sizeof kTabs / sizeof kTabs[0] == kMenuTabs);
+    const int kTabCount = ui_tab_count();
 
     const float total_w = ImGui::GetContentRegionAvail().x;
     const float btn_w = total_w / static_cast<float>(kTabCount);
@@ -2582,9 +2586,11 @@ static void draw_status_chip(ImVec2 at, float height, const ImVec4& color, const
     dl->PopClipRect();
 }
 
+static Page g_page;
+int ui_active_tab() { return g_page.active_tab; }
+
 void draw_settings_page(UiHost& host) {
-    static Page page;
-    Page& p = page;
+    Page& p = g_page;
     static int last_frame = -2;
     const int frame = ImGui::GetFrameCount();
     if (frame != last_frame + 1) g_pane.focus_first = true;

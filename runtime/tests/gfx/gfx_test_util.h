@@ -60,6 +60,7 @@ inline bool capture_scene(SceneRunDesc d, std::vector<uint8_t>* px, uint32_t* w,
         std::printf("    run failed: %s\n", r.error.c_str());
         return false;
     }
+    wait_screenshot_writes();
     return load_png_rgba(tmp, px, w, h);
 }
 

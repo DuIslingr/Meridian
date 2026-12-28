@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Play mode, controller path end to end with an SDL virtual gamepad: hot-plug, button/stick/trigger state, gyro, rumble and face-button
-// labels travel SDL -> platform layer -> play mode's frame-boundary hook -> the hid input source the game reads. No hardware needed.
+// labels travel SDL -> platform layer -> play mode's frame boundary -> the hid input source the game reads. No hardware needed.
 #include <SDL3/SDL.h>
 
 #include <chrono>
@@ -14,6 +14,7 @@
 #include "test_framework.h"
 
 #include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/hooks.h"
 #include "nxrt/input.h"
 #include "nxrt/input_source.h"
@@ -31,9 +32,6 @@ namespace {
 namespace hid = nxrt::hid;
 namespace platform = nxrt::platform;
 namespace play = nxrt::play;
-
-constexpr uint64_t kBase = 0x5B00000000ull;
-constexpr uint64_t kUpdate = 0x3c81c8;
 
 struct Rumble {
     uint16_t low = 0, high = 0;
@@ -61,7 +59,6 @@ bool setup() {
     const auto dir = std::filesystem::temp_directory_path() / "nxrt_play_pad_live_test";
     std::filesystem::create_directories(dir);
     nxrt::config_set("play", "controls", (dir / "controls.ini").string().c_str());
-    nxrt::config_set("play", "game_base", "0x5B00000000");
     if (!platform::init()) return false;
     play::load();
     play::StartOptions o;
@@ -99,7 +96,7 @@ hid::InputSnapshot sample() {
     SDL_UpdateJoysticks();
     platform::pump_events();
     ::Ctx c{};
-    nx_hook_entry(&c, kBase + kUpdate);
+    nx_hook_entry(&c, nxrt::game::info().main_base + 0x1000);   // the fixture game's frame update (fixture_play.cpp)
     hid::InputSnapshot s;
     auto src = hid::input_source();
     if (src) src->poll(s);
@@ -168,23 +165,23 @@ NXTEST(virtual_pad_is_seen_and_player_one_is_connected) {
     CHECK(s.npad[0].style == hid::NpadStyle::FullKey);
 }
 
-NXTEST(face_buttons_follow_the_printed_label_on_an_xbox_layout_pad) {
+NXTEST(face_buttons_follow_their_position_on_an_xbox_layout_pad) {
     CHECK(setup());
     release_all();
     set_button(SDL_GAMEPAD_BUTTON_SOUTH, true);          // the bottom button, printed A on an Xbox pad
     hid::InputSnapshot s = sample();
-    CHECK_MSG(s.npad[0].buttons == hid::btn(hid::kBtnA), std::to_string(s.npad[0].buttons).c_str());    // Switch A: "press A" on the title screen
+    CHECK_MSG(s.npad[0].buttons == hid::btn(hid::kBtnB), std::to_string(s.npad[0].buttons).c_str());    // by position, the default
     set_button(SDL_GAMEPAD_BUTTON_SOUTH, false);
     set_button(SDL_GAMEPAD_BUTTON_EAST, true);
     s = sample();
-    CHECK(s.npad[0].buttons == hid::btn(hid::kBtnB));
+    CHECK(s.npad[0].buttons == hid::btn(hid::kBtnA));
     release_all();
 }
 
 NXTEST(every_button_reaches_the_switch_pad) {
     CHECK(setup());
     struct { SDL_GamepadButton sdl; hid::NpadButtonBit hid; } map[] = {
-        {SDL_GAMEPAD_BUTTON_WEST, hid::kBtnX}, {SDL_GAMEPAD_BUTTON_NORTH, hid::kBtnY},
+        {SDL_GAMEPAD_BUTTON_WEST, hid::kBtnY}, {SDL_GAMEPAD_BUTTON_NORTH, hid::kBtnX},
         {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, hid::kBtnL}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, hid::kBtnR},
         {SDL_GAMEPAD_BUTTON_START, hid::kBtnPlus}, {SDL_GAMEPAD_BUTTON_BACK, hid::kBtnMinus},
         {SDL_GAMEPAD_BUTTON_LEFT_STICK, hid::kBtnStickL}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, hid::kBtnStickR},
@@ -261,13 +258,13 @@ NXTEST(unplugging_the_pad_clears_the_state) {
     release_all();
     set_button(SDL_GAMEPAD_BUTTON_SOUTH, true);
     hid::InputSnapshot s = sample();
-    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnA)) != 0);
+    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnB)) != 0);
     SDL_CloseJoystick(g_pad.joy);
     g_pad.joy = nullptr;
     SDL_DetachVirtualJoystick(g_pad.id);
     for (int i = 0; i < 5; ++i) s = sample();
     CHECK(nxrt::input::gamepad_count() == 0);
-    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnA)) == 0);      // nothing stays latched
+    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnB)) == 0);      // nothing stays latched
     CHECK(s.npad[0].connected);                                  // the keyboard still plays as player one
 }
 
