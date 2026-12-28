@@ -404,6 +404,7 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
     std::vector<Chain> chains;   // access chains (block members of built-in blocks: builtins_used_*)
     std::unordered_set<uint32_t> referenced;  // ids some instruction takes as an operand (approximation, see below)
     std::unordered_map<uint32_t, uint32_t> ptr_root;   // pointer id -> the id it is built from (access chain base, copy source)
+    std::unordered_map<uint32_t, std::vector<uint32_t>> ptr_multi;   // OpSelect / OpPhi over pointers -> every pointer it may be
     std::unordered_set<uint32_t> written_ptrs;         // pointers some store or atomic writes through
     std::unordered_map<uint32_t, uint32_t> loaded_from;   // OpLoad result -> the pointer it was loaded from (storage images)
     std::vector<uint32_t> written_images;                 // image values OpImageWrite writes to
@@ -426,10 +427,23 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         case 62:   // OpStore: pointer, object, [memory access]
             if (n >= 1) written_ptrs.insert(w[0]);
             break;
-        case 67:   // OpPtrAccessChain: type, result, base, element, indexes
+        case 63: case 64:   // OpCopyMemory, OpCopyMemorySized: target, source, ...
+            if (n >= 1) written_ptrs.insert(w[0]);
+            break;
+        case 57:   // OpFunctionCall: type, result, function, arguments: a pointer argument may be written by the callee
+            for (size_t k = 3; k < n; k++) written_ptrs.insert(w[k]);
+            break;
+        case 67: case 70:   // OpPtrAccessChain, OpInBoundsPtrAccessChain: type, result, base, element, indexes
             if (n >= 3) ptr_root[w[1]] = w[2];
             break;
-        case 83:   // OpCopyObject: type, result, operand
+        case 169:  // OpSelect: type, result, condition, object 1, object 2 (of pointers: it may be either)
+            if (n >= 5 && types.count(w[0]) && types[w[0]].op == OpTypePointer) ptr_multi[w[1]] = {w[3], w[4]};
+            break;
+        case 245:  // OpPhi: type, result, (value, parent block) ...
+            if (n >= 4 && types.count(w[0]) && types[w[0]].op == OpTypePointer)
+                for (size_t k = 2; k + 1 < n; k += 2) ptr_multi[w[1]].push_back(w[k]);
+            break;
+        case 83: case 124:   // OpCopyObject, OpBitcast: type, result, operand
             if (n >= 3) ptr_root[w[1]] = w[2];
             break;
         // Storage images ([gfx] render_scale: an image only read keeps its scale): the image value an OpImageWrite takes is an
@@ -443,10 +457,11 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         case 99:   // OpImageWrite: image, coordinate, texel
             if (n >= 1) written_images.push_back(w[0]);
             break;
-        case 227:  // OpAtomicStore: pointer, scope, semantics, value
+        case 228: case 319:   // OpAtomicStore, OpAtomicFlagClear: pointer, scope, semantics, value (227 is OpAtomicLoad: writes nothing)
             if (n >= 1) written_ptrs.insert(w[0]);
             break;
-        case 228: case 229: case 230: case 231: case 232: case 233: case 234: case 235:
+        case 318: case 5614: case 5615: case 6035:   // OpAtomicFlagTestAndSet, OpAtomicFMinEXT, OpAtomicFMaxEXT, OpAtomicFAddEXT
+        case 229: case 230: case 231: case 232: case 233: case 234: case 235:
         case 236: case 237: case 238: case 239: case 240: case 241: case 242:   // atomics: type, result, pointer, ...
             if (n >= 3) written_ptrs.insert(w[2]);
             break;
@@ -552,14 +567,16 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
 
     for (uint32_t img : written_images)
         if (auto it = loaded_from.find(img); it != loaded_from.end()) written_ptrs.insert(it->second);
-    std::unordered_set<uint32_t> written_vars;
-    for (uint32_t p : written_ptrs) {
-        for (int hop = 0; hop < 64; ++hop) {   // follow access chains and copies down to the variable
-            auto it = ptr_root.find(p);
-            if (it == ptr_root.end()) break;
-            p = it->second;
-        }
-        written_vars.insert(p);
+    // access chains, copies and selects of pointers followed down to the variables (ObeliskChamber 6952e368)
+    std::unordered_set<uint32_t> written_vars, visited;
+    std::vector<uint32_t> todo(written_ptrs.begin(), written_ptrs.end());
+    while (!todo.empty()) {
+        const uint32_t p = todo.back();
+        todo.pop_back();
+        if (!visited.insert(p).second) continue;
+        if (auto many = ptr_multi.find(p); many != ptr_multi.end()) todo.insert(todo.end(), many->second.begin(), many->second.end());
+        else if (auto it = ptr_root.find(p); it != ptr_root.end()) todo.push_back(it->second);
+        else written_vars.insert(p);
     }
     for (const Var& v : vars) {
         const Type* ptr = type(v.ptr_type);

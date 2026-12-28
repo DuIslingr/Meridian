@@ -250,7 +250,11 @@ uint64_t read_present_completed() {
     const uint64_t previous = g->present_completed.load(std::memory_order_relaxed);
     if (!g->present_timeline || g->dev->device_lost()) return previous;
     uint64_t v = 0;
-    const bool ok = vkGetSemaphoreCounterValue(g->dev->device(), g->present_timeline, &v) == VK_SUCCESS;
+    // a lost device may answer with all ones: kept, it would end every later wait for a shown picture (Aionios efe036d)
+    VkResult r = vkGetSemaphoreCounterValue(g->dev->device(), g->present_timeline, &v);
+    if (r == VK_SUCCESS && v == UINT64_MAX) r = VK_ERROR_DEVICE_LOST;
+    if (r == VK_ERROR_DEVICE_LOST) g->dev->note_device_lost(r, "vkGetSemaphoreCounterValue(present timeline)");
+    const bool ok = r == VK_SUCCESS;
     const uint64_t next = ok && v > previous ? v : previous;
     g->present_completed.store(next, std::memory_order_relaxed);
     return next;

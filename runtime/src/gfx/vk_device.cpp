@@ -1493,7 +1493,8 @@ bool Device::note_device_lost(VkResult r, const char* where) {
 }
 
 std::string Device::query_device_fault() const {
-    if (!impl_ || !features_.device_fault || !device_) return {};
+    // Only valid after a loss: the watchdog asks of a device that is still fine too, and the empty answer would be kept (Aionios efe036d).
+    if (!impl_ || !features_.device_fault || !device_ || !device_lost()) return {};
     std::unique_lock<std::mutex> lk(impl_->fault_mu, std::try_to_lock);
     if (!lk.owns_lock()) return {};
     if (impl_->fault_queried && !impl_->fault_text.empty()) return impl_->fault_text;

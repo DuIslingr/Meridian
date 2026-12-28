@@ -214,7 +214,7 @@ void save_cache(int wait_ms = 300) {
             if (std::chrono::steady_clock::now() >= until) return;     // still dirty: the next save takes it
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed)) return;
+        if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed) || device().device_lost()) return;
         g_cache_dirty.store(false);
         g_new_since_save.store(0);
         if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return;
