@@ -119,6 +119,8 @@ Authors: leitoga
 | [fedebuonco/nxrt](https://github.com/fedebuonco/nxrt) | Unlicense | b9092ee9b2 (values from nxnative, MIT): NVN version by the game's SDK; dd3a259e65: ZCull storage size is not 0 |
 | [Revivedx/SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) | MIT | 4afca846b2: the view formats of an image in a list |
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | d8528dcaa3: the same for colour targets |
+| [sostenesfreitas/ocarina-recomp](https://github.com/sostenesfreitas/ocarina-recomp) | GPL-3.0 | 297d8a87d: found that GPUs which cannot render to RGB9E5 lose those passes; solved here with another image format |
+| [AngeloAscheri/mario-tennis-fever-recomp](https://github.com/AngeloAscheri/mario-tennis-fever-recomp) | MIT | 4266589 (from totk-pc-recomp and nxnative): that loops waiting on memory need care; the lifter's own search is new (nxrecomp/polls.py) |
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp), by way of [Ivanprestef2/Monado-Reborn](https://github.com/Ivanprestef2/Monado-Reborn) 874d4e6e03 | MIT | recomp/flags.py: the condition flags of a lifted function in a local |
 | [fedebuonco/nxrt](https://github.com/fedebuonco/nxrt) | Unlicense | c41d913a27, f82b856258: 32-bit programs recognised; exception tables in other encodings or without a header |
 | [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) | no licence: idea only | ef897891d: held submissions go out before a present that waits or is left out |
@@ -146,6 +148,20 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 403be1788, e5292c05b, 524d44d1e, a37f75813, cd7e69013, 065230218: what F2IP, PSETP, the w scale factors, doubles, IMAD.WIDE.X and TXD with a uniform handle do (shader converter, written anew) |
 | [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | idea only | fd585626b: integers become floats in the instruction's rounding (shader converter) |
 | [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 548a3663e0: MEMBAR.CTA outside a compute shader (shader converter) |
+| [peiikai/LASRecomp](https://github.com/peiikai/LASRecomp) | MIT | f88df7be0: a thread that only yields sleeps a little at each yield (as a setting) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | b3153473: the floating-point mode of game threads put back when host code changed it |
+| [scarletnx/amberlith](https://github.com/scarletnx/amberlith) | GPL-3.0 | docs/cases.tsv: a wait on a handle that cannot be waited on answers InvalidHandle |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 9fb4d842a, b06555076: the output of a web page that was closed |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c9dddf655, 6d56d8c35, d1d517dac, 77dd78230, 08601a04b, 4f79b18a2: transfer storages, stored open contexts, acc:u1, the movie maker, key code maps and small commands |
+| [sostenesfreitas/ocarina-recomp](https://github.com/sostenesfreitas/ocarina-recomp) | GPL-3.0 | 1e41f464c: a settings file that may come from somebody else cannot name a library to load |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | a823c7b9, dd07d8b5: sound goes on after the output device was unplugged |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | a002612e: the game hears of the window's focus (idea; as a setting) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 18fe4256, b3c92714: the guest memory map and its last changes in the crash report (idea) |
+| [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | MIT | 13eb24e0a, 43a06b9fe, ef59ca18b, 8a65cef7b: sent signals, driver messages and the write tracking method in the log (idea) |
+| [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0 | cfb0710: a save commit and a save's .meta survive a power cut (idea) |
+| [OpenSmash-Ultimate/ssbu-recomp](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | GPL-3.0 | 31cc0b08: files and folders of a dump and of mods are found in any upper and lower case on Linux (idea) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | ea045cfa: the launcher says why a game ended badly (idea) |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 9a4e31d16, c46c8b1b0, 065c0981a: streamed storage reads take a console's time (idea; as a setting) |
 
 ## Ideas, without code
 

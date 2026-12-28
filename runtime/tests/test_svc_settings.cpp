@@ -375,7 +375,6 @@ NXTEST(set_unhandled_commands_answer_stub) {
     nxsvc::Session s = nxsvc::connect("set");
     REQUIRE(s.valid());
     CHECK_EQ(s.call(0x7FFF).result, kernel::kStubService);
-    CHECK_EQ(s.call(7).result, kernel::kStubService);   // set GetKeyCodeMap: not implemented
     nxsvc::Session sy = nxsvc::connect("set:sys");
     REQUIRE(sy.valid());
     CHECK_EQ(sy.call(0x7FFF).result, kernel::kStubService);
@@ -422,4 +421,52 @@ NXTEST(set_sys_state_reset) {
     r = again.call(7);
     REQUIRE(r.out.size() >= 1);
     CHECK_EQ(r.out[0], 0u);
+}
+
+// GetKeyCodeMap (7) and GetKeyCodeMap2 (9): the 0x1000-byte keyboard layout of the console's language. A key is a u16 of flags and one
+// UTF-16 character per level, from HID usage 4 (A) on; the header gives the number of u16s and of keys.
+NXTEST(set_key_code_map) {
+    nxsvc::Env env;
+    default_profile();
+    nxsvc::Session s = nxsvc::connect("set");
+    REQUIRE(s.valid());
+    std::vector<uint8_t> map(0x1000, 0xEE);
+    const auto word = [&](uint32_t usage, uint32_t n) {
+        uint32_t words;
+        std::memcpy(&words, &map[4], 4);
+        uint16_t v;
+        std::memcpy(&v, &map[0x40 + 2 * (words * (usage - 4) + n)], 2);
+        return v;
+    };
+    const auto ask = [&](uint32_t cmd, const char* language) {
+        config_set("system", "language", language);
+        services::profile_reload();
+        std::fill(map.begin(), map.end(), uint8_t{0xEE});
+        return s.call(cmd, nxsvc::Args().buf_b(map.data(), map.size())).result;
+    };
+    CHECK_EQ(ask(7, "en-US"), 0u);
+    uint32_t head[4];
+    std::memcpy(head, map.data(), sizeof head);
+    CHECK_EQ(head[0], 0x3000001u);
+    CHECK_EQ(head[1], 5u);
+    CHECK_EQ(head[2], 100u);
+    CHECK_EQ(head[3], 3u);
+    CHECK_EQ(word(0x04, 0), 0x1003u);          // A: a letter, with characters on AltGr too
+    CHECK_EQ(word(0x04, 1), u'a');
+    CHECK_EQ(word(0x04, 2), u'A');
+    CHECK_EQ(word(0x1F, 2), u'@');             // Shift + 2
+    CHECK_EQ(word(0x59, 0), 0x20FFu);          // the number pad's 1 needs Num Lock
+    CHECK_EQ(word(0x59, 1), 0u);
+    CHECK_EQ(word(0x59, 2), u'1');
+    CHECK_EQ(word(0x3A, 0), 0u);               // F1 writes nothing
+    CHECK_EQ(static_cast<unsigned>(map[0xFFF]), 0u);
+    CHECK_EQ(ask(9, "de"), 0u);
+    CHECK_EQ(word(0x1C, 1), u'z');             // QWERTZ
+    CHECK_EQ(word(0x14, 3), u'@');             // AltGr + Q
+    CHECK_EQ(ask(9, "fr"), 0u);
+    CHECK_EQ(word(0x04, 1), u'q');             // AZERTY
+    CHECK_EQ(ask(9, "ja"), 0u);
+    CHECK_EQ(word(0x04, 1), u'a');
+    CHECK_EQ(word(0x04, 3), u'\u3061');        // chi, the kana on A
+    default_profile();
 }

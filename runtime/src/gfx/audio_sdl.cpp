@@ -69,14 +69,17 @@ std::vector<OutputDevice> list_sdl_devices() {
     return out;
 }
 
-// [audio] device: "default" or a device's name (the settings page writes it). A device that is not there now: the system's default.
-SDL_AudioDeviceID chosen_device() {
+// [audio] device: "default" or a device's name (the settings page writes it). A device that is not there now: the system's default, and
+// *stand_in says so.
+SDL_AudioDeviceID chosen_device(bool* stand_in) {
+    *stand_in = false;
     const std::string want = config_get_str("audio", "device", "default");
     if (is_default_device(want)) return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     const Playback p = playback_devices();
     const int i = pick_device(p.names, want);
     if (i < 0) {
         NXLOG_W(kTag, "output device \"%s\" not found: using the system default", want.c_str());
+        *stand_in = true;
         return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     }
     NXLOG_I(kTag, "output device: %s", p.names[static_cast<size_t>(i)].c_str());
@@ -92,7 +95,8 @@ public:
         close_locked();
         if (!sample_rate || !channels) return false;
         if (!ensure_sdl_audio()) return false;
-        stream_ = open_stream(sample_rate, channels);
+        stream_ = open_stream(sample_rate, channels, &where_);
+        next_look_ = Clock::now() + kLookAgain;
         if (!stream_) {
             NXLOG_W(kTag, "SDL_OpenAudioDeviceStream(%u Hz, %u ch) failed: %s", sample_rate, channels, SDL_GetError());
             return false;
@@ -152,6 +156,18 @@ public:
     }
 
     bool has_device_clock() const override { return true; }
+
+    // SDL moves a stream on the system's default device along when that changes. One opened on a named device stays with it: once the device
+    // is gone the samples are thrown away.
+    bool lost() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!stream_ || reopening_ || (where_.dev == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !where_.stand_in)) return false;
+        if (Clock::now() < next_look_) return false;
+        next_look_ = Clock::now() + kLookAgain;
+        const Playback p = playback_devices();
+        return chosen_device_moved(p.names, config_get_str("audio", "device", "default"), where_.stand_in,
+                                   std::find(p.ids.begin(), p.ids.end(), where_.dev) != p.ids.end());
+    }
     const char* name() const override { return "sdl3"; }
 
     SinkStats stats() override {
@@ -171,16 +187,23 @@ private:
     using Clock = std::chrono::steady_clock;
     static constexpr auto kStallFirst = std::chrono::seconds(3), kStallMost = std::chrono::seconds(60);
 
-    static SDL_AudioStream* open_stream(uint32_t rate, uint32_t channels) {
+    static constexpr auto kLookAgain = std::chrono::seconds(2);
+    struct Where {
+        SDL_AudioDeviceID dev = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+        bool stand_in = false;        // the default device plays because the chosen one was not there
+    };
+
+    static SDL_AudioStream* open_stream(uint32_t rate, uint32_t channels, Where* where) {
         SDL_AudioSpec spec{};
         spec.format = SDL_AUDIO_S16;
         spec.channels = static_cast<int>(channels);
         spec.freq = static_cast<int>(rate);
-        const SDL_AudioDeviceID dev = chosen_device();
+        const SDL_AudioDeviceID dev = where->dev = chosen_device(&where->stand_in);
         SDL_AudioStream* s = SDL_OpenAudioDeviceStream(dev, &spec, nullptr, nullptr);
         if (!s && dev != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
             NXLOG_W(kTag, "the chosen output device does not open (%s): using the system default", SDL_GetError());
             s = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+            *where = {};              // it is there but does not open: no use looking for it
         }
         return s;
     }
@@ -195,13 +218,15 @@ private:
         stall_wait_ = std::min<Clock::duration>(stall_wait_ * 2, kStallMost);
         reopening_ = true;
         reopen_ = std::thread([this, old = stream_, rate = rate_, channels = channels_] {
-            SDL_AudioStream* fresh = open_stream(rate, channels);
+            Where where;
+            SDL_AudioStream* fresh = open_stream(rate, channels, &where);
             SDL_AudioStream* gone = fresh;
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (fresh && old && stream_ == old && rate_ == rate && channels_ == channels) {        // not closed or opened by the game meanwhile
                     gone = old;
                     stream_ = fresh;
+                    where_ = where;
                     started_ = false;
                     last_q_ = 0;
                     SDL_SetAudioStreamGain(stream_, effective_volume());
@@ -241,6 +266,8 @@ private:
     uint32_t rate_ = 0;
     uint32_t channels_ = 0;
     bool started_ = false;
+    Where where_;
+    Clock::time_point next_look_{};
     std::thread reopen_;
     bool reopening_ = false;
     uint32_t last_q_ = 0;

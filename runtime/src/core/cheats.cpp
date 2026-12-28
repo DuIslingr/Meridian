@@ -20,6 +20,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/game.h"
+#include "nxrt/host_path.h"
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
@@ -251,7 +252,7 @@ uint64_t apply_arith(uint32_t op, uint32_t width, uint64_t lhs, uint64_t rhs) {
 
 std::pair<std::string, uint64_t> read_main_exefs_info(const std::filesystem::path& exefs_dir) {
     std::error_code ec;
-    const std::filesystem::path main_p = exefs_dir / "main";
+    const std::filesystem::path main_p = host_path_any_case(exefs_dir / "main");
     if (!std::filesystem::is_regular_file(main_p, ec)) return {"", 0};
     std::ifstream in(main_p, std::ios::binary);
     if (!in) return {"", 0};
@@ -288,7 +289,7 @@ std::vector<std::filesystem::path> cheat_roots_for_mod(const std::filesystem::pa
              mod_dir / "contents" / app_id / "cheats",
              mod_dir / app_id / "cheats",
          }) {
-        if (std::filesystem::is_directory(cand, ec)) out.push_back(cand);
+        if (const std::filesystem::path p = host_path_any_case(cand); std::filesystem::is_directory(p, ec)) out.push_back(p);
     }
     return out;
 }

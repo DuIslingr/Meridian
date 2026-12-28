@@ -111,6 +111,7 @@ public:
 
     uint32_t queued_frames() override { return inner_->queued_frames(); }
     bool has_device_clock() const override { return inner_->has_device_clock(); }
+    bool lost() override { return inner_->lost(); }
     const char* name() const override { return name_.c_str(); }
 
     SinkStats stats() override {

@@ -17,6 +17,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/game.h"
+#include "nxrt/log.h"
 
 namespace nxrt::play {
 namespace {
@@ -1076,6 +1077,19 @@ std::string format_settings(const Settings& s) {
     return o;
 }
 
+// controls.ini is a file players pass on to each other (bindings, presets), so it cannot name a library to load: those paths come from the
+// player's own ini or the environment. A path left in the file is reported when it is not the one in force.
+static void take_library_paths_from_config(extras::UpscaleSettings& u, const std::string& path) {
+    const struct { const char* key; std::string* value; } libs[] = {{"fsr_dll", &u.fsr_dll}, {"dlss_dll", &u.dlss_dll}, {"xess_dll", &u.xess_dll}};
+    for (const auto& l : libs) {
+        const std::string mine = config_get_str("upscale", l.key, "");
+        if (!l.value->empty() && *l.value != mine)
+            NXLOG_W("play", "%s: [upscale] %s = %s is not used, since this file may come from somebody else; put it into %s or set %s", path.c_str(), l.key,
+                    l.value->c_str(), config_file_path().empty() ? "nxrt.ini" : config_file_path().c_str(), config_env_name("upscale", l.key).c_str());
+        *l.value = mine;
+    }
+}
+
 bool load_settings(const std::string& path, Settings* out, std::string* err) {
     namespace fs = std::filesystem;
     if (err) err->clear();
@@ -1107,6 +1121,7 @@ bool load_settings(const std::string& path, Settings* out, std::string* err) {
         if (err) *err = path + ": " + perr;
         return false;
     }
+    take_library_paths_from_config(s.extras.upscale, path);
     *out = s;
     return true;
 }

@@ -7,6 +7,7 @@
 #include "nxrt/abi.h"
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/memory.h"
 #include "nxrt/symbols.h"
 
 #ifdef _WIN32
@@ -23,6 +24,10 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#ifndef _WIN32
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 NXTEST_GROUP(crash)
 
@@ -351,11 +356,87 @@ NXTEST(child_access_violation_terminates_with_report) {
     check_report_sections(text);
     CHECK_MSG(has(text, "HOST EXCEPTION 0xC0000005"), "access violation header missing");
     CHECK_MSG(has(text, "writing address 0x0"), "writing address line missing");
+    CHECK_MSG(has(text, "guest memory map around the address"), "memory map missing");
     CHECK_MSG(has(text, "last guest function entered: f_7100001000"), "guest function not resolved");
     CHECK_MSG(has(text, "romfs:/test/a.pak"), "noted file missing");
     remove_temp(report);
     remove_temp(log);
 }
+
+// The map near an address and what happened there last: a block that was given back says so.
+NXTEST(memory_map_text_names_the_block_and_its_changes) {
+    namespace m = nxrt::mem;
+    constexpr uint64_t kAt = 0x3300000000ull;
+    m::vm_set(kAt, 0x4000, m::kMemAlias, 3);
+    m::vm_set(kAt + 0x1000, 0x1000, m::kMemFree, 0);
+    m::vm_set(kAt + 0x40000000, 0x1000, m::kMemHeap, 3);       // far away: not among the changes
+    const std::string t = m::vm_describe(kAt + 0x1800);
+    m::vm_set(kAt, 0x4000, m::kMemFree, 0);
+    m::vm_set(kAt + 0x40000000, 0x1000, m::kMemFree, 0);
+    CHECK_MSG(has(t, "    0x3300000000..0x3300001000 alias rw-"), t);
+    CHECK_MSG(has(t, "  > 0x3300001000..0x3300002000 free ---"), t);
+    const size_t list = t.find("last changes");
+    REQUIRE(list != std::string::npos);
+    const size_t gone = t.find("0x3300001000..0x3300002000 free", list), made = t.find("0x3300000000..0x3300004000 alias rw-", list);
+    CHECK_MSG(gone != std::string::npos && made != std::string::npos && gone < made, t);
+    CHECK_MSG(t.find("0x3340000000", list) == std::string::npos, t);
+}
+
+#ifndef _WIN32
+NXTEST_CHILD(crash_abort) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    nxrt::crash_install(o);
+    std::abort();
+}
+
+NXTEST_CHILD(crash_sent_signal) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    nxrt::crash_install(o);
+    NX_TRY {
+        const pid_t me = getpid();
+        if (const pid_t child = fork(); child == 0) {
+            kill(me, SIGSEGV);
+            _exit(0);
+        } else {
+            for (int i = 0; i < 100; i++) usleep(50000);
+        }
+    } NX_CATCH {
+        return 3;                                        // a sent signal is nobody's fault to catch
+    } NX_END_TRY;
+    return 3;
+}
+
+NXTEST_CHILD(crash_bad_pointer) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    nxrt::crash_install(o);
+    volatile uint64_t where = 0xDDDDDDDDDDDDDDD0ull;
+    return static_cast<int>(*reinterpret_cast<volatile uint64_t*>(where));
+}
+
+NXTEST(signals_are_reported_for_what_they_are) {
+    const struct { const char* mode; const char* says; } cases[] = {
+        {"crash_abort", "(Aborted), sent by this process"},
+        {"crash_sent_signal", "not a fault of this program"},
+        {"crash_bad_pointer", "an address no pointer can have"},
+    };
+    for (const auto& c : cases) {
+        const std::string report = temp_file("nxr"), log = temp_file("nxl");
+        DWORD code = 0;
+        CHECK_MSG(run_child(c.mode, report, log, code), "child did not finish within 30 s");
+        CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
+        const std::string text = read_file(report);
+        CHECK_MSG(has(text, c.says), std::string(c.mode) + ": " + text.substr(0, 400));
+        remove_temp(report);
+        remove_temp(log);
+    }
+}
+#endif
 
 NXTEST(child_guest_trap_terminates_and_logs) {
     const std::string report = temp_file("nxr");

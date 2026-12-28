@@ -261,6 +261,37 @@ NXTEST(journal_rename_directory_with_committed_children) {
     CHECK_EQ(read_all(v, "/b/sub/y"), std::string("Y"));
 }
 
+// What a power cut may leave: nothing is decided before the changed files and the folders that name them are on disk, and the marker does not
+// go before the folders that were changed are.
+NXTEST(journal_commit_reaches_the_disk_in_order) {
+    TempDir t("order");
+    Volume v(t.root("save"), true, false, 0);
+    CHECK_EQ(v.create_dir("/gone"), 0u);
+    CHECK(put(v, "/gone/x", "X"));
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(v.delete_file("/gone/x"), 0u);
+    CHECK_EQ(v.create_dir("/d"), 0u);
+    CHECK_EQ(v.create_dir("/d/e"), 0u);
+    CHECK(put(v, "/d/e/f", "F"));
+    std::vector<std::string> order;
+    Volume::record_disk_order_for_tests(&order);
+    const uint32_t r = v.commit();
+    Volume::record_disk_order_for_tests(nullptr);
+    CHECK_EQ(r, 0u);
+    std::string all;
+    for (const std::string& s : order) all += s + "\n";
+    const auto at = [&](const char* what, size_t from = 0) {
+        for (size_t i = from; i < order.size(); i++)
+            if (order[i] == what) return i;
+        return order.size();
+    };
+    const size_t decided = at("decided save.commit"), finished = at("finished save.commit");
+    CHECK_MSG(decided < finished && finished < order.size(), all);
+    for (const char* s : {"file f", "folder d", "folder e"}) CHECK_MSG(at(s) < decided, std::string(s) + " before the decision:\n" + all);
+    for (const char* s : {"folder save", "folder d", "folder e", "folder gone"})
+        CHECK_MSG(at(s, decided) < finished, std::string(s) + " before the end:\n" + all);
+}
+
 NXTEST(journal_crash_after_decision_rolls_forward) {
     TempDir t("crash1");
     {

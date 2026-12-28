@@ -42,6 +42,9 @@ public:
     // paces itself by the queue level (it keeps about 40 ms queued) instead of by the host clock, so a device that runs a little fast
     // or slow never overflows or starves the queue. The null sink has no clock.
     virtual bool has_device_clock() const { return false; }
+    // True once the device behind an open sink is gone (headphones unplugged), or the one [audio] device names is back after another had to
+    // stand in. The owner then closes the sink and opens a device again. Asked at every write, so it must be cheap.
+    virtual bool lost() { return false; }
     virtual const char* name() const = 0;
     // The counters above. The base class has no write path of its own, so by default it reports zeros.
     virtual SinkStats stats() { return {}; }

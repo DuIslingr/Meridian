@@ -8,6 +8,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <string.h>
+#include <unistd.h>
 #include "nxrt/win_compat.h"
 #endif
 
@@ -25,13 +27,14 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
 
 namespace nxrt {
 namespace kernel {
 // svc_memory.cpp: whether MapPhysicalMemory granted this guest page (diagnostic only).
-bool physical_page_granted(uint64_t addr);
+int physical_page_granted(uint64_t addr);   // 1, 0, or -1 when that cannot be told now
 }  // namespace kernel
 
 namespace {
@@ -39,6 +42,7 @@ namespace {
 constexpr DWORD kTrapCode = 0xE0000001u;
 constexpr DWORD kUntranslatedCode = 0xE0000002u;
 constexpr DWORD kGuestBreakCode = 0xE0000003u;   // svcBreak / svcReturnFromException (svc_thread.cpp)
+constexpr DWORD kSignalCode = 0xE0000004u;       // Linux: a signal somebody sent, or abort() (NXRT_EXCEPTION_SIGNAL, win_compat.h)
 constexpr size_t kMaxHostFrames = 32;
 constexpr int kMaxGuestFrames = 24;
 constexpr DWORD kOverflowWaitMs = 30000;
@@ -158,6 +162,7 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
     if (rec->ExceptionCode == kTrapCode) code_name = "GUEST TRAP";
     else if (rec->ExceptionCode == kUntranslatedCode) code_name = "UNTRANSLATED INSTRUCTION";
     else if (rec->ExceptionCode == kGuestBreakCode) code_name = "GUEST BREAK (svcBreak)";
+    else if (rec->ExceptionCode == kSignalCode) code_name = "SIGNAL";
     if (code_name) {
         appendf(out, "HOST EXCEPTION 0x%08lX (%s) at host address 0x%llx on thread %s (tid %lu)\n",
                 static_cast<unsigned long>(rec->ExceptionCode), code_name, static_cast<unsigned long long>(rip),
@@ -168,6 +173,14 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
                 static_cast<unsigned long>(tid));
     }
     appendf(out, "  in %s\n", symbols_describe(rip).c_str());
+#ifndef _WIN32
+    if (rec->ExceptionCode == kSignalCode && rec->NumberParameters >= 2) {
+        const int sig = static_cast<int>(rec->ExceptionInformation[0]);
+        const long from = static_cast<long>(rec->ExceptionInformation[1]);
+        if (from == static_cast<long>(getpid())) appendf(out, "  signal %d (%s), sent by this process: abort() or raise()\n", sig, strsignal(sig));
+        else appendf(out, "  signal %d (%s), sent by process %ld: not a fault of this program\n", sig, strsignal(sig), from);
+    }
+#endif
     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
         const ULONG_PTR kind = rec->ExceptionInformation[0];
         const char* what = kind == 0 ? "reading" : kind == 1 ? "writing" : kind == 8 ? "executing" : "accessing";
@@ -175,11 +188,14 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
         appendf(out, "  %s address 0x%llx", what, static_cast<unsigned long long>(bad));
         MEMORY_BASIC_INFORMATION hq{};
         const bool have_q = VirtualQuery(reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(bad)), &hq, sizeof hq) != 0;
+        const int granted = ::nxrt::kernel::physical_page_granted(bad);
         appendf(out, " (MapPhysicalMemory says %s; host: state 0x%lx protect 0x%lx base %p size 0x%llx)\n",
-                ::nxrt::kernel::physical_page_granted(bad) ? "granted" : "never granted",
+                granted > 0 ? "granted" : granted == 0 ? "never granted" : "nothing now, its table is in use",
                 have_q ? static_cast<unsigned long>(hq.State) : 0ul,
                 have_q ? static_cast<unsigned long>(hq.Protect) : 0ul, have_q ? hq.BaseAddress : nullptr,
                 have_q ? static_cast<unsigned long long>(hq.RegionSize) : 0ull);
+        if (bad == ~uint64_t{0}) out += "  (an address no pointer can have, often read from memory that was freed; the processor does not say which)\n";
+        else out += "guest memory map around the address:\n" + mem::vm_describe(bad);
     }
 
     // Last guest function: the lifted function whose host code contains the faulting instruction.
@@ -317,8 +333,10 @@ void emit(const std::string& text) {
     log_flush();
     const std::string path = g_path_given ? g_path : default_report_path();
     if (!path.empty()) write_file(path, text);
-    std::fwrite(text.data(), 1, text.size(), stderr);
-    std::fflush(stderr);
+    if (!log_holds_stderr()) {
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        std::fflush(stderr);
+    }
     if (g_on_report) g_on_report(text.c_str(), g_user);
 }
 

@@ -185,6 +185,37 @@ std::string read_setting_text(const ipc::Buffer& b) {
     return std::string(tmp);
 }
 
+// ---- keyboard layouts (GetKeyCodeMap) --------------------------------------------------------------------------------------------
+#include "key_code_map.inc"
+
+constexpr size_t kKeyCodeMapSize = 0x1000;            // nn::kpr::KeyCodeMap
+
+// The layout that goes with the console's language, by its place in kKeyLayouts.
+const KeyLayout& key_layout(Language l) {
+    static constexpr uint8_t of[] = {0, 1, 3, 7, 8, 5, 12, 11, 1, 9, 10, 13, 2, 4, 6, 12, 13, 9};
+    static_assert(sizeof of == kLanguageCount);
+    const uint32_t i = static_cast<uint32_t>(l);
+    return kKeyLayouts[i < kLanguageCount ? of[i] : 1];
+}
+
+uint32_t put_key_code_map(ipc::Request& req) {
+    const KeyLayout& k = key_layout(profile().language);
+    std::vector<uint8_t> map(kKeyCodeMapSize, 0);
+    const uint32_t head[4] = {k.levels, k.words, k.keys, k.altgr};
+    std::memcpy(map.data(), head, sizeof head);
+    for (size_t i = 0; i < sizeof kKeyUsages; ++i) {
+        const char f = k.flags[i];
+        if (f == '-') continue;
+        uint8_t* key = map.data() + 0x40 + size_t{k.words} * 2 * (kKeyUsages[i] - 4u);
+        const uint16_t flags = f == 'n' ? 0x20FF : static_cast<uint16_t>(0x1000 + (f >= 'a' ? 0x10 + (f - 'a') : f - '0'));
+        std::memcpy(key, &flags, 2);
+        for (uint32_t level = 0; level + 1 < k.words; ++level)
+            if (const char16_t c = k.text[level][i]; c != 1) std::memcpy(key + 2 + 2 * level, &c, 2);
+    }
+    buf_write(req.out_buf(0), map.data(), map.size());
+    return 0;
+}
+
 // ---- set (ISettingsServer) ------------------------------------------------------------------------------------------------------
 void setup_set(ipc::Service& s) {
     s.add_cmd(0, "GetLanguageCode", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
@@ -218,6 +249,9 @@ void setup_set(ipc::Service& s) {
         rsp.push<int32_t>(static_cast<int32_t>(kLanguageCount));
         return 0;
     });
+    // 9 is the same question of an SDK that knows the later languages (4.0.0+).
+    for (uint32_t id : {7u, 9u})
+        s.add_cmd(id, id == 7 ? "GetKeyCodeMap" : "GetKeyCodeMap2", [](ipc::Request& req, ipc::Response&) -> uint32_t { return put_key_code_map(req); });
     s.add_cmd(8, "GetQuestFlag", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
         rsp.push<uint8_t>(0);   // not a kiosk unit (Ryujinx answers false too)
         return 0;

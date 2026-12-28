@@ -12,6 +12,7 @@
 #include <system_error>
 #include <vector>
 
+#include "nxrt/config.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/input_source.h"
 #include "nxrt/render_quality.h"
@@ -1204,6 +1205,25 @@ NXTEST(extras_fsr3_and_dlss_paths_survive_a_save) {
     CHECK_EQ(r.extras.upscale.fsr_dll, std::string("C:\\Program Files\\AMD Tools\\amd_fidelityfx_vk.dll"));
     CHECK_EQ(r.extras.upscale.dlss_dll, std::string("D:\\games\\dlss = 3\\nvngx_dlss.dll"));
     CHECK(same_settings(s, r));
+}
+
+// controls.ini travels between players: it cannot name a library to load. The player's own ini can.
+NXTEST(library_paths_in_controls_ini_are_not_used) {
+    const std::filesystem::path dir = fresh_test_dir("libs");
+    const std::string path = (dir / "settings.ini").string();
+    write_file(dir / "settings.ini", "[upscale]\nmode = fsr3\nfsr_dll = C:\\other\\a.dll\ndlss_dll = \\\\host\\share\nxess_dll = x.dll\n");
+    nxrt::config_load_string("[upscale]\ndlss_dll = D:\\mine\n");
+    Settings s;
+    std::string err;
+    const bool ok = load_settings(path, &s, &err);
+    nxrt::config_clear();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    REQUIRE_MSG(ok, err);
+    CHECK(s.extras.upscale.mode == UpscaleMode::Fsr3);
+    CHECK_EQ(s.extras.upscale.fsr_dll, std::string());
+    CHECK_EQ(s.extras.upscale.dlss_dll, std::string("D:\\mine"));
+    CHECK_EQ(s.extras.upscale.xess_dll, std::string());
 }
 
 NXTEST(extras_numbers_round_trip_exactly) {

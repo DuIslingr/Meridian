@@ -43,6 +43,14 @@ void register_audio_out();   void audio_out_reset();   // audio_out.cpp   audout
 std::shared_ptr<ipc::Service> audio_out_manager();   std::shared_ptr<ipc::Service> audio_in_manager();   // for aud:u (Switch 2)
 void register_vi_nv();       void vi_nv_reset();       // vi_nv.cpp       vi:u (vi:m, vi:s), nvdrv (nvdrv:a, nvdrv:s)
 
+// power.cpp: the nn::apm::PerformanceConfiguration in effect, which the applet manager answers too.
+uint32_t apm_current_configuration();
+// vi_nv.cpp: the layers a movie maker draws in (never shown): opens one (its binder id, 0 when no layer is free), closes it, and the
+// IHOSBinderDriver they are reached through.
+uint32_t vi_offscreen_layer_open(uint64_t layer_id);
+void vi_offscreen_layer_close(uint64_t layer_id);
+std::shared_ptr<ipc::Service> vi_binder_driver();
+
 // album.cpp: caps:su (photos saved as PNG into the album folder), registered by register_misc().
 std::shared_ptr<ipc::Service> make_screenshot_app();
 // The album folder: [album] dir (default "album"), a relative path taken from the exe's folder.

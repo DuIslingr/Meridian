@@ -6,6 +6,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <sys/stat.h>
+#include <unistd.h>
 #include "nxrt/win_compat.h"
 #endif
 
@@ -21,7 +23,8 @@ namespace {
 
 constexpr size_t kMaxMessage = 2000;     // longer messages are cut to this many bytes and get "..."
 constexpr size_t kFormatBuffer = 4096;   // vsnprintf target; anything longer is cut anyway
-constexpr unsigned kFlushEvery = 100;    // lines between flushes for Info and below
+constexpr unsigned kFlushEvery = 100;    // Info and below: flushed after this many lines, or ...
+constexpr double kFlushSeconds = 1.0;    // ... with the first line this long after the last flush
 constexpr char kLevelLetters[] = "EWIDT";
 constexpr int kLevelCount = 5;
 
@@ -38,6 +41,8 @@ bool g_to_stderr = true;
 bool g_stderr_all = false;
 uint64_t g_counts[kLevelCount] = {};
 unsigned g_since_flush = 0;
+double g_last_flush = 0;    // seconds_since_init_locked() then
+bool g_stderr_is_log = false;   // take_unseen_stderr
 long long g_freq = 1;
 long long g_t0 = 0;         // QueryPerformanceCounter at log_init
 
@@ -49,6 +54,7 @@ struct Resolved {
     bool to_stderr;
     bool stderr_all;
     bool keep_previous;
+    bool take_stderr;
 };
 
 // Final settings: env > [log] config keys > options. Reads config, so it must be called without g_mu held.
@@ -70,6 +76,7 @@ Resolved resolve(const LogOptions& opt) {
         std::string lv = config_get_str("log", "level");
         r.level = log_parse_level(lv.c_str(), r.level);
     }
+    r.take_stderr = config_get_bool("log", "driver_messages", true);
     return r;
 }
 
@@ -88,6 +95,24 @@ void rotate_previous(const std::string& path) {
     std::rename(path.c_str(), previous_name(path, 1).c_str());
 }
 
+// A game started from a launcher or a desktop entry often has stderr on /dev/null, where a graphics driver's last words are lost (RADV says
+// there why the device was lost). Such a stderr is joined to the log file. One that somebody can see stays as it is.
+void take_unseen_stderr(bool wanted) {
+#ifndef _WIN32
+    static dev_t joined_dev;
+    static ino_t joined_ino;
+    struct stat err {}, null {};
+    const bool unseen = fstat(STDERR_FILENO, &err) != 0 ||
+                        (stat("/dev/null", &null) == 0 && S_ISCHR(err.st_mode) && err.st_rdev == null.st_rdev);
+    g_stderr_is_log = g_stderr_is_log && !unseen && err.st_dev == joined_dev && err.st_ino == joined_ino;   // still the last log's file
+    if (!wanted || !g_file || !(unseen || g_stderr_is_log)) return;
+    g_stderr_is_log = dup2(fileno(g_file), STDERR_FILENO) >= 0;      // one file position for both, so neither overwrites the other
+    if (g_stderr_is_log && fstat(STDERR_FILENO, &err) == 0) joined_dev = err.st_dev, joined_ino = err.st_ino;
+#else
+    (void)wanted;
+#endif
+}
+
 // Applies resolved settings: closes the old file, resets counters, opens the new file.
 void apply(const Resolved& r, bool only_if_uninit) {
     std::lock_guard<std::recursive_mutex> g(g_mu);
@@ -102,6 +127,7 @@ void apply(const Resolved& r, bool only_if_uninit) {
     g_stderr_all = r.stderr_all;
     std::memset(g_counts, 0, sizeof g_counts);
     g_since_flush = 0;
+    g_last_flush = 0;
 
     LARGE_INTEGER freq{}, now{};
     QueryPerformanceFrequency(&freq);
@@ -118,6 +144,7 @@ void apply(const Resolved& r, bool only_if_uninit) {
             std::fprintf(stderr, "nxrt: cannot open log file '%s'\n", r.path.c_str());
         }
     }
+    take_unseen_stderr(r.take_stderr);
     g_inited.store(true, std::memory_order_release);
 }
 
@@ -148,6 +175,11 @@ void log_shutdown() {
 void log_flush() {
     std::lock_guard<std::recursive_mutex> g(g_mu);
     if (g_file) std::fflush(g_file);
+}
+
+bool log_holds_stderr() {
+    std::lock_guard<std::recursive_mutex> g(g_mu);
+    return g_stderr_is_log;
 }
 
 void log_set_level(LogLevel l) { g_level.store(static_cast<int>(l), std::memory_order_relaxed); }
@@ -235,7 +267,8 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
 
     std::lock_guard<std::recursive_mutex> g(g_mu);
     char prefix[256];
-    std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", seconds_since_init_locked(), kLevelLetters[li],
+    const double at = seconds_since_init_locked();
+    std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", at, kLevelLetters[li],
                   static_cast<unsigned long>(GetCurrentThreadId()), t_name[0] ? t_name : "-");
     std::string line = prefix;
     line += tag ? tag : "";
@@ -246,12 +279,13 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
     if (g_file) {
         std::fwrite(line.data(), 1, line.size(), g_file);
         std::fputc('\n', g_file);
-        if (li <= static_cast<int>(LogLevel::Warn) || ++g_since_flush >= kFlushEvery) {
+        if (li <= static_cast<int>(LogLevel::Warn) || ++g_since_flush >= kFlushEvery || at - g_last_flush >= kFlushSeconds) {
             std::fflush(g_file);
             g_since_flush = 0;
+            g_last_flush = at;
         }
     }
-    if (g_to_stderr && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
+    if (g_to_stderr && !g_stderr_is_log && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
         std::fprintf(stderr, "%s\n", line.c_str());
     }
     if (g_sink) g_sink(l, line.c_str(), g_sink_user);

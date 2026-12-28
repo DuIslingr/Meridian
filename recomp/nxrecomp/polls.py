@@ -7,7 +7,7 @@
 As C++ this is a loop that reads the same plain variable again and again, and a compiler may assume that no other thread writes it and that
 the loop ends: clang read the word once and went on, so the game's thread did not wait at all. A load inside a loop therefore reads through a
 volatile pointer (rdv32 and so on, nxrecomp/ctx.h) when its address does not move on from one pass to the next. The loads of a loop that walks
-over memory stay as they are.
+over memory stay as they are, also when a loop around it walks over the same memory again: no compiler keeps a whole array in registers.
 
 That such loops need care: mario-tennis-fever-recomp's and TotK Recomp's spin_waits.py, which look for them for the scheduler's sake.
 """
@@ -35,7 +35,7 @@ def loop_body(head, back, preds):
             if p not in body:
                 body.add(p)
                 todo.append(p)
-    return sorted(body)
+    return body
 
 
 def moving(head, body, succ, acc):
@@ -81,11 +81,14 @@ def rewrite(pcs, stmts):
         for t in out:
             preds[t].append(i)
     acc = [accesses(s) for s in stmts]
-    waits = set()
+    loops = {}
     for head, back in backs:
-        body = loop_body(head, back, preds)
-        loads = [i for i in body if i not in waits and LOAD.search(stmts[i])]
+        loops.setdefault(head, set()).update(loop_body(head, back, preds))
+    waits, seen = set(), set()
+    for head, body in sorted(loops.items(), key=lambda kv: len(kv[1])):    # the innermost loop around a load decides
+        loads = [i for i in body if i not in seen and LOAD.search(stmts[i])]
+        seen.update(body)
         if loads:
-            move = moving(head, body, succ, acc)
+            move = moving(head, sorted(body), succ, acc)
             waits.update(i for i in loads if not acc[i][0] & move)
     return [LOAD.sub(r'rdv\1(', s) if i in waits else s for i, s in enumerate(stmts)]

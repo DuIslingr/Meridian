@@ -54,6 +54,7 @@ Uid local_uid() {
 struct AccState {
     std::mutex mu;
     std::vector<Uid> opened;
+    bool context_stored = false;   // StoreOpenContext was called: the open user is kept for the program that is started next
 };
 AccState& state() {
     static AccState s;
@@ -160,27 +161,46 @@ std::shared_ptr<ipc::Service> make_license_async_context() {
     return s;
 }
 
-// nn::account::baas::IManagerForApplication: CheckAvailability (0), GetAccountId (1), EnsureIdTokenCacheAsync (2).
+// What nn::account::baas::IManagerForApplication and IManagerForSystemService share: CheckAvailability (0), GetAccountId (1),
+// EnsureIdTokenCacheAsync (2) and the two LoadIdTokenCache.
 // The local user has no network service account. GetAccountId answers the id ScarletNX and Ryujinx make for a user (uid[0] ^ uid[1]);
 // the network calls behind it fail (EnsureIdTokenCacheAsync's context).
+void add_manager_shared(ipc::Service& s, const Uid& u) {
+    s.add_cmd(0, "CheckAvailability", [](ipc::Request&, ipc::Response&) -> uint32_t { return 0; });
+    s.add_cmd(1, "GetAccountId", [u](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+        rsp.push<uint64_t>(u.hi ^ u.lo);
+        return 0;
+    });
+    s.add_cmd(2, "EnsureIdTokenCacheAsync", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+        rsp.push_object(make_async_context());
+        return 0;
+    });
+    // LoadIdTokenCache (3: the deprecated one on 19.0.0+, 4: the current one; nn::account::LoadNetworkServiceAccountIdTokenCache uses
+    // vtable slot 0x40 = cmd 4). There is no token: 124-200 NetworkServiceAccountRegistrationRequired, which the SDK wrapper hands
+    // back to the game (sdk 0x7500189ed0, no abort).
+    for (uint32_t id : {3u, 4u}) {
+        s.add_cmd(id, id == 3 ? "LoadIdTokenCacheDeprecated" : "LoadIdTokenCache",
+                  [](ipc::Request&, ipc::Response&) -> uint32_t { return kNsaRegistrationRequired; });
+    }
+}
+
 std::shared_ptr<ipc::Service> make_manager(const Uid& u) {
     return make_iface("IManagerForApplication", [u](ipc::Service& s) {
-        s.add_cmd(0, "CheckAvailability", [](ipc::Request&, ipc::Response&) -> uint32_t { return 0; });
-        s.add_cmd(1, "GetAccountId", [u](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+        add_manager_shared(s, u);
+        // GetNintendoAccountUserResourceCacheForApplication: no Nintendo Account is linked, so NasUserBaseForApplication (0x68 bytes) and the
+        // second buffer are zeros; the id is the one GetAccountId gives (Ryujinx and ScarletNX answer the same).
+        s.add_cmd(130, "GetNintendoAccountUserResourceCacheForApplication", [u](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            for (const std::vector<ipc::Buffer>* list : {&req.b, &req.c})
+                for (const ipc::Buffer& b : *list)
+                    if (b.addr && b.size) std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(b.addr)), 0, static_cast<size_t>(b.size));
             rsp.push<uint64_t>(u.hi ^ u.lo);
             return 0;
         });
-        s.add_cmd(2, "EnsureIdTokenCacheAsync", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-            rsp.push_object(make_async_context());
+        s.add_cmd(160, "StoreOpenContext", [](ipc::Request&, ipc::Response&) -> uint32_t {
+            std::lock_guard<std::mutex> lk(state().mu);
+            state().context_stored = true;
             return 0;
         });
-        // LoadIdTokenCache (3: the deprecated one on 19.0.0+, 4: the current one; nn::account::LoadNetworkServiceAccountIdTokenCache uses
-        // vtable slot 0x40 = cmd 4). There is no token: 124-200 NetworkServiceAccountRegistrationRequired, which the SDK wrapper hands
-        // back to the game (sdk 0x7500189ed0, no abort).
-        for (uint32_t id : {3u, 4u}) {
-            s.add_cmd(id, id == 3 ? "LoadIdTokenCacheDeprecated" : "LoadIdTokenCache",
-                      [](ipc::Request&, ipc::Response&) -> uint32_t { return kNsaRegistrationRequired; });
-        }
         // 170 LoadNetworkServiceLicenseKindAsync / EnsureIdTokenCacheForOnlinePlayAsync (nn::account::LoadNetworkServiceLicenseInfoAsync,
         // slot 0x60): an async context that is done and failed like the others, so the game reads "no Switch Online licence".
         s.add_cmd(170, "LoadNetworkServiceLicenseKindAsync", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
@@ -188,6 +208,28 @@ std::shared_ptr<ipc::Service> make_manager(const Uid& u) {
             return 0;
         });
     });
+}
+
+// The users whose open context a program stored for the next one: none until StoreOpenContext. A program that finds one here was started by
+// another program of its title and goes on with that session.
+uint32_t list_stored_users(ipc::Request& req, ipc::Response&) {
+    std::vector<Uid> stored;
+    {
+        std::lock_guard<std::mutex> lk(state().mu);
+        if (state().context_stored) stored = state().opened;
+    }
+    write_user_list(req, stored);
+    return 0;
+}
+
+// nn::account::ProfileDigest: 16 bytes that change when the profile does. How the console makes them is not known; here two FNV-1a hashes.
+void push_profile_digest(ipc::Response& rsp, const Uid& u) {
+    ipc::Response base;
+    push_profile_base(base, u);
+    for (uint64_t h : {0xCBF29CE484222325ull, 0x84222325CBF29CE4ull}) {
+        for (uint8_t b : base.out) h = (h ^ b) * 0x100000001B3ull;
+        rsp.push<uint64_t>(h);
+    }
 }
 
 // Commands both acc:u0 and acc:u1 answer with the same ids and meaning in Switchbrew's tables.
@@ -224,6 +266,14 @@ void add_shared(ipc::Service& s, bool system_side) {
         rsp.push_object(make_profile(u));
         return 0;
     });
+    s.add_cmd(6, "GetProfileDigest", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+        const Uid u = arg_uid(req, 0);
+        if (u.null()) return res(124, 20);
+        if (!user_exists(u)) return res(124, 100);
+        push_profile_digest(rsp, u);
+        return 0;
+    });
+    s.add_cmd(60, "ListOpenContextStoredUsers", list_stored_users);   // 5.0.0 to 5.1.0; 131 on acc:u0 since
     s.add_cmd(50, "IsUserRegistrationRequestPermitted", [system_side](ipc::Request&, ipc::Response& rsp) -> uint32_t {
         rsp.push<uint8_t>(system_side ? 1 : 0);   // the application may not register users; the system service may (Ryujinx)
         return 0;
@@ -256,6 +306,16 @@ uint32_t get_baas_manager(ipc::Request& req, ipc::Response& rsp) {
     return 0;
 }
 
+// acc:u1 102: an IManagerForSystemService. Its commands 0 to 4 are the application's; the caches of the linked account (130 on) are not
+// answered, as there is no account.
+uint32_t get_baas_system_manager(ipc::Request& req, ipc::Response& rsp) {
+    const Uid u = arg_uid(req, 0);
+    if (u.null()) return res(124, 20);
+    if (!user_exists(u)) return res(124, 100);
+    rsp.push_object(make_iface("IManagerForSystemService", [u](ipc::Service& s) { add_manager_shared(s, u); }));
+    return 0;
+}
+
 void setup_app(ipc::Service& s) {
     add_shared(s, false);
     // Accepted and ignored: the application's init call (InitializeApplicationInfo / V0 / V2 take the pid, Switchbrew).
@@ -268,15 +328,7 @@ void setup_app(ipc::Service& s) {
     s.add_cmd(160, "InitializeApplicationInfoV2", accept);   // newer SDKs' init call (Switchbrew: same pid input)
     s.add_cmd(101, "GetBaasAccountManagerForApplication", get_baas_manager);
     s.add_cmd(130, "LoadOpenContext", get_baas_manager);
-    s.add_cmd(131, "ListOpenContextStoredUsers", [](ipc::Request& req, ipc::Response&) -> uint32_t {
-        std::vector<Uid> open;
-        {
-            std::lock_guard<std::mutex> lk(state().mu);
-            open = state().opened;
-        }
-        write_user_list(req, open);
-        return 0;
-    });
+    s.add_cmd(131, "ListOpenContextStoredUsers", list_stored_users);
     s.add_cmd(141, "ListQualifiedUsers", [](ipc::Request& req, ipc::Response&) -> uint32_t {
         write_user_list(req, {local_uid()});
         return 0;
@@ -294,6 +346,11 @@ void setup_sys(ipc::Service& s) {
         write_user_list(req, {local_uid()});
         return 0;
     });
+    s.add_cmd(102, "GetBaasAccountManagerForSystemService", get_baas_system_manager);
+    s.add_cmd(401, "GetPinCodeLength", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {   // 18.0.0+: the user has no PIN code
+        rsp.push<uint32_t>(0);
+        return 0;
+    });
 }
 
 }  // namespace
@@ -306,6 +363,7 @@ void register_acc() {
 void acc_reset() {
     std::lock_guard<std::mutex> lk(state().mu);
     state().opened.assign(1, local_uid());
+    state().context_stored = false;
 }
 
 namespace accapi {

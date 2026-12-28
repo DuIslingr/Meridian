@@ -3,6 +3,7 @@
 // written out from Switchbrew's acc tables and error list (0x287C = 124-20 ResultInvalidUserId, 0x407C = 124-32, 0xC87C = 124-100)
 // and from the layouts in docs/S3c.md; the single user is the default [account] uid, hi 1 and lo 0x4d50525265636f6d, whose bytes
 // are written here by hand (hi first, each little-endian; see the comment at the top of src/services/acc.cpp).
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -297,4 +298,69 @@ NXTEST(acc_unknown_command_is_stub) {
     // command 0x7777 is not in the table: the framework's stub answer
     nxsvc::Reply r = s.call(0x7777);
     CHECK_EQ(r.result, kernel::kStubService);
+}
+
+NXTEST(acc_profile_digest_and_stored_context) {
+    nxsvc::Env env;
+    fresh_profile();
+    nxsvc::Session s = nxsvc::connect("acc:u0");
+    REQUIRE(s.valid());
+    // GetProfileDigest (6): 16 bytes, the same as long as the profile is; the id is checked as GetProfile's is
+    nxsvc::Reply a = s.call(6, Args().bytes(kLocalUid, 16));
+    CHECK(a.ok());
+    REQUIRE(a.out.size() >= 16);
+    const std::vector<uint8_t> digest(a.out.begin(), a.out.begin() + 16);
+    CHECK(digest != std::vector<uint8_t>(16, 0));
+    nxsvc::Reply b = s.call(6, Args().bytes(kLocalUid, 16));
+    CHECK(std::vector<uint8_t>(b.out.begin(), b.out.begin() + 16) == digest);
+    CHECK_EQ(s.call(6, Args().bytes(kNullUid, 16)).result, 0x287Cu);
+    CHECK_EQ(s.call(6, Args().bytes(kOtherUid, 16)).result, 0xC87Cu);
+    config_set("account", "nickname", "Somebody");
+    services::profile_reload();
+    b = s.call(6, Args().bytes(kLocalUid, 16));
+    CHECK(std::vector<uint8_t>(b.out.begin(), b.out.begin() + 16) != digest);
+    // ListOpenContextStoredUsers (131, 60 on 5.x): nobody until the program stores its open context (IManagerForApplication 160)
+    for (uint32_t cmd : {60u, 131u}) {
+        uint8_t buf[0xA0];
+        std::memset(buf, 0xEE, sizeof buf);
+        CHECK(s.call(cmd, Args().buf_c(buf, 0xA0)).ok());
+        CHECK(std::memcmp(buf, kNullUid, 16) == 0);
+    }
+    nxsvc::Session mgr = s.sub(s.call(101, Args().bytes(kLocalUid, 16)));
+    REQUIRE(mgr.valid());
+    CHECK(mgr.call(160).ok());
+    for (uint32_t cmd : {60u, 131u}) {
+        uint8_t buf[0xA0];
+        std::memset(buf, 0xEE, sizeof buf);
+        CHECK(s.call(cmd, Args().buf_c(buf, 0xA0)).ok());
+        CHECK(std::memcmp(buf, kLocalUid, 16) == 0);
+        CHECK(std::memcmp(buf + 16, kNullUid, 16) == 0);
+    }
+    // GetNintendoAccountUserResourceCacheForApplication (130): nothing linked, so zeros, and the account id
+    uint8_t base[0x68], extra[0x40];
+    std::memset(base, 0xEE, sizeof base);
+    std::memset(extra, 0xEE, sizeof extra);
+    nxsvc::Reply r = mgr.call(130, Args().buf_c(base, sizeof base).buf_b(extra, sizeof extra));
+    CHECK(r.ok());
+    CHECK_EQ(r.get<uint64_t>(0), 0x4D50525265636F6Cull);
+    CHECK(std::all_of(std::begin(base), std::end(base), [](uint8_t v) { return v == 0; }));
+    CHECK(std::all_of(std::begin(extra), std::end(extra), [](uint8_t v) { return v == 0; }));
+    fresh_profile();
+}
+
+NXTEST(acc_u1_system_commands) {
+    nxsvc::Env env;
+    fresh_profile();
+    nxsvc::Session sys = nxsvc::connect("acc:u1");
+    REQUIRE(sys.valid());
+    // GetBaasAccountManagerForSystemService (102): an interface with the application's GetAccountId (1)
+    nxsvc::Session mgr = sys.sub(sys.call(102, Args().bytes(kLocalUid, 16)));
+    REQUIRE(mgr.valid());
+    CHECK_EQ(mgr.call(1).get<uint64_t>(0), 0x4D50525265636F6Cull);
+    CHECK_EQ(sys.call(102, Args().bytes(kOtherUid, 16)).result, 0xC87Cu);
+    // GetPinCodeLength (401): no PIN code
+    nxsvc::Reply r = sys.call(401);
+    CHECK(r.ok());
+    CHECK(r.out.size() >= 4);
+    CHECK_EQ(r.get<uint32_t>(0), 0u);
 }

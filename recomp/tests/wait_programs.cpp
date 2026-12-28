@@ -26,14 +26,14 @@ int main() {
     using namespace std::chrono_literals;
     for (const auto& w : kWaits) {
         alignas(16) static uint32_t word[4];
-        static uint32_t* pointer = word;
+        static uint32_t* pointer[2] = {word, word};
         std::atomic_ref<uint32_t> flag(word[0]);
         flag = 0;
         std::atomic<int> state{0};
         std::thread guest([&] {
             Ctx c{};
             c.x[1] = reinterpret_cast<uint64_t>(word);
-            c.x[2] = reinterpret_cast<uint64_t>(&pointer);
+            c.x[2] = reinterpret_cast<uint64_t>(pointer);
             state = 1;
             w.run(&c);
             state = (c.x[0] & 1) ? 2 : 3;
