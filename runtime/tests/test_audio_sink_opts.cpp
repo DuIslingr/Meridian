@@ -262,6 +262,42 @@ NXTEST(list_output_devices_does_not_crash) {
     CHECK(second.size() < 4096);
 }
 
+namespace { bool g_plugged = true; }
+
+// The device goes away while the game plays: a null sink stands in, and the next device found takes over.
+NXTEST(a_device_that_is_unplugged_is_replaced) {
+    struct Device : nxrt::audio::NullSink {
+        bool open(uint32_t r, uint32_t c) override { return g_plugged && NullSink::open(r, c); }
+        bool lost() override { return !g_plugged; }
+        const char* name() const override { return "test device"; }
+    };
+    static int asked = 0;
+    asked = 0, g_plugged = true;
+    nxrt::config_clear();
+    nxrt::audio::set_sink(nullptr);
+    nxrt::audio::set_device_retry_for_test(3600000);
+    nxrt::audio::set_device_sink_factory([]() -> std::shared_ptr<nxrt::audio::AudioSink> {
+        asked++;
+        return std::make_shared<Device>();
+    });
+    const auto first = nxrt::audio::sink();
+    CHECK_EQ(std::string(first->name()), std::string("test device"));
+    CHECK(nxrt::audio::sink() == first);
+    g_plugged = false;
+    CHECK_EQ(std::string(nxrt::audio::sink()->name()), std::string("null"));
+    CHECK_EQ(asked, 2);                         // looked for another at once
+    nxrt::audio::sink();
+    CHECK_EQ(asked, 2);                         // then only now and then
+    g_plugged = true;
+    nxrt::audio::set_device_retry_for_test(0);
+    const auto second = nxrt::audio::sink();
+    CHECK_EQ(std::string(second->name()), std::string("test device"));
+    CHECK(second != first);
+    nxrt::audio::set_device_sink_factory(nullptr);
+    nxrt::audio::set_device_retry_for_test(3000);
+    nxrt::audio::set_sink(nullptr);
+}
+
 // No output device when the game starts, and one that appears later (headphones, a sound server that starts late).
 NXTEST(a_device_that_appears_later_is_used) {
     struct Device : nxrt::audio::NullSink {

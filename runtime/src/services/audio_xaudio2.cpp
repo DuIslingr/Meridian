@@ -36,6 +36,7 @@ namespace {
 // the voice, so the pool holds far more buffers than the queue normally needs.
 constexpr uint32_t kSlots = 64;          // buffers in the pool
 constexpr uint32_t kSlotFrames = 1024;   // frames per buffer (about 21 ms at 48 kHz)
+constexpr auto kLookAgain = std::chrono::seconds(5);   // between two looks for the chosen device while the default one stands in
 constexpr UINT32 kMaxQueued = 60;        // beyond this many queued buffers write() drops the new frames (below XAUDIO2_MAX_QUEUED_BUFFERS)
 
 // KSDATAFORMAT_SUBTYPE_PCM (ksmedia.h), spelled out so the link needs no ksguid.lib.
@@ -67,15 +68,22 @@ void log_devices(const std::vector<OutputDevice>& devices) {
 
 // The endpoint [audio] device asks for. "default" (or empty) is the default endpoint (empty id). Otherwise an exact endpoint id
 // wins, then the first endpoint whose friendly name contains the text (ASCII case-insensitive). No match: a warning and the default.
-std::wstring pick_device(const std::vector<OutputDevice>& devices, const std::string& want) {
-    if (want.empty() || lower_ascii(want) == "default") return {};
+const OutputDevice* find_device(const std::vector<OutputDevice>& devices, const std::string& want) {
     for (const OutputDevice& d : devices) {
-        if (to_utf8(d.id) == want) return d.id;
+        if (to_utf8(d.id) == want) return &d;
     }
     const std::string needle = lower_ascii(want);
     for (const OutputDevice& d : devices) {
-        if (lower_ascii(d.name).find(needle) != std::string::npos) return d.id;
+        if (lower_ascii(d.name).find(needle) != std::string::npos) return &d;
     }
+    return nullptr;
+}
+
+bool is_default_device(const std::string& want) { return want.empty() || lower_ascii(want) == "default"; }
+
+std::wstring pick_device(const std::vector<OutputDevice>& devices, const std::string& want) {
+    if (is_default_device(want)) return {};
+    if (const OutputDevice* d = find_device(devices, want)) return d->id;
     NXLOG_W("audio", "xaudio2: [audio] device = %s matches no active output device; using the default device", want.c_str());
     return {};
 }
@@ -89,6 +97,7 @@ public:
     uint32_t write(const int16_t* pcm, uint32_t frames) override;
     uint32_t queued_frames() override;
     bool has_device_clock() const override { return true; }   // SamplesPlayed is the device's own clock
+    bool lost() override;
     const char* name() const override { return "xaudio2"; }
     SinkStats stats() override;
 
@@ -118,6 +127,16 @@ private:
         }
     };
 
+    // XAudio2 calls OnCriticalError when the engine cannot go on: the endpoint is gone and every voice is dead.
+    struct EngineCallback final : IXAudio2EngineCallback {
+        std::atomic<bool> failed{false};
+        void STDMETHODCALLTYPE OnProcessingPassStart() noexcept override {}
+        void STDMETHODCALLTYPE OnProcessingPassEnd() noexcept override {}
+        void STDMETHODCALLTYPE OnCriticalError(HRESULT error) noexcept override {
+            if (!failed.exchange(true)) NXLOG_W("audio", "xaudio2: the output device failed (0x%08lx)", static_cast<unsigned long>(error));
+        }
+    };
+
     void release_slot(uint32_t idx);
     void on_pass_start(UINT32 bytes_required) noexcept;
     void note_queued(uint32_t buffers) noexcept;
@@ -130,6 +149,9 @@ private:
     IXAudio2MasteringVoice* master_ = nullptr;
     IXAudio2SourceVoice* source_ = nullptr;
     Callback callback_;
+    EngineCallback engine_callback_;
+    bool stand_in_ = false;           // the default device plays because the chosen one was not there
+    std::chrono::steady_clock::time_point next_look_{};   // when to look for the chosen one again
     bool com_owned_ = false;          // this sink called CoInitializeEx successfully and must balance it
     DWORD com_thread_ = 0;            // the thread that did, so CoUninitialize runs there
     uint32_t channels_ = 0;
@@ -183,9 +205,15 @@ bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
         return false;
     }
 
+    engine_callback_.failed.store(false);
+    engine_->RegisterForCallbacks(&engine_callback_);
+
     const std::vector<OutputDevice> devices = list_output_devices();
     log_devices(devices);
-    const std::wstring device_id = pick_device(devices, config_get_str("audio", "device", "default"));
+    const std::string want = config_get_str("audio", "device", "default");
+    const std::wstring device_id = pick_device(devices, want);
+    stand_in_ = device_id.empty() && !is_default_device(want);
+    next_look_ = std::chrono::steady_clock::now() + kLookAgain;
     auto create_master = [this](const wchar_t* id) {
         return engine_->CreateMasteringVoice(&master_, XAUDIO2_DEFAULT_CHANNELS, XAUDIO2_DEFAULT_SAMPLERATE, 0, id, nullptr,
                                              AudioCategory_GameEffects);
@@ -272,6 +300,14 @@ void XAudio2Sink::close() {
     }
 }
 
+bool XAudio2Sink::lost() {
+    if (!engine_) return false;                              // closed, or never opened
+    if (engine_callback_.failed.load()) return true;
+    if (!stand_in_ || std::chrono::steady_clock::now() < next_look_) return false;
+    next_look_ = std::chrono::steady_clock::now() + kLookAgain;
+    return find_device(list_output_devices(), config_get_str("audio", "device", "default")) != nullptr;
+}
+
 void XAudio2Sink::teardown() {
     if (master_) {
         master_->DestroyVoice();
@@ -346,6 +382,7 @@ uint32_t XAudio2Sink::submit(const int16_t* pcm, uint32_t frames) {
         buf.pContext = reinterpret_cast<void*>(static_cast<uintptr_t>(idx));
         const HRESULT hr = source_->SubmitSourceBuffer(&buf);
         if (FAILED(hr)) {
+            if (hr == XAUDIO2_E_DEVICE_INVALIDATED) engine_callback_.failed.store(true);
             release_slot(idx);
             break;
         }

@@ -25,4 +25,10 @@ inline int pick_device(const std::vector<std::string>& names, const std::string&
     return -1;
 }
 
+// Whether a sink should open again. `stand_in`: the default device plays because the one `want` names was not there, so the sink moves once
+// `names` has it. Otherwise it plays on the chosen device and moves when that is not `present` any more.
+inline bool chosen_device_moved(const std::vector<std::string>& names, const std::string& want, bool stand_in, bool present) {
+    return stand_in ? !is_default_device(want) && pick_device(names, want) >= 0 : !present;
+}
+
 }  // namespace nxrt::audio

@@ -242,6 +242,16 @@ NXTEST(output_device_by_name) {
     CHECK_EQ(nxrt::audio::pick_device(names, "Speakers"), -1);
 }
 
+// A sink on a named device opens again when that is unplugged; the default device that stood in gives way when it is back.
+NXTEST(output_device_unplugged_and_back) {
+    const std::vector<std::string> with = {"HDMI", "USB Headset"}, without = {"HDMI"};
+    CHECK(!nxrt::audio::chosen_device_moved(with, "headset", false, true));
+    CHECK(nxrt::audio::chosen_device_moved(without, "headset", false, false));
+    CHECK(!nxrt::audio::chosen_device_moved(without, "headset", true, false));
+    CHECK(nxrt::audio::chosen_device_moved(with, "headset", true, false));
+    CHECK(!nxrt::audio::chosen_device_moved(with, "default", true, false));
+}
+
 NXTEST(output_devices_are_listed_and_a_missing_one_falls_back) {
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");   // no sound
     nxrt::audio::ensure_sdl_audio_sink_registered();

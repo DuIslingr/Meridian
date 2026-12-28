@@ -106,6 +106,12 @@ void set_device_sink_factory(std::function<std::shared_ptr<AudioSink>()> make) {
 
 std::shared_ptr<AudioSink> sink() {
     std::unique_lock<std::mutex> lk(g_mu);
+    if (g_sink && g_sink->lost()) {
+        NXLOG_W("audio", "the output device of %s is gone or another one was chosen: opening a device again", g_sink->name());
+        g_sink->close();
+        g_sink = g_stand_in = std::make_shared<NullSink>();   // it paces the game while there is none
+        g_next_try = {};
+    }
     if (!g_sink) {
         std::shared_ptr<AudioSink> chosen;
         bool no_device = false;
