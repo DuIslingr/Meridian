@@ -25,6 +25,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include <zstd.h>
+
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
@@ -62,6 +64,13 @@ std::unordered_map<const ShaderInfo*, VkShaderModule> g_modules;
 std::mutex g_module_id_mu;
 std::unordered_map<VkShaderModule, SubgroupShader> g_module_subgroups;
 std::unordered_map<VkShaderModule, uint64_t> g_module_ids;   // every module create_module made: the hash of its words (module_content_id)
+// [nvn] keep_shader_modules = false: the words of a module, packed. The handle is then a number of ours (kPackedModule + n, never one of the
+// driver's and never used twice), so every key and map made from handles works as before; WithModules makes the real one for a compile.
+struct PackedModule { std::vector<uint8_t> zstd; size_t words = 0; };
+constexpr uint64_t kPackedModule = 1ull << 63;
+std::unordered_map<VkShaderModule, std::shared_ptr<const PackedModule>> g_packed_modules;
+uint64_t g_packed_next = 0;                                   // these two under g_module_id_mu
+std::atomic<int64_t> g_module_bytes{0};                      // SPIR-V the driver holds for modules, or ours packed
 std::unordered_map<VkShaderModule, std::string> g_module_names;   // and the hash of the game's shader it was made for
 std::atomic<uint64_t> g_built_at_draw{0};                    // whole pipelines built by the render thread at a draw
 std::atomic<bool> g_cache_dirty{false};
@@ -340,6 +349,11 @@ bool early_fragment_tests_patched(const std::string& fs_hash) {
     return g_early_ft_hashes.find(fs_hash) != g_early_ft_hashes.end();
 }
 
+static bool keep_shader_modules() {
+    static const bool on = config_get_bool("nvn", "keep_shader_modules", true);
+    return on;
+}
+
 // A module for SPIR-V words. The translator declares OpCapability Float64 in every module although no module uses a 64-bit float;
 // devices without shaderFloat64 (Intel iGPUs) reject that, so the capability is dropped when no OpTypeFloat 64 exists.
 static VkShaderModule create_module(const std::vector<uint32_t>& words, const char* what) {
@@ -509,10 +523,27 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     ci.codeSize = code->size() * 4;
     ci.pCode = code->data();
     VkShaderModule m = VK_NULL_HANDLE;
-    const VkResult r = vkCreateShaderModule(vkdev(), &ci, nullptr, &m);
-    if (r != VK_SUCCESS) {
-        NXLOG_E(kTag, "vkCreateShaderModule failed (%d) for %s", static_cast<int>(r), what);
-        return m;
+    std::shared_ptr<PackedModule> packed;
+    if (!keep_shader_modules()) {
+        packed = std::make_shared<PackedModule>();
+        packed->words = code->size();
+        packed->zstd.resize(ZSTD_compressBound(ci.codeSize));
+        const size_t n = ZSTD_compress(packed->zstd.data(), packed->zstd.size(), code->data(), ci.codeSize, 1);
+        if (ZSTD_isError(n)) packed.reset();
+        else { packed->zstd.resize(n); packed->zstd.shrink_to_fit(); }
+    }
+    if (packed) {
+        std::lock_guard<std::mutex> lk(g_module_id_mu);
+        m = reinterpret_cast<VkShaderModule>(kPackedModule + ++g_packed_next);
+        g_module_bytes += static_cast<int64_t>(packed->zstd.size());
+        g_packed_modules[m] = std::move(packed);
+    } else {
+        const VkResult r = vkCreateShaderModule(vkdev(), &ci, nullptr, &m);
+        if (r != VK_SUCCESS) {
+            NXLOG_E(kTag, "vkCreateShaderModule failed (%d) for %s", static_cast<int>(r), what);
+            return m;
+        }
+        g_module_bytes += static_cast<int64_t>(ci.codeSize);
     }
     uint64_t id = 1469598103934665603ull ^ (static_cast<uint64_t>(code->size()) * 0x9e3779b97f4a7c15ull);
     for (uint32_t w : *code) id = (id ^ w) * 1099511628211ull;
@@ -1328,6 +1359,39 @@ std::string shader_names(const VkPipelineShaderStageCreateInfo* st, uint32_t n) 
     return out.empty() ? "no shader of its own" : out;
 }
 
+// The stages of a compile with real modules in the place of packed ones, for as long as this lives (a pipeline does not need them afterwards).
+struct WithModules {
+    VkDevice dev;
+    std::vector<VkShaderModule> made;
+    bool ok = true;
+    WithModules(VkDevice d, VkPipelineShaderStageCreateInfo* st, size_t n) : dev(d) {
+        if (keep_shader_modules()) return;
+        for (size_t i = 0; i < n; ++i) {
+            std::shared_ptr<const PackedModule> p;
+            {
+                std::lock_guard<std::mutex> lk(g_module_id_mu);
+                if (const auto it = g_packed_modules.find(st[i].module); it != g_packed_modules.end()) p = it->second;
+            }
+            if (!p) continue;
+            std::vector<uint32_t> words(p->words);
+            VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            ci.codeSize = words.size() * 4;
+            ci.pCode = words.data();
+            VkShaderModule m = VK_NULL_HANDLE;
+            ok = ZSTD_decompress(words.data(), ci.codeSize, p->zstd.data(), p->zstd.size()) == ci.codeSize && vkCreateShaderModule(dev, &ci, nullptr, &m) == VK_SUCCESS;
+            if (!ok) {
+                NXLOG_E(kTag, "no shader module could be made again for a compile");
+                return;
+            }
+            made.push_back(m);
+            st[i].module = m;
+        }
+    }
+    ~WithModules() { for (VkShaderModule m : made) vkDestroyShaderModule(dev, m, nullptr); }
+    WithModules(const WithModules&) = delete;
+    WithModules& operator=(const WithModules&) = delete;
+};
+
 // Around the driver's compile: the journal, and what the strikes of an earlier crash ask for.
 template <class Info, class Create> VkResult journaled(uint64_t id, bool compute, Info& info, const std::string& shaders, Create create) {
     PipeJournal& j = pipe_journal();
@@ -1358,7 +1422,10 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
     std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
     if (cache != VK_NULL_HANDLE) cache_lk.lock();
     const uint64_t id = pipe_journal().is_open() ? pipeline_id(*gi) : 0;
-    const VkResult r = journaled(id, false, info, id ? shader_names(gi->pStages, gi->stageCount) : std::string(), [&] { return vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out); });
+    const VkResult r = journaled(id, false, info, id ? shader_names(gi->pStages, gi->stageCount) : std::string(), [&] {
+        const WithModules real(dev, stages.data(), stages.size());
+        return real.ok ? vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out) : VK_ERROR_OUT_OF_HOST_MEMORY;
+    });
     if (r == VK_SUCCESS && id && (gi->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) {
         std::lock_guard<std::mutex> lk(g_part_id_mu);
         g_part_ids[*out] = id;
@@ -1376,7 +1443,10 @@ VkResult create_compute_pipeline_tracked(VkDevice dev, VkPipelineCache cache, co
     VkComputePipelineCreateInfo info = *ci;
     IdHash h;
     h.stage(ci->stage);
-    const VkResult r = journaled(h.v, true, info, shader_names(&ci->stage, 1), [&] { return vkCreateComputePipelines(dev, cache, 1, &info, nullptr, out); });
+    const VkResult r = journaled(h.v, true, info, shader_names(&ci->stage, 1), [&] {
+        const WithModules real(dev, &info.stage, 1);
+        return real.ok ? vkCreateComputePipelines(dev, cache, 1, &info, nullptr, out) : VK_ERROR_OUT_OF_HOST_MEMORY;
+    });
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
     return r;
@@ -2530,8 +2600,11 @@ static void clear_all_shader_modules_locked(VkDevice d) {
     for (auto& [k, v] : g_xfb_mod)
         if (v.first) unique.insert(v.first);
     g_xfb_mod.clear();
-    for (VkShaderModule h : unique) vkDestroyShaderModule(d, h, nullptr);
     std::lock_guard<std::mutex> lk2(g_module_id_mu);
+    for (VkShaderModule h : unique)
+        if (!g_packed_modules.count(h)) vkDestroyShaderModule(d, h, nullptr);
+    g_packed_modules.clear();
+    g_module_bytes = 0;
     g_module_ids.clear();
     g_module_subgroups.clear();
     g_module_names.clear();
@@ -2737,6 +2810,7 @@ struct PipelineGauges {
             std::lock_guard<std::mutex> lk(g_layout_mu);
             return static_cast<int64_t>(g_shared_layouts.size());
         });
+        nxrt::gauge_register("nvn.shader_module_bytes", [] { return g_module_bytes.load(); });
         nxrt::gauge_register("nvn.shader_modules", [] {
             std::lock_guard<std::recursive_mutex> lk(g_module_mu);
             return static_cast<int64_t>(g_modules.size());
@@ -2759,7 +2833,7 @@ struct PipelineGauges {
         });
     }
     ~PipelineGauges() {
-        for (const char* n : {"nvn.pipeline_layouts", "nvn.shared_layouts", "nvn.shader_modules", "nvn.shader_modules.variants",
+        for (const char* n : {"nvn.shader_module_bytes", "nvn.pipeline_layouts", "nvn.shared_layouts", "nvn.shader_modules", "nvn.shader_modules.variants",
                               "nvn.shader_modules.dual_src", "nvn.shader_modules.no_out", "nvn.shader_modules.xfb"})
             nxrt::gauge_unregister(n);
     }

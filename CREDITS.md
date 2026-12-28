@@ -130,6 +130,7 @@ Authors: leitoga
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | db1432ec, 4748053b: memory the game has given back reads as zeros |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 1792baba, 5c5043c3, d4e946eb: the pipelines at the driver are named in reports; compiles that hang or allocate without end are remembered |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 16d24cee: PackHalf2x16 done with integers for AMD cards (a setting here, as a SPIR-V rewrite) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | e25df87a: shader modules given back to the driver (idea; here the words are packed and a module exists only during a compile) |
 
 ## Ideas, without code
 
