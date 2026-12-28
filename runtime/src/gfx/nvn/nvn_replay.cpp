@@ -165,7 +165,10 @@ struct PendingWrite { Ref<Texture> tex; VkImageLayout layout; };
 std::vector<PendingWrite> g_pending;
 bool g_tracked = false;         // this submission uses tracked barriers
 bool g_pass_unsafe = false;     // a draw of the open pass may write memory other than its attachments
-bool g_prog_writes = false;     // the bound program has storage buffer or storage image bindings
+bool g_prog_writes = false;     // the bound program may write a storage buffer or storage image
+// Storage images that passes only read stay in GENERAL, so no layout change makes a later storage write wait for those reads: the open pass
+// has such reads, or a pass that ended without a barrier had them (then the next write needs one).
+bool g_pass_image_reads = false, g_pending_image_reads = false;
 bool g_mirror_stale = false;    // a GPU write made pages of a pool copy stale while a draw was being set up: bind again at the next draw
 
 uint32_t g_pass_draws = 0;      // draws recorded in the open pass (GPU pass profiler)
@@ -1101,8 +1104,9 @@ std::vector<std::pair<uint64_t, uint64_t>> g_vs_wrote;
 bool end_pass(bool to_pass = false) {
     if (!P.open) {
         if (!to_pass) {
-            if (!g_pending.empty()) {
+            if (!g_pending.empty() || g_pending_image_reads) {
                 memory_barrier(F->cb);
+                g_pending_image_reads = false;
                 g_pending.clear();
                 g_pending_write_mem = false;
                 g_wm_last_addr = g_wm_last_size = 0;
@@ -1140,14 +1144,17 @@ bool end_pass(bool to_pass = false) {
                                          : ((P.color_feedback >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
                                                                          : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
         if (!P.depth_ro) remember(P.depth.tex, depth_pass_layout(P.depth_ro, P.depth_general));
+        g_pending_image_reads |= g_pass_image_reads;
     } else {
         memory_barrier(F->cb);
+        g_pending_image_reads = false;
         g_pending.clear();
         g_pending_write_mem = false;
         g_wm_last_addr = g_wm_last_size = 0;
         barrier_emitted = true;
     }
     g_pass_unsafe = false;
+    g_pass_image_reads = false;
     g_bound_pipeline = VK_NULL_HANDLE;
     invalidate_bound_state();
     g_dirty = kAllDirty;
@@ -1180,6 +1187,7 @@ void split_maybe() {
     g_dirty = kAllDirty;      // a fresh command buffer: no bound pipeline, no descriptor sets, no dynamic state
     g_vb_dirty_mask = 0xFFFF;
     g_pending.clear();        // the barrier that starts the new part covers these writes
+    g_pending_image_reads = false;
     g_pending_write_mem = false;
     g_wm_last_addr = g_wm_last_size = 0;
 }
@@ -1378,6 +1386,7 @@ void flush_rt_cpu_readback() {
 // writes images or buffers, so a draw without render targets still has an effect; it gets a pass without attachments over its viewports
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
 bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general = false, uint32_t color_general = 0, uint32_t color_feedback = 0) {
+    if (g_pending_image_reads && (writes || color_general)) end_pass();      // the full barrier
     const bool want_int_out = int_outputs_wanted();
     if (P.open && P.targets_clean && P.int_outputs == want_int_out && P.depth_ro == depth_ro && P.depth_general == depth_general &&
         P.color_general == color_general && (P.color_feedback & color_feedback) == color_feedback &&
@@ -2658,7 +2667,9 @@ void prepare_textures(const ProgLayout& pl) {
             b.image.component == ScalarType::Float && !b.image.depth) {
             bool want_uint = false;
             if (!tex_is_depth(r.tex)) {
-                const VkFormat tf = tex_vk_format(r.tex);
+                VkFormat tf = tex_vk_format(r.tex);
+                if (r.has_view && r.view.has_format)      // an integer image read through a float view is no integer to the shader
+                    if (const FormatInfo* fi = format_info(r.view.format); fi && fi->vk != VK_FORMAT_UNDEFINED) tf = fi->vk;
                 want_uint = vk_format_is_integer(tf) && !vk_format_is_signed_int(tf);
             } else if (!fb_owned && tex_aspect(r.tex) == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
                 // Depth-stencil STENCIL plane sampled through a float sampler (#4, #39, #44, #54): rewrite to usampler at runtime
@@ -5467,7 +5478,9 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
         return false;
     }
-    if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
+    // A target that is also one of the draw's storage images is written and read in GENERAL: later passes see no layout change either.
+    if (g_prog_writes || g_xfb_active || g_color_general) g_pass_unsafe = true;
+    if (pl->has_image_reads) g_pass_image_reads = true;
     vs_writes_note(*pl);
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
@@ -8825,6 +8838,9 @@ void run_list(const CmdList& list, int depth) {
             case Op::Barrier: {
                 const auto& pb = r.payload<P_Barrier>();
                 TRACE("barrier bits %x", pb.bits);
+                // Texture descriptors are written before the submission and ZCull is the driver's own: alone, these two order nothing. Order-primitives
+                // alone still does (storage writes of earlier draws against later reads).
+                if ((pb.bits & ~static_cast<uint32_t>(NVN_BARRIER_INVALIDATE_TEXTURE_DESCRIPTOR_BIT | NVN_BARRIER_INVALIDATE_ZCULL_BIT)) == 0) break;
                 g_fb_valid.clear();
                 // With VK_EXT_attachment_feedback_loop_layout active, an NVN tiled-fragment / texture-invalidate barrier
                 // (e.g. 0x14 = ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE) only needs a narrow color-to-sampled barrier
@@ -8864,6 +8880,7 @@ void run_list(const CmdList& list, int depth) {
                 } else {
                     memory_barrier(F->cb);
                     g_pending.clear();
+                    g_pending_image_reads = false;
                     g_pending_write_mem = false;
                     g_wm_last_addr = g_wm_last_size = 0;
                 }
@@ -9074,7 +9091,7 @@ void replay_begin_submit(Frame& f) {
         g_tracked = on && tracked;
         set_narrow_barriers(g_tracked);
         g_pending.clear();
-        g_pass_unsafe = false;
+        g_pass_unsafe = g_pass_image_reads = g_pending_image_reads = false;
         mirror_begin_submit(f, on);
     }
     S.window_origin = window_origin_mode();
@@ -9340,6 +9357,7 @@ void replay_abort_submit() {
     replay_tsr_cache_clear();
     g_xfb_began = false;
     g_pending.clear();
+    g_pass_image_reads = g_pending_image_reads = false;
     g_occ_next = (g_occ_next + kOccBlock - 1u) & ~(kOccBlock - 1u);
     g_occ_reset_block = UINT32_MAX;
     g_occ_active = -1;

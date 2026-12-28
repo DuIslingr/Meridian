@@ -105,6 +105,8 @@ Authors: leitoga
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | d8528dcaa3: the same for colour targets |
 | [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) | no licence: idea only | ef897891d: held submissions go out before a present that waits or is left out |
 | [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | no licence: idea only | 815865fc9: the render thread sends its own batch before waiting for it |
+| [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | edcb13d044: game barriers that order nothing in Vulkan |
+| [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp) | GPL-3.0-or-later | 3732d6b25: storage images that are only read do not count as written |
 
 ## Ideas, without code
 

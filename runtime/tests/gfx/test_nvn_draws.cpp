@@ -9,6 +9,7 @@
 
 #include "nvn_app.h"
 #include "nvn_gpu_internal.h"
+#include "nxrt/gauge.h"
 #include "synth_shader.h"
 #include "vk_fault.h"
 NXTEST_GROUP(gfx_nvn_draws)
@@ -349,6 +350,114 @@ NXTEST(submissions_survive_a_short_of_memory_driver) {
         }
     }
     CHECK(!s.app.dev->device_lost());
+    s.check_valid();
+}
+
+// Two draws in one pass: only a barrier that orders something ends it.
+NXTEST(barriers_with_nothing_to_do_keep_the_pass) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const auto passes = [&](int bits) {
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(0, 1, 0, 1);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        api.nvnCommandBufferBarrier(s.c, bits);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const uint64_t before = nxrt::nvn::be::gpu::counters().passes.load();
+        s.read(t->obj.get());
+        return nxrt::nvn::be::gpu::counters().passes.load() - before;
+    };
+    CHECK_EQ(passes(NVN_BARRIER_INVALIDATE_TEXTURE_DESCRIPTOR_BIT), 1ull);
+    CHECK_EQ(passes(NVN_BARRIER_INVALIDATE_ZCULL_BIT), 1ull);
+    CHECK_EQ(passes(NVN_BARRIER_INVALIDATE_TEXTURE_DESCRIPTOR_BIT | NVN_BARRIER_INVALIDATE_ZCULL_BIT), 1ull);
+    CHECK_EQ(passes(NVN_BARRIER_ORDER_PRIMITIVES_BIT), 2ull);
+    CHECK_EQ(passes(NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_ZCULL_BIT), 2ull);
+    s.check_valid();
+}
+
+int64_t full_barriers() {
+    for (const auto& [name, v] : nxrt::gauge_read_all()) if (name == "nvn.cnt.barriers_mem") return v;
+    return -1;
+}
+
+// Passes that only read a storage image need no full barrier between them; the storage write after them does.
+NXTEST(reading_a_storage_image_is_no_write) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "image_load.frag"));
+    auto& api = s.app.api;
+    auto store = s.app.make_program({synth("screen.vert"), synth("image_store.frag")});
+    REQUIRE(store != nullptr);
+    auto img = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH, NVN_TEXTURE_FLAGS_IMAGE, 1, false);
+    api.nvnTexturePoolRegisterImage(s.app.tex_pool.get(), 300, img->obj.get(), nullptr);
+    const NVNimageHandle h = api.nvnDeviceGetImageHandle(s.app.device.get(), 300);
+    std::vector<std::unique_ptr<Tex>> t;
+    for (int i = 0; i < 9; ++i) t.push_back(s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH));
+    const auto draw = [&](NVNprogram* p, int target) {
+        api.nvnCommandBufferBindProgram(s.c, p, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+        api.nvnCommandBufferBindImage(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, h);
+        set_target(s.app, s.c, t[target]->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    };
+    // green into the image, `readers` passes that read it, then red into it and one more reader
+    const auto run = [&](int readers) {
+        s.begin();
+        s.color(0, 1, 0, 1);
+        draw(store.get(), 0);
+        for (int i = 1; i <= readers; ++i) draw(s.prog.get(), i);
+        s.color(1, 0, 0, 1);
+        draw(store.get(), 0);
+        draw(s.prog.get(), 8);
+        const int64_t before = full_barriers();
+        CHECK_EQ(count_other(s.read(t[8]->obj.get()), 0xff0000ffu), size_t{0});
+        return full_barriers() - before;
+    };
+    run(6);                                                      // the images get their layouts
+    const int64_t two = run(2), six = run(6);
+    std::printf("    full barriers with 2 and 6 readers: %lld %lld\n", static_cast<long long>(two), static_cast<long long>(six));
+    CHECK_EQ(two, six);
+    s.begin();
+    CHECK_EQ(count_other(s.read(t[6]->obj.get()), 0xff00ff00u), size_t{0});
+    s.check_valid();
+}
+
+// An image is drawn in its own format and sampled through the others it may be viewed in: every such view is in the list the image was made with.
+NXTEST(views_of_other_formats_are_in_the_list) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "texture.frag"));
+    auto& api = s.app.api;
+    auto to = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    static const NVNformat formats[][2] = {{NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8}, {NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8_SRGB}, {NVN_FORMAT_RGBA8_SRGB, NVN_FORMAT_RGBA8},
+                                           {NVN_FORMAT_R32F, NVN_FORMAT_R32F}, {NVN_FORMAT_RG32F, NVN_FORMAT_RG32F}, {NVN_FORMAT_R32UI, NVN_FORMAT_R32F}};
+    const int smp = s.app.make_sampler([](NVNsamplerBuilder&) {});
+    int id = 300;
+    for (const auto& f : formats) {
+        const bool ints = f[0] == NVN_FORMAT_R32UI;
+        auto from = s.app.make_texture_2d(f[0], kW, kH);
+        NVNtextureView v;
+        api.nvnTextureViewSetDefaults(&v);
+        api.nvnTextureViewSetFormat(&v, f[1]);
+        api.nvnTexturePoolRegisterTexture(s.app.tex_pool.get(), ++id, from->obj.get(), &v);
+        s.begin();
+        const float yellow[4] = {1, 1, 0, 1};
+        const uint32_t one[4] = {0x3f800000u, 0, 0, 0};
+        set_target(s.app, s.c, from->obj.get(), nullptr, kW, kH);
+        if (ints) api.nvnCommandBufferClearColorui(s.c, 0, one, NVN_CLEAR_COLOR_MASK_RGBA);
+        else api.nvnCommandBufferClearColor(s.c, 0, yellow, NVN_CLEAR_COLOR_MASK_RGBA);
+        api.nvnCommandBufferBarrier(s.c, NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+        set_target(s.app, s.c, to->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0,
+                                        s.app.texture_handle(id, smp));
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const auto px = s.read(to->obj.get());
+        const bool red = ints || f[0] == NVN_FORMAT_R32F;
+        CHECK_EQ(count_other(px, red ? 0xff0000ffu : 0xff00ffffu), size_t{0});
+    }
     s.check_valid();
 }
 
