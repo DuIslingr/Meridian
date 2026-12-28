@@ -75,6 +75,8 @@ Authors: leitoga
 | [AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp) | MIT | the idea of unpacking zlib data on the host |
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | named in `THIRD_PARTY_NOTICES.md` |
 | [seedds/nxnative](https://github.com/seedds/nxnative) | MIT | Opus handling, used by the Xenoblade game modules |
+| [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp) | GPL-3.0-or-later | 30674ac9e: masked clears built for the pass's real formats |
+| [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0-or-later | 4085c9a: sample count of passes without a first colour target |
 
 ## Ideas, without code
 
