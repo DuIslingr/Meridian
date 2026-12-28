@@ -33,6 +33,10 @@ bool install_video_codec_hle();
 // True once install_video_codec_hle() routed the decoders to the host.
 bool video_codec_enabled();
 
+// The game has taken the picture this frame shows (called by the game module once a frame). While a film plays, its pictures are then finished
+// in step with these ([media] film_pace); a game that never calls it gets them when they are due.
+void film_picture_taken();
+
 struct VideoCodecStats {
     uint64_t decoders_created = 0;
     uint64_t decoders_destroyed = 0;

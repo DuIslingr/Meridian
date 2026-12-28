@@ -61,6 +61,7 @@
 #include "nxrt/log.h"
 #include "nxrt/module.h"
 #include "nxrt/video_codec.h"
+#include "film_pace.h"
 #include "nv12_convert.h"
 #include "video_nvdec.h"
 #include "video_ffmpeg.h"
@@ -232,6 +233,8 @@ std::atomic<int> g_signals_owed{0};   // signals the decoder workers owe; svc.cp
 // True between CreateDecoder and Finalize: lets the NVN side log the textures that appear while a film is running, with their
 // storage addresses, so the frame buffer the client reads into can be matched against them (2026-11-21).
 std::atomic<bool> g_film_active{false};
+std::mutex g_pace_mu;
+FilmPace g_pace;                      // g_pace_mu; [media] film_pace
 
 // The guest buffers the client has read a picture into. The movie library puts them into a texture with a GPU copy, not a CPU
 // upload (no 4K texture is ever uploaded during a film), so the copy is where the frame either reaches the screen or does not.
@@ -698,6 +701,13 @@ bool media_film_range_hit(uint64_t addr, uint64_t size) {
     return false;
 }
 
+void film_picture_taken() {
+    if (!g_film_active.load(std::memory_order_relaxed)) return;
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lk(g_pace_mu);
+    g_pace.tick(now);
+}
+
 // Delivers signals the decoder workers owe (see g_signals_owed). Called from the SVC dispatcher with the calling guest thread's
 // context, which is the only place a guest event may be signalled.
 void media_drain_signals(::Ctx* c) {
@@ -977,7 +987,25 @@ void fini_pool(::Ctx* c) {
 }
 std::atomic<int64_t> g_last_acquire_ns{0};
 int64_t now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+// [media] film_pace (film_pace.h). The game reads a picture out, copies it once more and names it finished: about twice the copy's time.
+std::atomic<int64_t> g_copy_ns{1'500'000};
+void pace_wait() {
+    static const bool on = config_get_bool("media", "film_pace", true);
+    if (!on) return;
+    const int64_t now = now_ns();
+    int64_t wait = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_pace_mu);
+        wait = std::min<int64_t>(g_pace.begin(now, 2 * g_copy_ns.load(std::memory_order_relaxed)) - now, 28'000'000);
+    }
+    if (wait < 200'000) return;
+    thread_local const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due;
+    due.QuadPart = -(wait / 100);
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, 40);
+}
 void read_nv12(::Ctx* c) {
+    pace_wait();
     const int64_t t0 = now_ns();
     Pool* p = pool_of(A(0));
     const uint64_t sp = c->x[31];
@@ -1031,6 +1059,10 @@ void read_nv12(::Ctx* c) {
             if (y * uvstride + cw > uvsize) break;
             std::memcpy(uvdst + y * uvstride, &nv12[pw * ph + (y0 / 2 + y) * pw + (x0 & ~1u)], cw);
         }
+    {
+        const int64_t took = std::min<int64_t>(now_ns() - t0, 8'000'000), was = g_copy_ns.load(std::memory_order_relaxed);
+        g_copy_ns.store(was + (took - was) / 8, std::memory_order_relaxed);
+    }
     // The client's picture is sampled from this memory: no buffer->texture copy ever happens in the film path, so a texture
     // built over these buffers is what reaches the screen. A write through this pointer comes from the host, not from the
     // guest's own store, so the texture write-watch never records it and the overlay keeps showing the first frame. Mark the
@@ -2058,6 +2090,7 @@ std::atomic<bool> g_enabled{false};
 bool media_film_active() { return false; }
 int64_t media_film_video_pts() { return -1; }
 void media_drain_signals(::Ctx*) {}
+void film_picture_taken() {}
 
 #endif
 
