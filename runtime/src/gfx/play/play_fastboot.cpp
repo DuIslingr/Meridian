@@ -51,21 +51,6 @@ bool fastboot_apply(const std::string& key, const std::string& value, FastbootSe
         s->language = lower(value) == "auto" ? std::string() : value;
         return true;
     }
-    auto set_pct = [&](const char* name, int lo, int hi, int* dst) {
-        errno = 0;
-        char* end = nullptr;
-        const long long x = value.empty() ? 100 : std::strtoll(value.c_str(), &end, 10);
-        if (value.empty() || errno != 0 || end != value.c_str() + value.size() || x < lo || x > hi) {
-            *msg = std::string(name) + " must be " + std::to_string(lo) + ".." + std::to_string(hi) + ", got '" + value + "'";
-            return false;
-        }
-        *dst = static_cast<int>(x);
-        return true;
-    };
-    if (k == "avatar_bust") return set_pct("avatar_bust", 60, 160, &s->avatar_bust);
-    if (k == "party_bust") return set_pct("party_bust", 60, 160, &s->party_bust);
-    if (k == "avatar_glutes") return set_pct("avatar_glutes", 75, 150, &s->avatar_glutes);
-    if (k == "party_glutes") return set_pct("party_glutes", 75, 150, &s->party_glutes);
     *known = false;
     return true;
 }
@@ -77,7 +62,6 @@ void fastboot_format(const FastbootSettings& s, std::string* out) {
     kv("fast_menus", s.fast_menus ? "1" : "0");
     kv("menu_speed", std::to_string(std::clamp(s.menu_speed, 1, 4)));
     kv("language", s.language.empty() ? "auto" : s.language);
-    // XC3: los ajustes de busto y cadera (del XCX) no se escriben; en este juego no hacen nada.
 }
 
 double fastboot_menu_rate(const FastbootSettings& s) { return s.fast_menus ? static_cast<double>(std::clamp(s.menu_speed, 1, 4)) : 1.0; }

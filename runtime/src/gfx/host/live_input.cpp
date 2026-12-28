@@ -408,7 +408,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     if (menu_blocked) return;
     const uint64_t b = b_all & ~menu_mask;
     if (!b && !sx && !sy && !rx && !ry) return;
-    // player 1 and the handheld entry the service also fills (XC2 asks for both)
+    // player 1 and the handheld entry the service also fills: some games ask for both
     for (uint32_t slot : {0u, 9u}) {
         NpadInput &p = out.npad[slot];
         p.buttons |= b;

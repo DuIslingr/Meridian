@@ -151,6 +151,9 @@ NXTEST(a_games_own_settings_show_under_their_switch) {
     static constexpr play::GameChoice own[] = {{.id = "how_fine", .section = "game", .key = "how_fine", .label_en = "How fine", .options = values, .option_count = 2}};
     static constexpr play::GameDefaults with_own = {.toggles = toggle, .toggle_count = 1, .choices = own, .choice_count = 1};
     CHECK(tab_heights(host, 0, 0, &with_own)[4] > off + 20);    // a value without a switch is there all the time
+    static constexpr play::GameSlider slider[] = {{.id = "size", .section = "game", .key = "size", .min = 70, .max = 140, .default_val = 100, .format = "%d%%", .label_en = "Size"}};
+    static constexpr play::GameDefaults only_slider = {.sliders = slider, .slider_count = 1};
+    CHECK(tab_heights(host, 0, 0, &only_slider)[4] > none + 20);    // a slider alone makes the group too
     nxrt::config_clear();
 }
 

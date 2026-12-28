@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
     if (argc < 3) { std::fprintf(stderr, "usage: video_codec_probe <movie.webm> <out.png> [frame=100]\n"); return 2; }
     const size_t want = argc > 3 ? std::strtoul(argv[3], nullptr, 10) : 100;
     static game::Info info;
-    info.id = "pkp";
+    info.id = "probe";
     info.platform = game::Platform::Switch2;
     game::set_current(&info);
     if (!media::install_video_codec_hle()) { std::fprintf(stderr, "host video decoders not installed (built without libvpx?)\n"); return 3; }

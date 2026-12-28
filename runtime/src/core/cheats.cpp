@@ -19,6 +19,7 @@
 #include <set>
 
 #include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
@@ -27,7 +28,6 @@ namespace nxrt::cheats {
 namespace {
 
 constexpr char kTag[] = "cheats";
-constexpr char kAppIdDefault[] = "0100e95004038000";
 constexpr uint32_t kMaxLoopIters = 10000;
 
 struct State {
@@ -280,11 +280,13 @@ bool cheat_bid_matches(const std::string& file_stem, const std::string& main_bid
 std::vector<std::filesystem::path> cheat_roots_for_mod(const std::filesystem::path& mod_dir) {
     std::vector<std::filesystem::path> out;
     std::error_code ec;
+    char app_id[17];
+    std::snprintf(app_id, sizeof app_id, "%016llx", static_cast<unsigned long long>(game::info().program_id));
     for (const auto& cand : {
              mod_dir / "cheats",
-             mod_dir / "atmosphere" / "contents" / kAppIdDefault / "cheats",
-             mod_dir / "contents" / kAppIdDefault / "cheats",
-             mod_dir / kAppIdDefault / "cheats",
+             mod_dir / "atmosphere" / "contents" / app_id / "cheats",
+             mod_dir / "contents" / app_id / "cheats",
+             mod_dir / app_id / "cheats",
          }) {
         if (std::filesystem::is_directory(cand, ec)) out.push_back(cand);
     }

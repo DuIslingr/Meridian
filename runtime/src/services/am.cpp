@@ -991,7 +991,7 @@ ServicePtr make_library_applet_accessor(uint32_t full_id, uint32_t mode) {
                 NXLOG_I("am", "library applet 0x%x started (%s): it ends as cancelled by the player", a->full_id, why);
                 applet_finish(*a);
             } else {
-                NXLOG_W("am", "library applet 0x%x started (not one Pokopia was seen to launch): it ends at once with no output", a->full_id);
+                NXLOG_W("am", "library applet 0x%x started (not one known here): it ends at once with no output", a->full_id);
                 applet_finish(*a);
             }
             return 0;

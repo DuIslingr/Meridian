@@ -14,6 +14,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include "nxrt/game.h"
 #include "nxrt/win_compat.h"
 #endif
 
@@ -130,7 +131,14 @@ NXTEST(misc_aoc_base_id_and_empty_list) {
     services::profile_reload();
 }
 
-NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
+NXTEST(misc_aoc_skips_what_the_game_files_already_hold) {
+    static constexpr uint64_t kMerged[] = {0x0100E95004039062ull};
+    static game::Info with_merged;
+    const game::Info* before = game::current();
+    with_merged = game::info();
+    with_merged.merged_addons = kMerged;
+    with_merged.merged_addon_count = 1;
+    game::set_current(&with_merged);
     nxsvc::Env env;
     config_clear();
     char tmp[MAX_PATH];
@@ -159,6 +167,7 @@ NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
     CHECK_EQ(listed[0], 1u);
     CHECK_EQ(listed[1], 99u);
 
+    game::set_current(before);
     std::filesystem::remove_all(dir, ec);
     config_clear();
     services::profile_reload();

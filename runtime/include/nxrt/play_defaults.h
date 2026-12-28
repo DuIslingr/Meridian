@@ -49,6 +49,21 @@ struct GameChoice {
     unsigned option_count = 0;
 };
 
+// A live whole number of nxrt.ini, drawn as a slider: under its parent GameToggle while that is on, or on its own without a parent.
+struct GameSlider {
+    const char* id = nullptr;          // unique ImGui widget id
+    const char* section = nullptr;     // nxrt.ini section
+    const char* key = nullptr;         // nxrt.ini key; the port reads it with config_get_int
+    const char* parent_key = nullptr;
+    int min = 0, max = 100, step = 1;
+    int default_val = 0;
+    const char* format = nullptr;      // printf format of the value: "%d%%"
+    const char* label_zh = nullptr;
+    const char* label_en = nullptr;
+    const char* desc_zh = nullptr;
+    const char* desc_en = nullptr;
+};
+
 struct GameDefaults {
     const char* settings_text = "";                  // the factory settings file
     int defaults_rev = 0;                            // the [meta] defaults_rev this build writes; bump it together with a new addition
@@ -61,6 +76,8 @@ struct GameDefaults {
     unsigned toggle_count = 0;
     const GameChoice* choices = nullptr;             // rows shown under their parent toggle while it is on
     unsigned choice_count = 0;
+    const GameSlider* sliders = nullptr;
+    unsigned slider_count = 0;
 };
 
 }  // namespace nxrt::play

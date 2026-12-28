@@ -80,7 +80,7 @@ namespace {
 // more without one, and Windows then calls the window "Not Responding". busy_pump runs before every SVC (svc_set_busy_hook); on the
 // thread that owns the window it pumps the events when the last pump is 100 ms old. Elsewhere it costs a thread-id compare.
 std::atomic<DWORD> g_pump_tid{0};
-// Set by an external input source that drives the pointer itself (xc2_boot's LiveInput, which turns the counts into
+// Set by an external input source that drives the pointer itself (the host's LiveInput, which turns the counts into
 // right-stick camera movement). While on, play mode neither captures nor releases the mouse and its aim path leaves
 // the deltas alone - otherwise the two would toggle the capture against each other every frame.
 std::atomic<bool> g_external_mouse{false};
@@ -296,7 +296,7 @@ struct G {
     // vibration from the game (hid thread) -> pads (main thread)
     std::atomic<float> vib[2][2] = {};   // [hand][low, high] amplitude
 
-    // external input source bridge (xc2_boot's LiveInput): lock-free pad config & pad state -> F1 menu/monitor
+    // external input source bridge (the host's LiveInput): lock-free pad config & pad state -> F1 menu/monitor
     std::atomic<bool> pad_cfg_label_abxy{false};
     std::atomic<int> pad_cfg_prompt_style{static_cast<int>(PromptStyle::Auto)};
     std::atomic<int> pad_cfg_prompt_confirm{static_cast<int>(ConfirmButton::South)};
@@ -317,11 +317,6 @@ struct G {
     std::atomic<uint64_t> ext_pad_buttons{0};
     std::atomic<int> ext_pad_lx{0}, ext_pad_ly{0}, ext_pad_rx{0}, ext_pad_ry{0};
     std::atomic<uint64_t> ext_menu_mask{0};
-    std::atomic<int> avatar_bust_pct{100};
-    std::atomic<int> party_bust_pct{100};
-    std::atomic<int> avatar_glutes_pct{100};
-    std::atomic<int> party_glutes_pct{100};
-    std::atomic<int> avatar_gender{-1};   // -1 = unknown, 0 = male, 1 = female
 
     // rebinding
     std::atomic<int> capture_state{0};   // 0 idle, 1 waiting for an input
@@ -531,7 +526,7 @@ Game3dSettings hydrate_game3d_from_config() {
         r.out_res = ores;
     }
     {
-        std::string uw = config_get_str("xc2", "ultrawide", "auto");
+        std::string uw = config_get_str(game::info().settings_section, "ultrawide", "auto");
         for (char& c : uw) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         r.ultrawide = (uw == "off" || uw == "0" || uw == "false") ? "off" : "auto";
     }
@@ -618,7 +613,7 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
     }
     if (uw_changed) {
         std::string err;
-        if (!config_write("xc2", "ultrawide", g3d.ultrawide, &err)) NXLOG_W(kTag, "cannot persist [xc2] ultrawide to nxrt.ini: %s", err.c_str());
+        if (!config_write(game::info().settings_section, "ultrawide", g3d.ultrawide, &err)) NXLOG_W(kTag, "cannot save ultrawide to nxrt.ini: %s", err.c_str());
         else NXLOG_I(kTag, "ultrawide -> %s saved to nxrt.ini (%s)", g3d.ultrawide.c_str(),
                      applied_uw_live ? "applied live" : "takes effect on restart");
     }
@@ -626,13 +621,12 @@ void apply_game3d_settings(const Game3dSettings& old_g, const Game3dSettings& g3
     // (nxrt/render_quality.h), so changing the output resolution here or in the launcher cannot leave the scales of another output.
     if (rq_changed) {
         std::string err;
-        // Preserve an explicit [xc2] native_res > 0 for fixed render quality presets: xc2_boot scales native_res=2
-        // from [upscale] render_quality and disables NVN attachment scaling via game_handles_render_quality, so the
-        // two never multiply (issue #94). Only "console" (share <= 0, dynamic resolution) requires native_res = 0.
+        // A port that sets the game's own render size (native_res > 0) works it out from [upscale] render_quality and turns the scaling of
+        // attachments off (game_handles_render_quality), so the two never multiply. Only the console's dynamic resolution needs it off.
+        const char* own = game::info().settings_section;
         bool ok = config_write("upscale", "render_quality", rq.key, &err);
-        if (ok && rq.share <= 0.0 && config_get_int("xc2", "native_res", 0) > 0) {
-            ok = config_write("xc2", "native_res", "0", &err) && config_write("xc2", "res_class", "0", &err);
-        }
+        if (ok && rq.share <= 0.0 && config_get_int(own, "native_res", 0) > 0)
+            ok = config_write(own, "native_res", "0", &err) && config_write(own, "res_class", "0", &err);
         if (!ok) NXLOG_W(kTag, "cannot persist the 3D render quality to nxrt.ini: %s", err.c_str());
         else NXLOG_I(kTag, "3D render quality -> %s saved to nxrt.ini (%s)", rq.key,
                      applied_rq_live ? "applied live" : "takes effect on restart");
@@ -1152,10 +1146,6 @@ void apply_pending_settings(uint64_t now) {
     lk.unlock();
     if (st.engine) st.engine->set_settings(s, now);
     publish_live_pad_config(s.pad);
-    st.avatar_bust_pct.store(std::clamp(s.fastboot.avatar_bust, 60, 160), std::memory_order_relaxed);
-    st.party_bust_pct.store(std::clamp(s.fastboot.party_bust, 60, 160), std::memory_order_relaxed);
-    st.avatar_glutes_pct.store(std::clamp(s.fastboot.avatar_glutes, 75, 150), std::memory_order_relaxed);
-    st.party_glutes_pct.store(std::clamp(s.fastboot.party_glutes, 75, 150), std::memory_order_relaxed);
     st.pad_cfg_prompt_style.store(static_cast<int>(s.prompts.style), std::memory_order_relaxed);
     st.pad_cfg_prompt_confirm.store(static_cast<int>(s.prompts.confirm), std::memory_order_relaxed);
     publish_live_mouse_config(s.mouse);
@@ -1441,7 +1431,7 @@ void keyboard_service_at(uint64_t t) {
         poll_pads(now);
         nvn::present_last_frame_again();
     } else if (st.ext_pad_active.load(std::memory_order_relaxed)) {
-        // External input source (e.g. xc2_boot's LiveInput): feed menu gamepad navigation (- + + chord, A/B/D-pad)
+        // External input source (e.g. the host's LiveInput): feed menu gamepad navigation (- + + chord, A/B/D-pad)
         // and forward game vibration to connected SDL pads safely on the main thread.
         if (st.overlay) {
             st.overlay->set_keyboard_abxy(st.settings.pad.label_abxy);
@@ -1722,10 +1712,6 @@ bool load() {
     publish_dynamic_resolution(st.settings.display);
     st.settings.game3d = hydrate_game3d_from_config();
     publish_live_pad_config(st.settings.pad);
-    st.avatar_bust_pct.store(std::clamp(st.settings.fastboot.avatar_bust, 60, 160), std::memory_order_relaxed);
-    st.party_bust_pct.store(std::clamp(st.settings.fastboot.party_bust, 60, 160), std::memory_order_relaxed);
-    st.avatar_glutes_pct.store(std::clamp(st.settings.fastboot.avatar_glutes, 75, 150), std::memory_order_relaxed);
-    st.party_glutes_pct.store(std::clamp(st.settings.fastboot.party_glutes, 75, 150), std::memory_order_relaxed);
     st.pad_cfg_prompt_style.store(static_cast<int>(st.settings.prompts.style), std::memory_order_relaxed);
     st.pad_cfg_prompt_confirm.store(static_cast<int>(st.settings.prompts.confirm), std::memory_order_relaxed);
     publish_live_mouse_config(st.settings.mouse);
@@ -2092,16 +2078,6 @@ uint64_t note_external_pad(uint64_t buttons, int lx, int ly, int rx, int ry) {
     return st.ext_menu_mask.load(std::memory_order_relaxed);
 }
 
-int avatar_bust_pct() { return g().avatar_bust_pct.load(std::memory_order_relaxed); }
-void set_avatar_bust_pct(int pct) { g().avatar_bust_pct.store(std::clamp(pct, 60, 160), std::memory_order_relaxed); }
-int party_bust_pct() { return g().party_bust_pct.load(std::memory_order_relaxed); }
-void set_party_bust_pct(int pct) { g().party_bust_pct.store(std::clamp(pct, 60, 160), std::memory_order_relaxed); }
-int avatar_glutes_pct() { return g().avatar_glutes_pct.load(std::memory_order_relaxed); }
-void set_avatar_glutes_pct(int pct) { g().avatar_glutes_pct.store(std::clamp(pct, 75, 150), std::memory_order_relaxed); }
-int party_glutes_pct() { return g().party_glutes_pct.load(std::memory_order_relaxed); }
-void set_party_glutes_pct(int pct) { g().party_glutes_pct.store(std::clamp(pct, 75, 150), std::memory_order_relaxed); }
-void note_avatar_gender(int gender) { g().avatar_gender.store(gender, std::memory_order_relaxed); }
-int avatar_gender() { return g().avatar_gender.load(std::memory_order_relaxed); }
 void set_live_resolution_callback(LiveResolutionCallback cb) {
     G& st = g();
     std::lock_guard<std::mutex> lk(st.live_res_mu);

@@ -108,7 +108,7 @@ endforeach()
 
 if(NXRT_BUILD_TESTS)
     file(GLOB_RECURSE NXRT_GFX_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/*.cpp")
-    if(NOT NXRT_TEST_GAME STREQUAL "mpr")   # the prompt icon test reads Metroid's files through that game's module
+    if(NOT NXRT_TEST_PROMPTS)       # the prompt icon test reads a game's own icon files through its module
         list(FILTER NXRT_GFX_TEST_SOURCES EXCLUDE REGEX "test_prompts[.]cpp$")
     endif()
     # The tests of the registered test game's own code (games/<id>/tests) run in the same executable (docs/GAME_BOUNDARY.md).

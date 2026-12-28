@@ -336,19 +336,11 @@ void apply_now(UiHost& host, Page& p) {
     host.apply(p.edit);
 }
 
-void sync_character_live(const FastbootSettings& fb) {
-    set_avatar_bust_pct(std::clamp(fb.avatar_bust, 70, 140));
-    set_party_bust_pct(std::clamp(fb.party_bust, 70, 140));
-    set_avatar_glutes_pct(std::clamp(fb.avatar_glutes, 85, 135));
-    set_party_glutes_pct(std::clamp(fb.party_glutes, 85, 135));
-}
-
 void revert_to_saved(UiHost& host, Page& p) {
     stop_rebind(host, p);
     p.edit = host.settings();
     p.edit.fps = host.settings().fps;
     extras::set_picture_live(p.edit.extras.picture);
-    sync_character_live(p.edit.fastboot);
     refresh_out_text(p);
     p.save.reverted();
     set_notice(p, tr("已放弃未保存的修改", "Changes discarded"), false);
@@ -359,7 +351,6 @@ void load_factory(UiHost& host, Page& p) {
     p.edit = host.factory();
     p.edit.fps = host.settings().fps;
     extras::set_picture_live(p.edit.extras.picture);
-    sync_character_live(p.edit.fastboot);
     refresh_out_text(p);
     mark(p);
     set_notice(p, tr("已载入默认配置，点击「应用并保存」生效", "Factory defaults loaded; click Apply & Save"), false);
@@ -937,7 +928,7 @@ void card_group(const char* zh, const char* en) {
     else if (en && (std::strstr(en, "Pad") || std::strstr(en, "Gamepad") || std::strstr(en, "Mouse") || std::strstr(en, "Key"))) ic = UiIcon::Gamepad;
     else if (en && (std::strstr(en, "Picture") || std::strstr(en, "Upscal") || std::strstr(en, "HDR") || std::strstr(en, "Quality"))) ic = UiIcon::Picture;
     else if (en && (std::strstr(en, "Overlay") || std::strstr(en, "FPS") || std::strstr(en, "HUD"))) ic = UiIcon::Layers;
-    else if (en && (std::strstr(en, "Avatar") || std::strstr(en, "Character") || std::strstr(en, "Female"))) ic = UiIcon::Person;
+    else if (en && (std::strstr(en, "Character"))) ic = UiIcon::Person;
     draw_ui_icon(ImGui::GetWindowDrawList(), ic, ImVec2(hp.x + isz * 0.5f, hp.y + ImGui::GetFontSize() * 0.52f), isz, kColGold);
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + isz + px(8.0f));
     ImGui::PushStyleColor(ImGuiCol_Text, kGold);
@@ -2021,12 +2012,11 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
     pane_end(live);
 }
 
-// The GameChoice rows that belong to toggle `t`, indented under it; each cycles its options and writes the value live. With an empty toggle
+// The GameChoice and GameSlider rows that belong to toggle `t`, indented under it; each cycles its options and writes the value live. With an empty toggle
 // the rows that belong to none, not indented.
 void draw_game_choices(const GameDefaults& gd, const GameToggle& t, Page& p) {
-    if (!gd.choices || gd.choice_count == 0) return;
     bool indented = false;
-    for (unsigned i = 0; i < gd.choice_count; ++i) {
+    for (unsigned i = 0; gd.choices && i < gd.choice_count; ++i) {
         const GameChoice& c = gd.choices[i];
         if (!c.id || !c.section || !c.key || !c.options || c.option_count == 0) continue;
         if (!c.parent_key != !t.key) continue;
@@ -2063,6 +2053,25 @@ void draw_game_choices(const GameDefaults& gd, const GameToggle& t, Page& p) {
             }
         }
     }
+    for (unsigned i = 0; gd.sliders && i < gd.slider_count; ++i) {
+        const GameSlider& c = gd.sliders[i];
+        if (!c.id || !c.section || !c.key || c.max <= c.min) continue;
+        if (!c.parent_key != !t.key) continue;
+        if (t.key && ((t.section && std::strcmp(c.section, t.section) != 0) || std::strcmp(c.parent_key, t.key) != 0)) continue;
+        if (!indented && t.key) {
+            ImGui::Indent(px(22.0f));
+            indented = true;
+        }
+        int v = static_cast<int>(std::clamp<int64_t>(config_get_int(c.section, c.key, c.default_val), c.min, c.max));
+        const char* lzh = c.label_zh ? c.label_zh : c.key;
+        const char* len = c.label_en ? c.label_en : lzh;
+        const char* dzh = c.desc_zh ? c.desc_zh : "";
+        const char* den = c.desc_en ? c.desc_en : dzh;
+        if (card_slider_i(c.id, lzh, len, dzh, den, &v, c.min, c.max, std::max(1, c.step), c.format ? c.format : "%d", false, true)) {
+            std::string err;
+            if (!config_write(c.section, c.key, std::to_string(v), &err)) set_notice(p, std::string(tr("无法写入 ", "Could not save ")) + c.key + ": " + err, true);
+        }
+    }
     if (indented) ImGui::Unindent(px(22.0f));
 }
 
@@ -2072,8 +2081,10 @@ void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
 
     auto draw_game_toggles = [&](bool experimental, const char* zh_group, const char* en_group) {
         const GameDefaults* gd = game_defaults();
-        if (!gd || !gd->toggles || gd->toggle_count == 0) return;
+        if (!gd) return;
         bool any = false;
+        for (unsigned i = 0; !experimental && i < gd->choice_count; ++i) any = any || !gd->choices[i].parent_key;
+        for (unsigned i = 0; !experimental && i < gd->slider_count; ++i) any = any || !gd->sliders[i].parent_key;
         for (unsigned i = 0; i < gd->toggle_count; ++i) {
             const GameToggle& t = gd->toggles[i];
             if (t.id && t.section && t.key && t.experimental == experimental) {
@@ -2223,7 +2234,7 @@ void tab_overlay(UiHost& host, const LiveStatus& live, Page& p, float bottom_h) 
                 "在无边框全屏与窗口模式之间瞬间切换。",
                 "Instantly toggles borderless fullscreen and windowed mode.", "F11 / Alt+Enter");
     card_button("hk_f12", "保存无损 PNG 截图", "Save PNG screenshot",
-                "将当前原生高清画面保存为无损 PNG 到 xc2/build/boot/shots_manual/ 目录。",
+                "将当前原生高清画面保存为无损 PNG 到 shots_manual/ 目录。",
                 "Saves a lossless PNG screenshot into shots_manual/.", "F12");
 
     pane_end(live);
@@ -2717,7 +2728,7 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
     constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
                                         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
-    if (ImGui::Begin("##xc2_settings_modal", nullptr, kFlags)) {
+    if (ImGui::Begin("##settings_modal", nullptr, kFlags)) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const ImVec2 win_pos = ImGui::GetWindowPos();
         const ImVec2 win_sz = ImGui::GetWindowSize();
@@ -2741,8 +2752,9 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
         const float title_x = hdr_start.x;
 
         // Title + glowing orange subtitle vertically centered in header bar
-        const char* main_title = tr("异度神剑 3", "Xenoblade Chronicles 3");
-        const char* sub_title = tr("Switch 2 Edition", "Switch 2 Edition");
+        const game::Info& gi = game::info();
+        const char* main_title = *gi.title ? gi.title : tr("设置", "Settings");
+        const char* sub_title = gi.platform == game::Platform::Switch2 ? "Nintendo Switch 2" : "Nintendo Switch";
         ImFont* font = ImGui::GetFont();
         const float title_fs = em * 1.28f;
         const float sub_fs = em * 0.88f;

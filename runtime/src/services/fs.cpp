@@ -28,6 +28,7 @@ namespace nxrt::media {
 bool media_film_active();   // video_codec.cpp: a film's decoder is alive right now
 }
 #include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
@@ -627,8 +628,9 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
     std::lock_guard<std::mutex> lk(mu);
     auto it = cache.find(id);
     if (it != cache.end()) return it->second;
-    if (id == 0x0100E95004039062ull) {
-        NXLOG_W("aoc", "refusing incompatible Switch 2 v3.0.0 add-on content 0100e95004039062 (index 98): already merged in 3.0.1 base RomFS");
+    const game::Info& g = game::info();
+    if (std::find(g.merged_addons, g.merged_addons + g.merged_addon_count, id) != g.merged_addons + g.merged_addon_count) {
+        NXLOG_W("aoc", "add-on content %016llx not mounted: the game files already hold it", static_cast<unsigned long long>(id));
         cache[id] = nullptr;
         return nullptr;
     }

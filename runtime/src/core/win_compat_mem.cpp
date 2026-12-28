@@ -1081,7 +1081,7 @@ int make_memfd(const char* name) {
     fd = syscall(__NR_memfd_create, name, MFD_CLOEXEC);
 #endif
     if (fd < 0) {                       // no memfd_create: an unlinked file in /dev/shm behaves the same
-        char tmpl[] = "/dev/shm/xc2-sec-XXXXXX";
+        char tmpl[] = "/dev/shm/nxrt-sec-XXXXXX";
         fd = mkstemp(tmpl);
         if (fd >= 0) unlink(tmpl);
     }
@@ -1097,7 +1097,7 @@ HANDLE create_file_mapping(HANDLE file, DWORD protect, DWORD max_high, DWORD max
 
     if (file == INVALID_HANDLE_VALUE) {
         if (want == 0) { set_errno_win(ERROR_INVALID_PARAMETER); return nullptr; }
-        s->fd = make_memfd("xc2-section");
+        s->fd = make_memfd("nxrt-section");
         if (s->fd < 0) { set_errno_win(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         s->owns_fd = true;
         if (ftruncate(s->fd, (off_t)want) != 0) { close(s->fd); set_errno_win(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }

@@ -55,7 +55,7 @@ struct StartOptions {
 bool start(const StartOptions& opt);        // after nxrt::init, the renderer and the NVN back end; installs the hid input source and the hooks
 void stop();                                // saves changed settings, removes the hooks and the input source
 // Run only the frame-boundary pacing and low-latency markers (no SDL event pump, settings, or input drain).
-// Used by games without GamePlay::frame_update (e.g. XC2 3.0.1 ml::DevGraphNx::renderSyncSys).
+// Used by games without GamePlay::frame_update.
 void frame_boundary_tick();
 void set_hud_callback(std::function<void(const gfx::HudCanvas&)> fn);   // optional foreground HUD drawn over the game frame
 uint64_t create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3_linear, size_t bytes);  // upload BC3 texture for HudCanvas::image
@@ -66,20 +66,20 @@ bool overlay_blocks_game();                 // true while the F1 overlay (or on-
 bool overlay_wants_cursor();                // true while any overlay needs a free mouse pointer
 
 // The binding engine's contribution at `now_ns`: Switch buttons plus stick deflection in -1..1. Play mode installs its
-// own input source (PlaySource) that already merges this, but a game whose own source replaces it (xc2_boot's LiveInput
+// own input source (PlaySource) that already merges this, but a game whose own source replaces it (the host's LiveInput
 // does, on purpose) gets nothing from the keyboard unless it asks for this. False when play mode is not running.
 bool binding_output(uint64_t now_ns, uint64_t* buttons, float* lx, float* ly, float* rx, float* ry);
 // Activation edge counter for a play::Act slot (static_cast<int>(Act::...)), for game-side custom actions bound in F1.
 uint64_t act_activations(int act);
 
-// Hands the pointer to an external input source (xc2_boot's LiveInput turns the counts into right-stick camera
+// Hands the pointer to an external input source (the host's LiveInput turns the counts into right-stick camera
 // movement). While this is on, play mode stops capturing and releasing the mouse itself, and stops reading the
 // counts for its own aim, so the two never fight over the same deltas.
 void set_external_mouse_capture(bool on);
 // The wheel turned over the game since the last call, in notches (up is +), for a game whose input comes from outside play mode.
 float take_external_wheel();
 
-// Live gamepad tuning read by external input sources (e.g. xc2_boot's LiveInput). Lock-free snapshot.
+// Live gamepad tuning read by external input sources (e.g. the host's LiveInput). Lock-free snapshot.
 struct LivePadConfig {
     bool label_abxy = false;
     int prompt_style = 4;                   // 0=Switch, 1=Xbox, 2=PlayStation, 3=Keyboard, 4=Auto (matches PromptStyle enum)
@@ -136,7 +136,7 @@ void publish_raw_right_stick(float x, float y);
 // Optional game-module callback for live output resolution / ultrawide / render-quality transitions.
 // out_w, out_h: target output resolution in pixels (for "Auto", the current window pixel size);
 // quality_key: [upscale] render_quality key ("native", "quality", "balanced", "performance", "ultra_performance", "console");
-// ultrawide_auto: true when [xc2] ultrawide != "off".
+// ultrawide_auto: true when [<Info::settings_section>] ultrawide != "off".
 // Returns true when accepted for live application (no restart needed).
 using LiveResolutionCallback = std::function<bool(int out_w, int out_h, const char* quality_key, bool ultrawide_auto)>;
 void set_live_resolution_callback(LiveResolutionCallback cb);
@@ -144,18 +144,6 @@ bool has_live_resolution_callback();
 // Returns true when the given (out_w, out_h, quality_key, ultrawide_auto) tuple can be applied live by the game module.
 using LiveResolutionQuery = std::function<bool(int out_w, int out_h, const char* quality_key, bool ultrawide_auto)>;
 void set_live_resolution_query(LiveResolutionQuery q);
-
-// Live character customization (bust & glutes scaling for female Avatar vs. other female party characters).
-int avatar_bust_pct();                 // 70..140 (100 = default)
-void set_avatar_bust_pct(int pct);     // live update from ESC menu
-int party_bust_pct();                  // 70..140 (100 = default)
-void set_party_bust_pct(int pct);      // live update from ESC menu
-int avatar_glutes_pct();               // 85..135 (100 = default)
-void set_avatar_glutes_pct(int pct);   // live update from ESC menu
-int party_glutes_pct();                // 85..135 (100 = default)
-void set_party_glutes_pct(int pct);    // live update from ESC menu
-void note_avatar_gender(int gender);   // 0 = male, 1 = female (reported by game hook)
-int avatar_gender();                   // -1 = unknown/not in game, 0 = male, 1 = female
 
 // Counters for the tests and the log.
 struct Stats {

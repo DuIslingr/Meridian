@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/log.h"
 #include "nxrt/tt.h"
 #include "amiibo.h"
@@ -522,11 +523,13 @@ static int aoc_index_of_id(uint64_t id) {
     return -1;
 }
 
-// Returns true for add-on packs whose legacy archive breaks the active title build (issue #43).
-static bool aoc_is_incompatible_pack(uint64_t program_id, uint32_t index) {
-    // XC2 Switch 2 Edition 3.0.1 already merges the v3.0.0 upgrade pack (0100E95004039062, index 98) into base RomFS;
-    // mounting its legacy archive as AOC on 3.0.1 crashes during initialization.
-    return program_id == 0x0100E95004038000ull && index == 98u;
+// The game's files already hold this add-on content (game::Info::merged_addons): mounting it as well would bring in its older archive.
+static bool aoc_is_merged(uint64_t program_id, uint32_t index) {
+    const game::Info& g = game::info();
+    for (unsigned i = 0; i < g.merged_addon_count; i++)
+        for (uint64_t off : kAocIdOffsets)
+            if (g.merged_addons[i] == program_id + off + index) return true;
+    return false;
 }
 
 // The add-on contents the player supplied: one index per line in <[aoc] dir>/indices.txt, reported only when its folder is on disk.
@@ -560,8 +563,8 @@ static const std::vector<uint32_t>& aoc_indices() {
         if (f.is_open()) {
             unsigned n = 0;
             while (f >> n) {
-                if (aoc_is_incompatible_pack(pid, n)) {
-                    NXLOG_W("aoc", "skipping incompatible add-on content %016llx (index %u): Switch 2 v3.0.0 upgrade pack is incompatible with 3.0.1",
+                if (aoc_is_merged(pid, n)) {
+                    NXLOG_W("aoc", "skipping add-on content %016llx (index %u): the game files already hold it",
                             static_cast<unsigned long long>(pid + kAocBaseIdOffset + n), n);
                     continue;
                 }
@@ -603,8 +606,8 @@ static const std::vector<uint32_t>& aoc_indices() {
                 if (!hex || !std::filesystem::is_directory(e.path() / "romfs", rdec) || rdec) continue;
                 const int index = aoc_index_of_id(id);
                 if (index < 0) continue;
-                if (aoc_is_incompatible_pack(pid, static_cast<uint32_t>(index))) {
-                    NXLOG_W("aoc", "skipping incompatible add-on content %016llx (index %d): Switch 2 v3.0.0 upgrade pack is incompatible with 3.0.1",
+                if (aoc_is_merged(pid, static_cast<uint32_t>(index))) {
+                    NXLOG_W("aoc", "skipping add-on content %016llx (index %d): the game files already hold it",
                             static_cast<unsigned long long>(id), index);
                     continue;
                 }

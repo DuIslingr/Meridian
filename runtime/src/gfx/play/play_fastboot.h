@@ -21,10 +21,6 @@ struct FastbootSettings {
     int menu_speed = 2;             // [tweaks] menu_speed, 1..4; read only while fast_menus is on
     std::string language;           // [tweaks] language: a language name (AmericanEnglish, French, ...) or "" = auto (the Windows language).
                                     // Read by the settings service at start-up (services/common.cpp); a change applies at the next start.
-    int avatar_bust = 100;          // [tweaks] avatar_bust: female avatar bust scale in percent (70..140, 100 = default); live.
-    int party_bust = 100;           // [tweaks] party_bust: other female party characters bust scale (70..140, 100 = default); live.
-    int avatar_glutes = 100;        // [tweaks] avatar_glutes: female avatar glutes/hips scale in percent (85..135, 100 = default); live.
-    int party_glutes = 100;         // [tweaks] party_glutes: other female party characters glutes/hips scale (85..135, 100 = default); live.
 };
 
 // One `key = value` of the [tweaks] section. Returns false with *msg set for a bad value of one of these keys. *known is false (and the

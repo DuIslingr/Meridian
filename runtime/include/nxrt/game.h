@@ -64,7 +64,13 @@ struct Info {
 
     int max_fps = 0;                        // the game module can raise the game's rate up to this at the right speed ([play] max_fps). 0 = it cannot
 
-    uint32_t menu_hide = 0;                 // MenuHide bits (0: the settings page shows everything)
+    // MenuHide bits. The default leaves out what only works when the port supports it; a port that does clears the bit.
+    uint32_t menu_hide = kHideUltrawide | kHidePrompts;
+    const char* settings_section = "game";  // the port's own section of nxrt.ini; the shared menu keeps [<this>] ultrawide, native_res and res_class in it
+
+    // Add-on contents (their data ids) the game's own files already hold, for a dump that has them merged in: never offered to the game.
+    const uint64_t* merged_addons = nullptr;
+    unsigned merged_addon_count = 0;
 
     // ---- files and branding ----
     const char* exe_name = "";              // the game exe: "mpr.exe"
