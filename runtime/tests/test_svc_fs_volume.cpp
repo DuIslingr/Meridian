@@ -68,6 +68,11 @@ bool names_are(Volume& v, const std::string& dir, std::initializer_list<const ch
 
 }  // namespace
 
+NXTEST(names_windows_does_not_keep) {
+    for (const char* bad : {"CON", "con", "Nul.txt", "COM1", "lpt9.dat", "aux .sav", "save.", "save "}) CHECK_MSG(windows_refuses_name(bad), bad);
+    for (const char* good : {"", "console", "com", "COM0", "com10", "save.dat", ".hidden", "lpt.x"}) CHECK_MSG(!windows_refuses_name(good), good);
+}
+
 NXTEST(normalize_paths) {
     std::string out;
     uint32_t err = 0;

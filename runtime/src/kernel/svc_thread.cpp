@@ -77,14 +77,56 @@ void svc_create_thread(::Ctx* c) {            // x1 entry, x2 arg, x3 stack top,
     svc_ret(c, kOk);
 }
 
+// SetThreadActivity and GetThreadContext3 are how a garbage collector stops the other threads and reads their registers. Result codes after
+// Atmosphere's mesosphere (svc::ResultBusy for the calling thread, InvalidState for a thread that is not in the state asked from).
+void svc_set_thread_activity(::Ctx* c) {      // w0 thread handle, w1 0 runnable / 1 paused
+    const uint32_t activity = static_cast<uint32_t>(X(c, 1));
+    if (activity > 1) return svc_ret(c, kInvalidEnum);
+    auto t = handle_as<KThread>(static_cast<uint32_t>(X(c, 0)));
+    if (!t) return svc_ret(c, kInvalidHandle);
+    if (t.get() == current_thread()) return svc_ret(c, kBusy);
+    svc_ret(c, detail::set_paused(*t, activity == 1));
+}
+
+void svc_get_thread_context3(::Ctx* c) {      // x0 ThreadContext out, w1 thread handle
+    struct ThreadContext {
+        uint64_t r[29], fp, lr, sp, pc;
+        uint32_t pstate, pad;
+        V128 v[32];
+        uint32_t fpcr, fpsr;
+        uint64_t tpidr;
+    };
+    static_assert(sizeof(ThreadContext) == 0x320);
+    auto t = handle_as<KThread>(static_cast<uint32_t>(X(c, 1)));
+    if (!t) return svc_ret(c, kInvalidHandle);
+    if (t.get() == current_thread()) return svc_ret(c, kBusy);
+    if (!t->paused) return svc_ret(c, kInvalidState);
+    const uint64_t out = X(c, 0);
+    if (!mem::is_mapped(out, sizeof(ThreadContext))) return svc_ret(c, kInvalidPointer);
+    const ::Ctx& r = *t->active_ctx.load(std::memory_order_acquire);
+    ThreadContext tc{};
+    std::memcpy(tc.r, r.x, sizeof tc.r);
+    tc.fp = r.x[29], tc.lr = r.x[30], tc.sp = r.x[31];
+    tc.pc = r.fn;                             // lifted code has no program counter: the function it is in
+    tc.pstate = r.N << 31 | r.Z << 30 | r.C << 29 | r.V << 28;
+    std::memcpy(tc.v, r.v, sizeof tc.v);
+    tc.fpcr = static_cast<uint32_t>(r.fpcr), tc.fpsr = static_cast<uint32_t>(r.fpsr);
+    tc.tpidr = r.tpidr;
+    std::memcpy(reinterpret_cast<void*>(out), &tc, sizeof tc);
+    svc_ret(c, kOk);
+}
+
 void svc_start_thread(::Ctx* c) { svc_ret(c, thread_start(static_cast<uint32_t>(X(c, 0)))); }
 
 void svc_exit_thread(::Ctx*) { thread_exit(); }
 
 void svc_sleep_thread(::Ctx* c) {              // x0 ns (0, -1, -2 = yield variants)
     int64_t ns = static_cast<int64_t>(X(c, 0));
-    if (ns > 0) sleep_ns(ns);
-    else yield_host();
+    if (ns <= 0) return yield_host();
+    KThread* t = current_thread();
+    if (t) t->blocked = true;
+    sleep_ns(ns);
+    if (t) t->blocked = false;
 }
 
 void svc_get_thread_priority(::Ctx* c) {       // w1 handle -> w1 priority
@@ -324,7 +366,8 @@ void svc_register_thread_group() {
     svc_register(0x26, svc_break);
     svc_register(0x27, svc_output_debug_string);
     svc_register(0x28, svc_return_from_exception);
-    svc_register(0x32, svc_nop_ok);          // SetThreadActivity: threads run until they exit
+    svc_register(0x32, svc_set_thread_activity);
+    svc_register(0x33, svc_get_thread_context3);
     svc_register(0x34, svc_wait_for_address);
     svc_register(0x35, svc_signal_to_address);
     svc_register(0x36, svc_nop_void);        // SynchronizePreemptionState

@@ -115,9 +115,12 @@ NXTEST(info_random_entropy_subtypes_distinct_and_stable) {
     for (int i = 0; i < 4; i++)
         for (int j = i + 1; j < 4; j++) CHECK_MSG(v[i] != v[j], "RandomEntropy subtypes must differ");
     // Subtype 0 is the seed itself, the others differ from it by the golden-ratio step.
-    uint64_t seed = static_cast<uint64_t>(nxrt::config_get_int("process", "entropy_seed", 0x1234567890ABCDEFll));
-    CHECK_EQ(v[0], seed);
-    CHECK_EQ(v[1], seed ^ kGolden);
+    CHECK_EQ(v[1], v[0] ^ kGolden);
+    CHECK_MSG(v[0] != 0x1234567890ABCDEFull, "drawn per process, not a constant");
+    nxrt::config_set("process", "entropy_seed", "0x1111");      // a run that has to repeat
+    CHECK_EQ(call(kSvcGetInfo, 11, 0, 0).x1, 0x1111ull);
+    CHECK_EQ(call(kSvcGetInfo, 11, 0, 1).x1, 0x1111ull ^ kGolden);
+    nxrt::config_clear();
 }
 
 NXTEST(info_random_entropy_bad_subtype) {

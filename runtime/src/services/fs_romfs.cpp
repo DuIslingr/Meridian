@@ -26,6 +26,7 @@
 #include <set>
 #include <string>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -193,7 +194,7 @@ constexpr uint64_t kDirFixed = 0x18;        // directory entry without its name
 constexpr uint64_t kFileFixed = 0x20;       // file entry without its name
 constexpr size_t kMaxName = 255;            // bytes of UTF-8 in one name
 constexpr size_t kMaxPath = 0x300;          // SDK FS_MAX_PATH (0x301 with the terminator); the path counts its leading '/'
-constexpr size_t kOpenFiles = 16;           // host files kept open by the cache
+constexpr size_t kOpenFiles = 256;          // host files kept open by the cache (a Linux process has 1024 by default)
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 uint64_t pad4(size_t n) { return align_up(n, 4); }
@@ -835,7 +836,6 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
 }
 
 struct OpenSlot {
-    uint32_t file = kNone;
     uint64_t used = 0;
     std::shared_ptr<const HostFile> box;
 };
@@ -856,27 +856,29 @@ struct RomfsImage::Impl {
         NXLOG_D("fs", "romfs: first read of %s", path.c_str());
         diag_note_file("rom", path.c_str());
     }
-    mutable std::vector<OpenSlot> cache;    // at most kOpenFiles entries
+    mutable std::unordered_map<uint32_t, OpenSlot> cache;    // by file, at most kOpenFiles entries
     mutable uint64_t tick = 0;
 
     // The handle for file idx, opened if it is not cached. The least recently used entry is dropped when the cache is full.
     std::shared_ptr<const HostFile> acquire(uint32_t idx) const {
-        std::lock_guard<std::mutex> lk(mu);
-        for (OpenSlot& s : cache) {
-            if (s.file == idx) {
-                s.used = ++tick;
-                return s.box;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (auto it = cache.find(idx); it != cache.end()) {
+                it->second.used = ++tick;
+                return it->second.box;
             }
         }
+        // Opened outside the lock: with a virus scanner that takes a while, and the other threads' files are open already.
         auto box = HostFile::open(l.files[idx].host);
         if (!box) return nullptr;
-        if (cache.size() < kOpenFiles) {
-            cache.push_back(OpenSlot{idx, ++tick, box});
-        } else {
-            auto victim = std::min_element(cache.begin(), cache.end(),
-                                           [](const OpenSlot& a, const OpenSlot& b) { return a.used < b.used; });
-            *victim = OpenSlot{idx, ++tick, box};
+        std::shared_ptr<const HostFile> old;                // closed after the lock is gone
+        std::lock_guard<std::mutex> lk(mu);
+        if (cache.size() >= kOpenFiles && !cache.contains(idx)) {
+            auto victim = std::min_element(cache.begin(), cache.end(), [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
+            old = std::move(victim->second.box);
+            cache.erase(victim);
         }
+        cache[idx] = OpenSlot{++tick, box};
         return box;
     }
 

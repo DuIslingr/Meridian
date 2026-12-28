@@ -260,7 +260,8 @@ NXTEST(map_unmap_round_trip) {
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(word_at(dst)[0], 0xA0000000u);
     CHECK_EQ(word_at(dst)[15], 0xA000000Fu);
-    CHECK_EQ(touch(src, false), 0);  // the source is no-access while mapped
+    CHECK_EQ(query(src).perm, 0u);   // the source is no-access for the guest while mapped,
+    CHECK_EQ(touch(src, false), 1);  // and stays readable for the host: the renderer may be reading it
     CHECK_EQ(touch(dst, true), 1);
     word_at(dst)[1] = 0x77777777u;
     CHECK_EQ(query(dst).type, kTypeStack);
@@ -328,7 +329,7 @@ NXTEST(map_partial_unmap_and_unknown_pair) {
     // The last page first (suffix), then the first page (prefix). The record shrinks each time.
     CHECK_EQ(svc(0x05, dst + kPg, src + kPg, kPg).rc, 0u);
     CHECK_EQ(touch(src + kPg, true), 1);
-    CHECK_EQ(touch(src, false), 0);  // the first page is still mapped
+    CHECK_EQ(query(src).perm, 0u);   // the first page is still mapped (no access for the guest)
     CHECK_EQ(svc(0x05, dst, src, kPg).rc, 0u);
     CHECK_EQ(touch(src, true), 1);
     CHECK_EQ(svc(0x05, dst, src, kPg).rc, kRcD401);  // already unmapped

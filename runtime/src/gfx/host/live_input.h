@@ -11,6 +11,12 @@
 
 namespace nxrt::host {
 
+// One stick axis from two opposite keys and whether the other axis is held too: a diagonal is as long as a straight push, not 1.41 times.
+constexpr int key_axis(bool plus, bool minus, bool other_held) {
+    const int v = other_held ? 23169 : 32767;       // 32767 / sqrt(2), rounded down
+    return plus == minus ? 0 : plus ? v : -v;
+}
+
 // The hid service samples an InputSource every 5 ms from its own thread; this one reads the state itself. Scripted presses (input_script.h) stay on
 // top of it, so a scripted run and a person can drive one process. NX_NO_INPUT=1 turns the live part off.
 class LiveInput final : public hid::ManualInputSource {

@@ -16,6 +16,7 @@
 #endif
 
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -285,7 +286,9 @@ bool run_child(const char* mode, const std::string& report, const std::string& l
     BOOL ok = CreateProcessA(exe, cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
     SetEnvironmentVariableA("NXRT_LOG", nullptr);
     if (!ok) return false;
+    const auto t0 = std::chrono::steady_clock::now();
     bool finished = WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0;
+    CHECK_MSG(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(25), "the wait ends when the child does");
     if (!finished) TerminateProcess(pi.hProcess, 1);
     else GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hThread);

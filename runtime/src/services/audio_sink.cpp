@@ -20,6 +20,24 @@ namespace nxrt::audio {
 namespace {
 std::mutex g_mu;
 std::shared_ptr<AudioSink> g_sink;
+std::function<std::shared_ptr<AudioSink>()> g_make_device;                 // tests
+std::shared_ptr<AudioSink> g_stand_in;                                     // the null sink taken because no device was there, or null
+std::chrono::steady_clock::time_point g_next_try{};                        // when to look for a device again
+std::chrono::milliseconds g_retry{3000};
+
+// A device sink that opened once, or null. g_mu held.
+std::shared_ptr<AudioSink> try_device(const char** why) {
+    std::shared_ptr<AudioSink> s = g_make_device ? g_make_device() : make_xaudio2_sink();
+    if (!s) { *why = "XAudio2 is not available"; return nullptr; }
+    if (!s->open(48000, 2)) { *why = "XAudio2 cannot open an output device"; return nullptr; }   // the real open comes with the first frames
+    s->close();
+    return s;
+}
+
+std::shared_ptr<AudioSink> with_wav_dump(std::shared_ptr<AudioSink> s) {
+    const std::string wav = config_get_str("audio", "wav_dump", "");
+    return wav.empty() ? s : make_wav_tee(s, wav);
+}
 
 std::atomic<float> g_volume{1.0f};
 std::atomic<bool> g_muted{false};
@@ -74,31 +92,49 @@ void set_sink(std::shared_ptr<AudioSink> s) {
     if (old) old->close();
 }
 
+void set_device_retry_for_test(int ms) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_retry = std::chrono::milliseconds(ms);
+    g_next_try = {};
+}
+
+void set_device_sink_factory(std::function<std::shared_ptr<AudioSink>()> make) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_make_device = std::move(make);
+    g_next_try = {};
+}
+
 std::shared_ptr<AudioSink> sink() {
     std::unique_lock<std::mutex> lk(g_mu);
     if (!g_sink) {
         std::shared_ptr<AudioSink> chosen;
+        bool no_device = false;
         const std::string want = config_get_str("audio", "sink", "auto");
         if (want == "paced") {
             chosen = make_paced_sink(config_get_double("audio", "paced_ppm", 0.0));
         } else if (want == "xaudio2" || want == "auto") {
-            chosen = make_xaudio2_sink();
-            if (!chosen) {
-                NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
-            } else if (!chosen->open(48000, 2)) {   // the real open comes with the first frames; this only finds out whether a device is there
-                NXLOG_W("audio", "XAudio2 cannot open an output device: using the null sink (no sound)");
-                chosen.reset();
-            } else {
-                chosen->close();
-            }
+            const char* why = "";
+            chosen = try_device(&why);
+            if (!chosen) NXLOG_W("audio", "%s: no sound until one is there (looked for every few seconds)", why);
+            no_device = !chosen;
         } else if (want != "null") {
             NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, paced, null): using the null sink", want.c_str());
         }
         if (!chosen) chosen = std::make_shared<NullSink>();
-        const std::string wav = config_get_str("audio", "wav_dump", "");
-        if (!wav.empty()) chosen = make_wav_tee(chosen, wav);
-        g_sink = chosen;
+        g_sink = with_wav_dump(chosen);
+        g_stand_in = no_device ? g_sink : nullptr;
+        g_next_try = std::chrono::steady_clock::now() + g_retry;
         NXLOG_I("audio", "host audio sink: %s", g_sink->name());
+    } else if (g_stand_in && g_sink == g_stand_in && std::chrono::steady_clock::now() >= g_next_try) {
+        // Headphones plugged in later, or a sound server that starts after the game: the caller opens the new sink because it is another object.
+        const char* why = "";
+        if (std::shared_ptr<AudioSink> dev = try_device(&why)) {
+            g_sink->close();
+            g_sink = with_wav_dump(dev);
+            g_stand_in = nullptr;
+            NXLOG_I("audio", "an output device is there now: %s", g_sink->name());
+        }
+        g_next_try = std::chrono::steady_clock::now() + g_retry;
     }
     std::shared_ptr<AudioSink> out = g_sink;
     lk.unlock();

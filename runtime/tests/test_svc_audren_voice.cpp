@@ -419,6 +419,27 @@ NXTEST(wave_buffer_consumption_across_update_wave_buffers_calls) {
     CHECK(status.played_sample_count == 0u);
 }
 
+// A buffer that was queued but never sent (the voice was paused, or the flush came before the next frame) counts as consumed when it is
+// flushed: the game counts it. It used to vanish, the game's queue stayed full and the voice went silent.
+NXTEST(a_flushed_buffer_that_was_never_sent_is_consumed) {
+    BehaviourInfo bi = MakeRev5();
+    std::vector<MemoryPoolInfo> pools(1, MemoryPoolInfo::Create(MemoryPoolInfo::LocationType::Cpu));
+    PoolMapper mapper(0, Span<MemoryPoolInfo>(pools), false);
+    AttachPool(mapper, pools);
+    VoiceInfo voice;
+    voice.Initialize();
+    ChannelStates ch(1);
+    AcquireWithParam1(voice, mapper, bi, ch, MakeParam1());
+    REQUIRE(!voice.WaveBuffers[0].IsSendToAudioProcessor);
+    REQUIRE(!ch.states[0].is_wave_buffer_valid[0]);
+    voice.FlushWaveBufferCount = 1;
+    CHECK(voice.UpdateParametersForCommandGeneration(ch.Spans()));
+    CHECK_EQ(ch.states[0].wave_buffer_consumed, 1u);
+    CHECK_EQ(ch.states[0].wave_buffer_index, 1u);
+    CHECK(!ch.states[0].is_wave_buffer_valid[0]);
+    CHECK(ch.states[0].is_wave_buffer_valid[1]);        // the next one plays
+}
+
 // Derivation (C# VoiceInfo.ShouldSkip and WriteOutStatus):
 //   ShouldSkip = !InUse || WaveBuffersCount == 0 || DataSourceStateUnmapped || BufferInfoUnmapped || VoiceDropFlag.
 //   The VoiceDropFlag is read back by WriteOutStatus (not new) as voice_drop_flag.

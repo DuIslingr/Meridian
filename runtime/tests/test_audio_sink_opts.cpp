@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "nxrt/audio_sink.h"
+#include "nxrt/config.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(svc_audio_sink_opts)
@@ -259,4 +260,38 @@ NXTEST(list_output_devices_does_not_crash) {
     const auto second = nxrt::audio::list_output_devices();
     CHECK(first.size() < 4096);
     CHECK(second.size() < 4096);
+}
+
+// No output device when the game starts, and one that appears later (headphones, a sound server that starts late).
+NXTEST(a_device_that_appears_later_is_used) {
+    struct Device : nxrt::audio::NullSink {
+        bool open(uint32_t r, uint32_t c) override { return there && NullSink::open(r, c); }
+        const char* name() const override { return "test device"; }
+        bool there = false;
+    };
+    static int asked = 0;
+    static bool there = false;
+    asked = 0, there = false;
+    nxrt::config_clear();
+    nxrt::audio::set_sink(nullptr);
+    nxrt::audio::set_device_sink_factory([]() -> std::shared_ptr<nxrt::audio::AudioSink> {
+        asked++;
+        auto d = std::make_shared<Device>();
+        d->there = there;
+        return d;
+    });
+    CHECK_EQ(std::string(nxrt::audio::sink()->name()), std::string("null"));
+    CHECK_EQ(std::string(nxrt::audio::sink()->name()), std::string("null"));
+    CHECK_EQ(asked, 1);                         // not at every write
+    there = true;
+    nxrt::audio::set_device_retry_for_test(0);
+    CHECK_EQ(std::string(nxrt::audio::sink()->name()), std::string("test device"));
+    nxrt::audio::sink();
+    CHECK_EQ(asked, 2);                         // found: nothing more to look for
+    // a null sink somebody asked for stays
+    nxrt::audio::set_sink(std::make_shared<nxrt::audio::NullSink>());
+    CHECK_EQ(std::string(nxrt::audio::sink()->name()), std::string("null"));
+    nxrt::audio::set_device_sink_factory(nullptr);
+    nxrt::audio::set_device_retry_for_test(3000);
+    nxrt::audio::set_sink(nullptr);
 }

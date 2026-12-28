@@ -606,8 +606,8 @@ class VoiceInfo {
         uint32_t waveBufferIndex = WaveBuffersIndex;
 
         for (uint32_t i = 0; i < waveBufferCount; i++) {
-            WaveBuffers[waveBufferIndex].IsSendToAudioProcessor = true;
-
+            // A buffer that was never sent (queued while the voice was paused, or since the last frame) counts as consumed too: the
+            // game's side counts it, and its queue would stay full. The SDK's own server tests "not sent or valid".
             for (uint32_t j = 0; j < channelCount; j++) {
                 VoiceState& voiceState = voiceStates[j][0];
 

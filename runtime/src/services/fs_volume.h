@@ -98,6 +98,7 @@ private:
 
 // Guest path hygiene: "/a/b/c" with single separators and no "." / ".." components, no trailing separator, no backslash or control
 // characters, at most 0x300 bytes. Returns false with *err = a result code for a path that is not acceptable.
+bool windows_refuses_name(const std::string& name);     // "CON", "nul.txt", "save.": not usable on a Windows host
 bool normalize_path(const char* raw, size_t max_len, std::string* out, uint32_t* err);
 
 }  // namespace nxrt::services::fs

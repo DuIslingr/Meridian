@@ -301,12 +301,22 @@ void run_loop(Control* c) {
     uint64_t last_seen = g_frames.load(std::memory_order_relaxed);
     uint64_t last_progress = g_progress.load(std::memory_order_relaxed);
     bool fired = false;
+    Clock::time_point last_look = last_change, last_flush = last_change;
     for (;;) {
         {
             std::unique_lock<std::mutex> lk(c->m);
             if (c->cv.wait_for(lk, std::chrono::milliseconds(c->poll_ms), [c] { return c->stop; })) break;
         }
         const Clock::time_point now = Clock::now();
+        if (now - last_flush >= std::chrono::seconds(1)) {      // the last lines before a death without a crash report
+            log_flush();
+            last_flush = now;
+        }
+        // A look that comes this late means that everything stood still, not the game: the PC slept, or the process was stopped.
+        if (const double late_s = std::chrono::duration<double>(now - last_look).count() - c->poll_ms / 1000.0; late_s > 5.0) {
+            NXLOG_I("watchdog", "the PC slept or the program was stopped for %.0f s", late_s);
+            last_change = now;
+        }
         const uint64_t frames = g_frames.load(std::memory_order_relaxed);
         const uint64_t progress = g_progress.load(std::memory_order_relaxed);
         if (frames != last_seen || progress != last_progress) {
@@ -353,6 +363,7 @@ void run_loop(Control* c) {
             if (c->on_fire) c->on_fire(text.c_str(), c->user);
             g_fires.fetch_add(1, std::memory_order_relaxed);
         }
+        last_look = Clock::now();       // writing a report takes time as well
     }
 }
 

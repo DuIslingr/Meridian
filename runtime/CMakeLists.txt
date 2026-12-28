@@ -130,6 +130,12 @@ if(NXRT_BUILD_TESTS)
         add_test(NAME ${g} COMMAND nxrt_tests ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
         set_tests_properties(${g} PROPERTIES TIMEOUT 120)
     endforeach()
+    # These measure on which processor a thread runs and how soon: beside other tests they measure those.
+    foreach(g kernel_threads kernel_starvation)
+        if(g IN_LIST NXRT_GROUPS)
+            set_tests_properties(${g} PROPERTIES RUN_SERIAL TRUE)
+        endif()
+    endforeach()
     message(STATUS "nxrt test groups: ${NXRT_GROUPS}")
 
     # Lifted-code integration tests (tests/lift): need the recompiler, its Python environment and the AArch64 clang.

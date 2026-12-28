@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "nxrt/audio_sink.h"
+#include "nxrt/log.h"
 
 NXTEST_GROUP(svc_audio_out)
 
@@ -199,6 +200,26 @@ NXTEST(audout_play_two_buffers_release_and_count) {
     // frames in the process-wide NullSink it installs above; what it verifies is the service's own accounting (the
     // played-sample count, the queue depth, the tag round trip and the event). The device path is covered by
     // test_svc_xaudio2.
+    CHECK(out.call(2).ok());
+}
+
+// Some games leave the descriptor's offset word uninitialised: the buffer plays from its start all the same.
+NXTEST(audout_ignores_the_offset_word) {
+    nxsvc::Env env;
+    use_null_sink();
+    nxsvc::Session audout = nxsvc::connect("audout:u");
+    REQUIRE(audout.valid());
+    nxsvc::Session out;
+    REQUIRE(open_out(audout, kRate48k, 2, out).ok());
+    nxsvc::Reply ev = out.call(4);
+    REQUIRE(ev.ok() && ev.copy.size() == 1);
+    REQUIRE(out.call(1).ok());
+    static int16_t samples[kFrames10ms * 2];
+    OutBuffer a{0, reinterpret_cast<uint64_t>(samples), sizeof samples, kBytes10ms, ~0ull};
+    const uint64_t warned = nxrt::log_count(nxrt::LogLevel::Warn);
+    CHECK(out.call(3, nxsvc::Args().u64(0x2001).buf_a(&a, sizeof a)).ok());
+    CHECK_EQ(collect_released(out, 5, ev.copy[0], 1).size(), 1u);
+    CHECK_EQ(nxrt::log_count(nxrt::LogLevel::Warn), warned);       // "sample buffer is not readable" was what it said
     CHECK(out.call(2).ok());
 }
 

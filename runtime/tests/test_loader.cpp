@@ -89,6 +89,10 @@ NXTEST(map_and_symbols) {
     CHECK_EQ(module_find_symbol("init_flags"), m->base() + kInitFlags);
     CHECK_EQ(module_at(m->base() + 0x2100), m);
     CHECK(module_at(m->base() + m->size() + 0x100000) == nullptr);
+    if (m->size() % 0x10000 && 0x10000 - m->size() % 0x10000 >= mem::kPage) {      // the SDK's exception report reads past the image's end
+        REQUIRE(mem::is_mapped(m->base() + m->size(), 16));
+        CHECK_EQ(*reinterpret_cast<const uint64_t*>(m->base() + m->size()), 0u);
+    }
     CHECK(m->describe(m->base() + kFnB + 2).find("fn_b+0x2") == 0);
     CHECK(m->linked());
     reset();

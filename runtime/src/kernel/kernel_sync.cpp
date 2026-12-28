@@ -181,15 +181,26 @@ void stats_report_loop(int64_t seconds) {
 
 }  // namespace
 
+// Sleeps for ns (< 0: until woken). Windows counts whole milliseconds, rounded up so that a wait never ends early; a futex takes the
+// console's nanoseconds as they are (a game that polls with 100 us timeouts got ten times fewer looks).
+bool sleep_cv(KThread& t, int64_t ns) {
+#ifdef _WIN32
+    const int64_t ms = ns < 0 ? -1 : (ns + 999999) / 1000000;
+    return SleepConditionVariableSRW(thread_cv(t), &g_k, ms < 0 ? INFINITE : static_cast<DWORD>(std::min<int64_t>(ms, 0x7FFFFFFE)), 0);
+#else
+    return nx_sleep_cv_ns(thread_cv(t), &g_k, ns);
+#endif
+}
+
 // One sleep on t's condition variable (g_k held, released while sleeping). On the thread set_blocked_hook names it sleeps 10 ms at most and,
 // when that runs out, calls the hook with g_k released. Every caller loops and re-checks its condition, so a wake that comes while the hook
 // runs is not lost.
-void sleep_locked(KThread& t, DWORD ms) {
+void sleep_locked(KThread& t, int64_t ns) {
     void (*fn)() = g_blocked_fn.load(std::memory_order_acquire);
     if (fn && GetCurrentThreadId() == g_blocked_tid.load(std::memory_order_relaxed)) {
         // By the time that has passed, not only when the wait runs out: a thread that is woken all the time would never call it otherwise.
         static int64_t last = 0;                 // only this one thread comes here
-        const bool woken = SleepConditionVariableSRW(thread_cv(t), &g_k, std::min<DWORD>(ms, 10), 0);
+        const bool woken = sleep_cv(t, ns < 0 ? 10'000'000 : std::min<int64_t>(ns, 10'000'000));
         const int64_t now = now_ns();
         if (!woken || now - last >= 10'000'000) {
             last = now;
@@ -199,7 +210,39 @@ void sleep_locked(KThread& t, DWORD ms) {
         }
         return;
     }
-    SleepConditionVariableSRW(thread_cv(t), &g_k, ms, 0);
+    sleep_cv(t, ns);
+}
+
+// Parks the calling thread while svcSetThreadActivity has it paused. A thread inside lifted code can't be stopped from outside without
+// risking a host lock it holds, so it stops at its next system call, or at the end of the one it is in.
+void park_if_paused(KThread& t) {
+    if (!t.paused.load(std::memory_order_acquire)) return;
+    Guard g;
+    t.parked = true;
+    if (t.pauser) WakeAllConditionVariable(thread_cv(t));       // the pauser waits on this thread's variable
+    while (t.paused.load(std::memory_order_relaxed)) sleep_cv(t, -1);
+    t.parked = false;
+}
+
+// Pauses or resumes a thread. Pausing gives it a moment to arrive at a point where its registers hold still: a garbage collector reads them
+// next. A thread asleep in a wait counts as stopped, it can't return to the game before it is resumed.
+uint32_t set_paused(KThread& t, bool pause) {
+    Guard g;
+    if (t.exited || !t.started || t.paused.load(std::memory_order_relaxed) == pause) return kInvalidState;
+    t.paused.store(pause, std::memory_order_release);
+    if (!pause) {
+        WakeAllConditionVariable(thread_cv(t));
+        return kOk;
+    }
+    const int64_t until = now_ns() + 20'000'000;
+    ++t.pauser;
+    while (t.paused.load(std::memory_order_relaxed) && !t.parked && !t.blocked && !t.exited) {
+        const int64_t rem = until - now_ns();
+        if (rem <= 0) break;
+        sleep_cv(t, std::min<int64_t>(rem, 1'000'000));
+    }
+    --t.pauser;
+    return kOk;
 }
 
 // Waits (g_k held, released while sleeping) until t.wake or the timeout; false on timeout.
@@ -242,14 +285,14 @@ bool block_on_wake(KThread& t, int64_t timeout_ns, int kind) {
         return ok;
     };
     while (!t.wake) {
-        DWORD ms = INFINITE;
+        int64_t rem = -1;
         if (timeout_ns >= 0) {
-            int64_t rem = until - now_ns();
+            rem = until - now_ns();
             if (rem <= 0) return done(false);
-            int64_t m = (rem + 999999) / 1000000;
-            ms = static_cast<DWORD>(m > 0x7FFFFFFE ? 0x7FFFFFFE : m);
         }
-        sleep_locked(t, ms);
+        t.blocked = true;
+        sleep_locked(t, rem);
+        t.blocked = false;
         slept = true;
     }
     return done(true);
@@ -574,14 +617,14 @@ uint32_t wait_synchronization(const uint32_t* handles, int32_t count, int64_t ti
             return kOk;
         }
         if (timeout_ns == 0) return kTimedOut;
-        DWORD ms = INFINITE;
+        int64_t rem = -1;
         if (timeout_ns > 0) {
-            int64_t rem = until - now_ns();
+            rem = until - now_ns();
             if (rem <= 0) return kTimedOut;
-            int64_t m = (rem + 999999) / 1000000;
-            ms = static_cast<DWORD>(m > 0x7FFFFFFE ? 0x7FFFFFFE : m);
         }
-        sleep_locked(me, ms);
+        me.blocked = true;
+        sleep_locked(me, rem);
+        me.blocked = false;
     }
 }
 

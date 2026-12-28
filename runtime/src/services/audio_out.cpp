@@ -341,16 +341,16 @@ uint32_t Stream::append(uint64_t tag, const Desc& d) {
     e.tag = tag;
     e.bytes = d.size;
     e.frames = static_cast<uint32_t>(std::min<uint64_t>(d.size / (channels_ * 2u), 0xFFFFFFFFu));
-    const bool in_range = d.offset <= d.capacity && d.size <= d.capacity - d.offset;
-    if (in_range && d.size && guest_readable(d.buffer + d.offset, d.size)) {
-        e.samples = d.buffer + d.offset;
+    // The descriptor's offset is not used: the samples start at the buffer, and some games leave that word uninitialised.
+    if (d.size && d.size <= d.capacity && guest_readable(d.buffer, d.size)) {
+        e.samples = d.buffer;
     } else if (d.size) {
         static std::atomic<uint64_t> unread_warns{0};
         const uint64_t w = unread_warns.fetch_add(1, std::memory_order_relaxed);
         if (w < 4 || (w % 1000) == 0)
-            NXLOG_W("audout", "sample buffer %#llx (%llu bytes at %llu of %llu) is not readable: played as silence (count %llu)",
+            NXLOG_W("audout", "sample buffer %#llx (%llu bytes of %llu) is not readable: played as silence (count %llu)",
                     static_cast<unsigned long long>(d.buffer), static_cast<unsigned long long>(d.size),
-                    static_cast<unsigned long long>(d.offset), static_cast<unsigned long long>(d.capacity),
+                    static_cast<unsigned long long>(d.capacity),
                     static_cast<unsigned long long>(w + 1));
     }
     std::lock_guard<std::mutex> lk(mu_);

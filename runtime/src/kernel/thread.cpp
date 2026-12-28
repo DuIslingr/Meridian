@@ -24,6 +24,10 @@
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
 
+namespace nxrt {
+void fiber_thread_end();     // src/core/fiber_hle.cpp
+}
+
 namespace nxrt::kernel {
 namespace {
 
@@ -51,6 +55,7 @@ GaugeHook gauge_threads("kernel.threads", [] {
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 void finish_current(KThread& t) {
+    fiber_thread_end();
     diag_unregister_thread();
     detail::thread_mark_exited(t);
     t_self = nullptr;
@@ -84,7 +89,14 @@ KThread::~KThread() {
 }
 
 KThread* current_thread() { return t_self; }
-::Ctx* current_ctx() { return t_self ? &t_self->ctx : nullptr; }
+::Ctx* current_ctx() { return t_self ? t_self->active_ctx.load(std::memory_order_relaxed) : nullptr; }
+void set_active_ctx(::Ctx* c) {
+    KThread* t = t_self;
+    if (!t) return;
+    if (!c) c = &t->ctx;
+    t->active_ctx.store(c, std::memory_order_release);
+    diag_set_thread_ctx(c);             // crash and freeze reports read the registers from here
+}
 
 uint32_t thread_create(const ThreadParams& p) {
     auto t = std::make_shared<KThread>();
@@ -287,6 +299,7 @@ void kernel_reset() {
     std::vector<std::shared_ptr<KThread>> all = threads();
     for (auto& t : all) {
         if (t.get() == t_self || !t->started || t->exited || !t->host_handle) continue;
+        if (t->paused) detail::set_paused(*t, false);
         if (WaitForSingleObject(static_cast<HANDLE>(t->host_handle), 5000) != WAIT_OBJECT_0)
             NXLOG_E("thread", "kernel_reset: %s is still running after 5 s", t->name.c_str());
     }

@@ -8,6 +8,8 @@
 #include <windows.h>
 #else
 #include "nxrt/win_compat.h"
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -141,6 +143,31 @@ bool flush_to_disk(const stdfs::path& p) {
     return ok;
 }
 
+// Moves a staged file over the committed one. On Windows a virus scanner or a cloud client may hold either for a moment.
+void move_over(const stdfs::path& from, const stdfs::path& to, std::error_code& ec) {
+    ec.clear();
+    stdfs::rename(from, to, ec);
+#ifdef _WIN32
+    for (int tries = 0; ec && tries < 40; ++tries) {        // 2 seconds
+        const int e = ec.value();
+        if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION && e != ERROR_USER_MAPPED_FILE) return;
+        Sleep(50);
+        ec.clear();
+        stdfs::rename(from, to, ec);
+    }
+#endif
+}
+
+// The renames of a commit are on disk once the folders are (Linux; NTFS keeps its own order).
+void sync_folder([[maybe_unused]] const stdfs::path& dir) {
+#ifndef _WIN32
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    ::fsync(fd);
+    ::close(fd);
+#endif
+}
+
 bool pid_alive(DWORD pid) {
     HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!p) return GetLastError() == ERROR_ACCESS_DENIED;
@@ -267,6 +294,7 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
                 const std::string arg = line.substr(2);
                 if (!stdfs::exists(work / u8(arg), ec) && stdfs::exists(root / u8(arg), ec)) moved.insert(arg);
             }
+    std::set<stdfs::path> touched;
     int n = 0;
     for (const std::string& line : lines) {
         const std::string arg = line.substr(2);
@@ -299,7 +327,8 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
             if (staged) {
                 stdfs::create_directories(b.parent_path(), ec);
                 ec.clear();
-                stdfs::rename(a, b, ec);
+                move_over(a, b, ec);
+                touched.insert(b.parent_path());
                 if (ec) {
                     NXLOG_E("fs", "commit: moving %s failed: %s", arg.c_str(), ec.message().c_str());
                     return -1;
@@ -315,6 +344,7 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
         }
         if (stop_after > 0 && n >= stop_after) return n;
     }
+    for (const stdfs::path& d : touched) sync_folder(d);    // before the marker goes: it is what finishes an interrupted commit
     stdfs::remove(marker, ec);
     return n;
 }
@@ -322,6 +352,17 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
 }  // namespace
 
 // ---- path hygiene ----------------------------------------------------------------------------------------------------------------
+
+// Names Windows gives to devices or silently changes: "CON", "nul.txt", "COM1", "save.", "save ". A file of that name is not the file asked for.
+bool windows_refuses_name(const std::string& name) {
+    if (name.empty()) return false;
+    if (name.back() == '.' || name.back() == ' ') return true;
+    std::string stem = name.substr(0, name.find('.'));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    for (char& c : stem) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return true;
+    return stem.size() == 4 && (stem.compare(0, 3, "COM") == 0 || stem.compare(0, 3, "LPT") == 0) && stem[3] >= '1' && stem[3] <= '9';
+}
 
 bool normalize_path(const char* raw, size_t max_len, std::string* out, uint32_t* err) {
     out->clear();
@@ -362,6 +403,14 @@ bool normalize_path(const char* raw, size_t max_len, std::string* out, uint32_t*
         }
     }
     for (const std::string& p : parts) {
+#ifdef _WIN32
+        if (windows_refuses_name(p)) {
+            NXLOG_W("fs", "the game asks for a file called \"%s\", which Windows does not allow", p.c_str());
+            out->clear();
+            *err = rc::kInvalidArgument;
+            return false;
+        }
+#endif
         *out += "/";
         *out += p;
     }

@@ -38,6 +38,7 @@ constexpr uint32_t kTimedOut = 0xEA01;           // 117
 constexpr uint32_t kCancelled = 0xEC01;          // 118
 constexpr uint32_t kOutOfRange = 0xEE01;         // 119
 constexpr uint32_t kInvalidEnum = 0xF001;        // 120
+constexpr uint32_t kBusy = 0xF401;               // 122
 constexpr uint32_t kNotFound = 0xF201;           // 121
 constexpr uint32_t kSessionClosed = 0xF601;      // 123
 constexpr uint32_t kInvalidState = 0xFA01;       // 125
@@ -106,6 +107,11 @@ struct KThread : KObject {
     void* host_handle = nullptr;        // Win32 thread handle (owned by the thread object)
     uint32_t host_tid = 0;
     bool started = false, cancel_sync = false;
+    std::atomic<::Ctx*> active_ctx{&ctx};     // the registers in use: ctx, or those of the nn::os fiber running on this thread
+    std::atomic<bool> paused{false};    // svcSetThreadActivity; with the next three under the kernel lock
+    bool parked = false;                // stopped in park_if_paused
+    std::atomic<bool> blocked{false};   // asleep in a wait or in SleepThread
+    int pauser = 0;                     // threads waiting for it to stop
     std::atomic<bool> exited{false};    // written under the kernel lock (thread_mark_exited), read under the thread-list lock and elsewhere
     std::atomic<bool> aged{false};      // starvation guard (starvation_guard.cpp): the host leaves this thread ready, so its yields keep the processor
     std::atomic<uint64_t> host_affinity{0};   // the host affinity mask sched_apply (or a starvation boost) last gave the host thread
@@ -141,7 +147,8 @@ uint32_t thread_start(uint32_t handle);                    // result code
 uint32_t main_thread_adopt(uint64_t stack_size, const char* name = "main");
 void main_thread_release();                                // the adopted main thread is done: unregisters it from diag and marks it exited
 KThread* current_thread();                                 // nullptr on a host thread that is not a guest thread
-::Ctx* current_ctx();                                      // current_thread()->ctx or nullptr
+::Ctx* current_ctx();                                      // the registers in use on the calling guest thread, or nullptr
+void set_active_ctx(::Ctx* c);                             // a fiber switch: the calling thread runs on c from here (nullptr: its own)
 std::vector<std::shared_ptr<KThread>> threads();           // every thread ever created and not yet destroyed
 bool thread_join(uint32_t handle, uint32_t timeout_ms);    // host-side wait for the thread to finish (tests, shutdown)
 void kernel_reset();                                       // tests: join/forget threads, clear handles, sync state (no thread may run guest code)

@@ -114,6 +114,52 @@ NXTEST(mutex_mutual_exclusion) {
     CHECK(!ns::mutex_is_locked(m));
 }
 
+// Readers and writers in a crowd on one SRWLOCK (on Linux it is the runtime's own): nobody gets in beside a writer, and nobody is left asleep.
+NXTEST(srw_lock_crowd_of_readers_and_writers) {
+    SRWLOCK lk = SRWLOCK_INIT;
+    int64_t value = 0, copy = 0;
+    std::atomic<int> torn{0};
+    std::atomic<int64_t> writes{0};
+    Threads ts;
+    for (int t = 0; t < 12; t++)
+        ts.emplace_back([&, t] {
+            for (int i = 0; i < 4000; i++) {
+                if (t % 3 == 0 && i % 4) {
+                    AcquireSRWLockShared(&lk);
+                    if (value != copy) torn++;
+                    ReleaseSRWLockShared(&lk);
+                } else {
+                    AcquireSRWLockExclusive(&lk);
+                    value++;
+                    if (i % 64 == 0) std::this_thread::yield();
+                    copy++;
+                    ReleaseSRWLockExclusive(&lk);
+                    writes++;
+                }
+            }
+        });
+    join_watched("srw_lock_crowd_of_readers_and_writers", ts);
+    CHECK_EQ(torn.load(), 0);
+    CHECK_EQ(value, writes.load());
+    CHECK(TryAcquireSRWLockExclusive(&lk));
+}
+
+// Waiting for all of several threads ends with the last of them, whatever their order.
+NXTEST(wait_for_all_threads_waits_for_the_last) {
+    static std::atomic<int> ended;
+    ended = 0;
+    HANDLE h[3];
+    for (uintptr_t i = 0; i < 3; i++)
+        h[i] = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+            Sleep(static_cast<DWORD>(reinterpret_cast<uintptr_t>(p) * 40));
+            ended++;
+            return 0;
+        }, reinterpret_cast<void*>(i), 0, nullptr);
+    CHECK_EQ(WaitForMultipleObjects(3, h, TRUE, 10000), static_cast<DWORD>(WAIT_OBJECT_0));
+    CHECK_EQ(ended.load(), 3);
+    for (HANDLE x : h) CloseHandle(x);
+}
+
 NXTEST(mutex_try_lock) {
     const uint64_t m = A(2);
     ns::mutex_init(m, false);

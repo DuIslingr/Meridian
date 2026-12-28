@@ -270,12 +270,17 @@ static bool wait_poll(Pred pred, long long timeout_ms, NextWake next_wake) {
     }
 }
 
-// The earliest due time among the waited timer handles, as a steady_clock point (max() when no timer is armed).
+// When a wait has to look again by itself: the earliest due time among its timers, as a steady_clock point (max() when nothing asks for it).
 // Called with the wait lock held; 100 ns monotonic units from service_timer_locked's own now.
-std::chrono::steady_clock::time_point earliest_timer_wake(const HANDLE* hs, DWORD n) {
+std::chrono::steady_clock::time_point earliest_wake(const HANDLE* hs, DWORD n) {
     using clock = std::chrono::steady_clock;
     clock::time_point best = clock::time_point::max();
     for (DWORD i = 0; i < n; ++i) {
+        // Another process ends, or posts a semaphore both have open, without anybody here to notify: look again every 10 ms.
+        if (KindOf(hs[i]) == kHdProcess || (KindOf(hs[i]) == kHdSemaphore && ((WaitCore*)UntagPtr(hs[i]))->named_sem)) {
+            best = std::min(best, clock::now() + std::chrono::milliseconds(10));
+            continue;
+        }
         if (KindOf(hs[i]) != kHdTimer) continue;
         WaitCore* w = (WaitCore*)UntagPtr(hs[i]);
         const long long due = !w->next_due.empty() ? w->next_due.front() : w->due_100ns;
@@ -312,7 +317,7 @@ DWORD wc::wait_any(const HANDLE* hs, DWORD n, DWORD ms) {
         }
         return false;
     };
-    if (wait_poll(pred, tmo, [&] { return earliest_timer_wake(hs, n); })) return WAIT_OBJECT_0 + winner;
+    if (wait_poll(pred, tmo, [&] { return earliest_wake(hs, n); })) return WAIT_OBJECT_0 + winner;
     return WAIT_TIMEOUT;
 }
 
@@ -335,8 +340,8 @@ DWORD wc::wait_all(const HANDLE* hs, DWORD n, DWORD ms) {
         }
         bool ok = true;
         for (DWORD i = 0; i < n && ok; ++i) {
-            if (KindOf(hs[i]) == kHdProcess) { ok = process_signaled_locked(UntagPtr(hs[i])); break; }
-            if (KindOf(hs[i]) == kHdThread) { ok = thread_signaled_locked(UntagPtr(hs[i])); break; }
+            if (KindOf(hs[i]) == kHdProcess) { ok = process_signaled_locked(UntagPtr(hs[i])); continue; }
+            if (KindOf(hs[i]) == kHdThread) { ok = thread_signaled_locked(UntagPtr(hs[i])); continue; }
             WaitCore* w = (WaitCore*)UntagPtr(hs[i]);
             switch (w->kind) {
             case kHdEvent: ok = w->signaled; break;
@@ -354,7 +359,7 @@ DWORD wc::wait_all(const HANDLE* hs, DWORD n, DWORD ms) {
         }
         return true;
     };
-    if (wait_poll(pred, tmo, [&] { return earliest_timer_wake(hs, n); })) return WAIT_OBJECT_0;
+    if (wait_poll(pred, tmo, [&] { return earliest_wake(hs, n); })) return WAIT_OBJECT_0;
     return WAIT_TIMEOUT;
 }
 
@@ -633,11 +638,13 @@ void LeaveCriticalSection(CRITICAL_SECTION* cs) {
 // that used a lock for the first time at once could each get their own mutex. It also ran shared holders one at a time.
 // From Dittobyte/Recompia (Pokopia) b1d4b6d3, os_posix_futex_sync.cpp, GPL-3.0-or-later. The lock follows musl's pthread_rwlock (MIT,
 // THIRD_PARTY_NOTICES.md): word 0 is the lock (0 free, kSrwWriter one exclusive holder, n that many shared holders, bit 31 a thread is
-// about to sleep), word 1 counts the threads in a sleep loop. An uncontended acquire or release is one compare-and-swap.
+// about to sleep), word 1 counts the threads in a sleep loop (and, unlike musl, how many of them are readers: a writer's release wakes every
+// sleeper only when readers can use it, else one, so a crowded lock does not wake threads that go straight back to sleep). An uncontended acquire or release is one compare-and-swap.
 // Condition variable: word 0 is a sequence, word 1 counts sleepers. A sleeper counts itself and reads the sequence while it still holds the
 // lock, so a wake after the release moves the word first and the futex returns at once. Returns without a wake are allowed (Win32 contract).
 namespace {
 constexpr uint32_t kSrwWriter = 0x7fffffffu, kSrwSleeper = 0x80000000u;
+constexpr uint32_t kSrwSharedWaiter = 0x10000u;     // word 1, upper half: how many of the sleepers want the lock shared
 static_assert(sizeof(void*) == 8);
 uint32_t* sync_word(void** p, int i) { return reinterpret_cast<uint32_t*>(p) + i; }
 uint32_t sync_ld(const uint32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
@@ -669,10 +676,10 @@ template <bool kShared> void srw_acquire(SRWLOCK* lock) {
         uint32_t r = sync_ld(l);
         if (kShared ? (r & kSrwWriter) != kSrwWriter : r == 0) continue;   // free for this kind of holder again
         const uint32_t t = r | kSrwSleeper;
-        sync_add(waiters, 1);
+        sync_add(waiters, kShared ? kSrwSharedWaiter + 1 : 1);
         sync_cas(l, &r, t);
         sync_futex_wait(l, t, nullptr);
-        sync_add(waiters, -1);
+        sync_add(waiters, kShared ? -static_cast<int32_t>(kSrwSharedWaiter + 1) : -1);
     }
 }
 void srw_release(SRWLOCK* lock) {
@@ -683,20 +690,19 @@ void srw_release(SRWLOCK* lock) {
         c = v & kSrwWriter;
         n = (c == kSrwWriter || c == 1) ? 0 : v - 1;
     } while (!sync_cas(l, &v, n));
-    if (!n && (sync_ld(sync_word(&lock->impl, 1)) || (v & kSrwSleeper))) sync_futex_wake(l, c == kSrwWriter ? INT_MAX : 1);
+    if (n) return;
+    const uint32_t waiting = sync_ld(sync_word(&lock->impl, 1));
+    if (waiting || (v & kSrwSleeper)) sync_futex_wake(l, c == kSrwWriter && waiting >= kSrwSharedWaiter ? INT_MAX : 1);
 }
-template <class Unlock, class Relock> BOOL cv_sleep(CONDITION_VARIABLE* cv, DWORD ms, Unlock&& unlock, Relock&& relock) {
+// ns < 0: no time limit.
+template <class Unlock, class Relock> BOOL cv_sleep(CONDITION_VARIABLE* cv, int64_t ns, Unlock&& unlock, Relock&& relock) {
     uint32_t* const seq = sync_word(&cv->impl, 0);
     uint32_t* const sleepers = sync_word(&cv->impl, 1);
     sync_add(sleepers, 1);
     const uint32_t s = sync_ld(seq);
     unlock();
-    timespec rel{};
-    if (ms != INFINITE) {
-        rel.tv_sec = static_cast<time_t>(ms / 1000);
-        rel.tv_nsec = static_cast<long>(ms % 1000) * 1000000L;
-    }
-    const long r = sync_futex_wait(seq, s, ms == INFINITE ? nullptr : &rel);
+    const timespec rel{static_cast<time_t>(ns < 0 ? 0 : ns / 1000000000), static_cast<long>(ns < 0 ? 0 : ns % 1000000000)};
+    const long r = sync_futex_wait(seq, s, ns < 0 ? nullptr : &rel);
     const bool timed_out = r == -1 && errno == ETIMEDOUT;
     sync_add(sleepers, -1);
     relock();
@@ -723,10 +729,13 @@ void InitializeConditionVariable(CONDITION_VARIABLE* cv) { __atomic_store_n(&cv-
 BOOL WakeConditionVariable(CONDITION_VARIABLE* cv) { return cv_wake(cv, 1); }
 BOOL WakeAllConditionVariable(CONDITION_VARIABLE* cv) { return cv_wake(cv, INT_MAX); }
 BOOL SleepConditionVariableCS(CONDITION_VARIABLE* cv, CRITICAL_SECTION* cs, DWORD ms) {
-    return cv_sleep(cv, ms, [&] { LeaveCriticalSection(cs); }, [&] { EnterCriticalSection(cs); });
+    return cv_sleep(cv, ms == INFINITE ? -1 : int64_t{ms} * 1000000, [&] { LeaveCriticalSection(cs); }, [&] { EnterCriticalSection(cs); });
 }
 BOOL SleepConditionVariableSRW(CONDITION_VARIABLE* cv, SRWLOCK* l, DWORD ms, DWORD) {
-    return cv_sleep(cv, ms, [&] { srw_release(l); }, [&] { srw_acquire<false>(l); });
+    return cv_sleep(cv, ms == INFINITE ? -1 : int64_t{ms} * 1000000, [&] { srw_release(l); }, [&] { srw_acquire<false>(l); });
+}
+BOOL nx_sleep_cv_ns(CONDITION_VARIABLE* cv, SRWLOCK* l, int64_t ns) {
+    return cv_sleep(cv, ns, [&] { srw_release(l); }, [&] { srw_acquire<false>(l); });
 }
 
 // ============================================================================

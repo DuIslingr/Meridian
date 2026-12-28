@@ -107,14 +107,12 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     }
     if (focused && !menu_blocked) {
         // left stick: WASD or the arrow keys; right stick (camera): IJKL
-        if (down('W') || down(VK_UP)) ky += 32767;
-        if (down('S') || down(VK_DOWN)) ky -= 32767;
-        if (down('D') || down(VK_RIGHT)) kx += 32767;
-        if (down('A') || down(VK_LEFT)) kx -= 32767;
-        if (down('I')) kly += 32767;
-        if (down('K')) kly -= 32767;
-        if (down('L')) klx += 32767;
-        if (down('J')) klx -= 32767;
+        const bool up = down('W') || down(VK_UP), dn = down('S') || down(VK_DOWN), rt = down('D') || down(VK_RIGHT), lt = down('A') || down(VK_LEFT);
+        kx = key_axis(rt, lt, up != dn);
+        ky = key_axis(up, dn, rt != lt);
+        const bool cu = down('I'), cd = down('K'), cr = down('L'), cl = down('J');
+        klx = key_axis(cr, cl, cu != cd);
+        kly = key_axis(cu, cd, cr != cl);
         // face buttons and shoulders: Space/Enter = A, Backspace/Esc = B, U = X, O = Y, Q/E = L/R, 1/2 = ZL/ZR
         if (down(VK_SPACE) || (down(VK_RETURN) && !down(VK_MENU))) kb |= btn(kBtnA);   // Alt+Enter is the full screen key
         if (down(VK_BACK)) kb |= btn(kBtnB);   // Escape is left to the settings menu ([gfx] overlay_key)

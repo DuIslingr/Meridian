@@ -1243,3 +1243,69 @@ NXTEST(thread_object_released_after_svc_exit) {
     k::kernel_reset();
     CHECK(weak.expired());                                    // expected to fail: svcExitThread leaves the thread's shared_ptr behind
 }
+
+// svcSetThreadActivity and svcGetThreadContext3: what a garbage collector does with the other threads.
+namespace {
+std::atomic<uint64_t> g_beats{0};
+std::atomic<bool> g_stop_beating{false};
+void beating_thread(::Ctx* c) {
+    c->x[20] = 0x20202020;
+    c->v[3].d[0] = 0x3333;
+    while (!g_stop_beating) {
+        g_beats++;
+        c->x[0] = 100000;
+        nxrt::svc_dispatch(c, 0x0B);       // SleepThread
+    }
+}
+}  // namespace
+
+NXTEST(a_paused_thread_stands_still_and_shows_its_registers) {
+    begin();
+    g_beats = 0;
+    g_stop_beating = false;
+    const uint32_t h = make_thread(beating_thread, 0, 44, -2, "beating");
+    ::Ctx c{};
+    const uint64_t out = mem::alloc_kernel(0x320, 16);
+    auto activity = [&](uint32_t handle, uint32_t v) { c.x[0] = handle; c.x[1] = v; return svc_rc(&c, 0x32); };
+    auto context = [&](uint32_t handle) { c.x[0] = out; c.x[1] = handle; return svc_rc(&c, 0x33); };
+    CHECK_EQ(activity(h, 1), k::kInvalidState);         // not started
+    REQUIRE(k::thread_start(h) == k::kOk);
+    while (g_beats < 5) Sleep(1);
+    CHECK_EQ(context(h), k::kInvalidState);             // not paused
+    CHECK_EQ(activity(h, 2), k::kInvalidEnum);
+    CHECK_EQ(activity(0xBAD, 1), k::kInvalidHandle);
+    CHECK_EQ(activity(h, 1), k::kOk);
+    CHECK_EQ(activity(h, 1), k::kInvalidState);         // paused already
+    const uint64_t at = g_beats;
+    Sleep(50);
+    CHECK_EQ(g_beats.load(), at);
+    CHECK_EQ(context(h), k::kOk);
+    CHECK_EQ(*reinterpret_cast<uint64_t*>(out + 20 * 8), 0x20202020u);
+    CHECK_EQ(*reinterpret_cast<uint64_t*>(out + 0xF8), thread_of(h)->stack_top ? thread_of(h)->ctx.x[31] : 0);
+    CHECK_EQ(*reinterpret_cast<uint64_t*>(out + 0x110 + 3 * 16), 0x3333u);
+    CHECK_EQ(*reinterpret_cast<uint64_t*>(out + 0x318), thread_of(h)->tp_block);
+    CHECK_EQ(activity(h, 0), k::kOk);
+    CHECK_EQ(activity(h, 0), k::kInvalidState);
+    while (g_beats < at + 5) Sleep(1);
+    CHECK_EQ(activity(h, 1), k::kOk);                   // left paused: kernel_reset lets it go
+    g_stop_beating = true;
+    end_case();
+}
+
+// A wait's timeout is in nanoseconds. Rounded up to milliseconds, 200 waits of 100 us took 200 ms and more.
+#ifndef _WIN32
+NXTEST(short_waits_are_short) {
+    begin();
+    ::Ctx c{};
+    const uint64_t word = mem::alloc_kernel(16, 16);
+    const int64_t t0 = mono_ns();
+    for (int i = 0; i < 200; i++) {
+        c.x[0] = word, c.x[1] = 2, c.x[2] = 0, c.x[3] = 100000;      // WaitForAddress, wait if equal, 100 us
+        const int64_t a = mono_ns();
+        nxrt::svc_dispatch(&c, 0x34);
+        CHECK(mono_ns() - a >= 100000);
+    }
+    CHECK_MSG(mono_ns() - t0 < 150 * kMs, "200 waits of 100 us");
+    end_case();
+}
+#endif

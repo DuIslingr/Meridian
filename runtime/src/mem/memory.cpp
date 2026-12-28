@@ -320,7 +320,16 @@ bool commit_pages_locked(uint64_t p0, uint64_t p1) {
         uint64_t q = p + 1;
         while (q < p1 && !real_test(q)) ++q;
         const uint64_t len = (q - p) * kPage;
-        if (!VirtualAlloc(reinterpret_cast<void*>(kHeapBase + p * kPage), static_cast<SIZE_T>(len), MEM_COMMIT, PAGE_READWRITE)) {
+        // Windows grows its page file while programs wait for memory: a first refusal is not the end. 10 seconds, then the game stops.
+        bool got = false;
+        for (int tries = 0; tries < 40; ++tries) {
+            got = VirtualAlloc(reinterpret_cast<void*>(kHeapBase + p * kPage), static_cast<SIZE_T>(len), MEM_COMMIT, PAGE_READWRITE) != nullptr;
+            const DWORD e = got ? 0 : GetLastError();
+            if (got || (e != ERROR_COMMITMENT_LIMIT && e != ERROR_NOT_ENOUGH_MEMORY)) break;
+            if (tries == 0) NXLOG_W(kTag, "the PC is out of memory: waiting for it to free some (%llu KiB wanted)", static_cast<unsigned long long>(len >> 10));
+            Sleep(250);
+        }
+        if (!got) {
             NXLOG_E(kTag, "lazy commit [%llx, +%llx): VirtualAlloc failed, error %lu", static_cast<unsigned long long>(p * kPage),
                     static_cast<unsigned long long>(len), static_cast<unsigned long>(GetLastError()));
             return false;

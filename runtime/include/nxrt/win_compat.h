@@ -150,6 +150,7 @@ struct SYSTEMTIME {
 #define ERROR_LOCK_VIOLATION 33L
 #define ERROR_INVALID_HANDLE          6L
 #define ERROR_NOT_ENOUGH_MEMORY       8L
+#define ERROR_COMMITMENT_LIMIT 1455
 #define ERROR_INVALID_PARAMETER       87L
 #define ERROR_HANDLE_EOF              38L
 #define ERROR_MORE_DATA               234L
@@ -554,6 +555,7 @@ BOOL WakeConditionVariable(CONDITION_VARIABLE* cv);
 BOOL WakeAllConditionVariable(CONDITION_VARIABLE* cv);
 BOOL SleepConditionVariableCS(CONDITION_VARIABLE* cv, CRITICAL_SECTION* cs, DWORD ms);
 BOOL SleepConditionVariableSRW(CONDITION_VARIABLE* cv, SRWLOCK* l, DWORD ms, DWORD flags);
+BOOL nx_sleep_cv_ns(CONDITION_VARIABLE* cv, SRWLOCK* l, int64_t ns);     // not in Windows: the same with nanoseconds (< 0: no limit)
 #define CONDITION_VARIABLE_LOCKMODE_SHARED 1
 
 // ---- waitable timers (kernel/time.cpp) -------------------------------------------------------------------------------

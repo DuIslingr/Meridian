@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -78,6 +79,9 @@ void set_sink(std::shared_ptr<AudioSink> s);          // replaces the active sin
 // but a failure is a warning), paced (a simulated device), null (discard). With [audio] wav_dump set, the chosen sink is wrapped in
 // a WAV tee (make_wav_tee).
 std::shared_ptr<AudioSink> sink();
+// Where "auto" and "xaudio2" get their device from (null function: make_xaudio2_sink). For tests.
+void set_device_sink_factory(std::function<std::shared_ptr<AudioSink>()> make);
+void set_device_retry_for_test(int ms);                // time between two looks for a device while there is none (3000); the next look is due now
 std::shared_ptr<AudioSink> make_xaudio2_sink();       // src/services/audio_xaudio2.cpp; nullptr when XAudio2 is unavailable
 // A simulated device: consumes queued frames at the sample rate (times 1 + skew_ppm / 1e6) on the host clock, counts the times it
 // ran dry and the lowest and highest queue level. No output. [audio] sink = paced ([audio] paced_ppm sets the skew); what the tests and

@@ -65,7 +65,7 @@ Authors: leitoga
 | Franmarr/xc2-ns2-recomp-cpu-optimization (no longer public) | GPL-3.0-or-later | f7bddea: less locking and counting on the hot paths |
 | [TwistTsai/xc2-ns2-recomp](https://github.com/TwistTsai/xc2-ns2-recomp) | GPL-3.0-or-later | f560046: memory type of imported pools |
 | [Puddz/Aionios-Native](https://github.com/Puddz/Aionios-Native) | GPL-3.0-or-later | 7d46b6b, cb345c3, d9691b7, e0f8cc6, 03770c8, 78b1b4f, 9f4810e, fca474c, 795c156, 1f89614, efe036d, b8a2079: shader precision on AMD, pipelines, stream-out, descriptor sets, faster translated code, films |
-| [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | 831d1064, 13ef9a3a, cb7ffd92, 6952e368: failed writes, kernel events, texture lifetime, shader reflection |
+| [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | 831d1064, 13ef9a3a, cb7ffd92, 6952e368, 8ab7224a, 70372f97, 5756970c, 1fc097ce: failed writes, kernel events, texture lifetime, shader reflection, open game files, waiting for memory, short waits |
 | [XiONDiGiTaL/EmblemWeave](https://github.com/XiONDiGiTaL/EmblemWeave) | GPL-3.0-or-later | b37b5024, 876e53e0, 92b6d769, 671d84c2, 2bb114ef, d9c2813b, 5e654ade: pipeline cache writes, sound pacing, partial blocks |
 | [Dittobyte/Recompia](https://github.com/Dittobyte/Recompia) | GPL-3.0-or-later | b1d4b6d3, b4da4b9b, c8ffeaa7, 8588ea8b, 2240cbc5: Linux locks and timers, freed GPU objects (the lock follows musl, MIT) |
 | [oakosb/xc3-ns2-recomp](https://github.com/oakosb/xc3-ns2-recomp) | GPL-3.0-or-later | ac4b345, a0eaef3: memory guard, 3D render targets |
@@ -73,7 +73,15 @@ Authors: leitoga
 | [Cybermoon14/xc3-ns2-recomp](https://github.com/Cybermoon14/xc3-ns2-recomp) | GPL-3.0-or-later | d416a99: freed GPU objects |
 | [Lucas-blip-png/dkb-pc-recomp](https://github.com/Lucas-blip-png/dkb-pc-recomp) | MIT | unwritten pixel shader outputs |
 | [AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp) | MIT | the idea of unpacking zlib data on the host |
-| [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | named in `THIRD_PARTY_NOTICES.md` |
+| [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | bc9cbbf: fewer wake-ups on a crowded Linux lock; more in `THIRD_PARTY_NOTICES.md` |
+| [Duck912/kar-ns2-recomp](https://github.com/Duck912/kar-ns2-recomp) | GPL-3.0-or-later | dbfed22, 0d7aaeb, 6f7be18: registers per fiber, order of unmapping |
+| [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | cd0b9c4: flushed sound buffers that were never sent |
+| [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp), later commits | GPL-3.0-or-later | c06e6b0, cfb0710: sound buffer offset, saves that survive a power cut |
+| [Buguinha0202/SuperstarsRecomp](https://github.com/Buguinha0202/SuperstarsRecomp) | MIT | b27d46a: a random seed per process |
+| [wharlewts/xc2-recomp](https://github.com/wharlewts/xc2-recomp) | MIT | 26b5abc, 89ffd77: a zero page behind modules, names Windows refuses |
+| [OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) and its [ssbu-recomp](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | GPL-3.0-or-later | da35436, 8d993a1, 6698433, 37b743e, a823c7b, ab5fe66: busy files on Windows, sleep against freeze reports, keyboard diagonals, sound devices that appear later, log lines before a crash |
+| [AngeloAscheri/mario-tennis-fever-recomp](https://github.com/AngeloAscheri/mario-tennis-fever-recomp), [jaigner-hub/metroid-prime-4-recomp](https://github.com/jaigner-hub/metroid-prime-4-recomp) | MIT | ec9b65f; 50b616b: mapped memory stays readable for the graphics driver |
+| [peiikai/LASRecomp](https://github.com/peiikai/LASRecomp) | MIT | 7411468: threads pause at their system calls |
 | [seedds/nxnative](https://github.com/seedds/nxnative) | MIT | Opus handling, used by the Xenoblade game modules |
 
 ## Ideas, without code

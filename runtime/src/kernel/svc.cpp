@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SVC table and dispatcher (see include/nxrt/svc.h). Dispatch pattern from SuperMarioWonderRecomp runtime/src/kernel.cpp (MIT).
+#include "kernel_internal.h"
 #include "nxrt/svc.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -212,7 +213,17 @@ namespace media {
 void media_drain_signals(::Ctx* c);
 }
 
+static void svc_dispatch_running(::Ctx* c, uint32_t number, uint64_t pc);
+
 void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc) {
+    kernel::KThread* self = kernel::current_thread();
+    if (!self) return svc_dispatch_running(c, number, pc);
+    kernel::detail::park_if_paused(*self);              // before, so a paused thread does nothing more, and after, for one paused in a wait
+    svc_dispatch_running(c, number, pc);
+    kernel::detail::park_if_paused(*self);
+}
+
+static void svc_dispatch_running(::Ctx* c, uint32_t number, uint64_t pc) {
     GameSvcTimer game_timer(number);
     nxrt::media::media_drain_signals(c);
     if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);   // the starvation line

@@ -21,6 +21,8 @@ extern SRWLOCK g_k;                      // the "kernel lock": wait queues and w
 // kind (for [kernel] wait_stats): 0 WaitForAddress, 1 ArbitrateLock, 2 WaitProcessWideKeyAtomic.
 bool block_on_wake(KThread& t, int64_t timeout_ns, int kind = 0);
 void wake_thread(KThread& t, uint32_t result = 0);   // g_k held
+void park_if_paused(KThread& t);                     // the calling thread stops here while svcSetThreadActivity has it paused
+uint32_t set_paused(KThread& t, bool pause);         // result code
 // The set_blocked_hook function when the calling thread is the one it names, else null (kernel_sync.cpp).
 void (*blocked_hook_here())();
 

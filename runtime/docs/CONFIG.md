@@ -79,7 +79,7 @@ Rules:
 | `hle` | `trace` | empty | `NXRT_HLE_TRACE` | `src/core/dispatch.cpp` | Name prefix of the imports to log. Every call of an import whose name starts with it is logged in order (`hle-trace #n name(x0..x3) lr -> result`). Empty: off. Use it to see the order in which the game calls an API during start-up. |
 | `hle` | `trace_limit` | `20000` | `NXRT_HLE_TRACE_LIMIT` | `src/core/dispatch.cpp` | Number of traced calls logged before `hle` `trace` stops logging. |
 | `svc` | `unknown_log_limit` | `100` | `NXRT_SVC_UNKNOWN_LOG_LIMIT` | `src/kernel/svc.cpp` | Each unknown SVC number is logged for its first N calls, then every 1000th call. Read on the first unknown SVC. |
-| `process` | `entropy_seed` | `0x1234567890ABCDEF` | `NXRT_PROCESS_ENTROPY_SEED` | `src/kernel/svc_info.cpp` | Seed for GetInfo RandomEntropy, subtypes 0 to 3. |
+| `process` | `entropy_seed` | (random) | `NXRT_PROCESS_ENTROPY_SEED` | `src/kernel/svc_info.cpp` | Seed for GetInfo RandomEntropy, subtypes 0 to 3. Unset: drawn once per process; set it for a run that has to repeat. |
 | `process` | `system_resource_size` | `0` | `NXRT_PROCESS_SYSTEM_RESOURCE_SIZE` | `src/kernel/svc_info.cpp` | Value returned by GetInfo SystemResourceSize. |
 | `process` | `program_id` | `0` | `NXRT_PROCESS_PROGRAM_ID` | `src/kernel/svc_info.cpp` | Value returned by GetInfo ProgramId. |
 | `process` | `pid` | `0x51` | `NXRT_PROCESS_PID` | `src/kernel/svc_info.cpp` | Process id returned by GetProcessId. The InitialProcessIdRange query uses the built-in `0x51` and ignores this key. |
@@ -621,7 +621,7 @@ unknown_log_limit = 100
 
 [process]
 pid = 0x51
-entropy_seed = 0x1234567890ABCDEF
+; entropy_seed = 0x1234567890ABCDEF
 system_resource_size = 0
 program_id = 0
 

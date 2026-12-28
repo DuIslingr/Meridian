@@ -461,12 +461,8 @@ void map_memory(::Ctx* c) {
     ft::event(ft::zone_id("mm.commit"), tq0, ft::now_ns(), 0); tq0 = ft::now_ns();
     std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), size);
     ft::event(ft::zone_id("mm.memcpy"), tq0, ft::now_ns(), 0); tq0 = ft::now_ns();
-    if (!mem::protect(src, size, mem::Prot::None)) {
-        mem::decommit(dst, size);
-        fail(c, "MapMemory (protect source)", kernel::kInvalidMemoryState, dst, src, size);
-        return;
-    }
-    ft::event(ft::zone_id("mm.protect"), tq0, ft::now_ns(), 0); tq0 = ft::now_ns();
+    // The source is no-access while mapped in the guest's books only. The host pages stay as they are: the renderer may be reading them for
+    // the GPU, and memory a graphics driver imported must not change protection (every later submission failed on AMD under Linux).
     mem::vm_set(dst, size, mem::kMemStack, kPermRW);
     const mem::VmInfo src_before = mem::vm_query(src);
     mem::vm_set(src, size, src_before.state, 0);  // the source is no-access while mapped
@@ -493,8 +489,8 @@ void unmap_memory(::Ctx* c) {
         const bool prefix = dst == r.dst && src == r.src && size <= r.size;
         const bool suffix = size <= r.size && dst + size == r.dst + r.size && src + size == r.src + r.size;
         if (!prefix && !suffix) continue;
-        // The source is no-access while mapped: it must be made writable before the copy back.
-        if (!mem::protect(src, size, mem::Prot::RW)) {
+        // A source with less than read-write (SetMemoryPermission before the map) must be made writable before the copy back.
+        if (r.src_perm != kPermRW && !mem::protect(src, size, mem::Prot::RW)) {
             fail(c, "UnmapMemory (protect source)", kernel::kInvalidMemoryState, dst, src, size);
             return;
         }
@@ -934,17 +930,18 @@ void unmap_physical_memory(::Ctx* c) {
         mem::ww::forget(g, kGranule, false);   // armed pages read-write again and counted written before they go away
         it->second = static_cast<uint16_t>(it->second & ~drop);
         g_phys_pages -= static_cast<uint64_t>(std::popcount(drop));
+        // Free in the map first, then on the host: a renderer thread that asks the map in between must not be sent to pages that are gone.
         if (it->second == 0) {
+            mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
             if (defer) release_later(g);   // the host reservation goes on the release thread
             else VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
-            mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
             g_phys.erase(it);
             continue;
         }
         for (uint64_t i = 0; i < kGranulePages; ++i)
             if (drop & (1u << i)) {
-                VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
                 mem::vm_set(g + i * mem::kPage, mem::kPage, mem::kMemFree, 0);
+                VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
             }
     }
     NXLOG_D(kTag, "UnmapPhysicalMemory(addr %llx, size %llx)", U(addr), U(size));

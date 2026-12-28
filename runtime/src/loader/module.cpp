@@ -177,6 +177,8 @@ Module* LoaderAccess::create_and_map(const uint8_t* d, size_t n, const LoadOptio
 
     if (!mem::reserve_fixed(base, align_up(m.size_, mem::kAllocGranularity), m.name_.c_str())) { fail(err, "cannot reserve 0x%llx bytes at 0x%llx for %s (range in use)", (unsigned long long)m.size_, (unsigned long long)base, m.name_.c_str()); return nullptr; }
     if (!mem::commit(base, m.size_, mem::Prot::RW)) { mem::release_fixed(base); fail(err, "cannot commit the image of %s", m.name_.c_str()); return nullptr; }
+    // One zero page behind the image where its reservation has room: the SDK's exception report reads a few bytes past the end.
+    if (align_up(m.size_, mem::kAllocGranularity) >= m.size_ + mem::kPage) mem::commit(base + m.size_, mem::kPage, mem::Prot::R);
     for (auto& s : m.segs_)
         if (s.filesz) memcpy(reinterpret_cast<void*>(m.bias_ + s.vaddr), d + s.offset, s.filesz);   // bss and the segment tail are already zero
 
