@@ -59,8 +59,10 @@ bool save_launcher_config(const std::wstring& path, const LauncherConfig& cfg, s
 std::wstring quote_arg(const std::wstring& s);
 
 // Starts <launcher exe dir>\<game exe> --game <game_dir> [extra_args] with the launcher folder as working directory.
-// Does not wait. extra_args is added as typed (for test runs).
-bool start_game(const std::wstring& game_dir, std::wstring* err, const std::wstring& extra_args = L"");
+// Does not wait. extra_args is added as typed (for test runs). The process handle goes to *process if given; the caller closes it.
+bool start_game(const std::wstring& game_dir, std::wstring* err, const std::wstring& extra_args = L"", HANDLE* process = nullptr);
+// Waits until the game ended and closes the handle. Returns what to tell the player when it ended badly (nxrt/exit_text.h), else nothing.
+std::wstring wait_for_game(HANDLE process);
 
 // Starts <launcher exe dir>\<setup exe> --out <game_dir> [extra_args]. The process handle goes to *process;
 // the caller waits for it and closes it. *process is null when false is returned.

@@ -153,6 +153,7 @@ Authors: leitoga
 | [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | MIT | 13eb24e0a, 43a06b9fe, ef59ca18b, 8a65cef7b: sent signals, driver messages and the write tracking method in the log (idea) |
 | [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0 | cfb0710: a save commit and a save's .meta survive a power cut (idea) |
 | [OpenSmash-Ultimate/ssbu-recomp](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | GPL-3.0 | 31cc0b08: files and folders of a dump and of mods are found in any upper and lower case on Linux (idea) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | ea045cfa: the launcher says why a game ended badly (idea) |
 
 ## Ideas, without code
 

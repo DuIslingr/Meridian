@@ -2,6 +2,7 @@
 #include "game_info.h"
 
 #include "nxrt/game.h"
+#include "nxrt/exit_text.h"
 #include "nxrt/host_path.h"
 
 #include <filesystem>
@@ -328,10 +329,29 @@ std::wstring quote_arg(const std::wstring& s) {
     return out;
 }
 
-bool start_game(const std::wstring& game_dir, std::wstring* err, const std::wstring& extra_args) {
+bool start_game(const std::wstring& game_dir, std::wstring* err, const std::wstring& extra_args, HANDLE* process) {
     std::wstring args = L"--game " + quote_arg(game_dir);
     if (!extra_args.empty()) args += L" " + extra_args;
-    return launch_in_exe_dir(game_exe_name(), args, nullptr, err);
+    return launch_in_exe_dir(game_exe_name(), args, process, err);
+}
+
+std::wstring wait_for_game(HANDLE process) {
+    if (!process) return {};
+    const fs::path report = fs::path(launcher_exe_dir()) / (fs::path(game_exe_name()).stem().wstring() + L"_crash.txt");   // diag/crash.cpp
+    std::error_code ec;
+    const auto before = fs::last_write_time(report, ec);
+    const bool had = !ec;
+    WaitForSingleObject(process, INFINITE);
+    DWORD code = 0;
+    const bool known = GetExitCodeProcess(process, &code) != 0;
+    CloseHandle(process);
+    if (!known) return {};
+    const auto after = fs::last_write_time(report, ec);
+    const bool is_new = !ec && (!had || after != before);
+    const std::string text = nxrt::exit_code_text(code, "@", is_new);
+    const size_t at = text.find('@');
+    const std::wstring wide(text.begin(), text.end());      // ASCII but for the path, which goes in as it is
+    return at == std::string::npos ? wide : wide.substr(0, at) + report.wstring() + wide.substr(at + 1);
 }
 
 bool start_setup(const std::wstring& game_dir, HANDLE* process, std::wstring* err, const std::wstring& extra_args) {
