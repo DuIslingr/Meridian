@@ -556,8 +556,12 @@ size_t symbols_load_map(const char* map_path) {
     }
 #endif
 #ifndef _WIN32
+    if (found && !explicit_path && text.find("Publics by Value") == std::string::npos) {   // a map of ld or lld, which parse_map_text cannot read
+        text.clear();
+        found = false;
+    }
     if (!found && !explicit_path) {
-        // no .map next to the exe (there is no such file on Linux): the exe's own ELF symbol tables stand in for it.
+        // The exe's own ELF symbol tables have the names.
         char exe[4096];
         ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
         if (n > 0) {

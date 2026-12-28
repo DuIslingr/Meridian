@@ -82,7 +82,8 @@ function(nxrt_add_game target)
     target_link_options(${target} PRIVATE /STACK:67108864 /HIGHENTROPYVA:NO)
   else()
     target_compile_options(${target} PRIVATE -fno-strict-aliasing)
-    target_link_options(${target} PRIVATE -rdynamic)          # names in crash reports
+    # -rdynamic: names for backtraces. The map says which library each part of the program came from.
+    target_link_options(${target} PRIVATE -rdynamic "-Wl,-Map=$<TARGET_FILE_DIR:${target}>/${target}.map")
   endif()
   # The modules call each other and the runtime, and the runtime calls them.
   target_link_libraries(${target} PRIVATE nxrt_gfx nxrt)

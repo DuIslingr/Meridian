@@ -16,6 +16,8 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -176,6 +178,22 @@ NXTEST(real_map_resolves_marker) {
     CHECK(in.symbol == s.symbol);
     CHECK_EQ(in.sym_offset, 4u);
 }
+
+#ifndef _WIN32
+// The map GNU ld or lld writes beside the program must not take the place of the program's own names.
+NXTEST(a_linux_linker_map_beside_the_program_keeps_its_names) {
+    const std::string map = std::filesystem::read_symlink("/proc/self/exe").replace_extension(".map").string();
+    if (std::filesystem::exists(map)) {
+        nxtest::skip("the program has a map of its own");
+        return;
+    }
+    std::ofstream(map) << "Archive member included to satisfy reference by file (symbol)\n\n             VMA              LMA     Size Align Out     In      Symbol\n";
+    const size_t n = nxrt::symbols_load_map();
+    std::filesystem::remove(map);
+    CHECK(n > 100);
+    CHECK(nxrt::symbols_lookup(fn_addr(&nxrt_symtest_marker)).symbol.find("nxrt_symtest_marker") != std::string::npos);
+}
+#endif
 
 NXTEST(kernel32_address_reports_module_without_symbol) {
     HMODULE k = GetModuleHandleA("kernel32.dll");
