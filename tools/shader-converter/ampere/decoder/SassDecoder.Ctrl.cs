@@ -65,6 +65,9 @@ namespace Nx.Shaders.Ampere
             // MEMBAR [probe] findings/membar_76.tsv: scope 76..79 (bit 79 = ALL, else SC; bit 80 drops the SC/ALL word)
             Op12(0x992, c => { c.Op = "MEMBAR"; if (!c.B(80)) c.Mod(c.B(79) ? "ALL" : "SC"); c.Mod(76, 3, "CTA", "SM", "GPU", "SYS", "INVALID4", "VC", "INVALID6", "INVALID7"); });
             Op12(0x9ab, c => { c.Op = "ERRBAR"; });
+            // PSETP 0x80d, by its name in NVIDIA's instruction list: destinations as PLOP3's, the predicate operands (32..64) not decoded
+            // (ScarletNX e5292c05b, from a Switch 2 game's vertex programs)
+            Op12(0x80d, c => { c.Op = "PSETP"; c.Dst = 2; c.Add(c.P(81), c.P(84), c.Hex(32, 32)); });
             // S2R 0x919 / S2UR 0x9c3 [NAK]: SR index 72..80; CS2R 0x805: 64-bit unless bit 80 clear? [oracle]
             Op12(0x919, c => { c.Op = "S2R"; c.Dst = 1; c.Add(c.R(16), Sr(c)); });
             Op12(0x9c3, c => { c.Op = "S2UR"; c.UGuard = false; c.Dst = 1; c.Add(c.UR(16), Sr(c)); });

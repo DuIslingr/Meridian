@@ -46,7 +46,7 @@ namespace SpirvHarness
     {
         // Raise this when the same shader block comes out differently than before (a fix in the translator): installs whose
         // cache was made by another version convert their dump again.
-        const int TranslationVersion = 1;
+        const int TranslationVersion = 2;
 
         const uint ComputeMagic = 0x12345679;
         static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
@@ -68,6 +68,7 @@ namespace SpirvHarness
             try
             {
                 if (args.Length >= 2 && args[0] == "--warp-tests") return WarpTests.Run(args[1]);
+                if (args.Length >= 2 && args[0] == "--op-tests") return OpTests.Run(args[1]);
                 if (args.Length >= 2 && args[0] == "--batch") return Batch(args);
                 if (args.Length >= 1 && args[0] == "--serve") return Serve();
                 if (args.Length >= 1 && args[0] == "--version") { Console.WriteLine(TranslationVersion); return 0; }

@@ -301,7 +301,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     ctx.Barrier();
                     return;
                 case "MEMBAR":
-                    if (Has(i, "CTA")) ctx.GroupMemoryBarrier(); else ctx.MemoryBarrier();
+                    // outside a compute shader there is no workgroup to name as the scope (Lichii 548a3663e0)
+                    if (Has(i, "CTA") && ctx.TranslatorContext.Definitions.Stage == ShaderStage.Compute) ctx.GroupMemoryBarrier();
+                    else ctx.MemoryBarrier();
                     return;
 
                 // ---- moves and selects
@@ -330,6 +332,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     return;
                 case "BMOV" when Has(i, "64") && i.Operands.Count > 0 && i.Operands[0].Text == "ATEXIT_PC":
                     return;   // the exit handler is not run (see LEPC)
+                case "PSETP":
+                    // How it combines its predicates is not known. In the programs seen it ends a vertex program before the outputs are
+                    // written when the vertex is outside: false draws the vertex as without the test, and the rasterizer clips it.
+                    Dst(ctx, o[0], Const(IrConsts.False));
+                    Dst(ctx, o[1], Const(IrConsts.False));
+                    return;
                 case "S2R": case "S2UR":
                     EmitS2rAmpere(ctx, i);
                     return;
@@ -351,6 +359,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 case "FFMA":
                     Dst(ctx, o[0], FinishF(ctx, i, ctx.FPFusedMultiplyAdd(FSrc(ctx, o[1]), FSrc(ctx, o[2]), FSrc(ctx, o[3]))));
                     return;
+                // Doubles are rounded to nearest whatever the mode says: a unit in the last place of a double at most
+                case "DADD": DstD(ctx, o[0], ctx.FPAdd(DSrc(ctx, o[1]), DSrc(ctx, o[2]), Instruction.FP64)); return;
+                case "DMUL": DstD(ctx, o[0], ctx.FPMultiply(DSrc(ctx, o[1]), DSrc(ctx, o[2]), Instruction.FP64)); return;
+                case "DFMA": DstD(ctx, o[0], ctx.FPFusedMultiplyAdd(DSrc(ctx, o[1]), DSrc(ctx, o[2]), DSrc(ctx, o[3]), Instruction.FP64)); return;
+                case "DSETP": EmitDsetpAmpere(ctx, i); return;
                 case "FMNMX":
                     {
                         IrOperand a = FSrc(ctx, o[1]), b = FSrc(ctx, o[2]);
@@ -369,9 +382,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 case "MUFU": EmitMufuAmpere(ctx, i); return;
                 case "F2I": EmitF2iAmpere(ctx, i); return;
                 case "I2F": EmitI2fAmpere(ctx, i); return;
+                case "F2IP": EmitF2ipAmpere(ctx, i); return;
                 case "I2FP":
                     if (!Has(i, "F32")) throw Unsup();
-                    Dst(ctx, o[0], Has(i, "U32") ? ctx.IConvertU32ToFP32(Src(ctx, o[1])) : ctx.IConvertS32ToFP32(Src(ctx, o[1])));
+                    Dst(ctx, o[0], IntToFloat(ctx, i, Src(ctx, o[1]), Has(i, "U32")));
                     return;
                 case "F2F": EmitF2fAmpere(ctx, i); return;
                 case "F2FP": EmitF2fpAmpere(ctx, i); return;
@@ -620,9 +634,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 IrOperand hi = unsigned ? ctx.MultiplyHighU32(a, b) : ctx.MultiplyHighS32(a, b);
                 IrOperand clo = Raw(ctx, cop, 0), chi = Raw(ctx, cop, 1);
                 if (cop.Neg || cop.Not || cop.Abs) throw Unsup("modified 64-bit addend");
-                if (Has(i, "X")) throw Unsup("64-bit carry in");
                 IrOperand rlo = ctx.IAdd(lo, clo);
                 IrOperand carry = Bool(ctx, ctx.ICompareLessUnsigned(rlo, lo));
+                if (Has(i, "X"))
+                {
+                    for (int n = k + 3; n < o.Count; n++)
+                    {
+                        if (!IsPredKind(o[n])) continue;
+                        IrOperand prev = rlo;
+                        rlo = ctx.IAdd(rlo, Bool(ctx, Src(ctx, o[n])));
+                        carry = ctx.IAdd(carry, Bool(ctx, ctx.ICompareLessUnsigned(rlo, prev)));
+                    }
+                }
                 IrOperand hsum = ctx.IAdd(hi, chi);
                 IrOperand rhi = ctx.IAdd(hsum, carry);
                 // carry out of the 64-bit add (a*b + c): from the high-word add or from the low word's carry into it
@@ -837,6 +860,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             IReadOnlyList<Op> o = i.Operands;
             bool f16 = Has(i, "F16");
+            if (Has(i, "RCP64H") || Has(i, "RSQ64H"))
+            {
+                // the high word of a double's estimate, from the high word of the value: DFMAs after it make it exact
+                IrOperand hi = FSrc(ctx, o[1]);
+                IrOperand d = ctx.PackDouble2x32(Const(0), hi);
+                d = Has(i, "RCP64H") ? ctx.FPReciprocal(d, Instruction.FP64) : ctx.FPReciprocal(ctx.Add(Instruction.FP64 | Instruction.SquareRoot, Local(), d), Instruction.FP64);
+                Dst(ctx, o[0], ctx.UnpackDouble2x32High(d));
+                return;
+            }
             IrOperand a = f16 ? HalfLane(ctx, o[1]) : FSrc(ctx, o[1]);
             IrOperand r;
             if (Has(i, "RCP")) r = ctx.FPReciprocal(a);
@@ -855,8 +887,20 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         static void EmitF2iAmpere(EmitterContext ctx, SassInst i)
         {
-            if (Has(i, "F64") || Has(i, "S64")) throw Unsup("64-bit");
+            if (Has(i, "S64") || (Has(i, "F64") && Has(i, "U64"))) throw Unsup("64-bit");
             IReadOnlyList<Op> o = i.Operands;
+            if (Has(i, "F64"))
+            {
+                // F2I.F64 Rd, Ra (pair): saturated, a NaN 0
+                if (!Has(i, "TRUNC") || i.Mods.Any(m => m is "U8" or "S8" or "U16" or "S16")) throw Unsup("rounding or size of a double's conversion");
+                IrOperand x = DSrc(ctx, o[1]);
+                bool u = Has(i, "U32");
+                IrOperand lowest = ctx.PackDouble2x32(u ? 0.0 : int.MinValue), highest = ctx.PackDouble2x32(u ? uint.MaxValue : int.MaxValue);
+                IrOperand clamped = ctx.FPMinimum(ctx.FPMaximum(x, lowest, Instruction.FP64), highest, Instruction.FP64);
+                IrOperand whole = u ? ctx.FP64ConvertToU32(clamped) : ctx.FP64ConvertToS32(clamped);
+                Dst(ctx, o[0], ctx.ConditionalSelect(ctx.FPCompareEqual(x, x, Instruction.FP64), whole, Const(0)));
+                return;
+            }
             IrOperand src = Has(i, "F16") ? HalfLane(ctx, o[1]) : FSrc(ctx, o[1]);
             src = Has(i, "TRUNC") ? ctx.FPTruncate(src) : Has(i, "FLOOR") ? ctx.FPFloor(src) : Has(i, "CEIL") ? ctx.FPCeiling(src) : ctx.FPRound(src);
             if (Has(i, "U64"))
@@ -867,7 +911,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 IrOperand hiD = ctx.FPFloor(ctx.FPMultiply(d, ctx.PackDouble2x32(1.0 / 4294967296.0), Instruction.FP64), Instruction.FP64);
                 IrOperand loD = ctx.FPFusedMultiplyAdd(hiD, ctx.PackDouble2x32(-4294967296.0), d, Instruction.FP64);
                 IrOperand valid = ctx.FPCompareLess(ctx.PackDouble2x32(-1.0), d, Instruction.FP64);
-                IrOperand big = ctx.Add(Instruction.LogicalNot, Local(), ctx.FPCompareLess(d, ctx.PackDouble2x32(18446744073709551616.0), Instruction.FP64));
+                IrOperand big = ctx.Add(Instruction.FP64 | Instruction.CompareLessOrEqual, Local(), ctx.PackDouble2x32(18446744073709551616.0), d);   // false for a NaN
                 IrOperand Word(IrOperand w) => ctx.ConditionalSelect(big, Const(-1), ctx.ConditionalSelect(valid, ctx.FP64ConvertToU32(w), Const(0)));
                 DstWord(ctx, o[0], 0, Word(loD));
                 DstWord(ctx, o[0], 1, Word(hiD));
@@ -885,10 +929,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         static void EmitI2fAmpere(EmitterContext ctx, SassInst i)
         {
-            if (Has(i, "F64") || Has(i, "F16")) throw Unsup();
+            if (Has(i, "F16")) throw Unsup();
             IReadOnlyList<Op> o = i.Operands;
             if (Has(i, "U64") || Has(i, "S64"))
             {
+                if (Has(i, "F64")) throw Unsup("64-bit integer to a double");
                 // I2F.U64/S64 Rd, Ra (pair): hi * 2^32 + lo in FP64 (exact below 2^53), one rounding to f32; .RP/.RM/.RZ step the
                 // round-to-nearest result one ulp when it went the wrong way.
                 if (o[1].Kind != OperandKind.Reg || o[1].Abs || o[1].Neg) throw Unsup("64-bit source form");
@@ -919,14 +964,96 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 v = unsigned ? ctx.BitfieldExtractU32(v, Const(byteSel * 8), Const(bits)) : ctx.BitfieldExtractS32(v, Const(byteSel * 8), Const(bits));
             if (o[1].Abs) v = ctx.IAbsolute(v);
             if (o[1].Neg) v = ctx.INegate(v);
-            Dst(ctx, o[0], unsigned ? ctx.IConvertU32ToFP32(v) : ctx.IConvertS32ToFP32(v));
+            if (Has(i, "F64")) DstD(ctx, o[0], unsigned ? ctx.IConvertU32ToFP64(v) : ctx.IConvertS32ToFP64(v));
+            else Dst(ctx, o[0], bits < 32 ? ctx.IConvertS32ToFP32(v) : IntToFloat(ctx, i, v, unsigned));   // up to 16 bits every value is a float
+        }
+
+        /// A 32-bit integer as a float in the instruction's rounding: a compiler divides integers with I2F.RP, MUFU.RCP and F2I.TRUNC, and
+        /// a float on the wrong side of a value above 2^24 makes the quotient one too large. (The console's rounding of FADD, FMUL and FFMA
+        /// is not followed: it is a unit in the last place, and SPIR-V has no rounding mode for them, so each would cost ten instructions.)
+        static IrOperand IntToFloat(EmitterContext ctx, SassInst i, IrOperand v, bool unsigned)
+        {
+            IrOperand Nearest(IrOperand x) => unsigned ? ctx.IConvertU32ToFP32(x) : ctx.IConvertS32ToFP32(x);
+            bool up = Has(i, "RP"), down = Has(i, "RM"), zero = Has(i, "RZ");
+            if (!up && !down && !zero) return Nearest(v);
+            // Toward zero: with the highest bit that a float has no room for cleared, the rest is under half a unit, and the nearest float is
+            // the one below (Crest fd585626b has this and the comparison below).
+            IrOperand Truncated(IrOperand m) => ctx.IConvertU32ToFP32(ctx.BitwiseAnd(m, ctx.BitwiseNot(ctx.ShiftRightU32(m, Const(24)))));
+            if (unsigned && !up) return Truncated(v);
+            IrOperand negative = unsigned ? Const(IrConsts.False) : ctx.ICompareLess(v, Const(0));
+            IrOperand magnitude = unsigned ? v : ctx.IAbsolute(v);                    // of -2^31 as unsigned: 2^31, which is a float
+            IrOperand low = Truncated(magnitude);
+            IrOperand signed = unsigned ? low : ctx.FPAbsNeg(low, false, true);
+            IrOperand res = unsigned ? low : ctx.ConditionalSelect(negative, signed, low);
+            if (zero) return res;
+            // away from zero: up for a positive value under .RP, for a negative one under .RM. `low` is below 2^32, so it converts back.
+            IrOperand inexact = ctx.ICompareNotEqual(ctx.FP32ConvertToU32(low), magnitude);
+            IrOperand side = unsigned ? Const(IrConsts.True) : up ? ctx.ICompareGreaterOrEqual(v, Const(0)) : negative;
+            return ctx.ConditionalSelect(ctx.BitwiseAnd(inexact, side), ctx.IAdd(res, Const(1)), res);
+        }
+
+        /// F2IP.U8|S8.F32[.RELU].NTZ Rd, Ra, Rb, Rc: both floats rounded to an integer and saturated to 8 bits, a NaN 0;
+        /// Rd = Rc << 16 | a << 8 | b, as PTX's cvt.pack.
+        static void EmitF2ipAmpere(EmitterContext ctx, SassInst i)
+        {
+            IReadOnlyList<Op> o = i.Operands;
+            bool s8 = Has(i, "S8"), relu = Has(i, "RELU");
+            IrOperand Byte(Op x)
+            {
+                IrOperand f = FSrc(ctx, x);
+                IrOperand r = Has(i, "TRUNC") ? ctx.FPTruncate(f) : Has(i, "FLOOR") ? ctx.FPFloor(f) : Has(i, "CEIL") ? ctx.FPCeiling(f) : ctx.FPRound(f);
+                r = ctx.FPMinimum(ctx.FPMaximum(r, ConstF(s8 && !relu ? -128 : 0)), ConstF(s8 ? 127 : 255));
+                r = ctx.ConditionalSelect(ctx.FPCompareEqual(f, f), r, ConstF(0));
+                return ctx.BitwiseAnd(ctx.FP32ConvertToS32(r), Const(0xff));
+            }
+            IrOperand packed = ctx.BitwiseOr(ctx.ShiftLeft(Byte(o[1]), Const(8)), Byte(o[2]));
+            Dst(ctx, o[0], ctx.BitwiseOr(packed, ctx.ShiftLeft(Src(ctx, o[3]), Const(16))));
+        }
+
+        // ---- doubles ----------------------------------------------------------------------------------------------
+
+        /// A double source: a register pair, a uniform pair, 8 bytes of a constant buffer, or an immediate.
+        static IrOperand DSrc(EmitterContext ctx, Op o)
+        {
+            if (o.Kind == OperandKind.FImm) return ctx.PackDouble2x32(BitConverter.Int64BitsToDouble((long)o.ImmBits));
+            if (o.Kind == OperandKind.Imm) throw Unsup("integer immediate in a double operand");
+            return ctx.FPAbsNeg(ctx.PackDouble2x32(Raw(ctx, o, 0), Raw(ctx, o, 1)), o.Abs, o.Neg, Instruction.FP64);
+        }
+
+        static void DstD(EmitterContext ctx, Op o, IrOperand v)
+        {
+            IrOperand lo = ctx.UnpackDouble2x32Low(v), hi = ctx.UnpackDouble2x32High(v);
+            DstWord(ctx, o, 0, lo);
+            DstWord(ctx, o, 1, hi);
+        }
+
+        static void EmitDsetpAmpere(EmitterContext ctx, SassInst i)
+        {
+            // DSETP Pd, Pd2, a, b, Pc: FSETP of doubles
+            int c = Array.FindIndex(FCompNames, n => i.Mods.Contains(n));
+            if (c < 0) throw Unsup("no comparison");
+            BoolOp bop = BopOf(i);
+            IReadOnlyList<Op> o = i.Operands;
+            IrOperand cmp = GetFPComparison(ctx, (FComp)c, DSrc(ctx, o[2]), DSrc(ctx, o[3]), Instruction.FP64);
+            IrOperand pc = Src(ctx, o[4]);
+            Dst(ctx, o[0], GetPredLogicalOp(ctx, bop, cmp, pc));
+            if (!(o[1].Kind == OperandKind.Pred && o[1].Reg == 7))
+                Dst(ctx, o[1], GetPredLogicalOp(ctx, bop, ctx.Add(Instruction.LogicalNot, Local(), cmp), pc));
         }
 
         static void EmitF2fAmpere(EmitterContext ctx, SassInst i)
         {
             IReadOnlyList<Op> o = i.Operands;
+            if (i.Mods.Contains("F64"))
+            {
+                int d64 = IndexOfMod(i, "F64"), s32 = IndexOfMod(i, "F32");
+                if (s32 < 0) throw Unsup();
+                if (d64 < s32) DstD(ctx, o[0], ctx.FP32ConvertToFP64(FSrc(ctx, o[1])));     // F2F.F64.F32: exact
+                else Dst(ctx, o[0], ctx.FP64ConvertToFP32(DSrc(ctx, o[1])));                // F2F.F32.F64, to nearest
+                return;
+            }
             int f16 = IndexOfMod(i, "F16"), f32 = IndexOfMod(i, "F32");
-            if (f16 < 0 || f32 < 0 || Has(i, "F64")) throw Unsup();
+            if (f16 < 0 || f32 < 0) throw Unsup();
             if (f16 < f32)
             {
                 // F2F.F16.F32: f32 -> f16 in the low half
@@ -1071,6 +1198,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             Op d = i.Operands[0];
             string name = i.Operands[1].Text;
+            // the factors of clip space w scaling, which NVN has no call for: no scaling
+            if (name is "SR_WSCALEFACTOR_XY" or "SR_WSCALEFACTOR_Z") { Dst(ctx, d, ConstF(1)); return; }
             if (!SRegs.TryGetValue(name, out SReg sr)) throw Unsup(name);
             if (sr is SReg.ClockLo or SReg.ClockHi) { Dst(ctx, d, Const(0)); return; }
             // Ryujinx's S2R on a transcoded Maxwell opcode, writing a scratch-free destination: use the Gpr directly when
@@ -1619,7 +1748,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // TXD Rd2, Rd, Ra, Rb, bank, handle, dim[, mask]. Ra = [coords..., packed (array index in bits 0..15, AOFFI offsets
             // 4 bits each from bit 16)], as Maxwell TXD (Ryujinx EmitTxd). Rb = the gradients per coordinate, d/dx then d/dy
             // (s: dx dy, t: dx dy, ...): seen in 22f0d8d9, whose Rb is built as [P1.s-P0.s, P2.s-P0.s, P1.t-P0.t, P2.t-P0.t].
-            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i);
+            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out _, false, out Op urHandle);
+            if (IsBindlessTex(i)) throw Unsup("bindless handle");   // where TXD.B's handle register is has not been seen
             if (rd.Reg >= 255 && rd2.Reg >= 255) return;
             foreach (string m in i.Mods)
             {
@@ -1633,6 +1763,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IrOperand RaN() => a >= 255 ? Const(0) : ctx.Copy(Gpr(a++));
             IrOperand RbN() => bReg >= 255 ? ConstF(0) : ctx.Copy(Gpr(bReg++));
             List<IrOperand> sources = new();
+            if (urHandle != null) sources.Add(ctx.Copy(Src(ctx, urHandle)));
             for (int c = 0; c < coords; c++) sources.Add(RaN());
             bool is1DTo2D = false;
             if (Sample1DAs2D && (type & SamplerType.Mask) == SamplerType.Texture1D)
@@ -1656,7 +1787,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 if (is1DTo2D) sources.Add(Const(0));
                 flags |= TextureFlags.Offset;
             }
-            SetBindingPair binding = ctx.ResourceManager.GetTextureOrImageBinding(Instruction.TextureSample, type, TextureFormat.Unknown, flags, CbufSlotOf(ctx, bank), handle);
+            if (urHandle != null) flags |= TextureFlags.Bindless;
+            SetBindingPair binding = urHandle != null ? default
+                : ctx.ResourceManager.GetTextureOrImageBinding(Instruction.TextureSample, type, TextureFormat.Unknown, flags, CbufSlotOf(ctx, bank), handle);
             ctx.TextureSample(type, flags, binding, mask, TexDests(rd, rd2, mask), sources.ToArray());
         }
 

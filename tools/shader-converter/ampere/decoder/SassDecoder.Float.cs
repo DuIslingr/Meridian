@@ -51,7 +51,8 @@ namespace Nx.Shaders.Ampere
             });
             // FP64 [NAK] DMUL 0x028, DADD 0x029, DFMA 0x02b, DSETP 0x02a (immediate is the high 32 bits of a double)
             Op9(0x028, c => { c.Op = "DMUL"; c.Mod(78, 2, Rnd); c.ImmK = ImmKind.None; c.Dst = 1; c.Add(c.R(16), c.SrcA(), D64(c, c.Src2())); });
-            Op9(0x029, c => { c.Op = "DADD"; c.Mod(78, 2, Rnd); c.ImmK = ImmKind.None; c.Dst = 1; c.Add(c.R(16), c.SrcA(), D64(c, c.Src2())); });
+            // DADD's second register is in the third source's place (NAK's OpDAdd; ScarletNX a37f75813 has a game's use of it)
+            Op9(0x029, c => { c.Op = "DADD"; c.Mod(78, 2, Rnd); c.ImmK = ImmKind.None; c.Dst = 1; c.Add(c.R(16), c.SrcA(), c.Form == 1 ? c.SrcRegC() : D64(c, c.Src2())); });
             Op9(0x02b, c => { c.Op = "DFMA"; c.Mod(78, 2, Rnd); c.ImmK = ImmKind.None; c.Dst = 1; c.Add(c.R(16), c.SrcA()); var (b, d) = c.SrcBC(); c.Add(D64(c, b), D64(c, d)); });
             Op9(0x02a, c =>
             {
