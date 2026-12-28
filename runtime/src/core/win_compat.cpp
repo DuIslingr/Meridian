@@ -974,10 +974,17 @@ BOOL SetThreadPriority(HANDLE h, int prio) {
     ThreadObj* t = resolve_thread(h);
     if (!t) { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
     bool applied = false;
+    // RESET_ON_FORK: a thread that a real-time one makes (a driver's, a library's) starts as an ordinary one, as on Windows.
+    const int policy = sched_getscheduler((pid_t)t->tid);
     if (prio >= THREAD_PRIORITY_TIME_CRITICAL) {
         struct sched_param sp {};
         sp.sched_priority = 1;
-        applied = pthread_setschedparam(t->pt, SCHED_FIFO, &sp) == 0;   // needs CAP_SYS_NICE; failure is fine
+        applied = sched_setscheduler((pid_t)t->tid, SCHED_FIFO | SCHED_RESET_ON_FORK, &sp) == 0;   // needs CAP_SYS_NICE or an rtprio limit; failure is fine
+    } else if (policy >= 0 && (policy & ~SCHED_RESET_ON_FORK) == SCHED_FIFO) {
+        // A nice value means nothing to a real-time thread: without this it would outrank every program on its processor for good. The flag
+        // stays, only a privileged process may clear it.
+        struct sched_param sp {};
+        sched_setscheduler((pid_t)t->tid, SCHED_OTHER | SCHED_RESET_ON_FORK, &sp);
     }
     if (!applied) {
         const int nicev = win_to_nice(prio);
@@ -1718,8 +1725,18 @@ BOOL GetThreadTimes(HANDLE h, FILETIME* creation, FILETIME* exit_, FILETIME* ker
     std::vector<std::string> f;
     if (!read_stat_fields(path, f) || f.size() < 22) { set_errno_win(ERROR_INVALID_PARAMETER); return FALSE; }
     const long long hz = clk_tck();
-    if (user) *user = LLToFileTime((long long)strtoull(f[11].c_str(), nullptr, 10) * 10000000ll / hz);
-    if (kernel) *kernel = LLToFileTime((long long)strtoull(f[12].c_str(), nullptr, 10) * 10000000ll / hz);
+    // The file counts in steps of 10 ms. The thread's own clock is exact and gives the sum; the file only says how much of it was the kernel.
+    long long in_user = (long long)strtoull(f[11].c_str(), nullptr, 10) * 10000000ll / hz;
+    long long in_kernel = (long long)strtoull(f[12].c_str(), nullptr, 10) * 10000000ll / hz;
+    timespec used{};
+    const clockid_t clock = (clockid_t)((~(unsigned)t->tid << 3) | 6);      // CPUCLOCK_PERTHREAD_MASK | CPUCLOCK_SCHED (linux/posix-timers.h)
+    if (clock_gettime(clock, &used) == 0) {
+        const long long sum = (long long)used.tv_sec * 10000000ll + used.tv_nsec / 100;
+        in_kernel = std::min(in_kernel, sum);
+        in_user = sum - in_kernel;
+    }
+    if (user) *user = LLToFileTime(in_user);
+    if (kernel) *kernel = LLToFileTime(in_kernel);
     if (exit_) { exit_->dwLowDateTime = exit_->dwHighDateTime = 0; }
     if (creation) {
         timespec rt, bt;

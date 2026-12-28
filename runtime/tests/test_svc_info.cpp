@@ -219,8 +219,7 @@ NXTEST(info_thread_tick_count_pseudo_handle_counts_cpu) {
     th.join();
     CHECK(adopted.load() != 0);
     CHECK_EQ(rc_ok.load(), 0u);
-    CHECK(second.load() > 0);
-    CHECK(first.load() <= second.load());
+    CHECK(first.load() < second.load());      // counted exactly, not in the host's 10 ms steps: 20 ms on a busy PC can be 2 ms of CPU
     CHECK(third.load() >= second.load());
     nxrt::kernel::kernel_reset();   // forget the helper thread so later cases see no running guest thread
 }

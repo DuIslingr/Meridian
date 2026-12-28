@@ -5,6 +5,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <sched.h>
 #include "nxrt/win_compat.h"
 #endif
 
@@ -109,3 +110,24 @@ NXTEST(boosts_a_lowest_band_thread_that_other_programs_starve) {
     CHECK_MSG(boosts > 0, "the guard never boosted the starved thread");
     CHECK_MSG(with >= 800, "the starved thread got under 800 ms of CPU in 4 s with the guard: it does not keep the thread moving");
 }
+
+#ifndef _WIN32
+// A boost gives a thread the real-time class where the user may have it. It has to leave it afterwards, and not hand it to threads it makes.
+NXTEST(a_lowered_priority_leaves_the_real_time_class) {
+    std::atomic<int> raised{-1}, child{-1}, lowered{-1};
+    std::thread([&] {
+        auto policy = [] { return sched_getscheduler(0) & ~SCHED_RESET_ON_FORK; };
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        raised = policy();
+        std::thread([&] { child = policy(); }).join();
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        lowered = policy();
+    }).join();
+    if (raised != SCHED_FIFO) {
+        nxtest::skip("this user may not have real-time threads (ulimit -r)");
+        return;
+    }
+    CHECK_EQ(child.load(), SCHED_OTHER);
+    CHECK_EQ(lowered.load(), SCHED_OTHER);
+}
+#endif
