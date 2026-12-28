@@ -173,6 +173,10 @@ VkPipelineCache pipeline_cache_handle();
 VkPipelineCache pipeline_library_cache_handle();
 void note_pipeline_created(double ms, const char* what, bool persisted = true);   // counters and the dirty flag of the cache file
 bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id);
+// Reads a pipeline cache with `get`, called as vkGetPipelineCacheData is (size and null, then size and memory). Nothing above max_bytes, and no
+// exception when there is no memory for it: drivers have grown caches of several gigabytes, and the saving thread must not end the process.
+enum class CacheRead { Ok, Failed, TooBig, NoMemory };
+CacheRead read_pipeline_cache(const std::function<VkResult(size_t*, void*)>& get, uint64_t max_bytes, std::vector<char>* out);
 
 // Pipeline cache on disk ([nvn] pipeline_cache): written by a background thread while new pipelines appear and at shutdown.
 bool pipeline_cache_dirty();

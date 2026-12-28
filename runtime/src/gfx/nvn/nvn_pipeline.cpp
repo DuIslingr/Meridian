@@ -136,6 +136,12 @@ std::string trim_lower(std::string s) {
 bool is_explicit_save_on(const std::string& m) { return m == "1" || m == "true" || m == "on" || m == "yes"; }
 bool is_explicit_save_off(const std::string& m) { return m == "0" || m == "false" || m == "off" || m == "no"; }
 
+// The largest pipeline cache that is loaded or saved.
+uint64_t cache_max_bytes() {
+    static const uint64_t v = static_cast<uint64_t>(std::max<int64_t>(16, config_get_int("nvn", "pipeline_cache_max_mb", 1024))) << 20;
+    return v;
+}
+
 void ensure_cache() {
     if (g_cache_ready.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(g_cache_mu);       // the prewarm workers and the render thread may get here together
@@ -161,7 +167,9 @@ void ensure_cache() {
             std::fseek(f, 0, SEEK_END);
             const long len = std::ftell(f);
             std::fseek(f, 0, SEEK_SET);
-            if (len > 0) {
+            if (len > 0 && static_cast<uint64_t>(len) > cache_max_bytes()) {
+                NXLOG_W(kTag, "%s is above [nvn] pipeline_cache_max_mb (%ld bytes): not loaded, a new one is started", g_cache_path.c_str(), len);
+            } else if (len > 0) {
                 data.resize(static_cast<size_t>(len));
                 if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
             }
@@ -217,9 +225,17 @@ void save_cache(int wait_ms = 300) {
         if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed) || device().device_lost()) return;
         g_cache_dirty.store(false);
         g_new_since_save.store(0);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return;
-        data.resize(n);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, data.data()) != VK_SUCCESS || !n) return;
+        const CacheRead got = read_pipeline_cache([](size_t* size, void* to) { return vkGetPipelineCacheData(vkdev(), g_cache, size, to); }, cache_max_bytes(), &data);
+        if (got == CacheRead::TooBig) {
+            g_cache_save_on.store(false, std::memory_order_relaxed);
+            NXLOG_W(kTag, "the pipeline cache is above %llu MiB ([nvn] pipeline_cache_max_mb): it is not saved any more in this run", static_cast<unsigned long long>(cache_max_bytes() >> 20));
+        } else if (got == CacheRead::NoMemory) {
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true)) NXLOG_W(kTag, "no memory to save the pipeline cache: left for a later save");
+            g_cache_dirty.store(true);
+        }
+        if (got != CacheRead::Ok) return;
+        n = data.size();
         path = g_cache_path;
     }
     std::lock_guard<std::mutex> save_lk(g_save_mu);
@@ -252,6 +268,20 @@ void save_cache(int wait_ms = 300) {
 }
 
 }  // namespace
+
+CacheRead read_pipeline_cache(const std::function<VkResult(size_t*, void*)>& get, uint64_t max_bytes, std::vector<char>* out) {
+    size_t n = 0;
+    if (get(&n, nullptr) != VK_SUCCESS || !n) return CacheRead::Failed;
+    if (n > max_bytes) return CacheRead::TooBig;
+    try {
+        out->resize(n);
+    } catch (const std::exception&) {         // bad_alloc, or a size no vector can have
+        return CacheRead::NoMemory;
+    }
+    if (get(&n, out->data()) != VK_SUCCESS || !n) return CacheRead::Failed;
+    out->resize(n);
+    return CacheRead::Ok;
+}
 
 bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id) {
     const std::string m = trim_lower(mode);

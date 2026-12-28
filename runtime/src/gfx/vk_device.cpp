@@ -854,6 +854,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_pid = !headless && add_ext(VK_KHR_PRESENT_ID_EXTENSION_NAME, &apid);
     const bool x_ll2 = x_pid && has_dext(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
     if (x_ll2) dev_exts.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+    for (const VkExtensionProperties& e : dexts)
+        if (x_ll2 && !std::strcmp(e.extensionName, VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) features_.low_latency2_timings = reflex_has_timings(e.specVersion);
     const bool x_aal = !headless && add_ext(VK_AMD_ANTI_LAG_EXTENSION_NAME, &aal);
     VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD aeal = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_AMD};

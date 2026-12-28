@@ -110,7 +110,7 @@ struct LowLatency::Impl {
     }
 
     void poll_reports() {
-        if (!reflex || !dev || dev->device_lost()) return;
+        if (!reflex || !dev || dev->device_lost() || !dev->features().low_latency2_timings) return;
         const uint64_t t = now_us();
         if (t - last_report_us < 200000) return;       // five polls a second are plenty
         last_report_us = t;

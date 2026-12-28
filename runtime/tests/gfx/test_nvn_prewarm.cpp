@@ -399,3 +399,31 @@ NXTEST(cache_handles_separated_and_opt_out_respected) {
         CHECK(fs::file_size(cache, ec) > 0);
     }
 }
+
+// Saving the pipeline cache: a size nobody has the memory for, or above the limit, is an answer and not the end of the process.
+NXTEST(pipeline_cache_of_any_size_is_read_or_refused) {
+    using gpu::CacheRead;
+    std::vector<char> out;
+    size_t says = 5;
+    auto get = [&](size_t* n, void* to) {
+        if (to) std::memset(to, 7, *n);
+        else *n = says;
+        return VK_SUCCESS;
+    };
+    CHECK(gpu::read_pipeline_cache(get, 100, &out) == CacheRead::Ok);
+    CHECK_EQ(out.size(), size_t{5});
+    CHECK_EQ(static_cast<int>(out[4]), 7);
+    says = 101;
+    CHECK(gpu::read_pipeline_cache(get, 100, &out) == CacheRead::TooBig);
+    says = size_t{1} << 62;
+    CHECK(gpu::read_pipeline_cache(get, ~0ull, &out) == CacheRead::NoMemory);
+    says = ~size_t{0};
+    CHECK(gpu::read_pipeline_cache(get, ~0ull, &out) == CacheRead::NoMemory);
+    says = 0;
+    CHECK(gpu::read_pipeline_cache(get, 100, &out) == CacheRead::Failed);
+}
+
+NXTEST(reflex_timings_need_revision_two) {
+    CHECK(!nxrt::gfx::reflex_has_timings(1));      // four arguments there
+    CHECK(nxrt::gfx::reflex_has_timings(2));
+}

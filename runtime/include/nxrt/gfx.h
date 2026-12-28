@@ -112,6 +112,9 @@ struct FormatCheckStats {
     uint64_t rejected = 0;                // image creations refused before vkCreateImage
 };
 
+// vkGetLatencyTimingsNV has another signature in revision 1 of VK_NV_low_latency2 (Windows drivers up to 546.31): it must not be called there.
+constexpr bool reflex_has_timings(uint32_t extension_revision) { return extension_revision >= 2; }
+
 struct DeviceFeatures {
     bool subgroup_size_control = false, compute_full_subgroups = false;
     bool bc = false, astc_ldr = false, etc2 = false;          // textureCompression*: enabled on the device
@@ -145,6 +148,7 @@ struct DeviceFeatures {
     bool hdr_metadata = false;            // VK_EXT_hdr_metadata
     bool present_id = false;              // VK_KHR_present_id (feature presentId)
     bool low_latency2 = false;            // VK_NV_low_latency2 (NVIDIA Reflex)
+    bool low_latency2_timings = false;    // its vkGetLatencyTimingsNV can be called (reflex_has_timings)
     bool anti_lag = false;                // VK_AMD_anti_lag (AMD Anti-Lag 2)
     bool memory_budget = false;           // VK_EXT_memory_budget
     bool device_fault = false;            // VK_EXT_device_fault
