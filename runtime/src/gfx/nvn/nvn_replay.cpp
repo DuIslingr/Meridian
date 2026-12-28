@@ -2902,6 +2902,16 @@ bool compute_direct_on() {
     return on;
 }
 
+// [nvn] compute_shadow_small (default 4, 0 = off): a dispatch of at most that many workgroups binds ranges of up to 16 KiB in the pool itself. Games
+// update their particle emitters with hundreds of such dispatches a frame, and the copies with their barriers cost more than a few reads over PCIe.
+constexpr VkDeviceSize kSmallRange = 16u << 10;
+bool g_small_dispatch = false;
+bool small_dispatch(uint32_t x, uint32_t y, uint32_t z) {
+    static const uint64_t most = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::config_get_int("nvn", "compute_shadow_small", 4)));
+    return x <= most && y <= most && z <= most && static_cast<uint64_t>(x) * y * z <= most;
+}
+std::vector<std::pair<uint64_t, uint64_t>> g_pool_ranges;      // this dispatch's ranges bound in the pool: one that overlaps them stays there too
+
 // Every result still only in the pool copy goes back to the pool (in queue order, before what is recorded next).
 void flush_compute_out(int why) {
     if (!out_any()) return;
@@ -3179,7 +3189,12 @@ BufRef shadow_of(uint64_t addr, VkDeviceSize size, const BufRef& host, bool writ
         }
     }
     if (!out_lazy()) compute_out_guard(addr, size, kOutDispatch);
-    if (size > kShadowMax) { compute_out_guard(addr, size, kOutDispatch); return host; }
+    if (size > kShadowMax || (g_small_dispatch && size <= kSmallRange) ||
+        std::any_of(g_pool_ranges.begin(), g_pool_ranges.end(), [&](const auto& r) { return addr < r.first + r.second && r.first < addr + size; })) {
+        compute_out_guard(addr, size, kOutDispatch);
+        g_pool_ranges.emplace_back(addr, size);
+        return host;
+    }
     const MirrorSpan ms = mirror_span(addr, size);    // pages holding a compute result count as current there (compute_out_lazy)
     if (ms.buf && compute_direct_on()) {
         bool ok = ms.valid;
@@ -7133,6 +7148,8 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     support_for_draw(*pl, true);
     const BufRef ind = indirect ? held_or_pool(indirect, 12, kOutIndirect, true) : BufRef{};   // arguments a dispatch wrote: from the copy
     g_shadowing = compute_shadows_on();
+    g_small_dispatch = !indirect && small_dispatch(x, y, z);
+    g_pool_ranges.clear();
     g_shadow_uses.clear();
     g_sh_barrier = g_sh_copied = false;
     // NVN2 compute c[0]: the work-group counts at 0x4 (x, y, z; the linearised group index of ee541a5d reads x and y there), the push
