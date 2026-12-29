@@ -221,6 +221,8 @@ void mirror_capture_set(std::shared_ptr<void> cap);   // render thread: the capt
 void mirror_capture_end(VkCommandBuffer cb);
 uint64_t mirror_capture_no_chunk_escapes();           // render thread: cumulative kEscNoChunk escape counter
 bool vram_is_tight();                                 // the video memory is nearly used up, as of the last sample ([nvn] vram_step_down)
+bool relieve_memory(int step);                         // Device::set_memory_relief; step 1 waits for the GPU first (nvn_gpu.cpp)
+uint64_t mirror_trim(uint64_t need, uint32_t idle_s);   // gives back parts of the pool copies unused for idle_s seconds; the bytes freed
 void vram_sample();                                   // thread-safe: reads the budget, at most twice a second
 bool reserve_drop();                                  // frees the pool copies' chunks made ahead; true when there were some
 uint64_t mirror_room();                               // bytes the pool copies may still take

@@ -482,11 +482,11 @@ void after_flush(uint64_t serial) {
     if (g->flush_want_serial.load() > serial) g->flush_wanted.store(true);
 }
 
-// One submission. The driver may refuse it for want of memory while the kernel is moving buffers: tried again for up to five seconds, with
-// the queue free in between, since a submission left out never signals its serial. Any other failure, and memory that stays short, is the
+// One submission. The driver may refuse it for want of memory while the kernel is moving buffers: tried again for up to 15 seconds, with
+// the queue free in between and after giving back what we hold ourselves (relieve_memory), since a submission left out never signals its serial. Any other failure, and memory that stays short, is the
 // end of the device: everything waits for serials that cannot come.
 VkResult queue_submit(const VkSubmitInfo2& si, const char* where) {
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     for (int tries = 0;; ++tries) {
         VkResult r;
         {
@@ -499,6 +499,7 @@ VkResult queue_submit(const VkSubmitInfo2& si, const char* where) {
         const bool memory = r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY;
         if (memory && std::chrono::steady_clock::now() < until) {
             if (!tries) NXLOG_W(kTag, "%s: the driver is out of memory (%d), trying again", where, static_cast<int>(r));
+            if (tries == 0 || tries % 50 == 5) relieve_memory(tries ? 1 : 0);
             std::this_thread::sleep_for(std::chrono::milliseconds(std::min(1 + tries, 20)));
             continue;
         }

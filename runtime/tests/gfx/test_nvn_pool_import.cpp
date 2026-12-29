@@ -823,6 +823,24 @@ NXTEST(unshared_pool_gets_results_and_captures_without_waiting) {
         gpu::finish();
         r.dev->destroy_buffer(slow);
     }
+    // Parts of the copy given back: a draw makes them again with the game's bytes, and the one with a result that is only there stays.
+    {
+        constexpr uint64_t only = 16 * MiB, plain = 24 * MiB;
+        mem[plain + 7] = 0x31;
+        frame([&](gpu::Frame& f) {
+            const gpu::BufRef stay = gpu::mirror_capture_bind(p->gpu_base + only, 512, false, true);
+            CHECK(stay.ok && stay.snapped);
+            if (stay.ok) vkCmdFillBuffer(f.cb, stay.buffer, stay.offset, 512, 0x44444444u);
+        });
+        CHECK_EQ(look(plain, 512)[7], 0x31);
+        uint64_t freed = 0;
+        gpu::run_on_render_thread([&] { freed = gpu::mirror_trim(UINT64_MAX, 0); });
+        CHECK(freed >= 8 * MiB);
+        mem[plain + 8] = 0x32;
+        const uint8_t* t = look(plain, 512);
+        CHECK(t[7] == 0x31 && t[8] == 0x32 && t[9] == 0x11);
+        CHECK(look(only, 512)[5] == 0x44 && mem[only + 5] == 0x11);
+    }
     // A result over many pages and an unaligned range, read back through memory alone (nobody asks whether the submission is done).
     {
         const uint64_t at = 5 * MiB + 100, n = 300 * 1024 + 4;

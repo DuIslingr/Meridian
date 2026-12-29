@@ -759,6 +759,8 @@ struct CapSpan {
 struct Mirror {
     std::vector<gfx::Buffer> chunks;    // the copy, granule_bytes() each (plus overlap when mirror_capture is on); empty until a draw wants a page in it
     std::vector<CapSpan> spans;         // g_cap_mu for changes (render thread); a valid page is current in every chunk and span that holds it
+    std::vector<uint32_t> chunk_used;   // g_chunk_clock when a binding last took chunks[i]
+    std::vector<uint8_t> only_mb;       // by MiB of the pool: 1 when the copies may hold results of the GPU there that are nowhere else
     std::vector<uint8_t> chunk_host;    // 1 when chunks[i] is backed by host upload memory (VRAM budget fallback)
     PoolGpu* pg = nullptr;              // the pool (the copies read its chunk imports, mirror_src)
     mem::ww::Region* ww = nullptr;      // the CPU's writes to the pool's pages
@@ -1053,6 +1055,7 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     const size_t nchunks = static_cast<size_t>((pg->size + granule_bytes() - 1) / granule_bytes());
     m->chunks.resize(nchunks);
     m->chunk_host.assign(nchunks, 0);
+    m->chunk_used.assign(nchunks, 0);
     m->pg = pg;
     m->pool_flags = mp->flags;
     m->npages = pg->size / kPageBytes;
@@ -1065,6 +1068,7 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     m->backoff.assign(static_cast<size_t>(m->npages), 0);
     m->hot_until.assign(static_cast<size_t>(m->npages), 0);
     m->pool_bytes = pg->size;
+    m->only_mb.assign(static_cast<size_t>((m->pool_bytes >> 20) + 1), 0);
     m->gpu_wr.assign(static_cast<size_t>(m->npages), 0);
     m->cpu_wr_at.assign(static_cast<size_t>(m->npages), 0);
     m->cpu_wr_blk.assign(static_cast<size_t>((m->npages + 63) >> 6), 0);
@@ -1312,13 +1316,13 @@ std::vector<gfx::Buffer> g_rs_ready;
 uint64_t g_rs_bytes = 0;            // the size kept ready
 uint64_t g_rs_cap = 0;              // the copies' budget (mirror_cap_bytes)
 size_t g_rs_want = 0;               // [nvn] mirror_reserve
-bool g_rs_inited = false, g_rs_stop = false, g_rs_failed = false;
+bool g_rs_inited = false, g_rs_stop = false;
 
 void reserve_main() {
     log_set_thread_name("nvn-mirror-reserve");
     std::unique_lock<std::mutex> lk(g_rs_mu);
     while (!g_rs_stop) {
-        if (g_rs_failed || g_rs_ready.size() >= g_rs_want) {
+        if (g_rs_ready.size() >= g_rs_want) {
             g_rs_cv.wait(lk);
             continue;
         }
@@ -1332,10 +1336,14 @@ void reserve_main() {
         gfx::Buffer b;
         const VkResult r = device().create_buffer(bytes, mirror_usage(), gfx::MemoryUse::GpuOnlyDedicated, &b, "nvn pool mirror (reserve)");
         lk.lock();
-        if (r != VK_SUCCESS) {
-            g_rs_failed = true;
-            NXLOG_W(kTag, "mirror_reserve: a %llu MiB chunk could not be made ahead (VkResult %d): chunks are made at the draw from now on",
-                    static_cast<unsigned long long>(bytes >> 20), static_cast<int>(r));
+        if (r != VK_SUCCESS) {     // chunks are made at the draw meanwhile; another program may give its memory back
+            static bool logged = false;
+            if (!logged)
+                NXLOG_W(kTag, "mirror_reserve: a %llu MiB chunk could not be made ahead (VkResult %d): tried again every 30 s",
+                        static_cast<unsigned long long>(bytes >> 20), static_cast<int>(r));
+            logged = true;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!g_rs_stop && g_rs_cv.wait_until(lk, until) != std::cv_status::timeout) {}
             continue;
         }
         if (g_rs_stop) {
@@ -1358,7 +1366,7 @@ void reserve_start() {
     const int64_t n = config_get_int("nvn", "mirror_reserve", g_rs_cap >= (uint64_t{6} << 30) ? 8 : 2);
     g_rs_want = n > 0 ? static_cast<size_t>(std::min<int64_t>(n, 16)) : 0;
     g_rs_bytes = granule_bytes() + mirror_capture_overlap();
-    g_rs_stop = g_rs_failed = false;
+    g_rs_stop = false;
     if (!g_rs_want) return;
     g_rs_thread = std::thread(reserve_main);
     NXLOG_I(kTag, "mirror_reserve: %zu chunks of %llu MiB made ahead on a background thread", g_rs_want, static_cast<unsigned long long>(g_rs_bytes >> 20));
@@ -1394,10 +1402,11 @@ void reserve_shutdown() {
 }  // namespace
 
 std::atomic<bool> g_vram_tight{false};
+std::atomic<uint64_t> g_vram_need{0};       // bytes to give back, as of the last sample (mirror_trim)
 bool vram_is_tight() { return g_vram_tight.load(std::memory_order_relaxed); }
 
 // When the driver's budget is nearly used up it starts moving memory to system RAM by its own choice, render targets included. So the copies, which
-// only make reads faster, stop growing first and the chunks made ahead go back. Copies already made stay: they can hold the GPU's results.
+// only make reads faster, stop growing first and the chunks made ahead go back. Then the parts of the copies that no draw has used lately (mirror_trim).
 void vram_sample() {
     static const bool on = config_get_bool("nvn", "vram_step_down", true);
     static std::atomic<int64_t> next_ns{0};
@@ -1408,6 +1417,7 @@ void vram_sample() {
     uint64_t used = 0, budget = 0;
     if (!device().vram_usage(&used, &budget)) return;
     const bool was = vram_is_tight(), tight = gfx::vram_tight(used, budget, was);
+    g_vram_need.store(tight ? gfx::vram_short(used, budget) : 0, std::memory_order_relaxed);
     if (tight == was) return;
     g_vram_tight.store(tight, std::memory_order_relaxed);
     static std::atomic<int> logged{0};
@@ -1531,11 +1541,61 @@ const CapSpan* mirror_make_span(Mirror& m, uint64_t a, uint64_t b) {
     return &m.spans.back();
 }
 
+uint32_t g_chunk_clock = 0;                 // render thread: seconds, as of the submission's start
+constexpr uint32_t kIdleSeconds = 10;
+
+// Render thread, at the start of a submission, before anything of it is recorded. What goes is copied from the pool again when a draw wants it.
+uint64_t mirror_trim(uint64_t need, uint32_t idle_s) {
+    std::vector<gfx::IdlePart> all;
+    for (size_t mi = 0; mi < g_mirrors.size(); ++mi) {
+        const Mirror& m = *g_mirrors[mi];
+        for (size_t ci = 0; ci < m.chunks.size(); ++ci) {
+            if (!m.chunks[ci].buffer || m.chunk_host[ci]) continue;
+            uint64_t lo = 0, hi = 0;
+            mirror_chunk_bounds(m, ci, &lo, &hi);
+            const bool only = std::find(m.only_mb.begin() + static_cast<ptrdiff_t>(lo >> 20), m.only_mb.begin() + static_cast<ptrdiff_t>((hi + 0xfffff) >> 20), 1) !=
+                              m.only_mb.begin() + static_cast<ptrdiff_t>((hi + 0xfffff) >> 20);
+            all.push_back({mi, ci, m.chunks[ci].size, g_chunk_clock - m.chunk_used[ci], only});
+        }
+    }
+    uint64_t freed = 0;
+    const std::vector<gfx::IdlePart> go = gfx::pick_idle(std::move(all), need, idle_s);
+    if (go.empty()) return 0;
+    {
+        std::lock_guard<std::mutex> lk(g_cap_mu);          // a game-thread capture looks at the lists
+        for (const gfx::IdlePart& p : go) {
+            gfx::Buffer& c = g_mirrors[p.pool]->chunks[p.part];
+            forget_buffer_views(c.buffer);
+            defer_destroy([old = c]() mutable { device().destroy_buffer(old); });
+            freed += c.size;
+            g_mirror_bytes -= std::min<uint64_t>(g_mirror_bytes, c.size);
+            c = gfx::Buffer{};
+        }
+    }
+    g_st_live_bytes.store(static_cast<int64_t>(g_mirror_bytes), std::memory_order_relaxed);
+    static int logged = 0;
+    if (logged++ < 40)
+        NXLOG_I(kTag, "pool copies: %llu MiB given back in %zu parts, %llu MiB left", static_cast<unsigned long long>(freed >> 20), go.size(),
+                static_cast<unsigned long long>(g_mirror_bytes >> 20));
+    return freed;
+}
+
+void trim_tick() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    g_chunk_clock = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count());
+    if (!g_vram_need.load(std::memory_order_relaxed)) return;
+    if (const uint64_t need = g_vram_need.exchange(0, std::memory_order_relaxed)) {
+        tex_drop_kept();
+        if (mirror_capture_on()) mirror_trim(need, kIdleSeconds);
+    }
+}
+
 // The chunk of the copy that holds page `page`, made now if it is not yet (null: over the budget or out of video memory).
 VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
     const size_t ci = static_cast<size_t>(page * kPageBytes / granule_bytes());
     if (ci >= m.chunks.size()) return VK_NULL_HANDLE;
     gfx::Buffer& c = m.chunks[ci];
+    m.chunk_used[ci] = g_chunk_clock;
     if (c.buffer) return c.buffer;
     uint64_t c_lo = 0, c_hi = 0;
     mirror_chunk_bounds(m, ci, &c_lo, &c_hi);
@@ -1563,7 +1623,7 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
             return VK_NULL_HANDLE;
         }
     }
-    if (ci < m.chunk_host.size()) m.chunk_host[ci] = use_host ? 1 : 0;
+    m.chunk_host[ci] = use_host ? 1 : 0;
     if (mirror_capture_on()) {
         // What a span or a neighbouring chunk holds comes from it: the draws' results are there, and not in the pool before their submission has
         // run (vertex shader results never are). Read again from the pool, those pages lost them in every copy: XC3 builds a character's eyes
@@ -2261,6 +2321,8 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
     if (!cap_ensure(*m, plan.first_page, plan.last_page)) return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
     ++g_cap_binds;
     const uint64_t end_off = std::min<uint64_t>(poff + plan.size, m->npages * kPageBytes);
+    if (gfx_no_wb && !write)
+        for (uint64_t mb = poff >> 20; mb <= (end_off - 1) >> 20; ++mb) m->only_mb[static_cast<size_t>(mb)] = 1;
     if (gfx_no_wb && !write) cap_note_no_wb(m, poff, end_off, cb, poff - plan.offset, poff + plan.avail);
     if (write) { ++g_cap_wbinds; cap_note_write(m, poff, end_off); }
     else if (gfx_no_wb && gfx_subpage_enabled()) { cap_note_gfx_vb_subpage(m, poff, end_off); }
@@ -2471,6 +2533,9 @@ void mirror_capture_begin(Frame& f) {
     const auto t0 = std::chrono::steady_clock::now();
     g_cap_pc = VK_NULL_HANDLE;
     cap_log();
+    // In front of the submission, where new parts of the copies are filled from the ones there are (mirror_chunk, mirror_make_span) and results are
+    // compared (cap_take_before): behind them, a new part had the bytes from before the game's write.
+    const VkCommandBuffer pro = f.prologue(), cb = pro ? pro : f.cb;
     std::shared_ptr<MirrorCapture> cap = std::move(g_cap_next);
     g_cap_next.reset();
     const uint64_t done_now = poll_completed();
@@ -2493,10 +2558,10 @@ void mirror_capture_begin(Frame& f) {
             UploadAlloc u = f.upload(x.bytes.size(), 16);
             if (!u) continue;
             std::memcpy(u.ptr, x.bytes.data(), x.bytes.size());
-            cap_put(f.cb, barrier, *x.m, u.buffer, u.offset, x.off, x.off + x.bytes.size(), none);
+            cap_put(cb, barrier, *x.m, u.buffer, u.offset, x.off, x.off + x.bytes.size(), none);
             g_wb_patched.fetch_add(static_cast<int64_t>(x.bytes.size()), std::memory_order_relaxed);
         }
-        if (barrier) memory_barrier(f.cb);
+        if (barrier) memory_barrier(cb);
     }
     if (cap) {
         const Mirror* last = nullptr;
@@ -2509,7 +2574,7 @@ void mirror_capture_begin(Frame& f) {
                 r.m->copied_at[static_cast<size_t>(p)] = cpu_stamp;
                 if (track_cpu_wr) r.m->set_cpu_wr(static_cast<size_t>(p), cpu_stamp);
             }
-            cap_put(f.cb, barrier, *r.m, r.a->buf.buffer, r.src, r.lo, r.hi, excl);
+            cap_put(cb, barrier, *r.m, r.a->buf.buffer, r.src, r.lo, r.hi, excl);
             g_cap_poll += static_cast<int64_t>(r.hi - r.lo);
         }
         for (const auto& l : cap->lost)
@@ -2569,11 +2634,11 @@ void mirror_capture_begin(Frame& f) {
                 if (track_cpu_wr) m.set_cpu_wr(pk, cpu_stamp);
             }
             g_cap_poll += static_cast<int64_t>(hi - lo);
-            cap_put(f.cb, barrier, m, u.buffer, u.offset, lo, hi, excl);
+            cap_put(cb, barrier, m, u.buffer, u.offset, lo, hi, excl);
             i = j;
         }
     }
-    if (barrier) memory_barrier(f.cb);
+    if (barrier) memory_barrier(cb);
     g_cap_apply_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -3074,6 +3139,7 @@ void mirror_begin_submit(Frame& f, bool on) {
     g_cur_frame = nullptr;
     guest_read_next_submission();
     g_mirror_on = on && mirror_mode() != MirrorMode::Off;
+    trim_tick();
     out_retire();
     out_log();
     if (!g_mirror_on) {

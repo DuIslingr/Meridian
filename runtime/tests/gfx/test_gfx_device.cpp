@@ -414,6 +414,12 @@ NXTEST(mapped_buffers_leave_a_full_small_bar_heap_alone) {
     CHECK(vram_tight(7600 * MB, 8000 * MB, false));
     CHECK(vram_tight(7100 * MB, 8000 * MB, true));                               // stays until there is room again
     CHECK(!vram_tight(6900 * MB, 8000 * MB, true));
+    CHECK_EQ(vram_short(7600 * MB, 8000 * MB), 600 * MB);
+    CHECK_EQ(vram_short(6900 * MB, 8000 * MB), 0u);
+    CHECK_EQ(vram_short(1, 0), 0u);
+    const auto go = pick_idle({{0, 0, 10, 5, false}, {0, 1, 10, 30, false}, {0, 2, 10, 90, true}, {1, 0, 10, 60, false}, {1, 1, 10, 12, false}}, 15, 10);
+    CHECK_EQ(go.size(), size_t{2});                                            // used 5 s ago and the only copy stay; 12 s is not needed
+    if (go.size() == 2) CHECK(go[0].pool == 1 && go[0].part == 0 && go[1].part == 1);
     CHECK(vram_tight(9000 * MB, 8000 * MB, false));
     CHECK(!vram_tight(100 * MB, 0, true));                                       // no budget known
 }

@@ -4,7 +4,9 @@
 #include <vulkan/vulkan_core.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace nxrt::gfx {
 
@@ -38,6 +40,29 @@ inline bool vram_tight(uint64_t used, uint64_t budget, bool was_tight) {
     const uint64_t left = budget > used ? budget - used : 0;
     const uint64_t low = std::clamp<uint64_t>(budget / 16, 128ull << 20, 512ull << 20);
     return left < (was_tight ? low * 2 : low);
+}
+
+// What to give back once it is tight: until twice that much is free again.
+inline uint64_t vram_short(uint64_t used, uint64_t budget) {
+    const uint64_t want = 2 * std::clamp<uint64_t>(budget / 16, 128ull << 20, 512ull << 20), left = budget > used ? budget - used : 0;
+    return budget && left < want ? want - left : 0;
+}
+
+// A part of a pool's copy, and which of them to give back for `need` bytes: the longest unused first, none used in the last `idle_s` seconds and
+// none that may hold results of the GPU that are nowhere else. (After Puddz/Aionios-Native 017c23865, GPL-3.0.)
+struct IdlePart {
+    size_t pool = 0, part = 0;
+    uint64_t bytes = 0;
+    uint32_t idle_s = 0;
+    bool only_copy = false;
+};
+inline std::vector<IdlePart> pick_idle(std::vector<IdlePart> all, uint64_t need, uint32_t idle_s) {
+    std::erase_if(all, [idle_s](const IdlePart& p) { return p.only_copy || !p.bytes || p.idle_s < idle_s; });
+    std::stable_sort(all.begin(), all.end(), [](const IdlePart& a, const IdlePart& b) { return a.idle_s > b.idle_s; });
+    size_t n = 0;
+    for (uint64_t got = 0; n < all.size() && got < need; ++n) got += all[n].bytes;
+    all.resize(n);
+    return all;
 }
 
 }  // namespace nxrt::gfx
