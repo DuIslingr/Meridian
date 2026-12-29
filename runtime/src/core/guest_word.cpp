@@ -13,24 +13,33 @@ namespace nxrt::guest_word {
 
 #ifdef _WIN32
 
+// Clang's __try catches a fault only in a function that is called from it, not in its own body: each access is a function that stays one.
+namespace {
+__declspec(noinline) uint32_t read32(uint64_t addr) { return *reinterpret_cast<volatile uint32_t*>(addr); }
+__declspec(noinline) uint64_t read64(uint64_t addr) { return *reinterpret_cast<volatile uint64_t*>(addr); }
+__declspec(noinline) void write32(uint64_t addr, uint32_t v) { InterlockedExchange(reinterpret_cast<volatile LONG*>(addr), static_cast<LONG>(v)); }
+__declspec(noinline) uint32_t swap32(uint64_t addr, uint32_t expected, uint32_t v) {
+    return static_cast<uint32_t>(InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(addr), static_cast<LONG>(v), static_cast<LONG>(expected)));
+}
+}  // namespace
+
 #define NX_GUARDED(...) \
     __try { __VA_ARGS__ } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
 
 __declspec(noinline) bool load32(uint64_t addr, uint32_t* out) {
-    NX_GUARDED(*out = *reinterpret_cast<volatile uint32_t*>(addr); return true;)
+    NX_GUARDED(*out = read32(addr); return true;)
     return false;
 }
 __declspec(noinline) bool load64(uint64_t addr, uint64_t* out) {
-    NX_GUARDED(*out = *reinterpret_cast<volatile uint64_t*>(addr); return true;)
+    NX_GUARDED(*out = read64(addr); return true;)
     return false;
 }
 __declspec(noinline) bool store32(uint64_t addr, uint32_t v) {
-    NX_GUARDED(InterlockedExchange(reinterpret_cast<volatile LONG*>(addr), static_cast<LONG>(v)); return true;)
+    NX_GUARDED(write32(addr, v); return true;)
     return false;
 }
 __declspec(noinline) Cas cas32(uint64_t addr, uint32_t expected, uint32_t v) {
-    NX_GUARDED(return InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(addr), static_cast<LONG>(v), static_cast<LONG>(expected)) ==
-                              static_cast<LONG>(expected) ? Cas::Done : Cas::Other;)
+    NX_GUARDED(return swap32(addr, expected, v) == expected ? Cas::Done : Cas::Other;)
     return Cas::Gone;
 }
 
