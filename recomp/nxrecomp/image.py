@@ -14,6 +14,7 @@ needs no game-specific file format. Adapted from smo-recomp tools/extract/functi
 tools/lifter/recomp.py (_elf_layout), GPL-3.0-or-later.
 """
 import struct
+import sys
 
 NX_ELF_OFF = 0x1000          # file offset of the image in the ELF files nso_to_elf writes
 
@@ -171,7 +172,12 @@ class Image:
     @classmethod
     def from_nso(cls, data, base, name='main'):
         from . import nso
-        return cls._from_segments(nso.nso_info(data), base, name)
+        info = nso.nso_info(data)
+        bad = [part for part, s in zip(('code', 'constants', 'data'), info['segments']) if not s['sha_ok']]
+        if bad:                                          # the console refuses such a file; a changed one can still be meant
+            print("warning: %s: the %s of this program file %s not match the checksum in it. Unless you changed the file on purpose, it is "
+                  "damaged: dump it again." % (name, ' and '.join(bad), 'does' if len(bad) == 1 else 'do'), file=sys.stderr)
+        return cls._from_segments(info, base, name)
 
     @classmethod
     def from_nro(cls, data, base, name):

@@ -376,6 +376,7 @@ bool write_file(const std::string& path, const std::string& text) {
 }
 
 // The whole flow of a fatal throw: report (log, file), fatal event, terminate unless [fatal] terminate is false.
+constexpr uint32_t kPolicyReport = 1;     // FatalPolicy ErrorReport
 uint32_t throw_fatal(uint64_t code, uint32_t policy, uint64_t pid, const uint8_t* ctx) {
     const std::string report = build_report(code, policy, pid, ctx);
     size_t s = 0;
@@ -388,6 +389,10 @@ uint32_t throw_fatal(uint64_t code, uint32_t policy, uint64_t pid, const uint8_t
     const std::string path = report_path();
     if (!path.empty()) {
         if (write_file(path, report)) NXLOG_E("fatal", "report written to %s", path.c_str());
+    }
+    if (policy == kPolicyReport) {     // only a report was asked for: the program goes on
+        log_flush();
+        return 0;
     }
     {
         State& g = state();
@@ -412,20 +417,19 @@ bool read_context(const ipc::Request& req, uint8_t* out) {
 
 std::shared_ptr<ipc::Service> make_fatal_u() {
     return make_iface("fatal:u", [](ipc::Service& s) {
-        // ThrowFatal(u64 result_code) with the pid from the request. Policy: ErrorReportAndErrorScreen.
+        // The arguments are the result (u32), the policy (u32 at 4) and the process id's place (u64 at 8).
+        // ThrowFatal has the policy ErrorReportAndErrorScreen.
         s.add_cmd(0, "ThrowFatal", [](ipc::Request& req, ipc::Response&) -> uint32_t {
-            return throw_fatal(req.arg<uint64_t>(0), 0, req.pid, nullptr);
+            return throw_fatal(req.arg<uint32_t>(0), 0, req.pid, nullptr);
         });
-        // ThrowFatalWithPolicy(u64 result_code, u32 policy).
         s.add_cmd(1, "ThrowFatalWithPolicy", [](ipc::Request& req, ipc::Response&) -> uint32_t {
-            return throw_fatal(req.arg<uint64_t>(0), req.arg<uint32_t>(8), req.pid, nullptr);
+            return throw_fatal(req.arg<uint32_t>(0), req.arg<uint32_t>(4), req.pid, nullptr);
         });
-        // ThrowFatalWithCpuContext(u64 result_code, u64 unknown, buffer 0x250 bytes, pid). The policy is read as u32 at offset 8
-        // as Ryujinx does; Switchbrew calls that word "unknown", so the report may show "unknown" for it.
+        // With the CPU context in a buffer of 0x250 bytes.
         s.add_cmd(2, "ThrowFatalWithCpuContext", [](ipc::Request& req, ipc::Response&) -> uint32_t {
             uint8_t ctx[kCpuContextSize] = {};
             const bool have = read_context(req, ctx);
-            return throw_fatal(req.arg<uint64_t>(0), req.arg<uint32_t>(8), req.pid, have ? ctx : nullptr);
+            return throw_fatal(req.arg<uint32_t>(0), req.arg<uint32_t>(4), req.pid, have ? ctx : nullptr);
         });
     });
 }

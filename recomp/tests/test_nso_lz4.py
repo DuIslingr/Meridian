@@ -1,6 +1,8 @@
 """How program files are compressed: LZ4 (the built-in decoder against the lz4 package) and ZBIC. python recomp/tests/test_nso_lz4.py [an NSO file ...]"""
+import hashlib
 import os
 import random
+import struct
 import sys
 import unittest
 from unittest import mock
@@ -108,6 +110,20 @@ class Lz4(unittest.TestCase):
                                   ([30, 0, 0, 0, 0, 1, 1], 5)):
             got = zbic.write_table(counts, log)
             self.assertEqual(read_zstd_table(got), (counts, log, len(got)))
+
+    def test_damaged_part_is_named(self):
+        part = [bytes(16), b'abcd' * 4, bytes(range(16))]
+        d = bytearray(0x100)
+        d[:4] = b'NSO0'
+        for i, p in enumerate(part):
+            struct.pack_into('<III', d, 0x10 + 16 * i, len(d), 0x1000 * i, len(p))
+            struct.pack_into('<I', d, 0x60 + 4 * i, len(p))
+            d[0xA0 + 32 * i:0xC0 + 32 * i] = hashlib.sha256(p).digest()
+            d += p
+        d[-1] ^= 1
+        self.assertTrue(all(s['sha_ok'] for s in nso.nso_info(bytes(d))['segments']))     # the header does not ask for the check
+        struct.pack_into('<I', d, 12, 0x38)
+        self.assertEqual([s['sha_ok'] for s in nso.nso_info(bytes(d))['segments']], [True, True, False])
 
     def test_game_files(self):
         for f in FILES:

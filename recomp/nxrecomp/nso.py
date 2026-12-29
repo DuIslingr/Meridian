@@ -108,7 +108,7 @@ def nso_info(d):
         if flags & (1 << i):
             raw = zbic.decompress(raw, size) if flags & 0x80 or raw[:4] == zbic.MAGIC else lz4_block(raw, size)
         assert len(raw) == size
-        ok = hashlib.sha256(raw).digest() == d[0xA0 + i * 0x20:0xC0 + i * 0x20]
+        ok = not flags & (8 << i) or hashlib.sha256(raw).digest() == d[0xA0 + i * 0x20:0xC0 + i * 0x20]
         segs.append({'vaddr': moff, 'size': size, 'data': raw, 'sha_ok': ok})
     return {'segments': segs, 'bss': struct.unpack_from('<I', d, 0x3c)[0], 'build_id': d[0x40:0x60].hex()}
 

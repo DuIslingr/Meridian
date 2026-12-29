@@ -181,7 +181,10 @@ void write_reply(uint32_t* words, size_t cap, Wire wire, uint32_t result, Respon
 
     if (ok) {
         for (const std::shared_ptr<Service>& o : rsp->out_objects) {
-            if (!o) continue;
+            if (!o) {                       // an empty object keeps its place, or the ones behind it would move up
+                (wire == Wire::Domain ? ids : made).push_back(0);
+                continue;
+            }
             if (wire == Wire::Domain) {
                 std::lock_guard<std::recursive_mutex> lk(mu());
                 ids.push_back(dom->next_object++);
@@ -211,8 +214,8 @@ void write_reply(uint32_t* words, size_t cap, Wire wire, uint32_t result, Respon
             m.raw.insert(m.raw.end(), rsp->out.begin(), rsp->out.end());
             for (uint32_t id : ids) push_raw(m.raw, id);
             m.copy = rsp->out_copy;
-            m.move = rsp->out_move;
-            m.move.insert(m.move.end(), made.begin(), made.end());
+            m.move = made;                  // the objects' handles come first, then the plain ones
+            m.move.insert(m.move.end(), rsp->out_move.begin(), rsp->out_move.end());
         }
         std::string err;
         if (hipc::build(m, words, cap, &err) != 0) {

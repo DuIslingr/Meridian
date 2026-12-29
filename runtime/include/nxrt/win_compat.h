@@ -146,6 +146,7 @@ struct SYSTEMTIME {
 #define ERROR_SUCCESS                 0L
 #define ERROR_INVALID_FUNCTION        1L
 #define ERROR_FILE_NOT_FOUND          2L
+#define ERROR_TOO_MANY_OPEN_FILES     4L
 #define ERROR_ACCESS_DENIED           5L
 #define ERROR_SHARING_VIOLATION 32L
 #define ERROR_LOCK_VIOLATION 33L

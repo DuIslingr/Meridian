@@ -2417,7 +2417,9 @@ HANDLE open_path(const std::string& path, DWORD access, DWORD share, DWORD disp,
         switch (errno) {
         case ENOENT: set_errno_win(ERROR_FILE_NOT_FOUND); break;
         case EEXIST: set_errno_win(ERROR_FILE_EXISTS); break;
+        case EPERM: case EROFS:
         case EACCES: set_errno_win(ERROR_ACCESS_DENIED); break;
+        case EMFILE: case ENFILE: set_errno_win(ERROR_TOO_MANY_OPEN_FILES); break;
         default: set_errno_win(ERROR_BAD_PATHNAME); break;
         }
         return INVALID_HANDLE_VALUE;

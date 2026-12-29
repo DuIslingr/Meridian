@@ -232,6 +232,14 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
 // Deletes a save. When a file of it can't go, its .meta stays and the caller is told: without the .meta the rest would come back as part
 // of the next save made there.
 uint32_t delete_save(const std::string& key) {
+    {   // Still mounted for writing: that file system could commit into the next save made there. The console refuses it the same way.
+        std::lock_guard<std::mutex> lk(st().mu);
+        const auto it = st().saves.find(key);
+        if (it != st().saves.end() && !it->second.expired()) {
+            NXLOG_W("fs", "save data %s: not deleted, it is still mounted", key.c_str());
+            return fs::rc::kTargetLocked;
+        }
+    }
     std::error_code ec;
     stdfs::remove_all(root_of(key), ec);
     if (ec) {
@@ -504,7 +512,7 @@ std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string 
             rsp.push<int64_t>(t.created);
             rsp.push<int64_t>(t.modified);
             rsp.push<int64_t>(t.accessed);
-            rsp.push<uint64_t>(t.valid ? 1 : 0);   // is_valid + padding
+            rsp.push<uint64_t>(0);   // is_local_time (these are UTC) + padding
             return 0;
         });
         s.add_cmd(15, "QueryEntry", [](Request&, Response&) -> uint32_t { return 0; });
@@ -809,7 +817,11 @@ std::shared_ptr<Service> make_multi_commit() {
     auto list = std::make_shared<std::vector<std::shared_ptr<Service>>>();
     return make_iface("nn::fssrv::sf::IMultiCommitManager", [list](Service& s) {
         s.add_cmd(1, "Add", [list](Request& req, Response&) -> uint32_t {
-            if (!req.in_services.empty() && req.in_services[0]) list->push_back(req.in_services[0]);
+            if (req.in_services.empty() || !req.in_services[0]) {
+                NXLOG_W("fs", "multi-commit: a file system that does not exist was added");
+                return fs::rc::kInvalidArgument;      // not left out in silence: Commit would say yes without it
+            }
+            list->push_back(req.in_services[0]);
             return 0;
         });
         s.add_cmd(2, "Commit", [list](Request&, Response&) -> uint32_t {
@@ -951,13 +963,14 @@ uint32_t open_save(uint8_t space, const SaveAttr& a, bool read_only, std::shared
 std::shared_ptr<Service> make_fsp() {
     auto s = std::make_shared<Service>("fsp-srv");
     s->add_cmd(1, "SetCurrentProcess", [](Request&, Response&) -> uint32_t { return 0; });
-    s->add_cmd(2, "OpenDataFileSystemByCurrentProcess", [](Request&, Response& rsp) -> uint32_t {
+    auto rom_file_system = [](Request&, Response& rsp) -> uint32_t {
         if (nup::is_nup(romfs_dir())) return fs::rc::kTargetNotFound;    // a .nup is served as the RomFS image (OpenDataStorage) only
         auto v = std::make_shared<Volume>(romfs_dir(), false, true, 0);
         if (!v->ok()) return fs::rc::kTargetNotFound;
         rsp.push_object(make_filesystem(v, "rom:"));
         return 0;
-    });
+    };
+    s->add_cmd(2, "OpenDataFileSystemByCurrentProcess", rom_file_system);
     s->add_cmd(8, "OpenFileSystemWithId", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(9, "OpenDataFileSystemByProgramId", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(11, "OpenBisFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
@@ -1099,7 +1112,19 @@ std::shared_ptr<Service> make_fsp() {
         return 0;
     });
     s->add_cmd(203, "OpenPatchDataStorageByCurrentProcess", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
-    s->add_cmd(205, "OpenDataStorageWithProgramIndex", rom_storage);
+    // The title's programs are numbered by the low byte of the program id. Only the running one's files are here: a sibling's are refused
+    // instead of answered with the wrong ones.
+    auto own_program = [](Request& req) {
+        const uint8_t asked = req.arg<uint8_t>(0), own = static_cast<uint8_t>(program_id_now());
+        if (asked != own) NXLOG_W("fs", "the game asks for the files of program %u of this title; it runs as program %u, and only that one's are here", asked, own);
+        return asked == own;
+    };
+    s->add_cmd(204, "OpenDataFileSystemWithProgramIndex", [own_program, rom_file_system](Request& req, Response& rsp) -> uint32_t {
+        return own_program(req) ? rom_file_system(req, rsp) : fs::rc::kTargetNotFound;
+    });
+    s->add_cmd(205, "OpenDataStorageWithProgramIndex", [own_program, rom_storage](Request& req, Response& rsp) -> uint32_t {
+        return own_program(req) ? rom_storage(req, rsp) : fs::rc::kTargetNotFound;
+    });
     s->add_cmd(400, "OpenDeviceOperator", [](Request&, Response& rsp) -> uint32_t {
         rsp.push_object(make_device_operator());
         return 0;

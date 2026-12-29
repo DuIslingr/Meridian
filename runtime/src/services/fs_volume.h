@@ -27,7 +27,7 @@ namespace nxrt::services::fs {
 namespace rc {
 constexpr uint32_t kPathNotFound = 0x202, kPathAlreadyExists = 0x402, kTargetLocked = 0xE02, kDirectoryNotEmpty = 0x1002;
 constexpr uint32_t kTargetNotFound = 0x7D402, kPortSdCardNoDevice = 0xFA202, kNotImplemented = 0x177202, kOutOfRange = 0x177A02;
-constexpr uint32_t kInvalidArgument = 0x2EE202, kTooLongPath = 0x2EE602, kNoAppend = 0x307202, kReadNotPermitted = 0x307402;
+constexpr uint32_t kInvalidArgument = 0x2EE202, kTooLongPath = 0x2EE602, kInvalidCharacter = 0x2EE802, kAboveRoot = 0x2EEC02, kNoAppend = 0x307202, kReadNotPermitted = 0x307402;
 constexpr uint32_t kWriteNotPermitted = 0x307602, kReadOnlyFileSystem = 0x313802, kGenericFailure = 0x3E802;
 constexpr uint32_t kNotEnoughSpace = 0x3C02;     // 2002-0030: the one failure of a write games have an answer for
 }  // namespace rc

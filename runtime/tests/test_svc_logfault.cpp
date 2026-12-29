@@ -373,12 +373,14 @@ NXTEST(fatal_policy_and_cpu_context_report) {
 
     nxsvc::Session fu = nxsvc::connect("fatal:u");
     REQUIRE(fu.valid());
-    // ThrowFatalWithPolicy(u64 result_code = 0x201, u32 policy = 1 ErrorReport)
-    nxsvc::Reply p = fu.call(1, nxsvc::Args().u64(0x201).u32(1));
+    // ThrowFatalWithPolicy(result = 0x201, policy = 1 ErrorReport): the report is written and the program goes on, whatever [fatal] terminate says
+    config_set("fatal", "terminate", "true");
+    nxsvc::Reply p = fu.call(1, nxsvc::Args().u32(0x201).u32(1).u64(0));
     CHECK_EQ(p.result, 0u);
     CHECK(read_file("nxrt_fatal_test2.txt").find("FatalPolicy: ErrorReport (1)") != std::string::npos);
+    config_set("fatal", "terminate", "false");
 
-    // ThrowFatalWithCpuContext(u64 result_code, u32 policy at offset 8 (as Ryujinx reads it), buffer 0x250 bytes).
+    // ThrowFatalWithCpuContext(u32 result, u32 policy, buffer 0x250 bytes).
     // Context bytes written by hand from the Switchbrew offsets:
     //   X0 at 0x000 = 0x1122334455667788, PC at 0x100 = 0x401000, StartAddress at 0x230 = 0x400000,
     //   RegisterSetFlags at 0x238 = 1, stack count at 0x240 (u32) = 2, stack[0] at 0x130 = 0x402000, stack[1] at 0x138 = 0x403000.
@@ -394,7 +396,7 @@ NXTEST(fatal_policy_and_cpu_context_report) {
     std::memcpy(ctx + 0x240, &count, 4);
     std::memcpy(ctx + 0x130, &s0, 8);
     std::memcpy(ctx + 0x138, &s1, 8);
-    nxsvc::Reply c = fu.call(2, nxsvc::Args().u64(0x201).u32(2).buf_a(ctx, sizeof ctx));
+    nxsvc::Reply c = fu.call(2, nxsvc::Args().u32(0x201).u32(2).u64(0).buf_a(ctx, sizeof ctx));
     CHECK_EQ(c.result, 0u);
     const std::string rep = read_file("nxrt_fatal_test2.txt");
     CHECK(rep.find("FatalPolicy: ErrorScreen (2)") != std::string::npos);

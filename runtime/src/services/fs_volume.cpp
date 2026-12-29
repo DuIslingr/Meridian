@@ -137,6 +137,7 @@ public:
     uint32_t read(int64_t offset, void* dst, uint64_t size, uint64_t* got) override {
         *got = 0;
         if (offset < 0) return rc::kOutOfRange;
+        if (!size) return 0;                       // nothing asked for: fine whatever the mode, as on the console (write() too)
         if (!(mode_ & kModeRead)) return rc::kReadNotPermitted;
         uint8_t* d = static_cast<uint8_t*>(dst);
         const mem::ww::OsWriteScope ws(d, size);   // ReadFile fails on a page the write tracker made read-only
@@ -161,6 +162,7 @@ public:
     }
     uint32_t write(int64_t offset, const void* src, uint64_t size) override {
         if (offset < 0) return rc::kOutOfRange;
+        if (!size) return 0;
         if (!(mode_ & kModeWrite)) return rc::kWriteNotPermitted;
         int64_t cur = 0;
         get_size(&cur);
@@ -539,14 +541,20 @@ bool normalize_path(const char* raw, size_t max_len, std::string* out, uint32_t*
     for (size_t i = 0; i <= n; ++i) {
         const char c = i < n ? raw[i] : '/';
         if (c == '/') {
-            if (cur == "." || cur == "..") {
-                *err = rc::kInvalidArgument;
-                return false;
+            // The console's server tidies a path: "." goes, ".." takes the part before it away, never past the root.
+            if (cur == "..") {
+                if (parts.empty()) {
+                    *err = rc::kAboveRoot;
+                    return false;
+                }
+                parts.pop_back();
+            } else if (!cur.empty() && cur != ".") {
+                parts.push_back(cur);
             }
-            if (!cur.empty()) parts.push_back(cur);
             cur.clear();
-        } else if (c == '\\' || static_cast<unsigned char>(c) < 0x20 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
-            *err = rc::kInvalidArgument;
+        } else if (c == '\\' || static_cast<unsigned char>(c) < 0x20 || c == '"' || c == ':' || c == '*' || c == '?' || c == '<' || c == '>' || c == '|') {
+            // '"' and control characters are names on the console; Windows has no such files, and a save has to fit both
+            *err = rc::kInvalidCharacter;
             return false;
         } else {
             cur += c;
@@ -955,9 +963,9 @@ uint32_t Volume::open_file(const std::string& path, uint32_t mode, std::shared_p
         host = p_->wpath(path);
     }
     // The file is there (lookup found it). Another program can hold it for a moment (antivirus scanning it, OneDrive or Steam Cloud
-    // syncing it, a cloud-only file being downloaded): try again for up to about 1 s before failing. The failure is still "not found"
-    // (0x202), the one open result the game handles (it then creates the file afresh); another result could stop the game in the SDK's
-    // fs abort, which it never turns off.
+    // syncing it, a cloud-only file being downloaded): try again for up to about 1 s before failing. What stays closed is
+    // answered as locked (0xE02), as the console does, and not as "not found": a game that hears "not found" takes the slot for empty and
+    // writes a new save over the old one. The SDK hands both results on to the game.
     HANDLE h = INVALID_HANDLE_VALUE;
     DWORD err = 0;
     for (int tries = 0; tries < 100; ++tries) {
@@ -971,7 +979,8 @@ uint32_t Volume::open_file(const std::string& path, uint32_t mode, std::shared_p
         const bool gone = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
         NXLOG_W("fs", "opening %s %s failed (Windows error %lu)%s", path.c_str(), write ? "for writing" : "for reading", static_cast<unsigned long>(err),
                 gone ? "" : ": it could not be opened after retries (another program holding it?)");
-        return rc::kPathNotFound;
+        if (gone) return rc::kPathNotFound;
+        return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_ACCESS_DENIED ? rc::kTargetLocked : rc::kGenericFailure;
     }
     *out = std::make_shared<HostFile>(h, mode, p_->journal ? p_->faults : nullptr, path);
     return 0;

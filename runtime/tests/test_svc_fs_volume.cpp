@@ -88,11 +88,17 @@ NXTEST(normalize_paths) {
     CHECK(normalize_path("/", 0x301, &out, &err));
     CHECK_EQ(out, std::string("/"));
     CHECK(!normalize_path("a/b", 0x301, &out, &err));            // not rooted
-    CHECK(!normalize_path("/a/../b", 0x301, &out, &err));
-    CHECK(!normalize_path("/a/./b", 0x301, &out, &err));
+    CHECK(normalize_path("/a/../b", 0x301, &out, &err));         // tidied, as the console's server does
+    CHECK_EQ(out, std::string("/b"));
+    CHECK(normalize_path("/a/./b/..", 0x301, &out, &err));
+    CHECK_EQ(out, std::string("/a"));
+    CHECK(normalize_path("/a/..", 0x301, &out, &err));
+    CHECK_EQ(out, std::string("/"));
+    CHECK(!normalize_path("/a/../../b", 0x301, &out, &err));     // never past the root
+    CHECK_EQ(err, nxrt::services::fs::rc::kAboveRoot);
     CHECK(!normalize_path("/a\\b", 0x301, &out, &err));
     CHECK(!normalize_path("/a:b", 0x301, &out, &err));
-    CHECK_EQ(err, nxrt::services::fs::rc::kInvalidArgument);
+    CHECK_EQ(err, nxrt::services::fs::rc::kInvalidCharacter);
     std::string longp = "/" + std::string(0x310, 'x');
     CHECK(!normalize_path(longp.c_str(), 0x301, &out, &err));
     CHECK_EQ(err, nxrt::services::fs::rc::kTooLongPath);
@@ -142,6 +148,7 @@ NXTEST(file_open_modes) {
     std::shared_ptr<VFile> f;
     REQUIRE(v.open_file("/f", kModeRead, &f) == 0);
     CHECK_EQ(f->write(0, "x", 1), rc::kWriteNotPermitted);
+    CHECK_EQ(f->write(0, "x", 0), 0u);                        // nothing to write is fine in any mode
     uint64_t got = 99;
     char buf[8] = {};
     CHECK_EQ(f->read(2, buf, 8, &got), 0u);                   // short read at the end
@@ -150,12 +157,40 @@ NXTEST(file_open_modes) {
     CHECK_EQ(got, 0u);
     REQUIRE(v.open_file("/f", kModeWrite, &f) == 0);
     CHECK_EQ(f->write(2, "xyz", 3), rc::kNoAppend);           // would extend the file without the append mode
+    CHECK_EQ(f->write(100, "x", 0), 0u);
+    CHECK_EQ(f->write(-1, "x", 0), rc::kOutOfRange);
+    CHECK_EQ(f->read(0, buf, 0, &got), 0u);
+    CHECK_EQ(f->read(0, buf, 1, &got), rc::kReadNotPermitted);
     CHECK_EQ(f->write(1, "XY", 2), 0u);
     CHECK_EQ(read_all(v, "/f"), std::string("aXYd"));
     REQUIRE(v.open_file("/f", kModeWrite | kModeAppend, &f) == 0);
     CHECK_EQ(f->write(4, "!!", 2), 0u);
     CHECK_EQ(read_all(v, "/f"), std::string("aXYd!!"));
     CHECK_EQ(v.open_file("/missing", kModeRead, &f), rc::kPathNotFound);
+}
+
+// A save file that is there but cannot be opened is locked, not missing: a game that hears "missing" starts a new save over it.
+NXTEST(a_file_that_cannot_be_opened_is_not_missing) {
+    TempDir t("locked");
+    Volume v(t.root("d"), false, false, 0);
+    REQUIRE(put(v, "/f", "abcd"));
+    const stdfs::path host = stdfs::path(t.root("d")) / "f";
+#ifdef _WIN32
+    HANDLE hold = CreateFileW(host.wstring().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    REQUIRE(hold != INVALID_HANDLE_VALUE);
+    const bool held = true;
+#else
+    stdfs::permissions(host, stdfs::perms::none);
+    const bool held = access(host.c_str(), R_OK) != 0;         // not for root
+#endif
+    std::shared_ptr<VFile> f;
+    if (held) CHECK_EQ(v.open_file("/f", kModeRead, &f), rc::kTargetLocked);
+#ifdef _WIN32
+    CloseHandle(hold);
+#else
+    stdfs::permissions(host, stdfs::perms::owner_read | stdfs::perms::owner_write);
+#endif
+    CHECK_EQ(read_all(v, "/f"), std::string("abcd"));
 }
 
 NXTEST(read_only_volume_refuses_writes) {

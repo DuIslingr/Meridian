@@ -260,6 +260,38 @@ NXTEST(rom_file_system_read_only) {
     CHECK_EQ(fsz, 1000);
 }
 
+// A title of several programs asks for files by program index. Only the running program's are here.
+NXTEST(rom_by_program_index) {
+    Fixture f;
+    Session s = open_fsp();
+    for (uint32_t cmd : {204u, 205u}) {
+        CHECK(s.call(cmd, Args().u8(0)).ok());
+        CHECK_EQ(s.call(cmd, Args().u8(1)).result, kTargetNotFound);
+    }
+}
+
+NXTEST(save_in_use_is_not_deleted) {
+    Fixture f;
+    Session s = open_fsp();
+    const std::vector<uint8_t> a = attr(1, 0x1111, 0x2222);
+    CHECK(create_save(s, a, 4 << 20, 1 << 20).ok());
+    Args del;
+    del.u8(1).pad(7).bytes(a.data(), a.size());
+    {
+        Reply r = open_save(s, a);
+        REQUIRE(r.ok());
+        Session fsys = s.sub(r);
+        CHECK(fs_call_path(fsys, 0, "/f", Args().u32(0).pad(4).i64(4)).ok());
+        r = fs_call_path(fsys, 14, "/f");                      // GetFileTimeStampRaw
+        CHECK(r.ok());
+        CHECK_EQ(r.get<uint8_t>(24), 0u);                      // not local time
+        CHECK_EQ(s.call(28, del).result, 0xE02u);
+        CHECK(fsys.call(10).ok());                             // and the mounted one goes on working
+    }
+    CHECK(s.call(28, del).ok());
+    CHECK_EQ(open_save(s, a).result, kTargetNotFound);
+}
+
 NXTEST(sd_card_is_absent) {
     Fixture f;
     Session s = open_fsp();
@@ -462,7 +494,11 @@ NXTEST(save_delete_that_fails_keeps_the_save) {
     args.u8(1).pad(7).bytes(a.data(), a.size());
     CHECK(!s.call(28, args).ok());
     CHECK(stdfs::exists(root.string() + ".meta"));
-    CHECK(open_save(s, a).ok());
+    {
+        Reply r = open_save(s, a);
+        CHECK(r.ok());
+        Session fsys = s.sub(r);      // closed again: a mounted save is not deleted
+    }
     stdfs::permissions(root / "held", stdfs::perms::owner_all);
     CHECK(s.call(28, args).ok());
     CHECK(!stdfs::exists(root));
