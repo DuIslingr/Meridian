@@ -415,6 +415,36 @@ NXTEST(converter_fills_an_empty_cache) {
 }
 
 // [nvn] shader_replacements: a file there stands in for the cache's own; broken ones and shaders the cache does not know are left out.
+NXTEST(a_folder_that_filled_itself_starts_again_with_another_converter) {
+    const fs::path root = fs::temp_directory_path() / "nxrt_test_self_filled", dir = root / "spirv", program = root / "converter";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    const fs::path shader = dir / "0123456789abcdef.spv";
+    std::string tsv;
+    auto fill = [&] {
+        std::ofstream(shader, std::ios::binary) << "spv";
+        std::ofstream(dir / "results.tsv", std::ios::binary | std::ios::app) << "0123456789abcdef\n";
+    };
+    std::ofstream(program, std::ios::binary) << "one";
+    CHECK(ShaderCache::create_empty(dir.string(), program.string()));
+    fill();
+    CHECK(ShaderCache::create_empty(dir.string(), program.string()));   // the same converter: everything stays
+    CHECK(fs::exists(shader));
+    std::ofstream(program, std::ios::binary | std::ios::trunc) << "another";
+    CHECK(ShaderCache::create_empty(dir.string(), program.string()));
+    CHECK(!fs::exists(shader));
+    CHECK(read_file(dir / "results.tsv", tsv) && tsv.find("0123456789abcdef") == std::string::npos && tsv.rfind("hash\t", 0) == 0);
+    fill();
+    CHECK(ShaderCache::create_empty(dir.string()));   // no converter: nothing could make them again
+    CHECK(fs::exists(shader));
+    fs::remove(dir / "self_filled.txt", ec);           // a folder a port's script made is the script's
+    std::ofstream(program, std::ios::binary | std::ios::trunc) << "a third one";
+    CHECK(ShaderCache::create_empty(dir.string(), program.string()));
+    CHECK(fs::exists(shader));
+    fs::remove_all(root, ec);
+}
+
 NXTEST(replacements_come_first) {
     const fs::path root = fs::temp_directory_path() / "nxrt_test_replacements", dir = root / "spirv", other = root / "other";
     std::error_code ec;

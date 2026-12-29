@@ -339,7 +339,7 @@ public:
     // it before find() is used. "" = off: such a shader stays missing.
     void set_converter(const std::string& program);
     // A cache folder for a converter to fill: `dir` with a results.tsv of only the header line. True if it is there afterwards.
-    static bool create_empty(const std::string& dir);
+    static bool create_empty(const std::string& dir, const std::string& converter = {});
     size_t loaded() const;   // ShaderInfos built so far
     size_t converted() const;   // of those, translated in this run
     size_t missing() const;  // hashes asked for that have no usable .spv (or do not reflect)

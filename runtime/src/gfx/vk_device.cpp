@@ -386,7 +386,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(VkDebugUtilsMessageSeverityFlagBit
     }
     // A known false positive of the validation layers: for a geometry shader they add the input (gl_in) and the output ClipDistance /
     // CullDistance arrays together, while the limit applies to each separately (KhronosGroup/Vulkan-ValidationLayers#13414). The
-    // translated geometry shaders declare 7 + 1 per block, the 8 the device allows.
+    // translated geometry shaders declare 8 clip distances per block, as many as a device has to allow.
     if (std::strcmp(id, "VUID-RuntimeSpirv-maxCombinedClipAndCullDistances-00710") == 0 && std::strstr(msg, "VK_SHADER_STAGE_GEOMETRY_BIT")) {
         impl->infos.fetch_add(1);
         NXLOG_D("vulkan", "filtered (validation layers #13414): %s", msg);

@@ -150,6 +150,8 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c973b8fbd: a wait for a sync nothing fenced fails at once |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 0aae8f941, 75b49fbec: pipelines made one at a time (here a setting) |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 403be1788, e5292c05b, 524d44d1e, a37f75813, cd7e69013, 065230218: what F2IP, PSETP, the w scale factors, doubles, IMAD.WIDE.X and TXD with a uniform handle do (shader converter, written anew) |
+| [scarletnx/xspe](https://github.com/scarletnx/xspe) | GPL-3.0 | shader notes and `sm53-*.lisp`: 64-bit subtraction with IADD.X, signed offsets of RED and MOV, the second value of SUATOM.CAS, offsets of TLD4.PTP, FRND.F16, the quad mask of MOV (shader converter, written anew) |
+| [scarletnx/amberlith](https://github.com/scarletnx/amberlith) | GPL-3.0 | `source/tests/t_nvn.c`, `ounce/t_nvn2.c`: what NVN's builders, getters, states and copies answer and do on a console (facts; its test program runs on Meridian) |
 | [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | GPL-3.0 (added later): idea only | fd585626b: integers become floats in the instruction's rounding (shader converter) |
 | [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 548a3663e0: MEMBAR.CTA outside a compute shader (shader converter) |
 | [peiikai/LASRecomp](https://github.com/peiikai/LASRecomp) | MIT | f88df7be0: a thread that only yields sleeps a little at each yield (as a setting) |

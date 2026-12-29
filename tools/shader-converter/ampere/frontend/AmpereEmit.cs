@@ -307,6 +307,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     return;
 
                 // ---- moves and selects
+                case "MOV" when o.Count > 2:
+                    // the third operand: the pixels of a quad (lanes modulo 4) that take the value, the others keep theirs
+                    if (o[0].Kind != OperandKind.Reg) throw Unsup("quad mask");
+                    if (o[0].Reg >= 255) return;
+                    IrOperand takes = ctx.BitwiseAnd(ctx.ShiftRightU32(Const((int)o[2].ImmBits & 0xf), ctx.BitwiseAnd(SubgroupLane(ctx), Const(3))), Const(1));
+                    Dst(ctx, o[0], ctx.ConditionalSelect(ctx.ICompareNotEqual(takes, Const(0)), Src(ctx, o[1]), ctx.Copy(Gpr(o[0].Reg))));
+                    return;
+                case "R2UR" when o.Count > 2: throw Unsup("predicate result");
                 case "MOV": case "R2UR":
                     Dst(ctx, o[0], Src(ctx, o[1]));
                     return;
@@ -375,8 +383,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 case "FRND":
                     {
                         if (Has(i, "F64")) throw Unsup();
-                        IrOperand a = FSrc(ctx, o[1]);
-                        Dst(ctx, o[0], Has(i, "FLOOR") ? ctx.FPFloor(a) : Has(i, "CEIL") ? ctx.FPCeiling(a) : Has(i, "TRUNC") ? ctx.FPTruncate(a) : ctx.FPRound(a));
+                        // the types as printed: destination, then the source's when it is another; none is F32 to F32
+                        string[] types = i.Mods.Where(m => m is "F16" or "F32").ToArray();
+                        IrOperand a = types.Length > 0 && types[^1] == "F16" ? HalfLane(ctx, o[1]) : FSrc(ctx, o[1]);
+                        IrOperand rounded = Has(i, "FLOOR") ? ctx.FPFloor(a) : Has(i, "CEIL") ? ctx.FPCeiling(a) : Has(i, "TRUNC") ? ctx.FPTruncate(a) : ctx.FPRound(a);
+                        Dst(ctx, o[0], types.Length > 0 && types[0] == "F16" ? ctx.PackHalf2x16(rounded, ConstF(0)) : rounded);
                         return;
                     }
                 case "MUFU": EmitMufuAmpere(ctx, i); return;
@@ -1856,9 +1867,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out _, false, out Op urHandle);
             if (IsBindlessTex(i)) throw Unsup("bindless handle");   // where TLD4.B's handle register is has not been seen
             if (rd.Reg >= 255 && rd2.Reg >= 255) return;
-            // PTP is AOFFI's register-sourced form (nvdisasm prints the mode at 76..78; nxnative's Instructions.cs notes "AOFFI / PTP
-            // from a non-immediate"), so it takes the same path: the packed offsets come from Rb. HANDOVER 76.
-            bool dc = Has(i, "DC"), aoffi = Has(i, "AOFFI") || Has(i, "PTP"), scr = Has(i, "SCR");
+            // AOFFI: one pair of offsets, packed in a register of Rb. PTP (GLSL textureGatherOffsets): a pair for each of the four texels, in two
+            // registers, as Ryujinx reads the Maxwell form.
+            bool dc = Has(i, "DC"), ptp = Has(i, "PTP"), aoffi = Has(i, "AOFFI") || ptp, scr = Has(i, "SCR");
             foreach (string m in i.Mods)
             {
                 if (m is not ("SCR" or "R" or "G" or "B" or "A" or "DC" or "AOFFI" or "PTP" or "NODEP" or "EF" or "EL" or "LU" or "EU" or "NA")) throw Unsup($"modifier {m}");
@@ -1887,9 +1898,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IrOperand dcv = null;
             if (aoffi)
             {
-                IrOperand packed = Rb(rbk++);
-                for (int c = 0; c < 2; c++) sources.Add(ctx.BitfieldExtractS32(packed, Const(c * 8), Const(6)));
-                flags |= TextureFlags.Offset;
+                IrOperand[] packed = ptp ? [Rb(rbk++), Rb(rbk++)] : [Rb(rbk++)];
+                for (int c = 0; c < (ptp ? 8 : 2); c++) sources.Add(ctx.BitfieldExtractS32(packed[c >> 2], Const((c & 3) * 8), Const(6)));
+                flags |= ptp ? TextureFlags.Offsets : TextureFlags.Offset;
             }
             if (dc) { dcv = Rb(rbk++); sources.Insert(dcIndex, dcv); type |= SamplerType.Shadow; }
             else sources.Add(Const(comp));
@@ -1942,7 +1953,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         static void EmitSustAmpere(EmitterContext ctx, SassInst i)
         {
-            // SUST.P.dim[.IGN] [Ra], Rdata, bank, handle   (formatted store of RGBA)
+            // SUST.P.dim[.R|.GR|.BGR][.IGN] [Ra], Rdata, bank, handle   (formatted store of RGBA, or of the first components: the ones the
+            // image's format has, so what the others are given does not matter)
             IReadOnlyList<Op> o = i.Operands;
             if (!Has(i, "P") || o.Count < 4 || o[0].Kind != OperandKind.Mem || o[1].Kind != OperandKind.Reg) throw Unsup("form");
             string dim = i.Mods.FirstOrDefault(m => m is "1D" or "2D" or "3D" or "1D_BUFFER" or "1D_ARRAY" or "2D_ARRAY") ?? throw Unsup("shape");
@@ -1951,7 +1963,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 "1D" => SamplerType.Texture1D, "2D" => SamplerType.Texture2D, "3D" => SamplerType.Texture3D, "1D_BUFFER" => SamplerType.TextureBuffer,
                 "1D_ARRAY" => SamplerType.Texture1D | SamplerType.Array, _ => SamplerType.Texture2D | SamplerType.Array,
             };
-            if (i.Mods.Any(m => m.Length <= 4 && m.All(ch => ch is 'R' or 'G' or 'B' or 'A'))) throw Unsup("component subset");
+            string subset = i.Mods.FirstOrDefault(m => m.Length <= 4 && m.All(ch => ch is 'R' or 'G' or 'B' or 'A'));
+            if (subset != null && Enumerable.Range(0, subset.Length).Any(k => !subset.Contains("RGBA"[k]))) throw Unsup("component subset");
+            int stored = subset?.Length ?? 4;
             int ra = o[0].Reg;
             if (ra >= 255 || o[0].IndexReg >= 0 || o[0].Offset != 0) throw Unsup("address");
             int bank = (int)o[2].ImmBits, handle = (int)o[3].ImmBits;
@@ -1965,7 +1979,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             if (type.HasFlag(SamplerType.Array)) sources.Add(ctx.Copy(Gpr(ra + k++)));
             int data = o[1].Reg;
-            for (int c = 0; c < 4; c++) sources.Add(data >= 255 ? Const(0) : ctx.Copy(Gpr(data + c)));
+            for (int c = 0; c < 4; c++) sources.Add(data >= 255 || c >= stored ? Const(0) : ctx.Copy(Gpr(data + c)));
             TextureFormat format = Ryujinx.Graphics.Shader.StructuredIr.ShaderProperties.GetTextureFormat(ctx.TranslatorContext.GpuAccessor, handle);
             SetBindingPair binding = ctx.ResourceManager.GetTextureOrImageBinding(Instruction.ImageStore, type, format, TextureFlags.None, CbufSlotOf(ctx, bank), handle);
             ctx.ImageStore(type, format, TextureFlags.None, binding, sources.ToArray());
@@ -2009,6 +2023,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             int rb = o[2].Reg;
             if (rb >= 255) throw Unsup("value in RZ");
             sources.Add(ctx.Copy(Gpr(rb)));
+            if (cas) sources.Add(ctx.Copy(Gpr(rb + 1)));       // the value to compare with, then the new one
             TextureFormat format = Ryujinx.Graphics.Shader.StructuredIr.ShaderProperties.GetTextureFormatAtomic(ctx.TranslatorContext.GpuAccessor, handle);
             SetBindingPair binding = ctx.ResourceManager.GetTextureOrImageBinding(Instruction.ImageAtomic, type, format, flags, CbufSlotOf(ctx, bank), handle);
             IrOperand res = ctx.ImageAtomic(type, format, flags, binding, sources.ToArray());
@@ -2067,7 +2082,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IReadOnlyList<Op> o = i.Operands;
             bool k16 = Has(i, "16816");
             if (!k16 && !Has(i, "1688")) throw Unsup("HMMA size");
-            if (Has(i, "SRC")) throw Unsup("HMMA source type");
+            if (i.Mods.Any(m => m.StartsWith("SRC") || m.StartsWith('?'))) throw Unsup("HMMA source type");
             bool f32 = Has(i, "F32");
             if (o.Count < 4) throw Unsup("HMMA operands");
             for (int k0 = 0; k0 < 4; k0++)
@@ -2235,7 +2250,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // MOVM.16.MT88 Rd, Ra: the 8 x 8 matrix of halves the warp holds (lane L: row L / 4, columns 2 (L % 4) and + 1),
             // transposed into the same layout.
             IReadOnlyList<Op> o = i.Operands;
-            if (Has(i, "?mode")) throw Unsup("MOVM mode");
+            if (i.Mods.Any(m => m.StartsWith('?'))) throw Unsup("MOVM mode");
             if (o.Count < 2 || o[0].Kind != OperandKind.Reg || o[1].Kind != OperandKind.Reg) throw Unsup("MOVM operands");
             IrOperand lane = SubgroupLane(ctx);
             IrOperand r = ctx.ShiftRightU32(lane, Const(2));

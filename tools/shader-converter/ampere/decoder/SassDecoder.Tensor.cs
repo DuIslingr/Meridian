@@ -10,14 +10,14 @@ namespace Nx.Shaders.Ampere
     {
         static void RegisterTensor()
         {
-            // HMMA 0x23c: D (16x8) = A (16x16 or 16x8) * B (16x8 or 8x8) + C. Size 75..76 and 78..79 (0 m16n8k8, 1 m16n8k16),
+            // HMMA 0x23c: D (16x8) = A (16x16 or 16x8) * B (16x8 or 8x8) + C. Size 75 and 78 (0 m16n8k8, 1 m16n8k16),
             // F32 accumulator and result 76 (else packed halves), source type 82..84 (0 f16). Rd, Ra, Rb, Rc.
             Op12(0x23c, c =>
             {
-                int size = c.I(75, 2) | (c.I(78, 2) << 1);
+                int size = c.I(75, 1) | (c.I(78, 1) << 1);
                 bool f32 = c.B(76);
                 int src = c.I(82, 3);
-                c.Op = "HMMA"; c.Mod(size == 1 ? "16816" : "1688"); c.Mod(f32 ? "F32" : "F16");
+                c.Op = "HMMA"; c.Mod(size == 1 ? "16816" : "1688"); if (size > 1) c.Mod("?size" + size); c.Mod(f32 ? "F32" : "F16");
                 if (src != 0) c.Mod("SRC" + src);
                 c.Dst = 1; c.Add(c.R(16), c.R(24), c.R(32), c.R(64));
             });

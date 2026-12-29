@@ -1,6 +1,15 @@
-Portable warp lowering.
+Portable warp lowering. MOV with a 20-bit constant keeps its sign, as every other instruction with one does (xspe, Eden).
 --- a/Instructions/InstEmitMove.cs
 +++ b/Instructions/InstEmitMove.cs
+@@ -20,7 +20,7 @@
+         {
+             InstMovI op = context.GetOp<InstMovI>();
+ 
+-            context.Copy(GetDest(op.Dest), GetSrcImm(context, op.Imm20));
++            context.Copy(GetDest(op.Dest), GetSrcImm(context, Imm20ToSInt(op.Imm20)));
+         }
+ 
+         public static void MovC(EmitterContext context)
 @@ -177,7 +177,8 @@
                  return context.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
              }

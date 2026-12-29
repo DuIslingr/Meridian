@@ -1,0 +1,12 @@
+RED's 20-bit offset is signed, as ATOM's is (xspe sm53-ldst.lisp, Eden atomic_operations_global_memory.cpp).
+--- a/Instructions/InstEmitMemory.cs
++++ b/Instructions/InstEmitMemory.cs
+@@ -134,7 +134,7 @@
+         {
+             InstRed op = context.GetOp<InstRed>();
+ 
+-            (Operand addrLow, Operand addrHigh) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, op.Imm20);
++            (Operand addrLow, Operand addrHigh) = Get40BitsAddress(context, new Register(op.SrcA, RegisterType.Gpr), op.E, Imm20ToSInt(op.Imm20));
+ 
+             EmitAtomicOp(context, StorageKind.GlobalMemory, (AtomOp)op.RedOp, op.RedSize, addrLow, addrHigh, GetDest(op.SrcB));
+         }

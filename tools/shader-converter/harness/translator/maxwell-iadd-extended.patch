@@ -1,0 +1,39 @@
+64-bit subtraction: IADD.CC then IADD.X with a negated operand. The hardware's rule, as Mesa's NAK checked it on a card (test_op_iadd2x) and xspe
+(sm53-int.lisp) has it: .X adds the complement plus the carry, and the carry of a - b is a >= b, also for b = 0.
+--- a/Instructions/InstEmitIntegerArithmetic.cs
++++ b/Instructions/InstEmitIntegerArithmetic.cs
+@@ -323,8 +323,19 @@
+             bool extended,
+             bool writeCC)
+         {
+-            srcA = context.INegate(srcA, avgMode == AvgMode.NegA);
+-            srcB = context.INegate(srcB, avgMode == AvgMode.NegB);
++            // The upper word of a 64-bit subtraction takes the complement of the negated operand plus the carry, not its negative.
++            Operand negated = avgMode == AvgMode.NegA ? srcA : avgMode == AvgMode.NegB ? srcB : null;
++
++            if (extended)
++            {
++                srcA = avgMode == AvgMode.NegA ? context.BitwiseNot(srcA) : srcA;
++                srcB = avgMode == AvgMode.NegB ? context.BitwiseNot(srcB) : srcB;
++            }
++            else
++            {
++                srcA = context.INegate(srcA, avgMode == AvgMode.NegA);
++                srcB = context.INegate(srcB, avgMode == AvgMode.NegB);
++            }
+ 
+             Operand res = context.IAdd(srcA, srcB);
+ 
+@@ -335,6 +346,12 @@
+ 
+             SetIaddFlags(context, res, srcA, srcB, writeCC, extended);
+ 
++            if (writeCC && !extended && negated != null)
++            {
++                // Taking 0 away is adding 2^32: a carry the sum of the two words does not show.
++                context.Copy(GetCF(), context.BitwiseOr(GetCF(), context.ICompareEqual(negated, Const(0))));
++            }
++
+             // TODO: SAT.
+ 
+             context.Copy(GetDest(rd), res);

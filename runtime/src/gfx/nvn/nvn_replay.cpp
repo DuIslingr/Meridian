@@ -5234,7 +5234,8 @@ const ShaderInfo* passthrough_tcs_for(const ShaderInfo* vs, const ShaderInfo* te
         constexpr uint32_t kBuiltInClip = 3, kBuiltInCull = 4;
         const bool clip = uses(vs->refl.builtins_used_out, kBuiltInClip) && uses(tes->refl.builtins_used_in, kBuiltInClip);
         const bool cull = uses(vs->refl.builtins_used_out, kBuiltInCull) && uses(tes->refl.builtins_used_in, kBuiltInCull);
-        si->spirv = tessgen::passthrough_tcs(copies, per_patch, n, 7, 1, clip, cull);
+        const bool old_block = uses(vs->refl.builtins_out, kBuiltInCull);   // the block as the converter declared it before version 4
+        si->spirv = tessgen::passthrough_tcs(copies, per_patch, n, old_block ? 7 : 8, old_block ? 1 : 0, clip, cull);
         si->push_bytes = tessgen::kPushBytes;
         std::string err;
         if (!reflect_spirv(si->spirv.data(), si->spirv.size(), si->refl, &err)) {

@@ -148,6 +148,30 @@ namespace SpirvHarness
             Test("wscale_psetp", New().Add("ISETP", "EQ.U32.AND", P(0), P(7), R(0), R(0), P(7)).Word(0x800000000000780d, 0x0000000000e00000, "PSETP")
                                       .Add("S2R", "", R(0), SR("SR_WSCALEFACTOR_XY")).Add("S2R", "", R(1), SR("SR_WSCALEFACTOR_Z")).Add("SEL", "", R(2), I(1), I(2), P(0))
                                       .Add("MEMBAR", "SC.CTA"), F(1), F(1), 2);
+
+            // MOV with a mask of the quad's pixels: every pixel takes the value of the one MOV that names it, and none of a MOV with an empty mask
+            Test("mov_quad_mask", New().Set(0, 9).Add("MOV", "", R(0), I(7), I(0)).Add("MOV", "", R(1), I(5), I(3)).Add("MOV", "", R(1), I(5), I(12))
+                                       .Set(2, 1).Add("MOV", "", R(2), I(6), I(15)), 9, 5, 6);
+
+            // halves rounded: 2.5 in the lower half and -3.5 in the upper one of R8
+            uint halves = (uint)BitConverter.HalfToUInt16Bits((Half)(-3.5f)) << 16 | BitConverter.HalfToUInt16Bits((Half)2.5f);
+            uint H(float f) => BitConverter.HalfToUInt16Bits((Half)f);
+            O upper = R(8) with { Suffixes = [".H1"] };
+            Test("frnd_f16", New().Set(8, halves).Add("FRND", "F16", R(0), R(8)).Add("FRND", "F16.FLOOR", R(1), upper).Add("FRND", "F16.CEIL", R(2), R(8)).Add("FRND", "F32.F16.TRUNC", R(3), upper),
+                 H(2), H(-4), H(3), F(-3));
+
+            // Words: the size of HMMA is bits 75 and 78 (76 is the result's type); the width of ATOMG's address is bit 70 (90 is the operation's).
+            void Decodes(ulong lo, ulong hi, string text)
+            {
+                SassInst i = SassDecoder.Decode(lo, hi, 0);
+                string got = i.Opcode + string.Concat(i.Mods.Select(m => "." + m)) + " " + string.Join(", ", i.Operands.Select(o => o.Kind == OperandKind.Mem ? o.Text : ""));
+                if (!got.Contains(text)) throw new Exception($"decoded {got}, not {text}");
+            }
+            Decodes(0x000000060408723c, 0x0000000000001808, "HMMA.16816.F32");
+            Decodes(0x000000060408723c, 0x0000000000000808, "HMMA.16816.F16");
+            Decodes(0x000000060408723c, 0x0000000000001008, "HMMA.1688.F32");
+            if (SassDecoder.Decode(0x00000002040079a8, 0x00000000080e0044, 0).Operands.Any(o => o.Text != null && o.Text.Contains(".U32"))) throw new Exception("ATOMG: a 64-bit address taken for 32 bits");
+            if (!SassDecoder.Decode(0x00000002040079a8, 0x00000000080e0004, 0).Operands.Any(o => o.Text != null && o.Text.Contains(".U32"))) throw new Exception("ATOMG: a 32-bit address taken for 64 bits");
             File.WriteAllLines(Path.Combine(output, "expected.txt"), expected);
             Console.WriteLine($"{expected.Count} programs written to {output}");
             return 0;

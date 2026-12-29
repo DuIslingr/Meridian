@@ -61,10 +61,12 @@ inline std::vector<Copy> match(const std::vector<Io>& vs_outputs, const std::vec
 }
 
 // vertices: output patch size (clamped to 1..32); the input arrays have 32 (gl_MaxPatchVertices) elements. The gl_PerVertex block
-// matches the translator's ({vec4 Position, float PointSize, float ClipDistance[clip_count], float CullDistance[cull_count]}).
+// matches the translator's: {vec4 Position, float PointSize, float ClipDistance[clip_count]}, and float CullDistance[cull_count] with a
+// cull_count above 0 (caches of the converter before version 4 have 7 and 1).
 // copy_clip / copy_cull: gl_out[id].gl_ClipDistance = gl_in[id].gl_ClipDistance (and the cull distances); otherwise they are not written.
 inline std::vector<uint32_t> passthrough_tcs(const std::vector<Copy>& per_vertex, const std::vector<Io>& per_patch, uint32_t vertices,
-                                             uint32_t clip_count = 7, uint32_t cull_count = 1, bool copy_clip = false, bool copy_cull = false) {
+                                             uint32_t clip_count = 8, uint32_t cull_count = 0, bool copy_clip = false, bool copy_cull = false) {
+    copy_cull = copy_cull && cull_count;
     enum : uint32_t {
         kCapability = 17, kMemoryModel = 14, kEntryPoint = 15, kExecutionMode = 16, kDecorate = 71, kMemberDecorate = 72, kTypeVoid = 19,
         kTypeInt = 21, kTypeFloat = 22, kTypeVector = 23, kTypeArray = 28, kTypeStruct = 30, kTypePointer = 32, kTypeFunction = 33,
@@ -152,11 +154,13 @@ inline std::vector<uint32_t> passthrough_tcs(const std::vector<Copy>& per_vertex
     uint32_t pv[2];
     for (uint32_t& s : pv) {
         s = id();
-        op(glob, kTypeStruct, {s, t_v4, t_float, array(t_float, clip_count ? clip_count : 1), array(t_float, cull_count ? cull_count : 1)});
+        const uint32_t clips = array(t_float, clip_count ? clip_count : 1);
+        if (cull_count) op(glob, kTypeStruct, {s, t_v4, t_float, clips, array(t_float, cull_count)});
+        else op(glob, kTypeStruct, {s, t_v4, t_float, clips});
         op(ann, kMemberDecorate, {s, 0, kBuiltIn, kPosition});
         op(ann, kMemberDecorate, {s, 1, kBuiltIn, kPointSize});
         op(ann, kMemberDecorate, {s, 2, kBuiltIn, kClipDistance});
-        op(ann, kMemberDecorate, {s, 3, kBuiltIn, kCullDistance});
+        if (cull_count) op(ann, kMemberDecorate, {s, 3, kBuiltIn, kCullDistance});
         op(ann, kDecorate, {s, kBlock});
     }
     const uint32_t v_gl_in = variable(ptr(kInput, array(pv[0], 32)), kInput);

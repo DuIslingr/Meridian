@@ -257,7 +257,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                     ldcAt = k;
                     break;
                 }
-                if (x.Opcode == "MOV" || x.Opcode == "R2UR" || x.Opcode == "UMOV") { sel = x.Operands[1]; continue; }
+                if (x.Opcode is "MOV" or "R2UR" or "UMOV" && x.Operands.Count == 2) { sel = x.Operands[1]; continue; }
                 break;
             }
             if (ldc != null && ldc.Operands[1].IndexReg >= 0 && ldc.Operands[1].IndexReg < 255)

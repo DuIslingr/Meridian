@@ -119,12 +119,12 @@ namespace Nx.Shaders.Ampere
                 c.Mod(73, 3, AtomTypeS);
                 c.Dst = 1; c.Add(c.R(16), MemOp(c, c.I(24, 8), Stride(c), -1, c.S(40, 24)), c.R(32), c.R(64));
             });
-            // ATOMG 0x3a8 / 0x9a8 [NAK]: P dst 81 printed always [oracle], op 87..91, type 73..76
+            // ATOMG 0x3a8 / 0x9a8 [NAK]: P dst 81 printed always [oracle], op 87..91, type 73..76, a 64-bit Ra 70 (90 is the operation's here)
             Op9(0x1a8, c =>
             {
                 c.Op = "ATOMG"; c.Mod(c.B(72), "E"); c.Mod(87, 4, AtomOp); c.Mod(73, 3, AtomTypeG); MemOrder(c); c.Mod(84, 3, Evict);
                 bool u = c.B(91);
-                c.Dst = 2; c.Add(c.P(81), c.R(16), MemOp(c, c.I(24, 8), u && !c.B(90) ? ".U32" : null, u ? c.I(64, 6) : -1, c.S(40, 24)), c.R(32));
+                c.Dst = 2; c.Add(c.P(81), c.R(16), MemOp(c, c.I(24, 8), u && !c.B(70) ? ".U32" : null, u ? c.I(64, 6) : -1, c.S(40, 24)), c.R(32));
             });
             Op9(0x1a9, c =>
             {

@@ -1660,10 +1660,27 @@ constexpr const char* kResultsHeader =
 constexpr int kResultsMs = 5, kResultsResources = 7;
 }  // namespace
 
-bool ShaderCache::create_empty(const std::string& dir) {
-    std::error_code ec;
-    if (std::filesystem::exists(dir + "/results.tsv", ec)) return true;
-    std::filesystem::create_directories(dir, ec);
+// A folder made here (not by a port's script, which looks after its own) is filled by one converter. Another one may translate the same
+// shader differently, so the folder starts again when the program changed: self_filled.txt names it by size and time.
+bool ShaderCache::create_empty(const std::string& dir, const std::string& converter) {
+    namespace fs = std::filesystem;
+    std::error_code ec, ec2;
+    const std::string stamp_path = dir + "/self_filled.txt";
+    std::string stamp;
+    if (!converter.empty()) {
+        const auto size = fs::file_size(converter, ec);
+        const auto time = fs::last_write_time(converter, ec2);
+        if (!ec && !ec2) stamp = std::to_string(size) + " " + std::to_string(time.time_since_epoch().count());
+    }
+    if (fs::exists(dir + "/results.tsv", ec)) {
+        std::string made;
+        if (stamp.empty() || !read_file(stamp_path, made) || made == stamp) return true;
+        NXLOG_I("nvn", "shader cache %s: the shader converter changed, its shaders are translated again as they are needed", dir.c_str());
+        for (const auto& e : fs::directory_iterator(dir, ec))
+            if (e.path().extension() == ".spv" && e.path().stem().string().size() == 16) fs::remove(e.path(), ec2);
+    }
+    fs::create_directories(dir, ec);
+    if (!stamp.empty()) std::ofstream(stamp_path, std::ios::binary | std::ios::trunc) << stamp;
     std::ofstream f(dir + "/results.tsv", std::ios::binary);
     f << kResultsHeader << '\n';
     return static_cast<bool>(f.flush());
@@ -2052,7 +2069,7 @@ ShaderCache& shader_cache() {
         const std::string converter = ShaderConverter::find_program();
         if (!configured.empty()) {
             // No cache there yet: with a converter it fills itself as the game asks for its shaders.
-            if (!converter.empty()) ShaderCache::create_empty(configured);
+            if (!converter.empty()) ShaderCache::create_empty(configured, converter);
             cache.open(configured);  // logs its own failure
             cache.set_converter(converter);
             return;
@@ -2063,13 +2080,14 @@ ShaderCache& shader_cache() {
         for (const std::string& dir : candidates) {
             std::error_code ec;
             if (!std::filesystem::exists(dir + "/results.tsv", ec)) continue;
+            if (!converter.empty()) ShaderCache::create_empty(dir, converter);
             if (cache.open(dir)) {
                 cache.set_converter(converter);
                 return;
             }
         }
         // None yet: with a converter one that fills itself, as for a configured folder.
-        if (!converter.empty() && ShaderCache::create_empty(candidates.front()) && cache.open(candidates.front())) {
+        if (!converter.empty() && ShaderCache::create_empty(candidates.front(), converter) && cache.open(candidates.front())) {
             cache.set_converter(converter);
             return;
         }

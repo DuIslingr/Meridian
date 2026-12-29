@@ -93,10 +93,13 @@ NXTEST(validates) {
         {"tess_gen_clip_cull", {}, {}, {}, 32, true, true},
     };
     for (const Case& c : cases) {
-        const std::vector<uint32_t> w = tessgen::passthrough_tcs(tessgen::match(c.vs, c.tes_pv), c.tes_patch, c.vertices, 7, 1, c.clip, c.cull);
-        std::string log;
-        const int rc = run_val(w, c.tag, log);
-        CHECK_MSG(rc == 0, std::string(c.tag) + ": " + log);
+        for (const bool cull_member : {false, true}) {   // the translator's block now, and as it was before version 4
+            const std::vector<uint32_t> w = tessgen::passthrough_tcs(tessgen::match(c.vs, c.tes_pv), c.tes_patch, c.vertices, cull_member ? 7 : 8,
+                                                                     cull_member ? 1 : 0, c.clip, c.cull);
+            std::string log;
+            const int rc = run_val(w, c.tag, log);
+            CHECK_MSG(rc == 0, std::string(c.tag) + ": " + log);
+        }
     }
 }
 
@@ -142,4 +145,8 @@ NXTEST(copies_clip_and_cull_only_when_asked) {
     CHECK_EQ(chains_to_member(both, 3), 2);
     CHECK(!declares(none, 32) && !declares(none, 33));   // ClipDistance, CullDistance
     CHECK(declares(both, 32) && declares(both, 33));
+    const auto no_cull = tessgen::passthrough_tcs({}, {}, 3, 8, 0, true, true);   // a block without cull distances has none to copy
+    CHECK_EQ(chains_to_member(no_cull, 2), 2);
+    CHECK_EQ(chains_to_member(no_cull, 3), 0);
+    CHECK(declares(no_cull, 32) && !declares(no_cull, 33));
 }
