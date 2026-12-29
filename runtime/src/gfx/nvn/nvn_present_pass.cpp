@@ -7,6 +7,7 @@
 #include <cmath>
 
 #include "nxrt/log.h"
+#include "nxrt/nvn_backend.h"
 #include "vk_gauges.h"
 
 namespace nxrt::nvn::be {
@@ -187,7 +188,7 @@ void PresentPass::record(VkCommandBuffer cb, VkImageView dst_view, VkExtent2D ds
     const double dw = dst_extent.width, dh = dst_extent.height;
     double px = 0, py = 0, pw = dw, ph = dh;
     if (keep_aspect) {
-        const double a = cw / ch, b = dw / dh;
+        const double a = shown_aspect(cw, ch), b = dw / dh;
         if (a > b) {
             pw = dw;
             ph = dw / a;

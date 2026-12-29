@@ -45,6 +45,8 @@
 #include "nvn_present_pass.h"
 #include "extras/output_pass.h"
 
+namespace nxrt::media { bool media_film_active(); }   // video_codec.cpp
+
 namespace nxrt::nvn::be::gpu {
 namespace {
 
@@ -2012,6 +2014,13 @@ void backend_trace_next_frame() {
 void backend_trace_frames(int count) {
     if (be::gpu::active()) be::gpu::replay_request_trace_span(count);
 }
+
+namespace {
+std::atomic<double> g_picture_aspect{0.0};
+}
+void set_picture_aspect(double a) { g_picture_aspect.store(std::isfinite(a) && a >= 0.5 && a <= 8.0 ? a : 0.0, std::memory_order_relaxed); }
+double picture_aspect() { return g_picture_aspect.load(std::memory_order_relaxed); }
+bool film_playing() { return nxrt::media::media_film_active(); }
 
 void set_keep_aspect(bool on) {
     be::gpu::set_keep_aspect_live(on);

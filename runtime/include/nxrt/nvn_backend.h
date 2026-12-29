@@ -49,6 +49,22 @@ void backend_trace_frames(int count);   // trace the next `count` presented fram
 // Updates keep-aspect letterboxing live on the presenting thread (also initialized from BackendDesc::keep_aspect).
 void set_keep_aspect(bool on);
 
+// The shape (width / height) in which the game's picture is shown, for a game that draws a wider view into its 16:9 picture. 0: the picture's
+// own shape. Only with keep_aspect; without it the picture fills the window whatever its shape. Live, any thread.
+void set_picture_aspect(double width_over_height);
+double picture_aspect();
+inline double shown_aspect(double width, double height) {   // of a picture (or the part of it that is shown) this large
+    const double a = picture_aspect();
+    return a > 0 ? a : width / height;
+}
+// The 16:9 area in the middle of a w x h window in which a game's menus are shown: as high as the picture.
+inline void menu_area(float w, float h, float* area_w, float* area_h) {
+    *area_h = static_cast<float>(h < w / shown_aspect(16, 9) ? h : w / shown_aspect(16, 9));
+    *area_w = *area_h * 16.0f / 9.0f;
+}
+// The game is playing a film right now (a film decoder exists).
+bool film_playing();
+
 // Reports the game's live 3D scene render resolution and base/UI output resolution.
 // When apply_present_crop is true and base_w/base_h are smaller than the NVN window texture,
 // presentation automatically crops to (0, 0, base_w, base_h) so native 1080p/1440p fills the screen.

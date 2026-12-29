@@ -12,6 +12,7 @@
 #include "nxrt/monolith/in_between.h"
 #include "nxrt/monolith/shadows.h"
 #include "nxrt/monolith/textures.h"
+#include "nxrt/monolith/wide.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(addon_monolith_settings)
@@ -327,4 +328,102 @@ NXTEST(field_of_view) {
     c->v[0].f[0] = 40;
     fov::at_place(c.get(), 0, nullptr);
     CHECK(c->v[0].f[0] == 40.0f);
+}
+
+NXTEST(picture_shape) {
+    namespace wide = nxrt::monolith::wide;
+    CHECK(wide::shape_of("off", 3440, 1440) == 0 && wide::shape_of("", 3440, 1440) == 0 && wide::shape_of("nonsense", 0, 0) == 0);
+    CHECK(std::fabs(wide::shape_of("21:9", 0, 0) - 43.0 / 18) < 1e-9 && std::fabs(wide::shape_of("32:9", 0, 0) - 32.0 / 9) < 1e-9);
+    CHECK(std::fabs(wide::shape_of("auto", 2560, 1080) - 2560.0 / 1080) < 1e-9 && std::fabs(wide::shape_of("24:10", 0, 0) - 2.4) < 1e-9);
+    CHECK(wide::shape_of("auto", 1920, 1080) == 0 && wide::shape_of("auto", 1920, 1200) == 0 && wide::shape_of("auto", 0, 0) == 0);    // never narrower
+    CHECK(wide::shape_of("9:0", 0, 0) == 0 && wide::shape_of("100:1", 0, 0) == wide::kWidest && wide::shape_of("nan", 0, 0) == 0);
+
+    struct Off {                                               // the shape is the whole process's
+        ~Off() { nxrt::monolith::wide::set_shape(0); }
+    } off;
+    wide::set_shape(32.0 / 9);
+    CHECK(wide::narrower() == 0.5f && std::fabs(nxrt::nvn::picture_aspect() - 32.0 / 9) < 1e-9);
+    auto c = std::make_unique<::Ctx>();
+    auto put = [&](int r, const void* p) { c->x[r] = reinterpret_cast<uintptr_t>(p); };
+
+    // Cameras: the scene's, but not one of another shape.
+    static constexpr uint16_t matrices[] = {0x10, 0x60};
+    wide::g_places = {};
+    wide::g_places.camera_reg = 3;
+    wide::g_places.matrices = matrices;
+    wide::g_places.matrix_count = 2;
+    wide::g_places.picture_file = 8;
+    c->v[3].f[0] = 16.0f / 9;
+    wide::at_camera(c.get(), 0, nullptr);
+    CHECK(std::fabs(c->v[3].f[0] - 32.0f / 9) < 1e-5f);
+    c->v[3].f[0] = 1.0f;
+    wide::at_camera(c.get(), 0, nullptr);
+    CHECK(c->v[3].f[0] == 1.0f);
+    c->v[0].f[0] = 0.4f;
+    wide::at_culling(c.get(), 0, nullptr);
+    CHECK(c->v[0].f[0] == 0.8f);
+    float m[16];
+    std::fill(std::begin(m), std::end(m), 2.0f);
+    wide::narrow_columns(m, 0.5f);
+    for (int i = 0; i < 16; ++i) CHECK(m[i] == (i % 4 ? 2.0f : 1.0f));
+
+    // Pieces: a small one moves towards the middle, a fade stays as wide as the picture, a picture or a map keeps its shape.
+    const wide::Row where{0x10, 8, 19};
+    alignas(8) unsigned char file[0x80] = {'L', 'A', 'H', 'D'};
+    const uint32_t part = 0x30, list = 0x20;
+    const float large = 1280, small = 32;
+    std::memcpy(file + 0x2c, &part, 4);
+    std::memcpy(file + part + 0x18, &list, 4);
+    uint64_t piece[2] = {0, 0};
+    put(19, piece);
+    auto run = [&](float scale, float slant, float at) {
+        float row[8] = {scale, slant, 0, at};
+        put(8, row);
+        wide::at_row(c.get(), 0x10, const_cast<wide::Row*>(&where));
+        return std::array<float, 3>{row[0], row[1], row[3]};
+    };
+    using A = std::array<float, 3>;
+    CHECK((run(0.25f, 0.5f, -1) == A{0.125f, 0.25f, -0.5f}));
+    CHECK((run(2, 0, -1) == A{2, 0, -1}) && (run(-2, 0, 1) == A{-2, 0, 1}));               // also mirrored
+    CHECK((run(1.5f, 0, -1) == A{0.75f, 0, -0.5f}));                                      // does not reach the right side
+    CHECK((run(4, 0, -2) == A{2, 0, -1}));
+    piece[1] = reinterpret_cast<uintptr_t>(file);
+    std::memcpy(file + part + list, &large, 4);
+    CHECK(wide::picture_width(c->x[19]) == 1280.0f && (run(2, 0, -1) == A{1, 0, -0.5f}));
+    std::memcpy(file + part + list, &small, 4);
+    CHECK((run(2, 0, -1) == A{2, 0, -1}));
+    file[0] = 'X';                                                                        // not that kind of file
+    CHECK(wide::picture_width(c->x[19]) == 0.0f);
+
+    // A mask: its part of the screen and the way back to it go together, and one across the screen stays as it is.
+    float clip[4] = {320, 100, 640, 50}, back[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    wide::narrow_clip(clip, 1280, 0.5f);
+    CHECK(clip[0] == 480 && clip[1] == 100 && clip[2] == 320 && clip[3] == 50);
+    put(0, back);
+    wide::at_mask(c.get(), 0, nullptr);
+    CHECK(back[0] == 2 && back[1] == 1 && back[3] == 1 && back[4] == 2 && back[5] == 1);
+    float whole[4] = {0, 0, 1280, 720};
+    wide::narrow_clip(whole, 1280, 0.5f);
+    wide::at_mask(c.get(), 0, nullptr);
+    CHECK(whole[0] == 0 && whole[2] == 1280 && back[0] == 2);
+
+    float scene[4] = {1, 1, 0.25f, 0.25f};                                                // scale, offset
+    put(2, scene);
+    wide::at_save_picture(c.get(), 0, nullptr);
+    CHECK(scene[0] == 0.5f && scene[1] == 1 && scene[2] == 0.5f && scene[3] == 0.25f);
+
+    // The mouse: the menus are in the middle, as high as the picture.
+    float w = 0, h = 0;
+    nxrt::nvn::menu_area(3200, 900, &w, &h);
+    CHECK(std::fabs(w - 1600) < 0.01f && std::fabs(h - 900) < 0.01f);
+    nxrt::nvn::menu_area(1600, 900, &w, &h);                                              // 32:9 in a 16:9 window
+    CHECK(std::fabs(w - 800) < 0.01f && std::fabs(h - 450) < 0.01f);
+
+    wide::set_shape(0);                                                                   // off: nothing is touched
+    CHECK(nxrt::nvn::picture_aspect() == 0 && (run(0.25f, 0.5f, -1) == A{0.25f, 0.5f, -1}));
+    nxrt::nvn::menu_area(3200, 900, &w, &h);
+    CHECK(std::fabs(w - 1600) < 0.01f && std::fabs(h - 900) < 0.01f);
+    scene[0] = 1;
+    wide::at_save_picture(c.get(), 0, nullptr);
+    CHECK(scene[0] == 1);
 }

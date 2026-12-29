@@ -15,6 +15,7 @@
 
 #include "nvn_present_pass.h"
 #include "nxrt/gfx.h"
+#include "nxrt/nvn_backend.h"
 #include "test_framework.h"
 NXTEST_GROUP(gfx_nvn_present_pass)
 
@@ -168,7 +169,8 @@ bool render(Rig& r, uint32_t w, uint32_t h, const int32_t* crop, bool keep_aspec
 // The expected picture, computed on the CPU with the geometry the shader uses (double precision): the picture rectangle, the crop,
 // the texel under each pixel centre (nearest, 1:1), or a bilinear blend of the four texel centres around it, clamped to the crop.
 // *nearest_out says which filter the pass must have used.
-std::vector<uint8_t> expected(const std::vector<uint8_t>& src, uint32_t dw, uint32_t dh, const int32_t* crop, bool keep_aspect, bool* nearest_out) {
+std::vector<uint8_t> expected(const std::vector<uint8_t>& src, uint32_t dw, uint32_t dh, const int32_t* crop, bool keep_aspect, bool* nearest_out,
+                              double shape = 0) {
     double cx = 0, cy = 0, cw = kSrcW, ch = kSrcH;
     if (crop && crop[2] > 0 && crop[3] > 0) {
         cx = crop[0];
@@ -178,7 +180,7 @@ std::vector<uint8_t> expected(const std::vector<uint8_t>& src, uint32_t dw, uint
     }
     double px = 0, py = 0, pw = dw, ph = dh;
     if (keep_aspect) {
-        const double a = cw / ch, b = static_cast<double>(dw) / dh;
+        const double a = shape > 0 ? shape : cw / ch, b = static_cast<double>(dw) / dh;
         if (a > b) {
             pw = dw;
             ph = dw / a;
@@ -338,5 +340,38 @@ NXTEST(keep_aspect_letterbox_bars_are_black_and_picture_is_exact) {
     std::printf("    picture band (256x192, linear): max abs %d, mean abs %.4f\n", d.max_abs, d.mean_abs);
     CHECK(d.max_abs <= kLinearMaxAbs);
     CHECK(d.mean_abs <= kLinearMeanAbs);
+    teardown(r);
+}
+
+NXTEST(a_picture_drawn_narrow_is_shown_in_its_own_shape) {
+    // set_picture_aspect(2): the 64x48 picture is shown 2:1, so in 256x256 it fills the rows 64..191; without it, 4:3 again.
+    Rig r;
+    REQUIRE(make_rig(r, 256, 256));
+    const std::vector<uint8_t> src = source_pattern();
+    for (const double shape : {2.0, 0.0}) {
+        std::vector<uint8_t> got;
+        uint32_t w = 0, h = 0;
+        nxrt::nvn::set_picture_aspect(shape);
+        const bool drawn = render(r, 256, 256, nullptr, true, &got, &w, &h);
+        nxrt::nvn::set_picture_aspect(0);
+        REQUIRE(drawn);
+        bool nearest = true;
+        const std::vector<uint8_t> want = expected(src, 256, 256, nullptr, true, &nearest, shape);
+        REQUIRE(got.size() == want.size());
+        const uint32_t top = shape > 0 ? 64 : 32;
+        size_t bar_bad = 0, inside_black = 0;
+        for (uint32_t y = 0; y < 256; ++y)
+            for (uint32_t x = 0; x < 256; ++x) {
+                const uint8_t* p = &got[(static_cast<size_t>(y) * 256 + x) * 4];
+                const bool black = p[0] == 0 && p[1] == 0 && p[2] == 0, bar = y < top || y >= 256 - top;
+                if (bar && !black) ++bar_bad;
+                if (!bar && black) ++inside_black;
+            }
+        const Diff d = diff_rgb(got, want);
+        std::printf("    shape %.1f: %zu bar pixels not black, %zu black inside, max abs %d, mean abs %.4f\n", shape, bar_bad, inside_black, d.max_abs, d.mean_abs);
+        CHECK_EQ(bar_bad, 0u);
+        CHECK(inside_black < 256u * 8);
+        CHECK(d.max_abs <= kLinearMaxAbs);
+    }
     teardown(r);
 }

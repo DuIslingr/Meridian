@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "nxrt/log.h"
+#include "nxrt/nvn_backend.h"
 #include "vk_gauges.h"
 
 namespace nxrt::extras {
@@ -214,7 +215,7 @@ void OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_f
     const double dw = dst_extent.width, dh = dst_extent.height;
     double px = 0, py = 0, pw = dw, ph = dh;
     if (keep_aspect) {
-        const double a = cw / ch, b = dw / dh;
+        const double a = nvn::shown_aspect(cw, ch), b = dw / dh;
         if (a > b) {
             pw = dw;
             ph = dw / a;
@@ -313,7 +314,7 @@ int OutputPass::record(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_fo
     const double cw = has_crop ? std::min(p.crop[2], sw) : sw, ch = has_crop ? std::min(p.crop[3], sh) : sh;
     double pw = dst_extent.width, ph = dst_extent.height;
     if (p.keep_aspect) {
-        const double a = cw / ch, b = static_cast<double>(dst_extent.width) / dst_extent.height;
+        const double a = nvn::shown_aspect(cw, ch), b = static_cast<double>(dst_extent.width) / dst_extent.height;
         if (a > b) ph = pw / a;
         else pw = ph * a;
     }

@@ -22,6 +22,7 @@
 #include "nxrt/frame_limiter.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
+#include "nxrt/nvn_backend.h"
 
 #include "../../../third_party/nvidia_streamline/include/sl.h"
 #include "../../../third_party/nvidia_streamline/include/sl_consts.h"
@@ -500,8 +501,9 @@ void picture_rect(VkExtent2D backbuffer, VkExtent2D src, const int32_t crop[4], 
     const double dw = backbuffer.width, dh = backbuffer.height;
     double pw = dw, ph = dh;
     if (keep_aspect && cw > 0 && ch > 0) {
-        if (cw / ch > dw / dh) ph = dw * ch / cw;
-        else pw = dh * cw / ch;
+        const double a = nvn::shown_aspect(cw, ch);
+        if (a > dw / dh) ph = dw / a;
+        else pw = dh * a;
     }
     rect[0] = static_cast<int32_t>(std::lround((dw - pw) * 0.5));
     rect[1] = static_cast<int32_t>(std::lround((dh - ph) * 0.5));

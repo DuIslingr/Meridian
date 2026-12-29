@@ -1357,6 +1357,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
         const DisplayLive dl = gp && gp->display_live ? gp->display_live() : DisplayLive{};
         geo.render_w = dl.render_w;
         geo.render_h = dl.render_h;
+        if (const double a = nvn::picture_aspect(); a > 0 && geo.render_h > 0) geo.render_w = static_cast<int>(std::lround(geo.render_h * a));
         geo.display_aspect = dl.aspect > 0 ? dl.aspect : 0;
         geo.keep_aspect = st.settings.display.keep_aspect;
         if (const Act a = gp && gp->menu_frame ? gp->menu_frame(menu_up, geo) : Act::None; a != Act::None) st.engine->pulse(a, now);
