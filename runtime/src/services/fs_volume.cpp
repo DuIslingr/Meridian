@@ -51,10 +51,86 @@ std::string parent_of(const std::string& path) {
     return i == 0 || i == std::string::npos ? std::string("/") : path.substr(0, i);
 }
 
+// What the game is told when the host refuses a write: only a full disk has a number of its own.
+uint32_t write_failure(DWORD err) {
+    return err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL || err == ERROR_DISK_QUOTA_EXCEEDED ? rc::kNotEnoughSpace : rc::kGenericFailure;
+}
+uint32_t write_failure(const std::error_code& ec) {
+    if (ec == std::errc::no_space_on_device) return rc::kNotEnoughSpace;
+#ifdef _WIN32
+    return ec.category() == std::system_category() ? write_failure(static_cast<DWORD>(ec.value())) : rc::kGenericFailure;
+#else
+    return ec.value() == EDQUOT ? rc::kNotEnoughSpace : rc::kGenericFailure;
+#endif
+}
+
+// Parts of a save's changed files the host could not write (a full disk, a file held by another program). A game that does not look at the
+// result of a write commits all the same, and an empty or torn file would replace the good one; so commit() asks here first. A later write
+// over the same part, a new size after a size that failed, or deleting the file settles it (Recompia's rule marks the whole volume).
+class WriteFaults {
+public:
+    static constexpr uint64_t kSize = ~0ull;    // `off` of a size that could not be set
+    void failed(const std::string& path, uint64_t off, uint64_t end, uint32_t code) {
+        std::lock_guard<std::mutex> lk(mu_);
+        m_[path].push_back({off, end, code});
+        any_.store(true, std::memory_order_release);
+    }
+    void written(const std::string& path, uint64_t off, uint64_t end) {
+        if (!any_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = m_.find(path);
+        if (it == m_.end()) return;
+        std::vector<Part> left;
+        for (const Part& p : it->second) {
+            if (off == kSize || p.off == kSize || end <= p.off || off >= p.end) {
+                if (off != kSize || p.off != kSize) left.push_back(p);
+                continue;
+            }
+            if (p.off < off) left.push_back({p.off, off, p.code});
+            if (p.end > end) left.push_back({end, p.end, p.code});
+        }
+        if (left.empty()) m_.erase(it);
+        else it->second = std::move(left);
+        any_.store(!m_.empty(), std::memory_order_release);
+    }
+    // The file or folder is gone, or has another name now.
+    void moved(const std::string& from, const std::string* to) {
+        if (!any_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        std::map<std::string, std::vector<Part>> m;
+        for (auto& [path, parts] : m_) {
+            const bool under = path == from || (path.size() > from.size() && path.compare(0, from.size(), from) == 0 && path[from.size()] == '/');
+            if (!under) m[path] = std::move(parts);
+            else if (to) m[*to + path.substr(from.size())] = std::move(parts);
+        }
+        m_ = std::move(m);
+        any_.store(!m_.empty(), std::memory_order_release);
+    }
+    // The first file with a part missing: its name and what to tell the game. 0: none.
+    uint32_t first(std::string* path) {
+        if (!any_.load(std::memory_order_acquire)) return 0;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (m_.empty()) return 0;
+        *path = m_.begin()->first;
+        return m_.begin()->second.front().code;
+    }
+
+private:
+    struct Part {
+        uint64_t off, end;
+        uint32_t code;
+    };
+    std::mutex mu_;
+    std::map<std::string, std::vector<Part>> m_;
+    std::atomic<bool> any_{false};
+};
+
 // Positioned I/O on a Win32 handle (several threads may call it at once).
 class HostFile final : public VFile {
 public:
-    HostFile(HANDLE h, uint32_t mode) : h_(h), mode_(mode) {}
+    // `faults`: where a write the host refuses is noted under `path` (journalled volumes); null: nowhere.
+    HostFile(HANDLE h, uint32_t mode, std::shared_ptr<WriteFaults> faults, std::string path)
+        : h_(h), mode_(mode), faults_(std::move(faults)), path_(std::move(path)) {}
     ~HostFile() override {
         if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_);
     }
@@ -90,6 +166,7 @@ public:
         get_size(&cur);
         if (static_cast<uint64_t>(offset) + size > static_cast<uint64_t>(cur) && !(mode_ & kModeAppend)) return rc::kNoAppend;
         const uint8_t* s = static_cast<const uint8_t*>(src);
+        const uint64_t start = static_cast<uint64_t>(offset);
         const mem::ww::OsReadScope rs(s, size);   // WriteFile fails on a page the write tracker guarded (a deferred GPU result)
         while (size) {
             const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(size, 0x40000000));
@@ -97,21 +174,44 @@ public:
             ov.Offset = static_cast<DWORD>(static_cast<uint64_t>(offset) & 0xFFFFFFFFu);
             ov.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(offset) >> 32);
             DWORD n = 0;
-            if (!WriteFile(h_, s, chunk, &n, &ov) || n == 0) return rc::kGenericFailure;
+            if (!WriteFile(h_, s, chunk, &n, &ov) || n == 0) {
+                const uint32_t code = write_failure(GetLastError());
+                const uint64_t from = static_cast<uint64_t>(offset) + n, end = static_cast<uint64_t>(offset) + size;    // n: what went in before it failed
+                NXLOG_E("fs", "writing %s at %llu failed (error %lu)", path_.c_str(), static_cast<unsigned long long>(from),
+                        static_cast<unsigned long>(GetLastError()));
+                if (faults_) {
+                    if (from > start) faults_->written(path_, start, from);
+                    faults_->failed(path_, from, end, code);
+                }
+                return code;
+            }
             s += n;
             offset += n;
             size -= n;
         }
+        if (faults_) faults_->written(path_, start, static_cast<uint64_t>(offset));
         return 0;
     }
-    uint32_t flush() override { return (mode_ & kModeWrite) ? (FlushFileBuffers(h_) ? 0 : rc::kGenericFailure) : 0; }
+    uint32_t flush() override {
+        if (!(mode_ & kModeWrite) || FlushFileBuffers(h_)) return 0;
+        const uint32_t code = write_failure(GetLastError());
+        // What the disk did not take is gone from the cache, and a second flush would say yes: the whole file has to be written again.
+        int64_t size = 0;
+        if (faults_ && !get_size(&size) && size) faults_->failed(path_, 0, static_cast<uint64_t>(size), code);
+        return code;
+    }
     uint32_t set_size(int64_t size) override {
         if (!(mode_ & kModeWrite)) return rc::kWriteNotPermitted;
         if (size < 0) return rc::kOutOfRange;
         std::lock_guard<std::mutex> lk(size_mu_);
         LARGE_INTEGER li;
         li.QuadPart = size;
-        if (!SetFilePointerEx(h_, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h_)) return rc::kGenericFailure;
+        if (!SetFilePointerEx(h_, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h_)) {
+            const uint32_t code = write_failure(GetLastError());
+            if (faults_) faults_->failed(path_, WriteFaults::kSize, WriteFaults::kSize, code);
+            return code;
+        }
+        if (faults_) faults_->written(path_, WriteFaults::kSize, WriteFaults::kSize);
         return 0;
     }
     uint32_t get_size(int64_t* size) override {
@@ -124,6 +224,8 @@ public:
 private:
     HANDLE h_;
     uint32_t mode_;
+    std::shared_ptr<WriteFaults> faults_;
+    std::string path_;
     std::mutex size_mu_;
 };
 
@@ -210,7 +312,9 @@ bool pid_alive(DWORD pid) {
 class RootLock {
 public:
     explicit RootLock(const std::string& root) {
-        size_t h = std::hash<std::string>{}(root);
+        std::error_code ec;     // two ways to write one folder are one lock
+        const stdfs::path real = stdfs::weakly_canonical(u8(root), ec);
+        size_t h = std::hash<std::string>{}(ec ? root : to_u8(real));
         wchar_t name[64];
         std::swprintf(name, 64, L"nxrt_save_%016llx", static_cast<unsigned long long>(h));
         m_ = CreateMutexW(nullptr, FALSE, name);
@@ -471,6 +575,7 @@ struct Volume::Impl {
     std::mutex mu;
     std::set<std::string> tomb;   // committed paths deleted since the last commit (journalled volumes)
     std::set<std::string> failed_tombs;   // the deletions of this mount's last commit whose apply failed (its marker stays)
+    std::shared_ptr<WriteFaults> faults = std::make_shared<WriteFaults>();     // open files keep it past the volume
     bool journal = false, ro = false, ok = false;
 
     bool direct() const { return !journal; }
@@ -522,7 +627,7 @@ struct Volume::Impl {
         if (!f.exists || !f.is_dir) return rc::kPathNotFound;
         std::error_code ec;
         stdfs::create_directories(wpath(par), ec);
-        return ec ? rc::kGenericFailure : 0;
+        return ec ? write_failure(ec) : 0;
     }
 
     // Makes sure a committed file also exists in the work layer (copy on write).
@@ -538,7 +643,7 @@ struct Volume::Impl {
         NXLOG_E("fs", "copying %s to change it failed: %s", path.c_str(), ec.message().c_str());
         std::error_code rm;
         stdfs::remove(wpath(path), rm);
-        return rc::kGenericFailure;
+        return write_failure(ec);
     }
 
     // Copies the visible committed subtree under `path` into the work layer (before a directory rename).
@@ -705,19 +810,25 @@ uint32_t Volume::create_file(const std::string& path, int64_t size) {
     if (p_->lookup(path).exists) return rc::kPathAlreadyExists;
     if (const uint32_t r = p_->ensure_parents(path)) return r;
     HANDLE h = open_host(p_->wpath(path), true, CREATE_NEW);
-    if (h == INVALID_HANDLE_VALUE) return rc::kGenericFailure;
+    if (h == INVALID_HANDLE_VALUE) return write_failure(GetLastError());
     uint32_t r = 0;
     if (size) {
         LARGE_INTEGER li;
         li.QuadPart = size;
-        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) r = rc::kGenericFailure;
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) r = write_failure(GetLastError());
     }
     CloseHandle(h);
+    if (r) {                                       // not made: no empty file stays that the next commit would take for a new one
+        std::error_code rm;
+        stdfs::remove(p_->wpath(path), rm);
+        return r;
+    }
+    p_->faults->moved(path, nullptr);              // a new file has no part missing
     // Harmless when absent; a re-created path is served from the work layer. A deleted folder keeps its deletion: the commit can't move a
     // file over a folder that is still there.
     std::error_code ec;
     if (!stdfs::is_directory(p_->cpath(path), ec)) p_->tomb.erase(path);
-    return r;
+    return 0;
 }
 
 uint32_t Volume::delete_file(const std::string& path) {
@@ -728,6 +839,7 @@ uint32_t Volume::delete_file(const std::string& path) {
     std::error_code ec;
     remove_staged(p_->wpath(path), false, ec);
     if (ec) return rc::kGenericFailure;
+    p_->faults->moved(path, nullptr);
     if (p_->committed_visible(path)) p_->tomb.insert(path);
     return 0;
 }
@@ -739,7 +851,7 @@ uint32_t Volume::create_dir(const std::string& path) {
     if (const uint32_t r = p_->ensure_parents(path)) return r;
     std::error_code ec;
     stdfs::create_directory(p_->wpath(path), ec);
-    return ec ? rc::kGenericFailure : 0;
+    return ec ? write_failure(ec) : 0;
 }
 
 uint32_t Volume::delete_dir(const std::string& path) {
@@ -765,6 +877,7 @@ uint32_t Volume::delete_dir_recursive(const std::string& path) {
     std::error_code ec;
     remove_staged(p_->wpath(path), true, ec);
     if (ec) return rc::kGenericFailure;
+    p_->faults->moved(path, nullptr);
     if (p_->committed_visible(path)) p_->tomb.insert(path);
     // work-layer tombstones below a re-created directory no longer apply
     for (auto it = p_->tomb.begin(); it != p_->tomb.end();)
@@ -799,6 +912,7 @@ uint32_t Volume::rename_file(const std::string& from, const std::string& to) {
     std::error_code ec;
     stdfs::rename(p_->wpath(from), p_->wpath(to), ec);
     if (ec) return rc::kGenericFailure;
+    p_->faults->moved(from, &to);
     if (p_->committed_visible(from)) p_->tomb.insert(from);
     return 0;
 }
@@ -816,6 +930,7 @@ uint32_t Volume::rename_dir(const std::string& from, const std::string& to) {
     std::error_code ec;
     stdfs::rename(p_->wpath(from), p_->wpath(to), ec);
     if (ec) return rc::kGenericFailure;
+    p_->faults->moved(from, &to);
     if (p_->committed_visible(from)) p_->tomb.insert(from);
     return 0;
 }
@@ -858,7 +973,7 @@ uint32_t Volume::open_file(const std::string& path, uint32_t mode, std::shared_p
                 gone ? "" : ": it could not be opened after retries (another program holding it?)");
         return rc::kPathNotFound;
     }
-    *out = std::make_shared<HostFile>(h, mode);
+    *out = std::make_shared<HostFile>(h, mode, p_->journal ? p_->faults : nullptr, path);
     return 0;
 }
 
@@ -922,6 +1037,12 @@ uint32_t Volume::commit() {
     }
     ec.clear();
     if (s.tomb.empty() && !stdfs::exists(s.work, ec)) return 0;
+    std::string torn;
+    if (const uint32_t r = s.faults->first(&torn)) {
+        NXLOG_E("fs", "commit %s: %s could not be written completely%s: not committed, the last good save stays", to_u8(s.root).c_str(),
+                torn.c_str(), r == rc::kNotEnoughSpace ? " (the disk is full)" : "");
+        return r;
+    }
 
     // Phase 1: flush the changed files, write the change list, make it the decided marker with one rename.
     std::string body = "W " + to_u8(s.work) + "\nR " + to_u8(s.root) + "\n";
@@ -956,7 +1077,7 @@ uint32_t Volume::commit() {
     if (ec) {
         NXLOG_E("fs", "commit %s: the changed files could not all be listed and written to disk (%s): not committed", to_u8(s.root).c_str(),
                 ec.message().c_str());
-        return rc::kGenericFailure;
+        return write_failure(ec);
     }
     // The names of the staged files too: a marker on disk beside a work folder that lost a file would take the old committed file for the
     // new one (apply_marker) and leave a save made of two states.

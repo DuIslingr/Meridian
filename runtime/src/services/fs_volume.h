@@ -29,6 +29,7 @@ constexpr uint32_t kPathNotFound = 0x202, kPathAlreadyExists = 0x402, kTargetLoc
 constexpr uint32_t kTargetNotFound = 0x7D402, kPortSdCardNoDevice = 0xFA202, kNotImplemented = 0x177202, kOutOfRange = 0x177A02;
 constexpr uint32_t kInvalidArgument = 0x2EE202, kTooLongPath = 0x2EE602, kNoAppend = 0x307202, kReadNotPermitted = 0x307402;
 constexpr uint32_t kWriteNotPermitted = 0x307602, kReadOnlyFileSystem = 0x313802, kGenericFailure = 0x3E802;
+constexpr uint32_t kNotEnoughSpace = 0x3C02;     // 2002-0030: the one failure of a write games have an answer for
 }  // namespace rc
 
 enum OpenMode : uint32_t { kModeRead = 1, kModeWrite = 2, kModeAppend = 4 };
@@ -75,7 +76,9 @@ public:
     uint32_t open_file(const std::string& path, uint32_t mode, std::shared_ptr<VFile>* out);
     uint32_t list_dir(const std::string& path, std::vector<DirItem>* out);   // sorted by name
     uint32_t file_times(const std::string& path, FileTimes* out);
-    uint32_t commit();                                  // journalled volumes; a no-op for direct ones
+    // Journalled volumes; a no-op for direct ones. Refused while a changed file has a part the host could not write (kNotEnoughSpace for a
+    // full disk): the committed save stays as it is until that part is written or the file is deleted.
+    uint32_t commit();
     uint64_t used_bytes();                              // files in the visible tree
     uint64_t capacity() const { return capacity_; }
     void set_capacity(uint64_t c) { capacity_ = c; }

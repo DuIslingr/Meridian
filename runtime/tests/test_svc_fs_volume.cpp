@@ -609,6 +609,79 @@ NXTEST(journal_half_a_copy_is_not_kept) {
     CHECK_EQ(read_all(v, "/g"), std::string("x"));
 }
 
+// A write the disk refused, and a game that does not look: the commit must not put the torn file over the good one.
+NXTEST(journal_torn_write_is_not_committed) {
+    TempDir t("torn");
+    const std::string whole(200000, 'w'), changed(200000, 'c');
+    Volume v(t.root("s"), true, false, 0);
+    CHECK(put(v, "/f", whole));
+    CHECK(put(v, "/other", "1"));
+    CHECK_EQ(v.commit(), 0u);
+    rlimit old{};
+    REQUIRE(getrlimit(RLIMIT_FSIZE, &old) == 0);
+    const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+    rlimit small = old;
+    small.rlim_cur = 100000;
+    CHECK_EQ(v.delete_file("/f"), 0u);
+    CHECK_EQ(v.create_file("/f", 0), 0u);
+    std::shared_ptr<VFile> f;
+    REQUIRE(v.open_file("/f", kModeWrite | kModeAppend, &f) == 0);
+    REQUIRE(setrlimit(RLIMIT_FSIZE, &small) == 0);
+    const uint32_t r = f->write(0, changed.data(), changed.size());
+    setrlimit(RLIMIT_FSIZE, &old);
+    std::signal(SIGXFSZ, handler);
+    CHECK(r != 0u);
+    CHECK(put(v, "/new", "2"));
+    CHECK_EQ(v.commit(), r);                                     // refused as a whole, with the write's own result
+    {
+        Volume seen(t.root("s"), true, true, 0);
+        CHECK_EQ(read_all(seen, "/f"), whole);
+        std::shared_ptr<VFile> none;
+        CHECK(seen.open_file("/new", kModeRead, &none) != 0u);
+    }
+    CHECK_EQ(f->write(100000, changed.data() + 100000, 50000), 0u);
+    CHECK_EQ(v.commit(), r);                                     // half of the missing part is not enough
+    CHECK_EQ(f->write(150000, changed.data() + 150000, 50000), 0u);
+    f.reset();
+    CHECK_EQ(v.commit(), 0u);
+    Volume seen(t.root("s"), true, true, 0);
+    CHECK_EQ(read_all(seen, "/f"), changed);
+    CHECK_EQ(read_all(seen, "/new"), std::string("2"));
+}
+
+NXTEST(journal_torn_file_that_is_deleted_or_renamed) {
+    TempDir t("torn2");
+    Volume v(t.root("s"), true, false, 0);
+    const std::string data(200000, 'x');
+    const auto tear = [&](const char* path) {
+        std::shared_ptr<VFile> f;
+        CHECK_EQ(v.create_file(path, 0), 0u);
+        REQUIRE(v.open_file(path, kModeWrite | kModeAppend, &f) == 0);
+        rlimit old{};
+        REQUIRE(getrlimit(RLIMIT_FSIZE, &old) == 0);
+        const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+        rlimit small = old;
+        small.rlim_cur = 100000;
+        setrlimit(RLIMIT_FSIZE, &small);
+        CHECK(f->write(0, data.data(), data.size()) != 0u);
+        CHECK(f->set_size(150000) != 0u);
+        setrlimit(RLIMIT_FSIZE, &old);
+        std::signal(SIGXFSZ, handler);
+    };
+    CHECK_EQ(v.create_dir("/d"), 0u);
+    tear("/d/a");
+    CHECK_EQ(v.rename_file("/d/a", "/d/b"), 0u);
+    CHECK(v.commit() != 0u);
+    CHECK_EQ(v.rename_dir("/d", "/e"), 0u);
+    CHECK(v.commit() != 0u);
+    CHECK_EQ(v.delete_file("/e/b"), 0u);
+    CHECK_EQ(v.commit(), 0u);
+    tear("/e/c");
+    CHECK(v.commit() != 0u);
+    CHECK_EQ(v.delete_dir_recursive("/e"), 0u);
+    CHECK_EQ(v.commit(), 0u);
+}
+
 // A folder that can't be read is not taken for an empty one: deleting or renaming it fails and nothing of it is lost at the commit.
 NXTEST(journal_unreadable_folder_is_not_empty) {
     if (geteuid() == 0) return;     // root reads everything
