@@ -183,7 +183,7 @@ void svc_get_thread_priority(::Ctx* c) {       // w1 handle -> w1 priority
     // (0x750092ccf0, g_OsBootParamter[0]). That address only exists once the game's own sdk is mapped at kSdkBase, so every
     // run without it - the unit tests, and a build whose modules land at another base - faulted here instead of returning.
     if (!t) { NXLOG_I("svc", "GetThreadPriority(handle 0x%x): invalid", static_cast<uint32_t>(X(c, 1))); return svc_ret(c, kInvalidHandle); }
-    X(c, 1) = static_cast<uint32_t>(t->prio);
+    X(c, 1) = static_cast<uint32_t>(__atomic_load_n(&t->prio, __ATOMIC_RELAXED));   // the one in force, a lent one included, as the console says
     svc_ret(c, kOk);
 }
 

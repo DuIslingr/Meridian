@@ -1303,3 +1303,240 @@ NXTEST(handoffs_survive_cpu_contention) {
     hogs.stop();
     end();
 }
+
+// ---- 26: a mutex's holder runs at the priority of the most important thread waiting for it -------------------------------------
+
+namespace {
+
+// A guest thread that locks the mutexes given, says so, and lets go of them one by one, the last first, each time `steps` goes up.
+struct Holder {
+    uint32_t h = 0;
+    std::shared_ptr<ks::KThread> t;
+    std::atomic<int> locked{0}, steps{0}, freed{0};
+
+    void start(int prio, std::vector<GMutex*> ms) {
+        h = guest_create(prio, 0, [this, ms] {
+            for (GMutex* m : ms) {
+                mutex_lock(*m);
+                locked++;
+            }
+            for (int i = static_cast<int>(ms.size()) - 1; i >= 0; i--) {
+                const int need = static_cast<int>(ms.size()) - i;
+                while (steps < need) sleep_ms(1);
+                mutex_unlock(*ms[static_cast<size_t>(i)]);
+                freed++;
+            }
+            while (steps < 100) sleep_ms(1);
+        });
+        t = ks::handle_as<ks::KThread>(h);
+        CHECK_EQ(ks::thread_start(h), ks::kOk);
+    }
+    int prio() const { return __atomic_load_n(&t->prio, __ATOMIC_SEQ_CST); }
+    bool runs_at(int want) const {
+        return wait_until([&] { return prio() == want && GetThreadPriority(static_cast<HANDLE>(t->host_handle)) == ks::sched_host_priority(want); });
+    }
+    void finish(const char* test) {
+        steps = 100;
+        join_guest(test, h);
+    }
+};
+
+}  // namespace
+
+NXTEST(mutex_holder_gets_the_waiters_priority) {
+    const char* test = "mutex_holder_gets_the_waiters_priority";
+    begin();
+    GMutex a, b;
+    Holder low, high, mid;
+    low.start(58, {&a, &b});
+    CHECK(wait_until([&] { return low.locked == 2; }));
+    CHECK(low.runs_at(58));
+    mid.start(45, {&a});
+    CHECK(low.runs_at(45));
+    high.start(34, {&b});
+    CHECK(low.runs_at(34));                     // the best of all its waiters, whichever mutex they want
+    low.steps = 1;                              // lets go of b: what the waiter for a lends stays
+    CHECK(low.runs_at(45));
+    CHECK(wait_until([&] { return high.locked == 1; }));
+    CHECK(high.runs_at(34));
+    low.steps = 2;
+    CHECK(low.runs_at(58));
+    CHECK(wait_until([&] { return mid.locked == 1; }));
+    CHECK(mid.runs_at(45));
+    low.finish(test), mid.finish(test), high.finish(test);
+    CHECK_EQ(g_guest_errors.load(), 0);
+    end();
+}
+
+NXTEST(lent_priority_goes_down_the_chain) {
+    const char* test = "lent_priority_goes_down_the_chain";
+    begin();
+    GMutex a, b;
+    Holder low, mid, high;
+    low.start(58, {&a});
+    CHECK(wait_until([&] { return low.locked == 1; }));
+    mid.start(50, {&b, &a});                    // holds b, waits for a
+    CHECK(low.runs_at(50));
+    high.start(34, {&b});
+    CHECK(mid.runs_at(34));
+    CHECK(low.runs_at(34));                     // through mid, which waits for it
+    // A waiter whose own priority changes changes what it lends.
+    CHECK(ks::thread_set_priority(*high.t, 40));
+    CHECK(mid.runs_at(40));
+    CHECK(low.runs_at(40));
+    low.steps = 1;
+    CHECK(low.runs_at(58));
+    CHECK(wait_until([&] { return mid.locked == 2; }));
+    CHECK(mid.runs_at(40));                     // still wanted for b
+    mid.steps = 2;
+    CHECK(mid.runs_at(50));
+    low.finish(test), mid.finish(test), high.finish(test);
+    CHECK_EQ(g_guest_errors.load(), 0);
+    end();
+}
+
+NXTEST(set_priority_keeps_a_lent_one) {
+    const char* test = "set_priority_keeps_a_lent_one";
+    begin();
+    GMutex a;
+    Holder low, high;
+    low.start(58, {&a});
+    CHECK(wait_until([&] { return low.locked == 1; }));
+    high.start(34, {&a});
+    CHECK(low.runs_at(34));
+    CHECK(ks::thread_set_priority(*low.t, 50));
+    CHECK(low.runs_at(34));
+    CHECK(ks::thread_set_priority(*low.t, 30));  // above what is lent: its own counts
+    CHECK(low.runs_at(30));
+    CHECK(ks::thread_set_priority(*low.t, 50));
+    CHECK(low.runs_at(34));
+    low.steps = 1;
+    CHECK(low.runs_at(50));
+    low.finish(test), high.finish(test);
+    end();
+}
+
+NXTEST(the_next_holder_gets_the_other_waiters_priority) {
+    const char* test = "the_next_holder_gets_the_other_waiters_priority";
+    begin();
+    GMutex a;
+    Holder first, second, third, late;
+    first.start(44, {&a});
+    CHECK(wait_until([&] { return first.locked == 1; }));
+    second.start(50, {&a});
+    third.start(55, {&a});
+    CHECK(wait_until([&] { return ks::sync_wait_report().find("mutex hand-over") != std::string::npos && (load_word(&a.word) & kWaitMask); }));
+    sleep_ms(50);
+    first.steps = 1;                            // second gets the mutex, third stays in the queue and now waits for second
+    CHECK(wait_until([&] { return second.locked == 1; }));
+    CHECK(second.runs_at(50));
+    CHECK(ks::thread_set_priority(*third.t, 38));
+    CHECK(second.runs_at(38));
+    late.start(34, {&a});
+    CHECK(second.runs_at(34));
+    second.steps = 1;
+    CHECK(second.runs_at(50));
+    CHECK(wait_until([&] { return late.locked == 1; }));
+    late.steps = 1;
+    CHECK(wait_until([&] { return third.locked == 1; }));
+    third.steps = 1;
+    first.finish(test), second.finish(test), third.finish(test), late.finish(test);
+    CHECK_EQ(g_guest_errors.load(), 0);
+    end();
+}
+
+NXTEST(a_condition_variables_waiter_lends_and_takes_back) {
+    const char* test = "a_condition_variables_waiter_lends_and_takes_back";
+    begin();
+    GMutex m;
+    GCond c;
+    Holder low;
+    std::atomic<uint32_t> rc{~0u};
+    std::atomic<bool> waits{false};
+    const uint32_t w = guest_spawn(34, 1, [&] {
+        mutex_lock(m);
+        waits = true;
+        rc = ks::wait_process_wide_key(addr_of(&m.word), addr_of(&c.key), my_tag(), 700'000'000);
+    });
+    CHECK(wait_until([&] { return waits && load_word(&c.key) == 1; }));
+    low.start(58, {&m});
+    CHECK(wait_until([&] { return low.locked == 1; }));
+    CHECK(low.runs_at(58));
+    cond_signal(c, 1);                          // the mutex is taken: the waiter now waits for that
+    CHECK(low.runs_at(34));
+    CHECK(wait_until([&] { return rc != ~0u; }));
+    CHECK_EQ(rc.load(), ks::kTimedOut);         // it gave up, and what it lent with it
+    CHECK(low.runs_at(58));
+    low.steps = 1;
+    low.finish(test);
+    join_guest(test, w);
+    end();
+}
+
+NXTEST(a_holder_that_ends_takes_nothing_with_it) {
+    const char* test = "a_holder_that_ends_takes_nothing_with_it";
+    begin();
+    GMutex m;
+    std::atomic<bool> go{false}, got{false};
+    const uint32_t gone = guest_spawn(58, 0, [&] {
+        mutex_lock(m);
+        while (!go) sleep_ms(1);
+    });
+    CHECK(wait_until([&] { return load_word(&m.word) != 0; }));
+    const uint32_t w = guest_spawn(34, 1, [&] {
+        mutex_lock(m);
+        got = true;
+        mutex_unlock(m);
+    });
+    CHECK(wait_until([&] { return (load_word(&m.word) & kWaitMask) != 0; }));
+    sleep_ms(50);
+    go = true;
+    join_guest(test, gone);
+    ks::handle_close(gone);
+    const uint32_t other = guest_spawn(44, 0, [] {});      // the list of threads lets go of the ended one
+    join_guest(test, other);
+    CHECK(!got);
+    CHECK_EQ(ks::arbitrate_unlock(addr_of(&m.word)), ks::kOk);
+    join_guest(test, w);
+    CHECK(got);
+    end();
+}
+
+// Threads of different priorities over a few mutexes: at the end everybody has its own priority back, on the host too.
+NXTEST(lent_priorities_all_come_back) {
+    const char* test = "lent_priorities_all_come_back";
+    begin();
+    constexpr int kThreads = 8, kIters = 4000;
+    GMutex m[3];
+    uint64_t n[3] = {};
+    std::atomic<bool> leave{false};
+    std::atomic<int> done{0};
+    std::vector<uint32_t> hs;
+    const int prios[kThreads] = {30, 34, 40, 44, 45, 50, 55, 58};
+    for (int i = 0; i < kThreads; i++)
+        hs.push_back(guest_spawn(prios[i], i % 3, [&, i] {
+            for (int k = 0; k < kIters; k++) {
+                const int a = (i + k) % 3, b = a + 1;
+                mutex_lock(m[a]);
+                if (b < 3) mutex_lock(m[b]);     // always upwards: no deadlock
+                n[a]++;
+                if (b < 3) mutex_unlock(m[b]);
+                mutex_unlock(m[a]);
+            }
+            done++;
+            while (!leave) sleep_ms(1);
+        }));
+    CHECK(wait_until([&] { return done == kThreads; }, 20000));
+    for (int i = 0; i < kThreads; i++) {
+        const auto t = ks::handle_as<ks::KThread>(hs[static_cast<size_t>(i)]);
+        CHECK_EQ(t->prio, prios[i]);
+        CHECK_EQ(t->base_prio, prios[i]);
+        CHECK(!t->lock_owner);
+        CHECK_EQ(GetThreadPriority(static_cast<HANDLE>(t->host_handle)), ks::sched_host_priority(prios[i]));
+    }
+    leave = true;
+    for (uint32_t h : hs) join_guest(test, h);
+    CHECK_EQ(n[0] + n[1] + n[2], static_cast<uint64_t>(kThreads) * kIters);
+    CHECK_EQ(g_guest_errors.load(), 0);
+    end();
+}

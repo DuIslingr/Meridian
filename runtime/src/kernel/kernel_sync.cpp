@@ -72,6 +72,83 @@ KThread* pick_best(std::vector<KThread*>& v, uint64_t KThread::*field, uint64_t 
     return best;
 }
 
+// Priority inheritance, the console's rule: a thread that holds a mutex runs at the priority of the most important thread waiting for it
+// until it lets go, and lends that on when it waits for a mutex itself. Without it a background thread that holds a lock can be kept off
+// its processor by threads of middling priority while the main thread waits for the lock.
+// [kernel] priority_inheritance (env NXRT_KERNEL_PRIORITY_INHERITANCE, default on).
+
+// The host priority t should have now.
+int wanted_host_priority(const KThread& t) {
+    if (t.aged.load(std::memory_order_seq_cst)) return THREAD_PRIORITY_TIME_CRITICAL;
+    return sched_host_priority(__atomic_load_n(&t.prio, __ATOMIC_SEQ_CST));
+}
+
+// The calling thread's own priority went down while it held g_k. Lowered there and then, the host could take the processor from it with the
+// lock held and every other thread waiting for that; so it does it once the lock is free. Declared before the Guard, which ends first.
+thread_local bool g_lower_self = false;
+struct LowerSelf {
+    ~LowerSelf() {
+        if (!g_lower_self) return;
+        g_lower_self = false;
+        KThread* me = current_thread();
+        if (!me || !me->host_handle) return;
+        // Another thread may lend it a priority meanwhile (with g_k held, the value before the host call): look again after each call, so
+        // the last call made is always one for the value in force.
+        for (int p = wanted_host_priority(*me);;) {
+            SetThreadPriority(static_cast<HANDLE>(me->host_handle), p);
+            const int now = wanted_host_priority(*me);
+            if (now == p) break;
+            p = now;
+        }
+    }
+};
+
+// Works out t's priority again from its own and its waiters', and goes on to the thread t itself waits for. g_k held.
+void restore_priority(KThread* t) {
+    while (t) {
+        int p = t->base_prio;
+        for (const KThread* w : g_mutex_waiters)
+            if (w->lock_owner == t) p = std::min(p, w->prio);
+        const int old = t->prio;
+        if (p == old) return;
+        __atomic_store_n(&t->prio, p, __ATOMIC_SEQ_CST);
+        if (t->host_handle && !t->exited && !t->aged.load(std::memory_order_relaxed)) {
+            const int band = sched_host_priority(p);
+            if (band != sched_host_priority(old)) {
+                if (p > old && t == current_thread()) g_lower_self = true;
+                else SetThreadPriority(static_cast<HANDLE>(t->host_handle), band);
+            }
+        }
+        t = t->lock_owner;
+    }
+}
+
+bool inheritance_on() {      // first called before g_k is taken (config reads log)
+    static const bool on = config_get_bool("kernel", "priority_inheritance", true);
+    return on;
+}
+
+// w joins the waiters of the mutex that the thread with this handle holds. g_k held.
+void add_mutex_waiter(KThread& w, uint32_t owner) {
+    w.lock_owner = nullptr;
+    g_mutex_waiters.push_back(&w);
+    if (!inheritance_on()) return;
+    const auto o = handle_as<KThread>(owner);
+    // The pointer stays good: a thread object lives until its thread has ended, and that takes it out of here (thread_mark_exited).
+    if (!o || o->exited || o.get() == &w) return;
+    w.lock_owner = o.get();
+    if (w.prio < o->prio) restore_priority(o.get());
+}
+
+void remove_mutex_waiter(KThread& w) {
+    const auto it = std::find(g_mutex_waiters.begin(), g_mutex_waiters.end(), &w);
+    if (it == g_mutex_waiters.end()) return;
+    g_mutex_waiters.erase(it);
+    KThread* const owner = w.lock_owner;
+    w.lock_owner = nullptr;
+    if (owner && owner->prio < owner->base_prio) restore_priority(owner);
+}
+
 // Hands the mutex word at addr to its best waiter (or clears it). False: the word is not there any more; a waiter gets that as its answer
 // too. g_k held.
 bool unlock_mutex(uint64_t addr) {
@@ -79,8 +156,11 @@ bool unlock_mutex(uint64_t addr) {
     if (!next) return store32(addr, 0);
     int more = 0;
     for (KThread* t : g_mutex_waiters)
-        if (t != next && t->wait_mutex == addr) more++;
-    remove_from(g_mutex_waiters, next);
+        if (t != next && t->wait_mutex == addr) {
+            more++;
+            if (inheritance_on()) t->lock_owner = next;        // the best of them, so nothing it would have to be lent now
+        }
+    remove_mutex_waiter(*next);
     const bool there = store32(addr, next->wait_tag | (more ? kHandleWaitMask : 0));
     wake_thread(*next, there ? kOk : kInvalidCurrentMemory);
     return there;
@@ -324,9 +404,29 @@ void wake_thread(KThread& t, uint32_t result) {
     WakeConditionVariable(thread_cv(t));
 }
 
+void set_base_priority(KThread& t, int prio) {
+    LowerSelf ls;
+    Guard g;
+    t.base_prio = prio;
+    restore_priority(&t);
+}
+
+void apply_host_priority(KThread& t) {
+    Guard g;
+    if (t.host_handle && !t.exited) SetThreadPriority(static_cast<HANDLE>(t.host_handle), wanted_host_priority(t));
+}
+
+void set_aged(KThread& t, bool aged) {
+    Guard g;
+    t.aged = aged;
+    if (t.host_handle && !t.exited) SetThreadPriority(static_cast<HANDLE>(t.host_handle), wanted_host_priority(t));
+}
+
 void thread_mark_exited(KThread& t) {
     Guard g;
     t.exited = true;
+    for (KThread* w : g_mutex_waiters)
+        if (w->lock_owner == &t) w->lock_owner = nullptr;      // it ended with the mutex held: nobody left to lend a priority to
     if (g_occ_on) occ_exit(t);
     for (KThread* w : g_sync_waiters) WakeConditionVariable(thread_cv(*w));
 }
@@ -398,6 +498,7 @@ uint32_t arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) {
     if (addr & 3) return kInvalidAddress;
     if (no_word(addr)) return kInvalidCurrentMemory;
     const WaitTuning& wt = wait_tuning();
+    inheritance_on();
     if (wt.lock_spin) {
         const int64_t end = qpc_now() + wt.lock_spin;
         uint32_t v = 0;
@@ -415,7 +516,7 @@ uint32_t arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) {
     me.wait_result = 0;
     me.wait_mutex = addr;
     me.wait_tag = tag;
-    g_mutex_waiters.push_back(&me);
+    add_mutex_waiter(me, owner);
     block_on_wake(me, -1, 1);
     return me.wait_result;
 }
@@ -423,6 +524,8 @@ uint32_t arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) {
 uint32_t arbitrate_unlock(uint64_t addr) {
     if (addr & 3) return kInvalidAddress;
     if (no_word(addr)) return kInvalidCurrentMemory;
+    inheritance_on();
+    LowerSelf ls;
     Guard g;
     return unlock_mutex(addr) ? kOk : kInvalidCurrentMemory;
 }
@@ -431,6 +534,8 @@ uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64
     if (mutex & 3 || key & 3) return kInvalidAddress;
     if (no_word(mutex) || no_word(key)) return kInvalidCurrentMemory;
     wait_tuning();
+    inheritance_on();
+    LowerSelf ls;
     Guard g;
     KThread& me = self();
     // Like Horizon: the condition variable's "has waiters" word is written BEFORE the mutex is released. The SDK's Signal/Broadcast
@@ -451,7 +556,7 @@ uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64
         // Timed out (not handed the mutex): leave the condition variable or the mutex queue a signal moved us to, return without
         // the mutex (the SDK re-locks it itself: TimedWait -> InternalCriticalSection::Enter).
         remove_from(g_cv_waiters, &me);
-        remove_from(g_mutex_waiters, &me);
+        remove_mutex_waiter(me);
         // The key word is left alone, as on the console: only a signal clears it. A signal may have ended this wait already, and its thread
         // may have freed the object the word was in. A 1 left behind costs one signal that finds nobody.
         return kTimedOut;
@@ -523,6 +628,7 @@ void signal_system_event(uint64_t ev) {
 uint32_t signal_process_wide_key(uint64_t key, int32_t count) {
     if (key & 3) return kInvalidAddress;
     if (no_word(key)) return kInvalidCurrentMemory;
+    inheritance_on();
     Guard g;
     int n = 0;
     while (count <= 0 || n < count) {
@@ -538,7 +644,7 @@ uint32_t signal_process_wide_key(uint64_t key, int32_t count) {
             if (done == Cas::Other) continue;
             if (done == Cas::Gone) wake_thread(*t, kInvalidCurrentMemory);     // the mutex's page has gone since: the waiter gets the error
             else if (v == 0) wake_thread(*t);
-            else g_mutex_waiters.push_back(t);
+            else add_mutex_waiter(*t, v & ~kHandleWaitMask);
             break;
         }
     }

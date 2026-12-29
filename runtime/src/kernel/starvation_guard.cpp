@@ -37,6 +37,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "kernel_internal.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
@@ -280,8 +281,8 @@ void loop(Guard* g, int poll_ms, int need_polls) {
             HANDLE h = static_cast<HANDLE>(t->host_handle);
             if (s.boosted) {                                    // boosted: keep it for boost_polls polls, then back to its band
                 if (++s.boost_polls >= boost_polls) {
+                    detail::set_aged(*t, false);
                     sched_apply(*t);                            // its band, and under strict its own processor again
-                    t->aged = false;
                     s.boosted = false;
                     s.ready_polls = 0;
                 }
@@ -293,8 +294,7 @@ void loop(Guard* g, int poll_ms, int need_polls) {
                     SetThreadAffinityMask(h, static_cast<DWORD_PTR>(si.pool));
                     t->host_affinity.store(si.pool, std::memory_order_relaxed);
                 }
-                SetThreadPriority(h, THREAD_PRIORITY_TIME_CRITICAL);
-                t->aged = true;                                 // its yields keep the processor while it is aged
+                detail::set_aged(*t, true);                     // top priority, and its yields keep the processor while it is aged
                 s.boosted = true;
                 s.boost_polls = 0;
                 const uint64_t n = ++g->boosts;

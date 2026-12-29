@@ -21,6 +21,10 @@ extern SRWLOCK g_k;                      // the "kernel lock": wait queues and w
 // kind (for [kernel] wait_stats): 0 WaitForAddress, 1 ArbitrateLock, 2 WaitProcessWideKeyAtomic.
 bool block_on_wake(KThread& t, int64_t timeout_ns, int kind = 0);
 void wake_thread(KThread& t, uint32_t result = 0);   // g_k held
+void set_base_priority(KThread& t, int prio);        // svcSetThreadPriority: a priority lent by a waiter stays in force (kernel_sync.cpp)
+// Gives the host thread the priority t.prio stands for, or the top one while the starvation guard has it aged. The one place that sets it.
+void apply_host_priority(KThread& t);
+void set_aged(KThread& t, bool aged);
 void park_if_paused(KThread& t);                     // the calling thread stops here while svcSetThreadActivity has it paused
 uint32_t set_paused(KThread& t, bool pause);         // result code
 // The set_blocked_hook function when the calling thread is the one it names, else null (kernel_sync.cpp).

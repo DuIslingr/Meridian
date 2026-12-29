@@ -109,7 +109,7 @@ uint32_t thread_create(const ThreadParams& p) {
     t->entry = p.entry;
     t->arg = p.arg;
     t->stack_top = p.stack_top;
-    t->prio = p.prio;
+    t->prio = t->base_prio = p.prio;
     int core = p.core == -2 ? services::profile().main_thread_core : p.core;      // -2: the process's default core
     const int top = app_core_count() - 1;
     t->ideal_core = core > top ? top : core;             // Switch 1: the fourth (system) core maps onto core 2
@@ -260,8 +260,7 @@ uint64_t thread_count_running() {
 
 bool thread_set_priority(KThread& t, int hos_prio) {
     if (hos_prio < 0 || hos_prio > 63) return false;
-    t.prio = hos_prio;
-    sched_apply(t);
+    detail::set_base_priority(t, hos_prio);
     return true;
 }
 

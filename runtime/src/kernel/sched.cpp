@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "kernel_internal.h"
 #include "nxrt/config.h"
 #include "nxrt/game.h"
 #include "nxrt/kernel.h"
@@ -428,7 +429,7 @@ void sched_apply(KThread& t) {
         SetThreadPriorityBoost(h, TRUE);            // Windows' dynamic boost off
         t.host_affinity.store(m, std::memory_order_relaxed);
     }
-    SetThreadPriority(h, sched_host_priority(t.prio));
+    detail::apply_host_priority(t);
 }
 
 }  // namespace nxrt::kernel

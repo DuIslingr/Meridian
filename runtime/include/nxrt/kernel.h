@@ -108,7 +108,9 @@ struct KThread : KObject {
     uint64_t tls = 0;                   // TLS region (TPIDRRO_EL0), 0x200 bytes; +0x1F0 holds the thread pointer (nn::os convention)
     uint64_t tp_block = 0;              // static TLS block (TPIDR_EL0 points here)
     uint64_t entry = 0, arg = 0, stack_top = 0;
-    int prio = 44;                      // HOS priority 0 (highest) .. 63; applications use 28..59 (nn::os 0..31 = prio - 28)
+    int prio = 44;                      // HOS priority 0 (highest) .. 63; applications use 28..59 (nn::os 0..31 = prio - 28): the one in force
+    int base_prio = 44;                 // the one the game gave it. prio is higher while a more important thread waits for a mutex this one holds
+    KThread* lock_owner = nullptr;      // while it waits for a guest mutex: the thread that holds it. All three written under the kernel lock
     int ideal_core = 0;                 // console core 0..2 the thread prefers (-1 none)
     uint64_t core_mask = 1;             // console cores the thread may run on (bit n = core n)
     void* host_handle = nullptr;        // Win32 thread handle (owned by the thread object)
