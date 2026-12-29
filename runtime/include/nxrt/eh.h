@@ -131,6 +131,7 @@ void legacy_resume(::Ctx* c);
 
 // ---- catch frames ------------------------------------------------------------------------------------------------------------
 // nx_catch_call (ctx.h) is defined in src/eh/catch_call.cpp on top of these; they are exposed for tests and diagnostics.
+void jump_back(::Ctx* c, uint64_t addr);           // a guest longjmp to addr: does not return when addr lies behind a setjmp call still running
 size_t catch_frame_depth();                       // catch frames live on the calling thread
 
 // ---- terminate and diagnostics -----------------------------------------------------------------------------------------------

@@ -107,6 +107,7 @@ nxrt_lift_case(20_eh_hier SRC "${PR}/20_eh_hier.cpp" EXPECT native SITES)
 nxrt_lift_case(21_eh_ptr SRC "${PR}/21_eh_ptr.cpp" EXPECT native SITES)
 nxrt_lift_case(22_eh_rethrow_nested SRC "${PR}/22_eh_rethrow_nested.cpp" EXPECT native SITES)
 nxrt_lift_case(23_eh_catchall_misc SRC "${PR}/23_eh_catchall_misc.cpp" EXPECT native SITES)
+nxrt_lift_case(27_longjmp SRC "${PR}/27_longjmp.cpp" EXPECT native SITES)
 nxrt_lift_case(26_eh_threads SRC "${PR}/26_eh_threads.cpp" EXPECT native SITES THREADS 8)
 nxrt_lift_case(24_eh_term_uncaught SRC "${PR}/24_eh_term_uncaught.cpp" EXPECT native SITES TERMINATE
                FRAMES "terminate_thrower,terminate_depth3,terminate_depth2,terminate_depth1,test_main"

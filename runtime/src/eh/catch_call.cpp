@@ -7,10 +7,12 @@
 #include "eh_internal.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/eh.h"
+#include "nxrt/nxmodule.h"
 
 extern "C" void nx_catch_call(Ctx* c, void (*body)(Ctx*, uint64_t)) {
     using namespace nxrt::eh::detail;
     CatchRec rec;
+    rec.body = body;
     rec.cfa = c->x[31];
     catch_stack().push_back(&rec);
     // State that dispatch_call / host_import set up and restore on the way out; a longjmp skips that, so put it back by hand.
@@ -24,7 +26,7 @@ extern "C" void nx_catch_call(Ctx* c, void (*body)(Ctx*, uint64_t)) {
             body(c, pad);
             break;
         }
-        pad = rec.pad;                                   // landed here by an exception
+        pad = rec.pad;                                   // landed here by an exception or a longjmp
         nxrt::hle_restore_current(saved_hle);
         c->in_import = saved_in_import;
         c->import_from = saved_import_from;
@@ -34,3 +36,32 @@ extern "C" void nx_catch_call(Ctx* c, void (*body)(Ctx*, uint64_t)) {
     for (size_t i = st.size(); i-- > 0;)
         if (st[i] == &rec) { st.resize(i); break; }
 }
+
+namespace nxrt::eh {
+
+// A guest longjmp: it has put back the registers, and jumps to the instruction behind a setjmp call. The lifter made that address a pad of the
+// function that called setjmp and enters the function through nx_catch_call. Its frame is the innermost one of that function that holds the
+// guest's stack pointer. Returns when the address is no such place, or the function has returned already.
+void jump_back(Ctx* c, uint64_t addr) {
+    void (*body)(Ctx*, uint64_t) = nullptr;
+    if (const NxModule* m = nxmodule_at(addr)) {
+        int lo = 0, hi = m->nresume - 1;
+        while (lo <= hi) {
+            const int mid = (lo + hi) / 2;
+            if (m->resume[mid].pad == addr) { body = m->resume[mid].fn; break; }
+            if (m->resume[mid].pad < addr) lo = mid + 1; else hi = mid - 1;
+        }
+    }
+    if (!body) return;
+    auto& stack = detail::catch_stack();
+    for (size_t i = stack.size(); i-- > 0;) {
+        if (stack[i]->cfa <= c->x[31] || stack[i]->body != body) continue;
+        detail::CatchRec* rec = stack[i];
+        rec->pad = addr;
+        rec->landed = true;
+        stack.resize(i + 1);
+        longjmp(rec->jb, 1);
+    }
+}
+
+}  // namespace nxrt::eh

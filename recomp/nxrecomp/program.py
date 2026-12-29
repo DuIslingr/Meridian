@@ -13,6 +13,7 @@ Generated files, in <outdir>:
     c_<NNN>.cpp   the lifted functions (shards)        funcs.h     declarations of every f_<addr> / u_<addr>
     module_<name>.cpp   function table, dynamic symbols, resume table, unwind tables  (the NxModule)
 """
+import array
 import bisect
 import collections
 import multiprocessing
@@ -125,6 +126,10 @@ def dynimm_stmt(w, pc):
 
 
 # ---------------------------------------------------------------------------------------------------- Env
+SETJMP_NAMES = {'setjmp', '_setjmp', '__setjmp', 'sigsetjmp', '__sigsetjmp'}
+LONGJMP_NAMES = {'longjmp', '_longjmp', '__longjmp', 'siglongjmp'}
+
+
 class Env:
     """Per-module lifting state: the image, function extents, imports (PLT), jump tables, landing pads."""
 
@@ -152,6 +157,7 @@ class Env:
         self.catchers = set()         # entries of functions entered through nx_catch_call
         self.eh_starts = set()        # entries of functions that have an LSDA
         self._syms = None
+        self._longjmps = None
 
     # ---- words
     def word(self, addr):
@@ -264,10 +270,38 @@ class Env:
                     a = nxt
                 if has_catch and not self._terminate_pad(pad):
                     catchers.add(entry)
+        self.eh_starts = starts
+        for call in self._setjmp_calls():      # a function that calls setjmp is entered again behind the call, like one with a catch
+            pads.add(call + 4)
+            catchers.add(self.starts[bisect.bisect_right(self.starts, call) - 1])
         self.pads = sorted(pads)
         self.catchers = catchers
-        self.eh_starts = starts
         return fdes
+
+    def _setjmp_calls(self):
+        """Addresses of the `bl` instructions that call setjmp, through the PLT or directly."""
+        syms = self.img.symbols()
+        own = {self.base + self.img.sym_value(s[4]) if self.img.symtab_is_dynamic else s[4] for s in syms if s[3] and s[0] in SETJMP_NAMES}
+        if not own and not any(s[0] in SETJMP_NAMES for s in syms):
+            return []
+        text = self.img.mem[self.text_lo - self.base:self.text_hi - self.base]
+        out, known = [], {}
+        for i, w in enumerate(array.array('I', bytes(text[:len(text) & ~3]))):
+            if w >> 26 != 0x25:
+                continue
+            a = self.text_lo + 4 * i
+            t = a + sext(w & 0x3ffffff, 26) * 4
+            if t not in known:
+                known[t] = t in own or self.plt_symbol(t) in SETJMP_NAMES
+            if known[t]:
+                out.append(a)
+        return out
+
+    def is_longjmp(self, entry):
+        if self._longjmps is None:
+            self._longjmps = {self.base + self.img.sym_value(s[4]) if self.img.symtab_is_dynamic else s[4]
+                              for s in self.img.symbols() if s[3] and s[0] in LONGJMP_NAMES}
+        return entry in self._longjmps
 
     def _terminate_pad(self, pad):
         """A catch(...) pad that only calls __clang_call_terminate (a noexcept boundary): bl __cxa_begin_catch; bl terminate."""

@@ -14,6 +14,7 @@ namespace nxrt::eh::detail {
 // and longjmps to jb; nx_catch_call then calls body(c, pad).
 struct CatchRec {
     jmp_buf jb;
+    void (*body)(Ctx*, uint64_t) = nullptr;
     uint64_t cfa = 0;              // guest SP at entry of the function = its CFA
     volatile uint64_t pad = 0;
     volatile bool landed = false;  // set by the unwinder right before the longjmp

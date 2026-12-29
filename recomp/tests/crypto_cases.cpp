@@ -11,7 +11,7 @@ extern "C" uint64_t nx_ex_gen[NX_EX_SLOTS];
 extern "C" void guest_unimpl(uint64_t, uint32_t insn, const char*) { ++g_failures; printf("FAIL %08x is not translated\n", insn); }
 #include "crypto_steps.inc"
 
-enum Op { kSm4eKey, kSm4e, kSha512h, kSha512h2, kSha512su0, kSha512su1, kEor3, kBcax, kXar, kRax1, kFdiv, kFrintx, kFmul, kReadFpsr, kWriteFpsr, kOps };
+enum Op { kSm4eKey, kSm4e, kSha512h, kSha512h2, kSha512su0, kSha512su1, kEor3, kBcax, kXar, kRax1, kFdiv, kFrintx, kFrinti, kFmul, kReadFpsr, kWriteFpsr, kOps };
 [[maybe_unused]] static const struct { uint32_t word; const char* text; } kWords[] = {
     {0xce62c820, "sm4ekey v0.4s, v1.4s, v2.4s"},
     {0xcec08420, "sm4e v0.4s, v1.4s"},
@@ -25,6 +25,7 @@ enum Op { kSm4eKey, kSm4e, kSha512h, kSha512h2, kSha512su0, kSha512su1, kEor3, k
     {0xce628c20, "rax1 v0.2d, v1.2d, v2.2d"},
     {0x1e621820, "fdiv d0, d1, d2"},
     {0x1e674020, "frintx d0, d1"},
+    {0x1e67c020, "frinti d0, d1"},
     {0x1e620820, "fmul d0, d1, d2"},
     {0xd53b4420, "mrs x0, fpsr"},
     {0xd51b4421, "msr fpsr, x1"},
@@ -134,6 +135,7 @@ static void fpsr() {
     expect("overflow", flags(kFmul, 1e300, 1e300), 0x14);
     expect("underflow", flags(kFmul, 1e-200, 1e-200), 0x18);
     expect("frintx 1.5 is inexact", flags(kFrintx, 1.5, 0), 0x10);
+    expect("frinti says nothing", flags(kFrinti, 1.5, 0), 0);
     expect("frintx 2 is exact", flags(kFrintx, 2, 0), 0);
 #endif
     g_ctx.x[1] = ~0ull;                                  // what is written comes back, in the bits there are

@@ -2,6 +2,7 @@
 // Function table + HLE thunks. Pattern from smo-recomp runtime/core/hostrt.c (open-addressing hash, hostfn thunks) and
 // SuperMarioWonderRecomp runtime/src/loader.cpp (thunks, logging stub for unknown imports).
 #include "nxrt/dispatch.h"
+#include "nxrt/eh.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -610,6 +611,7 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
         t_hle_name = saved;
         return;
     }
+    eh::jump_back(c, addr);
     trap("indirect call to an address that is not a known function", addr);
 }
 

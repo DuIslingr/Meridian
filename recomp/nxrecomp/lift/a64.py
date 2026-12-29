@@ -214,6 +214,8 @@ class Fn:
             if opc == 2:
                 if rn < 30:                              # a branch to Xn that says it is a return: it leaves for there. (31: RETAA / RETAB)
                     return '{ call_indirect(c, %s); return; }' % X(rn)
+                if self.env.is_longjmp(self.entry):      # x30 is where setjmp returned, not the caller (runtime eh/catch_call.cpp)
+                    return '{ call_indirect(c, c->x[30]); return; }'
                 return 'return;'
             if opc == 1:
                 return '{ uint64_t t = %s; c->x[30] = 0x%xULL; call_indirect(c, t); }' % (X(rn), pc + 4)
@@ -677,7 +679,7 @@ class Fn:
                     return '{ %s t = %s(%s); %s }' % (tt, 'fp_s2d' if op == 5 else 'fp_d2s', a, self.low(rd, op == 5))
                 # FRINTN (8) nearest-even, FRINTP (9) ceiling, FRINTM (10) floor, FRINTZ (11) towards zero,
                 # FRINTA (12) nearest ties away, FRINTX (14) and FRINTI (15) the current mode
-                frmode = {8: 5, 9: 3, 10: 2, 11: 4, 12: 1, 14: 0, 15: 0}.get(op)
+                frmode = {8: 5, 9: 3, 10: 2, 11: 4, 12: 1, 14: 0, 15: 6}.get(op)
                 if frmode is not None:
                     return setf('fp_frint%d(%s, %d)' % (nbits, a, frmode))
                 raise Unimpl('fp1')
@@ -802,7 +804,7 @@ class Fn:
                 # FRINTN (u0 a0 18), FRINTM (u0 a0 19), FRINTP (u0 a1 18), FRINTZ (u0 a1 19), FRINTA (u1 a0 18),
                 # FRINTX (u1 a0 19), FRINTI (u1 a1 19); modes as in fp_frint32 (fpexact.h)
                 frint = {(0, 0, 0x18): 5, (0, 0, 0x19): 2, (0, 1, 0x18): 3, (0, 1, 0x19): 4, (1, 0, 0x18): 1,
-                         (1, 0, 0x19): 0, (1, 1, 0x19): 0}.get((u, a, opc))
+                         (1, 0, 0x19): 0, (1, 1, 0x19): 6}.get((u, a, opc))
                 if frint is not None and not scalar:
                     return 'v_frint(%s, %s, %d, %d, %d);' % (V(rd), V(rn), frint, sz, fcount())
                 if op:
