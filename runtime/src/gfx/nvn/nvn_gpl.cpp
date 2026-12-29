@@ -170,6 +170,7 @@ struct FoKey {
     uint32_t color_format[8], color_count, depth_format, stencil_format, samples;
     uint8_t blend_enable[8], blend_src_rgb[8], blend_dst_rgb[8], blend_src_a[8], blend_dst_a[8], blend_op_rgb[8], blend_op_a[8], write_mask[8];
     uint8_t logic_op_enable, logic_op, alpha_to_coverage, pad[5];
+    uint32_t masked_samples, pad2;
 };
 
 std::string pre_key(const StageModules& sm, const ProgLayout& pl, const RasterKey& r) {
@@ -210,6 +211,7 @@ std::string fo_key(const GraphicsKey& key) {
     }
     k.depth_format = key.depth_format; k.stencil_format = key.stencil_format; k.samples = key.samples ? key.samples : 1;
     k.logic_op_enable = key.logic_op_enable; k.logic_op = key.logic_op; k.alpha_to_coverage = key.alpha_to_coverage;
+    k.masked_samples = key.masked_samples;
     return bytes_of('O', k);
 }
 
@@ -330,6 +332,8 @@ VkPipeline build_fo(const GraphicsKey& key) {
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(key.samples ? key.samples : 1);
     ms.alphaToCoverageEnable = key.alpha_to_coverage ? VK_TRUE : VK_FALSE;
+    const VkSampleMask written = ~key.masked_samples;
+    if (key.masked_samples) ms.pSampleMask = &written;
     VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = key.color_count;
     ri.pColorAttachmentFormats = cf;

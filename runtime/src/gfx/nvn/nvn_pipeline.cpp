@@ -1587,6 +1587,8 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(key.samples ? key.samples : 1);
     ms.alphaToCoverageEnable = key.alpha_to_coverage ? VK_TRUE : VK_FALSE;
+    const VkSampleMask written = ~key.masked_samples;
+    if (key.masked_samples) ms.pSampleMask = &written;
 
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.maxDepthBounds = 1.0f;
@@ -2084,8 +2086,8 @@ VkBuffer driver_constants_buffer(VkDeviceSize* range) {
         g_driver_const_made = true;
         if (device().create_buffer(65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gfx::MemoryUse::Upload, &g_driver_const, "nvn c0") == VK_SUCCESS) {
             std::memset(g_driver_const.mapped, 0, 65536);
-            // c[0]+0x610: maximum point size read by the agl vertex shaders (gl_PointSize = min(size, c0[0x610]))
-            const float max_point = 64.0f;
+            // c[0]+0x610: the largest point size, which vertex shaders hold gl_PointSize against (min(size, c0[0x610])). The console's own.
+            const float max_point = std::min(2047.9375f, device().properties().limits.pointSizeRange[1]);
             std::memcpy(static_cast<uint8_t*>(g_driver_const.mapped) + 0x610, &max_point, 4);
         }
     }

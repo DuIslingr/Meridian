@@ -72,7 +72,7 @@ SamplerData default_params() {
     SamplerData d{};   // zero, including the pad bytes
     d.min = NVN_MIN_FILTER_LINEAR;
     d.mag = NVN_MAG_FILTER_LINEAR;
-    d.ws = d.wt = d.wr = NVN_WRAP_MODE_CLAMP_TO_EDGE;
+    d.ws = d.wt = d.wr = NVN_WRAP_MODE_REPEAT;      // nvnSamplerBuilderSetDefaults writes 0x08110111 (NVN 21.4.4)
     d.cmode = NVN_COMPARE_MODE_NONE;
     d.cfunc = NVN_COMPARE_FUNC_LESS;
     d.reduction = NVN_SAMPLER_REDUCTION_AVERAGE;

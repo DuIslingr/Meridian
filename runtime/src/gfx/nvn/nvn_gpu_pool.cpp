@@ -2347,7 +2347,8 @@ void mirror_capture_update(VkCommandBuffer cb, uint64_t gpu_address, const void*
     if (last >= m.npages || !range_valid(m, first, last - first + 1)) return;   // not in the copy: its first use reads the pool
     const uint64_t end_off = poff + size;
     for_each_copy(m, poff, end_off, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
-        if (poff >= c_lo && end_off <= c_hi) vkCmdUpdateBuffer(cb, dst, poff - c_lo, size, data);
+        const uint64_t lo = std::max(poff, c_lo), hi = std::min(end_off, c_hi);      // a part of the copy may hold only one end of the range
+        if (lo < hi) vkCmdUpdateBuffer(cb, dst, lo - c_lo, hi - lo, static_cast<const uint8_t*>(data) + (lo - poff));
     });
 }
 

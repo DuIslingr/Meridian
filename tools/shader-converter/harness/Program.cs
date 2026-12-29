@@ -148,7 +148,7 @@ namespace SpirvHarness
             // GenerateCall (see docs/nvn/TRANSLATOR.md, "Failures"). Status "ok-retry" = translated by attempt 2.
             for (int attempt = 1; attempt <= (glsl || NoRetry ? 1 : 2); attempt++)
             {
-                StaticGpuAccessor gpu = new(code, constOff, constSize, stage, ctrl);
+                StaticGpuAccessor gpu = new(code, constOff, constSize, stage, ctrl) { DrawParametersFromBuiltIns = !compute };
                 TranslationFlags flags = (compute ? TranslationFlags.Compute : TranslationFlags.None) |
                                          (attempt == 2 || Debug ? TranslationFlags.DebugMode : TranslationFlags.None);
                 TranslationOptions options = new(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv, TargetApi.Vulkan, flags);

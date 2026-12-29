@@ -837,3 +837,196 @@ NXTEST(alpha_test_without_a_colour_target) {
     CHECK_EQ(cut, 1.0f);
     s.check_valid();
 }
+
+// ---- fixes of the 29 Dec 2026 comparison ------------------------------------------------------------------------------------------------------
+
+namespace {
+std::unique_ptr<Tex> make_multisampled(App& app, int samples) {
+    auto ms = std::make_unique<Tex>();
+    ms->obj = std::make_unique<NVNtexture>();
+    std::memset(ms->obj.get(), 0, sizeof(NVNtexture));
+    NVNtextureBuilder b;
+    app.api.nvnTextureBuilderSetDevice(&b, app.device.get());
+    app.api.nvnTextureBuilderSetDefaults(&b);
+    app.api.nvnTextureBuilderSetFlags(&b, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    app.api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_2D_MULTISAMPLE);
+    app.api.nvnTextureBuilderSetSize2D(&b, kW, kH);
+    app.api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+    app.api.nvnTextureBuilderSetSamples(&b, samples);
+    ms->pool = app.pool_main.get();
+    ms->offset = ms->pool->take(app.api.nvnTextureBuilderGetStorageSize(&b), std::max<size_t>(app.api.nvnTextureBuilderGetStorageAlignment(&b), 256));
+    app.api.nvnTextureBuilderSetStorage(&b, ms->pool->obj.get(), static_cast<ptrdiff_t>(ms->offset));
+    return app.api.nvnTextureInitialize(ms->obj.get(), &b) ? std::move(ms) : nullptr;
+}
+}  // namespace
+
+// The console's driver never switches the vertex stage off: a program without one, or none, leaves the bound shader.
+NXTEST(unbinding_the_vertex_stage_keeps_it) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    auto fs_only = s.app.make_program({synth("flat_color.frag")});
+    REQUIRE(fs_only != nullptr);
+    for (NVNprogram* other : {static_cast<NVNprogram*>(nullptr), fs_only.get()}) {
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        s.color(0, 1, 0, 1);
+        api.nvnCommandBufferBindProgram(s.c, other, NVN_SHADER_STAGE_VERTEX_BIT);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        CHECK_EQ(count_other(s.read(t->obj.get()), 0xff00ff00u), size_t{0});
+    }
+    s.check_valid();
+}
+
+// What is drawn between Pause and Resume is on the screen and not in the feedback buffer, and the capture goes on where it stopped.
+NXTEST(transform_feedback_pauses) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("attr.vert", "varying.frag"));
+    if (!s.app.dev->features().transform_feedback) { nxtest::skip("no transform feedback on this GPU"); return; }
+    auto& api = s.app.api;
+    struct V { float x, y, r, g, b, a; };
+    std::vector<V> v;
+    for (int k = 0; k < 3; ++k)
+        for (const auto& p : {std::make_pair(-1.f, -1.f), std::make_pair(3.f, -1.f), std::make_pair(-1.f, 3.f)})
+            v.push_back({p.first, p.second, k == 0 ? 1.f : 0.f, k == 1 ? 1.f : 0.f, k == 2 ? 1.f : 0.f, 1.f});
+    const App::Buf vb = s.app.make_buffer(v.size() * sizeof(V), v.data());
+    for (const bool other_place : {false, true}) {       // Pause and Resume name the section's own control block, or another one
+        const std::vector<float> zero(1024, 0.0f);
+        const App::Buf out = s.app.make_buffer(4096, zero.data()), control = s.app.make_buffer(256);
+        const uint64_t at = control.address + (other_place ? 64 : 0);
+        auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        NVNvertexAttribState a[2];
+        for (int i = 0; i < 2; ++i) {
+            api.nvnVertexAttribStateSetDefaults(&a[i]);
+            api.nvnVertexAttribStateSetFormat(&a[i], i ? NVN_FORMAT_RGBA32F : NVN_FORMAT_RG32F, i ? 8 : 0);
+        }
+        NVNvertexStreamState st;
+        api.nvnVertexStreamStateSetDefaults(&st);
+        api.nvnVertexStreamStateSetStride(&st, sizeof(V));
+        api.nvnCommandBufferBindVertexAttribState(s.c, 2, a);
+        api.nvnCommandBufferBindVertexStreamState(s.c, 1, &st);
+        api.nvnCommandBufferBindVertexBuffer(s.c, 0, vb.address, vb.size);
+        api.nvnCommandBufferBindTransformFeedbackBuffer(s.c, 0, out.address, out.size);
+        api.nvnCommandBufferBeginTransformFeedback(s.c, control.address);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        api.nvnCommandBufferPauseTransformFeedback(s.c, at);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 3, 3);
+        api.nvnCommandBufferResumeTransformFeedback(s.c, at);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 6, 3);
+        api.nvnCommandBufferEndTransformFeedback(s.c, control.address);
+        CHECK_EQ(count_other(s.read(t->obj.get()), 0xff00ff00u), size_t{0});      // only the middle one is on the screen
+        int found[3] = {};
+        for (size_t i = 0; i + 4 <= 1024; i += 4) {         // the one output, a vec4
+            float f[4];
+            std::memcpy(f, out.ptr + i * 4, sizeof f);
+            for (int k = 0; k < 3; ++k) found[k] += f[3] == 1.f && f[0] == (k == 0 ? 1.f : 0.f) && f[1] == (k == 1 ? 1.f : 0.f) && f[2] == (k == 2 ? 1.f : 0.f);
+        }
+        CHECK_EQ(found[0], 3);
+        CHECK_EQ(found[1], 0);
+        CHECK_EQ(found[2], 3);
+    }
+    s.check_valid();
+}
+
+// SetSampleMask: only the named samples of a multisampled target are written.
+NXTEST(sample_mask_limits_what_is_written) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto ms = make_multisampled(s.app, 4);
+    REQUIRE(ms != nullptr);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    for (const auto& [mask, want] : {std::make_pair(0x5, 0x80), std::make_pair(0x1, 0x40), std::make_pair(~0, 0xff), std::make_pair(0, 0)}) {
+        s.begin();
+        set_target(s.app, s.c, ms->obj.get(), nullptr, kW, kH);
+        NVNmultisampleState m;
+        api.nvnMultisampleStateSetDefaults(&m);
+        api.nvnMultisampleStateSetMultisampleEnable(&m, 1);
+        api.nvnMultisampleStateSetSamples(&m, 4);
+        api.nvnCommandBufferBindMultisampleState(s.c, &m);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        api.nvnCommandBufferSetSampleMask(s.c, mask);
+        s.color(1, 1, 1, 1);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        api.nvnCommandBufferSetSampleMask(s.c, ~0);
+        api.nvnCommandBufferDownsample(s.c, ms->obj.get(), t->obj.get());
+        const int red = static_cast<int>(texel(s.read(t->obj.get()), kW / 2, kH / 2) & 0xff);
+        CHECK_MSG(std::abs(red - want) <= 1, "mask " + std::to_string(mask) + ": " + std::to_string(red) + ", want " + std::to_string(want));
+    }
+    s.check_valid();
+}
+
+// Vulkan has no copy between a buffer and a multisampled image: left out, not sent on to the driver.
+NXTEST(copies_of_multisampled_textures_are_checked) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto a = make_multisampled(s.app, 4), b = make_multisampled(s.app, 4);
+    REQUIRE(a && b);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf buf = s.app.make_buffer(kW * kH * 16);
+    s.begin();
+    set_target(s.app, s.c, a->obj.get(), nullptr, kW, kH);
+    const float green[4] = {0, 1, 0, 1};
+    api.nvnCommandBufferClearColor(s.c, 0, green, NVN_CLEAR_COLOR_MASK_RGBA);
+    const NVNcopyRegion all{0, 0, 0, kW, kH, 1};
+    api.nvnCommandBufferCopyTextureToBuffer(s.c, a->obj.get(), nullptr, &all, buf.address, NVN_COPY_FLAGS_NONE);
+    api.nvnCommandBufferCopyBufferToTexture(s.c, buf.address, b->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+    api.nvnCommandBufferCopyTextureToTexture(s.c, a->obj.get(), nullptr, &all, t->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+    api.nvnCommandBufferCopyTextureToTexture(s.c, a->obj.get(), nullptr, &all, b->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);      // this one is fine
+    api.nvnCommandBufferDownsample(s.c, b->obj.get(), t->obj.get());
+    CHECK_EQ(count_other(s.read(t->obj.get()), 0xff00ff00u), size_t{0});
+    s.check_valid();
+}
+
+// gl_NumWorkGroups of a Switch 1 shader comes from the driver's constant buffer.
+NXTEST(compute_shaders_see_their_work_group_counts) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto prog = s.app.make_program({synth("counts.comp")});
+    REQUIRE(prog != nullptr);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf out = s.app.make_buffer(256);
+    std::memset(out.ptr, 0, out.size);
+    s.begin();
+    api.nvnCommandBufferBindProgram(s.c, prog.get(), NVN_SHADER_STAGE_COMPUTE_BIT);
+    api.nvnCommandBufferBindStorageBuffer(s.c, NVN_SHADER_STAGE_COMPUTE, 0, out.address, 256);
+    api.nvnCommandBufferDispatchCompute(s.c, 3, 4, 5);
+    s.app.end_and_submit(*s.cb);
+    s.app.finish();
+    uint32_t n[3];
+    std::memcpy(n, out.ptr, sizeof n);
+    CHECK_EQ(n[0], 3u);
+    CHECK_EQ(n[1], 4u);
+    CHECK_EQ(n[2], 5u);
+    s.check_valid();
+}
+
+// A game frees an object without finalizing it and its heap uses the first word: what is there is no object of ours any more.
+NXTEST(an_overwritten_object_names_nothing) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto p = s.app.make_program({synth("screen.vert"), synth("flat_color.frag")});
+    REQUIRE(p != nullptr);
+    alignas(16) unsigned char junk[256];
+    NVNprogram copy;
+    std::memcpy(&copy, p.get(), sizeof copy);
+    void* link = junk;
+    std::memset(junk, 0xdd, sizeof junk);
+    std::memcpy(&copy, &link, sizeof link);
+    s.app.api.nvnProgramFinalize(&copy);                 // released the foreign pointer before
+    for (unsigned char c : junk) CHECK_EQ(c, 0xdd);
+    CHECK(nxrt::nvn::be::host_of<nxrt::nvn::be::Program>(p.get()) != nullptr);
+}

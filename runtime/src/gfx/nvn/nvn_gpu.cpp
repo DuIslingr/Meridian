@@ -57,7 +57,9 @@ constexpr uint32_t kSlots = 72;                  // about six frames of submissi
                                                  // the GPU for a submission of a recent frame and the CPU cannot get frames ahead. 36 wrapped on XC2 NS2's
                                                  // heavy frames (texture streaming): slot.acquire waited 22 ms for the GPU in the middle of a replay
 constexpr uint32_t kGpMax = 8192;      // GPU pass profiler: timestamps per submission
-constexpr VkDeviceSize kUploadBytes = 16ull << 20;  // per slot; larger uploads get their own staging buffer (made and freed per submission: the
+constexpr VkDeviceSize kSlotUploadBytes = 2ull << 20;  // each slot's own; past it the slot borrows chunks of kUploadBytes. 16 MiB in each of the 72
+                                                    // slots were 1.1 GiB of mapped memory from the start, most of it never touched
+constexpr VkDeviceSize kUploadBytes = 16ull << 20;  // a shared chunk; larger uploads get their own staging buffer (made and freed per submission: the
                                                     // replay-time snapshots of [nvn] mirror_cpu_snapshot / snapshot_instances need 10-25 MiB a frame)
 
 // Live-count gauges of this file (leak monitor, nxrt/gauge.h).
@@ -440,21 +442,21 @@ bool create_slot(Slot& s) {
     vk_gauge_command_buffers().add(1);
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-    if (d.create_buffer(kUploadBytes, usage, gfx::MemoryUse::Upload, &s.upload, "nvn upload") != VK_SUCCESS) return false;
+    if (d.create_buffer(kSlotUploadBytes, usage, gfx::MemoryUse::Upload, &s.upload, "nvn upload") != VK_SUCCESS) return false;
     return true;
 }
 
 VkDescriptorPool new_dpool() {
     const VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u << 16},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u << 13},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u << 16},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u << 12},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1u << 10},
-        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1u << 10},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u << 13},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u << 11},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u << 13},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u << 10},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1u << 8},
+        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1u << 8},
     };
     VkDescriptorPoolCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    ci.maxSets = 1u << 14;
+    ci.maxSets = 1u << 11;          // a slot that needs more gets another pool (Frame::alloc_set); some drivers take a pool's whole memory at once
     ci.poolSizeCount = sizeof(sizes) / sizeof(sizes[0]);
     ci.pPoolSizes = sizes;
     VkDescriptorPool p = VK_NULL_HANDLE;
@@ -595,11 +597,18 @@ void wait_serial_blocking(uint64_t serial, Timeline which = Timeline::Render) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = present ? &g->present_timeline : &g->timeline;
     wi.pValues = &serial;
-    for (;;) {
+    for (int tries = 1;; ++tries) {
         if (g->dev->device_lost() || completed() >= serial) break;
         const VkResult r = vkWaitSemaphores(g->dev->device(), &wi, 2000000000ull);
         if (r == VK_SUCCESS) break;
-        if (r == VK_TIMEOUT) continue;
+        if (r == VK_TIMEOUT) {
+            if (tries == 5) NXLOG_W(kTag, "the graphics card has worked on submission %llu for 10 s", static_cast<unsigned long long>(serial));
+            if (tries < 60) continue;
+            // Two minutes: a driver that never reports the loss. Told like one, so that the player gets the report instead of a frozen window.
+            NXLOG_E(kTag, "the graphics card has not finished submission %llu in two minutes: taken as lost", static_cast<unsigned long long>(serial));
+            g->dev->note_device_lost(VK_ERROR_DEVICE_LOST, "nvn wait_serial_blocking(no answer)");
+            break;
+        }
         if (!g->dev->note_device_lost(r, "nvn wait_serial_blocking(vkWaitSemaphores)"))
             NXLOG_E(kTag, "vkWaitSemaphores failed (%d)", static_cast<int>(r));
         break;
@@ -721,7 +730,7 @@ UploadAlloc Frame::upload(VkDeviceSize size, VkDeviceSize align) {
     Slot& s = *static_cast<Slot*>(slot);
     if (align == 0) align = 16;
     VkDeviceSize off = (s.upload_off + align - 1) & ~(align - 1);
-    if (off + size <= kUploadBytes) {
+    if (off + size <= kSlotUploadBytes) {
         s.upload_off = off + size;
         UploadAlloc a;
         a.buffer = s.upload.buffer;

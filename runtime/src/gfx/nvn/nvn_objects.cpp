@@ -14,16 +14,16 @@ namespace nxrt::nvn::be {
 
 void bind_guest(void* guest, Obj* obj) {
     GuestHeader* h = static_cast<GuestHeader*>(guest);
-    Obj* old = (h->magic == kGuestMagic) ? h->host : nullptr;
+    Obj* old = (h->magic == guest_mark(h->host)) ? h->host : nullptr;
     h->host = obj;
     h->kind = static_cast<uint32_t>(obj->kind);
-    h->magic = kGuestMagic;
+    h->magic = guest_mark(obj);
     if (old) old->unref();
 }
 
 void unbind_guest(void* guest) {
     GuestHeader* h = static_cast<GuestHeader*>(guest);
-    Obj* old = (h->magic == kGuestMagic) ? h->host : nullptr;
+    Obj* old = (h->magic == guest_mark(h->host)) ? h->host : nullptr;
     h->host = nullptr;
     h->magic = 0;
     h->kind = 0;

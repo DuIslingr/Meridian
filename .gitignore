@@ -2,6 +2,7 @@
 build/
 build-*/
 obj/
+tools/shader-converter/**/bin/
 out/
 CMakeUserPresets.json
 __pycache__/

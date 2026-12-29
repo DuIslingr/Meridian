@@ -1166,6 +1166,7 @@ void poll_pads(uint64_t now) {
 
 // set while update_hook runs: keyboard_service stays out of it
 thread_local bool t_in_update = false;
+std::atomic<uint64_t> g_last_update_ms{0};      // GetTickCount64 of the game's last frame boundary (update_hook)
 
 void apply_pending_settings(uint64_t now) {
     G& st = g();
@@ -1227,6 +1228,7 @@ void apply_pending_settings(uint64_t now) {
 int update_hook(::Ctx*, uint64_t, void*) {
     G& st = g();
     ft::mark("main.update");
+    g_last_update_ms.store(GetTickCount64(), std::memory_order_relaxed);
     struct InUpdate {
         InUpdate() { t_in_update = true; }
         ~InUpdate() { t_in_update = false; }
@@ -1433,7 +1435,10 @@ void keyboard_service_at(uint64_t t) {
     G& st = g();
     if (!st.started) return;
     const bool swkbd = st.overlay && st.overlay->keyboard_open();
-    if (!swkbd && st.hook_update != 0) return;
+    // A game that makes no frames, in a long load or a hang: the window, its events and our menu go on from here after a quarter of a second.
+    const uint64_t updated = g_last_update_ms.load(std::memory_order_relaxed);
+    const bool stalled = updated && t > updated + 250;
+    if (!swkbd && !stalled && st.hook_update != 0) return;
     last_ms = t;
     const uint64_t now = now_ns();
     platform::pump_events();          // also headless (scripted runs): SDL's virtual pads update here
@@ -1481,6 +1486,11 @@ void keyboard_service_at(uint64_t t) {
             st.ext_menu_mask.store(mask, std::memory_order_relaxed);
         }
         rumble_pads(now);
+    }
+    static thread_local uint64_t again_ms = 0;
+    if (!swkbd && stalled && st.overlay && st.overlay->visible() && t - again_ms >= 33) {
+        again_ms = t;
+        nvn::present_last_frame_again();
     }
 }
 

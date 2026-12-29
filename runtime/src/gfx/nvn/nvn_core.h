@@ -66,20 +66,25 @@ private:
 };
 
 // ---- the guest side of a heavy object ------------------------------------------------------------------------------------
-constexpr uint32_t kGuestMagic = 0x4e585433;   // "NXT3"
 struct GuestHeader {
     Obj* host;
     uint32_t magic;
     uint32_t kind;
 };
 static_assert(sizeof(GuestHeader) == 16, "header layout");
+// The mark holds for one pointer. Memory that a game frees without finalizing the object, and whose first word its heap then uses, would name
+// something else behind a fixed mark. A copy of the object keeps both.
+inline uint32_t guest_mark(const Obj* host) {
+    const uint64_t p = reinterpret_cast<uint64_t>(host);
+    return 0x4e585433u ^ static_cast<uint32_t>(p >> 4) ^ static_cast<uint32_t>(p >> 36);      // "NXT3"
+}
 
 // The host object behind a guest object, or null when the guest memory does not hold one of this kind.
 template <class T>
 inline T* host_of(const void* guest) {
     if (!guest) return nullptr;
     const GuestHeader* h = static_cast<const GuestHeader*>(guest);
-    if (h->magic != kGuestMagic || h->kind != static_cast<uint32_t>(T::kKind) || !h->host) return nullptr;
+    if (h->magic != guest_mark(h->host) || h->kind != static_cast<uint32_t>(T::kKind) || !h->host) return nullptr;
     return static_cast<T*>(h->host);
 }
 // Installs obj (one reference is handed over to the guest object). An object that was there is released first.

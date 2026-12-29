@@ -279,9 +279,9 @@ NXTEST(defaults) {
     CHECK_EQ(static_cast<int>(mg), static_cast<int>(NVN_MAG_FILTER_LINEAR));
     NVNwrapMode ws = NVN_WRAP_MODE_LARGE, wt = NVN_WRAP_MODE_LARGE, wr = NVN_WRAP_MODE_LARGE;
     get_wrap(&b, &ws, &wt, &wr);
-    CHECK_EQ(static_cast<int>(ws), static_cast<int>(NVN_WRAP_MODE_CLAMP_TO_EDGE));
-    CHECK_EQ(static_cast<int>(wt), static_cast<int>(NVN_WRAP_MODE_CLAMP_TO_EDGE));
-    CHECK_EQ(static_cast<int>(wr), static_cast<int>(NVN_WRAP_MODE_CLAMP_TO_EDGE));
+    CHECK_EQ(static_cast<int>(ws), static_cast<int>(NVN_WRAP_MODE_REPEAT));
+    CHECK_EQ(static_cast<int>(wt), static_cast<int>(NVN_WRAP_MODE_REPEAT));
+    CHECK_EQ(static_cast<int>(wr), static_cast<int>(NVN_WRAP_MODE_REPEAT));
     float lo = -1, hi = -1;
     get_lodclamp(&b, &lo, &hi);
     CHECK_EQ(lo, 0.0f);
@@ -305,8 +305,8 @@ NXTEST(defaults) {
     CHECK_EQ(init(&s, &b), 1);
     NVNwrapMode sws = NVN_WRAP_MODE_LARGE, swt = NVN_WRAP_MODE_LARGE, swr = NVN_WRAP_MODE_LARGE;
     s_wrap(&s, &sws, &swt, &swr);
-    CHECK_EQ(static_cast<int>(sws), static_cast<int>(NVN_WRAP_MODE_CLAMP_TO_EDGE));
-    CHECK_EQ(static_cast<int>(swr), static_cast<int>(NVN_WRAP_MODE_CLAMP_TO_EDGE));
+    CHECK_EQ(static_cast<int>(sws), static_cast<int>(NVN_WRAP_MODE_REPEAT));
+    CHECK_EQ(static_cast<int>(swr), static_cast<int>(NVN_WRAP_MODE_REPEAT));
     s_minmag(&s, &mn, &mg);
     CHECK_EQ(static_cast<int>(mn), static_cast<int>(NVN_MIN_FILTER_LINEAR));
     s_compare(&s, &cm, &cf);

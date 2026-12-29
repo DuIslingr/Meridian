@@ -631,6 +631,7 @@ bool g_xfb_active = false;
 bool g_draw_xfb = false;
 bool g_pipe_xfb = false;             // the bound pipeline is a stream-out variant
 bool g_xfb_began = false;            // vkCmdBeginTransformFeedbackEXT is in effect in the open pass
+bool g_xfb_paused = false;            // between PauseTransformFeedback and Resume: draws are drawn, not captured
 bool g_xfb_have_counter = false;     // a counter buffer holds the bytes written so far: the next begin continues after them
 gfx::Buffer g_xfb_counter;
 // One byte counter per feedback control buffer (NVN's Begin/End/Draw take its address): slot * 16 bytes into g_xfb_counter. vkCmdEndTransformFeedbackEXT
@@ -4423,6 +4424,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     if (key.polygon_mode != VK_POLYGON_MODE_FILL && !device().features().fill_mode_non_solid) key.polygon_mode = VK_POLYGON_MODE_FILL;
     key.depth_clamp = S.depth_clamp && device().features().depth_clamp;
     key.alpha_to_coverage = S.ms.alpha_to_coverage && S.ms.enable ? 1 : 0;
+    if (P.samples > 1) key.masked_samples = ~S.sample_mask & ((1u << std::min<uint32_t>(P.samples, 16)) - 1);
     key.depth_neg_one = S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W ? 1 : 0;
     // Diagnostic (HANDOVER 33): the global-probe draw writes the list AND the stencil; mask its colour writes to tell which one
     // makes the black region. Only with NXRT_NVN_TEST_MASK0 set.
@@ -6673,6 +6675,7 @@ static int trace_attr_components(const uint8_t* p, int fmt, double out[4], const
     }
 }
 
+const uint8_t* cpu_view(uint64_t addr, uint64_t size);   // further down
 void do_draw_elements(const P_DrawElements& p) {
     count_primitives(p.mode, p.count, p.instance_count);
     VkPrimitiveTopology topo;
@@ -6755,7 +6758,10 @@ void do_draw_elements(const P_DrawElements& p) {
         // widen to 32 bit and/or convert the primitive
         static std::vector<uint8_t> raw;
         raw.resize(static_cast<size_t>(p.count) * isz);
-        guest_read(raw.data(), host_ptr(p.index_address), raw.size());
+        // Through cpu_view: indices a compute shader wrote may still be in the device copy.
+        const uint8_t* now = cpu_view(p.index_address, raw.size());
+        if (!now) log_once("index-convert-gpu", "indices that the CPU converts are in a range the GPU may still write: read as they are now");
+        guest_read(raw.data(), now ? now : host_ptr(p.index_address), raw.size());
         const uint8_t* src = raw.data();
         std::vector<uint32_t> in(p.count);
         for (uint32_t i = 0; i < p.count; ++i) {
@@ -6928,6 +6934,19 @@ void do_draw_indirect(const P_DrawIndirect& p) {
     counters().draws.fetch_add(1, std::memory_order_relaxed);
     g_pass_draws++;
     trace_snap_after_draw();
+}
+
+// PauseTransformFeedback names where the count goes; it is read back by the Resume (or the draw) that names the same place. 0: it stays.
+void xfb_count_moves_to(uint64_t control) {
+    if (!control || !g_xfb_have_counter || !g_xfb_counter) return;
+    const uint32_t from = g_xfb_cur, to = xfb_slot_for(control);
+    if (to == from) return;
+    end_pass();
+    const VkBufferCopy c = {static_cast<VkDeviceSize>(from) * kXfbSlotBytes, static_cast<VkDeviceSize>(to) * kXfbSlotBytes, kXfbSlotBytes};
+    vkCmdCopyBuffer(F->cb, g_xfb_counter.buffer, g_xfb_counter.buffer, 1, &c);
+    memory_barrier(F->cb);
+    g_xfb_slot_written[to] = true;
+    g_xfb_cur = to;
 }
 
 // DrawTransformFeedback(mode, control): draws what the feedback section begun with this control buffer wrote, as many vertices as it wrote
@@ -7186,6 +7205,10 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     TRACE("dispatch %u %u %u indirect %llx cs %s%s%s", x, y, z, static_cast<unsigned long long>(indirect), cs ? cs->hash.c_str() : "-",
           !cs && !g_cs_missing.empty() ? " missing " : "", !cs ? g_cs_missing.c_str() : "");
     if (!cs) return;
+    if (const uint32_t* most = device().properties().limits.maxComputeWorkGroupCount; !indirect && (x > most[0] || y > most[1] || z > most[2])) {
+        note_unsupported("a dispatch of more work groups than the graphics card takes");      // undefined in Vulkan, up to a lost device
+        return;
+    }
     const ShaderInfo* stages[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, cs};
     const ProgLayout* pl = prog_layout(stages);
     if (!pl) return;
@@ -7246,16 +7269,18 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     // constant words from 0x10 (control +0xa9), then the resource table, whose descriptor words stay 0: storage buffers are bound at their
     // exact address, so the translated code's base - (c[0] word & ~alignment) offset must see 0 there. Indirect counts are not known here.
     g_cs_c0 = UploadAlloc();
-    if (cs->control.nvn2 && std::any_of(cs->refl.bindings.begin(), cs->refl.bindings.end(),
+    // A Switch 1 shader finds the counts at 0x200 and nothing else there.
+    if (std::any_of(cs->refl.bindings.begin(), cs->refl.bindings.end(),
                                         [](const DescriptorBinding& b) { return b.used && b.nvn.source == NvnSource::DriverConstants; })) {
-        const VkDeviceSize n = std::max<VkDeviceSize>(0x400, (cs->control.c0_table_size + 0xffu) & ~0xffu);
+        const bool nvn2 = cs->control.nvn2;
+        const VkDeviceSize n = nvn2 ? std::max<VkDeviceSize>(0x400, (cs->control.c0_table_size + 0xffu) & ~0xffu) : 0x1000;
         g_cs_c0 = F->upload(n, std::max<VkDeviceSize>(device().properties().limits.minUniformBufferOffsetAlignment, 256));
         if (g_cs_c0) {
             std::memset(g_cs_c0.ptr, 0, static_cast<size_t>(n));
             const uint32_t groups[3] = {x, y, z};
-            std::memcpy(g_cs_c0.ptr + 4, groups, sizeof groups);
-            std::memcpy(g_cs_c0.ptr + 0x10, S.push_cmp, std::min<size_t>(4u * cs->control.c0_push_words, sizeof S.push_cmp));
-            if (indirect) log_once("cs-c0-indirect", "indirect dispatch of an NVN2 compute shader that reads c[0]: its work-group counts there read 0");
+            std::memcpy(g_cs_c0.ptr + (nvn2 ? 4 : 0x200), groups, sizeof groups);
+            if (nvn2) std::memcpy(g_cs_c0.ptr + 0x10, S.push_cmp, std::min<size_t>(4u * cs->control.c0_push_words, sizeof S.push_cmp));
+            if (indirect) log_once("cs-c0-indirect", "indirect dispatch of a compute shader that reads c[0]: its work-group counts there read 0");
         }
     }
     if (!bind_sets(*pl, VK_PIPELINE_BIND_POINT_COMPUTE)) {
@@ -8005,6 +8030,10 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         }
     }
     if (!t || !tex_gpu(t)) return;
+    if (tex_samples(t) > 1) {        // Vulkan has no such copy (the console lays the samples out as a larger picture)
+        note_unsupported(to_texture ? "CopyBufferToTexture into a multisampled texture" : "CopyTextureToBuffer of a multisampled texture");
+        return;
+    }
     end_pass();
     if (tex_scale(t) != 1.0f) {
         static int logged = 0;
@@ -8105,9 +8134,23 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     gstamp(to_texture ? "copy buffer->texture" : "copy texture->buffer");
 }
 
+// Between multisampled images Vulkan has only the plain copy: same samples, format and size, no mirroring.
+bool multisample_copy_ok(const P_CopyTexTex& p) {
+    if (tex_samples(p.src) <= 1 && tex_samples(p.dst) <= 1) return true;
+    if (tex_samples(p.src) != tex_samples(p.dst) || tex_vk_format(p.src) != tex_vk_format(p.dst)) return false;
+    if (p.flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_MIRROR_Z_BIT)) return false;
+    const auto size = [](Texture* t, const P_CopyRegion& r, bool has, const auto& view, bool has_view) {
+        if (has) return std::make_pair(r.w, r.h);
+        const VkExtent3D e = tex_extent(t, sub_of(view, has_view).level);
+        return std::make_pair(static_cast<int32_t>(e.width), static_cast<int32_t>(e.height));
+    };
+    return size(p.src, p.src_region, p.has_src_region, p.src_view, p.has_src_view) == size(p.dst, p.dst_region, p.has_dst_region, p.dst_view, p.has_dst_view);
+}
+
 void do_copy_texture_texture(const P_CopyTexTex& p) {
     Texture *s = p.src, *d = p.dst;
     if (!s || !d || !tex_gpu(s) || !tex_gpu(d)) return;
+    if (!multisample_copy_ok(p)) { note_unsupported("CopyTextureToTexture that scales, converts or changes the sample count of a multisampled texture"); return; }
     if (g_trace) {   // a colour target written outside a draw is invisible in the draw list otherwise
         char a[96], b[96];
         TRACE("copy texture %s -> %s", tex_desc(s, a, sizeof a), tex_desc(d, b, sizeof b));
@@ -8229,7 +8272,10 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
     } else if (b.ok) {
         gpu_wrote(gpu_addr, size, kWriteUpdate);
         vkCmdUpdateBuffer(F->cb, b.buffer, b.offset, size, data);
-        mirror_capture_update(F->cb, gpu_addr, data, size);   // [nvn] mirror_capture: the same bytes into the copy
+        // [nvn] mirror_capture: the same bytes into the copy. Bound for writing first, as the counter reports do: that brings the pages in and
+        // notes the write, so that a later fill of the copy, which the CPU does before the GPU has run this, does not put the old bytes back.
+        if (mirror_capture_on()) mirror_capture_bind(gpu_addr, size, true);
+        mirror_capture_update(F->cb, gpu_addr, data, size);
     } else {
         const VkBuffer dummy = dummy_buffer();
         if (!b.buffer || b.buffer == dummy) return;
@@ -8256,14 +8302,20 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
 }
 
 // ---- the interpreter ----------------------------------------------------------------------------------------------------------
+// Binding a program without a vertex shader, or no program at all, for the vertex stage leaves the one that is bound: the console's driver
+// switches the other stages off there, never this one (nvnCommandBufferBindProgram of NVN 21.4.4).
+bool keeps_vertex_stage(const P_BindProgram& p) {
+    return (p.stages & (1u << kVertex)) && !(p.program && (p.program->stage[kVertex] || (p.program->missing_stages & (1u << kVertex))));
+}
 // GState::missing_stages once `p` is bound.
 uint8_t missing_after(const P_BindProgram& p) {
-    const uint32_t stages = p.stages & 0x3fu;
+    uint32_t stages = p.stages & 0x3fu;
+    if (keeps_vertex_stage(p)) stages &= ~(1u << kVertex);
     return static_cast<uint8_t>((S.missing_stages & ~stages) | (p.program ? p.program->missing_stages & stages : 0u));
 }
 void apply_bind_program(const P_BindProgram& p) {
     for (int st = 0; st < 6; ++st)
-        if (p.stages & (1u << st)) S.stage[st] = p.program ? p.program->stage[st] : nullptr;
+        if ((p.stages & (1u << st)) && !(st == kVertex && keeps_vertex_stage(p))) S.stage[st] = p.program ? p.program->stage[st] : nullptr;
     S.missing_stages = missing_after(p);
     if (g_trace && (p.stages & (1u << kCompute))) {
         g_cs_missing = (p.program && !p.program->stage[kCompute]) ? std::string(p.program->missing) : std::string();
@@ -8467,7 +8519,7 @@ void run_list(const CmdList& list, int depth) {
                 bool same = check_same;
                 if (check_same) ++g_rs.binds;
                 for (int st = 0; st < 6; ++st) {
-                    if (p.stages & (1u << st)) {
+                    if ((p.stages & (1u << st)) && !(st == kVertex && keeps_vertex_stage(p))) {
                         const ShaderInfo* ns = p.program ? p.program->stage[st] : nullptr;
                         if (S.stage[st] != ns) { same = false; S.stage[st] = ns; }
                     }
@@ -9147,14 +9199,30 @@ void run_list(const CmdList& list, int depth) {
                     g_xfb_cur = xfb_slot_for(p.address);
                     g_xfb_slot_written[g_xfb_cur] = false;
                     g_xfb_active = true;
+                    g_xfb_paused = false;
                     g_xfb_have_counter = false;
                     g_dirty |= kPipe | kDesc;
                     xfb_rec_begin(p.address);
                 } else if (r.op() == Op::EndXfb) {
                     xfb_end_in_pass();
                     xfb_rec_end();
-                    g_xfb_active = false;
+                    g_xfb_active = g_xfb_paused = false;
                     g_xfb_have_counter = false;
+                    g_dirty |= kPipe | kDesc;
+                } else if (r.op() == Op::PauseXfb && g_xfb_active) {
+                    xfb_end_in_pass();
+                    xfb_count_moves_to(p.address);
+                    g_xfb_active = false;
+                    g_xfb_paused = true;
+                    g_dirty |= kPipe | kDesc;
+                } else if (r.op() == Op::ResumeXfb && g_xfb_paused) {
+                    end_pass();           // the count of the first part is read again: ordered behind its write
+                    if (p.address) {
+                        g_xfb_cur = xfb_slot_for(p.address);
+                        g_xfb_have_counter = g_xfb_slot_written[g_xfb_cur];
+                    }
+                    g_xfb_active = true;
+                    g_xfb_paused = false;
                     g_dirty |= kPipe | kDesc;
                 }
                 break;
@@ -9592,7 +9660,7 @@ void replay_shutdown() {
     if (g_hang_buf) device().destroy_buffer(g_hang_buf);
     g_hang_buf = gfx::Buffer();
     S.missing_stages = 0;
-    g_xfb_began = g_xfb_active = g_draw_xfb = g_xfb_have_counter = false;
+    g_xfb_began = g_xfb_active = g_xfb_paused = g_draw_xfb = g_xfb_have_counter = false;
     g_xfb_slot_of.clear();
     g_xfb_slot_next = g_xfb_cur = 0;
     std::memset(g_xfb_slot_written, 0, sizeof g_xfb_slot_written);

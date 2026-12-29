@@ -2586,6 +2586,7 @@ VkImageAspectFlags tex_aspect(Texture* t) {
 VkExtent3D tex_extent(Texture* t, uint32_t level) { return level_extent(shape_of(*t).base, level); }
 
 uint32_t tex_levels(Texture* t) { return t->levels; }
+uint32_t tex_samples(Texture* t) { return std::max<uint32_t>(1, shape_of(*t).samples); }
 
 uint32_t tex_layers(Texture* t) { return t->layers; }
 

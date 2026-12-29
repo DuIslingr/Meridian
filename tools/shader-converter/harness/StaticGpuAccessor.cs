@@ -206,7 +206,11 @@ namespace SpirvHarness
             return false;
         }
 
-        // NVN2: the runtime never writes the driver's c[0] draw parameters (0x640 base vertex, 0x644 base instance, 0x648 draw
+        // A load whose constant buffer is chosen at run time (an array of uniform blocks) is translated as a choice between these: c[1], the
+        // shader's constants, and c[3] to c[16], NVN's 14 uniform buffers. Without an answer every such load gave 0. Asked for such loads only.
+        public uint QueryConstantBufferUse() => 0x1FFFA;
+
+        // The runtime never writes the driver's c[0] draw parameters (0x640 base vertex, 0x644 base instance, 0x648 draw
         // index) but passes them to Vulkan, so Ryujinx's DrawParametersReplace reads them from the built-ins instead.
         public bool DrawParametersFromBuiltIns;
 
