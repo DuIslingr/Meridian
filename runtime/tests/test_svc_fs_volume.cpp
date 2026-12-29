@@ -18,6 +18,7 @@
 #include <fstream>
 
 #include "../src/services/fs_volume.h"
+#include "nxrt/log.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(svc_fs_volume)
@@ -330,6 +331,81 @@ NXTEST(journal_commit_reaches_the_disk_in_order) {
     for (const char* s : {"file f", "folder d", "folder e"}) CHECK_MSG(at(s) < decided, std::string(s) + " before the decision:\n" + all);
     for (const char* s : {"folder save", "folder d", "folder e", "folder gone"})
         CHECK_MSG(at(s, decided) < finished, std::string(s) + " before the end:\n" + all);
+}
+
+// Several saves committed as one: when one of them can't be written out, none of them changes.
+NXTEST(commit_of_several_saves_is_all_or_nothing) {
+    TempDir t("several");
+    auto a = std::make_shared<Volume>(t.root("a"), true, false, 0), b = std::make_shared<Volume>(t.root("b"), true, false, 0);
+    CHECK(put(*a, "/f", "a1"));
+    CHECK(put(*b, "/f", "b1"));
+    CHECK_EQ(Volume::commit_all({a, b, a}), 0u);                    // one of them named twice
+    const auto on_disk = [&](const char* leaf) {
+        std::ifstream in(t.p / leaf / "f", std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    CHECK_EQ(on_disk("a") + on_disk("b"), std::string("a1b1"));
+    CHECK(put(*a, "/f", "a2", false));
+    CHECK(put(*b, "/f", "b2", false));
+    // a folder where the change list has to go
+    const stdfs::path block = t.p / ("b.journal." + std::to_string(GetCurrentProcessId()));
+    stdfs::create_directories(block / "x");
+    CHECK(Volume::commit_all({a, b}) != 0u);
+    CHECK_EQ(on_disk("a") + on_disk("b"), std::string("a1b1"));
+    CHECK(!stdfs::exists(t.p / "a.commit") && !stdfs::exists(t.p / ("a.journal." + std::to_string(GetCurrentProcessId()))));
+    CHECK_EQ(read_all(*a, "/f"), std::string("a2"));                // the changes wait for the next commit
+    stdfs::remove_all(block);
+    CHECK_EQ(Volume::commit_all({b, a}), 0u);
+    CHECK_EQ(on_disk("a") + on_disk("b"), std::string("a2b2"));
+}
+
+// A commit while a file is open for writing, and one file opened twice: allowed, and the log says so.
+NXTEST(open_files_are_named_in_the_log) {
+    TempDir t("open");
+    static std::string log;
+    log.clear();
+    nxrt::log_set_sink([](nxrt::LogLevel l, const char* line, void*) { if (l == nxrt::LogLevel::Warn) log += std::string(line) + "\n"; }, nullptr);
+    Volume v(t.root("save"), true, false, 0);
+    CHECK(put(v, "/f", "x"));
+    CHECK(put(v, "/g", "y"));
+    CHECK_EQ(v.commit(), 0u);
+    std::shared_ptr<VFile> r1, r2, w;
+    CHECK_EQ(v.open_file("/f", kModeRead, &r1), 0u);
+    CHECK_EQ(v.open_file("/f", kModeRead, &r2), 0u);
+    CHECK_MSG(log.empty(), log);
+    CHECK_EQ(v.open_file("/f", kModeWrite, &w), 0u);
+    CHECK_MSG(log.find("/f is opened for writing while it is open for reading") != std::string::npos, log);
+    log.clear();
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_MSG(log.find("commit while /f is open for writing") != std::string::npos && log.find("/g") == std::string::npos, log);
+    w.reset();
+    log.clear();
+    CHECK(put(v, "/g", "z", false));
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_MSG(log.empty(), log);
+    nxrt::log_set_sink(nullptr, nullptr);
+}
+
+// The game may have the committed file open while it commits a new version: who has it open keeps the old one, the next to open gets the new.
+NXTEST(commit_over_a_file_that_is_being_read) {
+    TempDir t("reading");
+    Volume v(t.root("save"), true, false, 0);
+    CHECK(put(v, "/f", "old"));
+    CHECK_EQ(v.commit(), 0u);
+    std::shared_ptr<VFile> reader;
+    CHECK_EQ(v.open_file("/f", kModeRead, &reader), 0u);
+    CHECK(put(v, "/f", "new", false));
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(read_all(v, "/f"), std::string("new"));
+    char got[4] = {};
+    uint64_t n = 0;
+    CHECK_EQ(reader->read(0, got, 3, &n), 0u);
+    CHECK_EQ(std::string(got), std::string("old"));
+    reader.reset();
+    CHECK_EQ(v.commit(), 0u);
+    size_t beside = 0;                                          // the save and its work folder: nothing left over
+    for (const auto& e : stdfs::directory_iterator(t.p)) beside += e.path().filename() != "save";
+    CHECK_EQ(beside, 1u);
 }
 
 NXTEST(journal_crash_after_decision_rolls_forward) {

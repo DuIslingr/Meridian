@@ -109,6 +109,8 @@ std::string hex_of(const uint8_t* p, size_t n) {
     return s;
 }
 
+std::string attr_of_save(const std::string& key);       // the attribute a save was made with, in hex; empty: no such save
+
 // The folder name (relative, '/' separated) of a save: SaveDataType 0 System, 1 Account, 2 Bcat, 3 Device, 4 Temporary, 5 Cache, 6 SystemBcat.
 std::string save_key(const SaveAttr& a) {
     std::string k;
@@ -126,6 +128,12 @@ std::string save_key(const SaveAttr& a) {
         case 6: std::snprintf(b, sizeof b, "system/%016llx", static_cast<unsigned long long>(a.system_id)); k += b; break;
         case 2: k += "bcat"; break;
         default: std::snprintf(b, sizeof b, "temporary/%u", a.index); k += b; break;
+    }
+    // A user can have more than one save of a title: a rank (primary, secondary) and a number tell them apart, as the number does for cache
+    // storage. Both are 0 for nearly every title, and one made before they counted here stays where it is.
+    if (a.type == 1 && (a.rank || a.index) && attr_of_save(k).compare(66, 6, hex_of(a.raw + 33, 3)) != 0) {
+        std::snprintf(b, sizeof b, "-%u-%u", a.rank, a.index);
+        k += b;
     }
     return k;
 }
@@ -178,6 +186,11 @@ SaveMeta read_meta(const std::string& key) {
         m.ok = true;
     }
     return m;
+}
+std::string attr_of_save(const std::string& key) {
+    std::string s = read_meta(key).attr_hex;
+    s.resize(0x80, '-');
+    return s;
 }
 // True when the .meta file holds `m` (written to a temp file and renamed over it); false, logged, with the old file left as it was.
 bool write_meta(const std::string& key, const SaveMeta& m) {
@@ -384,25 +397,32 @@ std::shared_ptr<Service> make_file(std::shared_ptr<fs::VFile> f, const std::stri
     });
 }
 
+// How far a listing has been read. Two threads may read one at once: each entry goes to one of them.
+struct ReadPos {
+    std::mutex mu;
+    size_t at = 0;
+};
+
 std::shared_ptr<Service> make_dir(std::vector<fs::DirItem> items) {
     auto list = std::make_shared<std::vector<fs::DirItem>>(std::move(items));
-    auto pos = std::make_shared<size_t>(0);
+    auto pos = std::make_shared<ReadPos>();
     auto open = std::make_shared<OpenCount>(g_open_dirs);
     return make_iface("nn::fssrv::sf::IDirectory", [list, pos, open](Service& s) {
         s.add_cmd(0, "Read", [list, pos, open](Request& req, Response& rsp) -> uint32_t {
             const ipc::Buffer out = req.out_buf(0);
             const size_t cap = static_cast<size_t>(out.size / 0x310);
             size_t n = 0;
-            while (n < cap && *pos < list->size()) {
+            std::lock_guard<std::mutex> lk(pos->mu);
+            while (n < cap && pos->at < list->size()) {
                 uint8_t* e = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(out.addr)) + n * 0x310;
                 std::memset(e, 0, 0x310);
-                const fs::DirItem& it = (*list)[*pos];
+                const fs::DirItem& it = (*list)[pos->at];
                 std::memcpy(e, it.name.data(), std::min<size_t>(it.name.size(), 0x300));
                 e[0x304] = it.is_dir ? 0 : 1;
                 const int64_t sz = it.is_dir ? 0 : it.size;
                 std::memcpy(e + 0x308, &sz, 8);
                 n++;
-                (*pos)++;
+                pos->at++;
             }
             rsp.push<int64_t>(static_cast<int64_t>(n));
             return 0;
@@ -414,8 +434,15 @@ std::shared_ptr<Service> make_dir(std::vector<fs::DirItem> items) {
     });
 }
 
+struct FileSystemService : Service {
+    explicit FileSystemService(std::shared_ptr<Volume> v) : Service("nn::fssrv::sf::IFileSystem"), volume(std::move(v)) {}
+    const std::shared_ptr<Volume> volume;       // for a commit of several at once
+};
+
 std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string label) {
-    return make_iface("nn::fssrv::sf::IFileSystem", [v, label](Service& s) {
+    auto made = std::make_shared<FileSystemService>(v);
+    {
+        Service& s = *made;
         s.add_cmd(0, "CreateFile", [v](Request& req, Response&) -> uint32_t {
             PATH_OR_FAIL(p, 0);
             return v->create_file(p, req.arg<int64_t>(8));
@@ -520,7 +547,8 @@ std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string 
             rsp.out.insert(rsp.out.end(), 0xC0, uint8_t{0});
             return 0;
         });
-    });
+    }
+    return made;
 }
 
 // [fs] trace_reads = 1 (NXRT_FS_TRACE_READS, debug): log every storage read's offset and size. A run then maps back onto
@@ -814,27 +842,18 @@ std::shared_ptr<Service> make_device_operator() {
 }
 
 std::shared_ptr<Service> make_multi_commit() {
-    auto list = std::make_shared<std::vector<std::shared_ptr<Service>>>();
+    auto list = std::make_shared<std::vector<std::shared_ptr<Volume>>>();
     return make_iface("nn::fssrv::sf::IMultiCommitManager", [list](Service& s) {
         s.add_cmd(1, "Add", [list](Request& req, Response&) -> uint32_t {
-            if (req.in_services.empty() || !req.in_services[0]) {
+            const auto fsys = req.in_services.empty() ? nullptr : std::dynamic_pointer_cast<FileSystemService>(req.in_services[0]);
+            if (!fsys) {
                 NXLOG_W("fs", "multi-commit: a file system that does not exist was added");
                 return fs::rc::kInvalidArgument;      // not left out in silence: Commit would say yes without it
             }
-            list->push_back(req.in_services[0]);
+            list->push_back(fsys->volume);
             return 0;
         });
-        s.add_cmd(2, "Commit", [list](Request&, Response&) -> uint32_t {
-            // The file systems were added as objects; each one commits through its own Commit command.
-            for (auto& fsys : *list) {
-                ipc::Request r;
-                r.cmd = 10;
-                ipc::Response rr;
-                const uint32_t res = fsys->handle(r, rr);
-                if (res) return res;
-            }
-            return 0;
-        });
+        s.add_cmd(2, "Commit", [list](Request&, Response&) -> uint32_t { return Volume::commit_all(*list); });
     });
 }
 
@@ -888,13 +907,14 @@ std::shared_ptr<Service> make_info_reader(bool cache_only) {
         std::lock_guard<std::mutex> lk(st().mu);
         for (const std::string& k : *keys) st().ids[save_id_of(k)] = k;
     }
-    auto pos = std::make_shared<size_t>(0);
+    auto pos = std::make_shared<ReadPos>();
     return make_iface("nn::fssrv::sf::ISaveDataInfoReader", [keys, pos](Service& s) {
         s.add_cmd(0, "ReadSaveDataInfo", [keys, pos](Request& req, Response& rsp) -> uint32_t {
             const ipc::Buffer out = req.out_buf(0);
             const size_t cap = static_cast<size_t>(out.size / 0x60);
             size_t n = 0;
-            while (n < cap && *pos < keys->size()) fill_info(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(out.addr)) + 0x60 * n++, (*keys)[(*pos)++]);
+            std::lock_guard<std::mutex> lk(pos->mu);
+            while (n < cap && pos->at < keys->size()) fill_info(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(out.addr)) + 0x60 * n++, (*keys)[pos->at++]);
             rsp.push<int64_t>(static_cast<int64_t>(n));
             return 0;
         });

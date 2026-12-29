@@ -636,7 +636,36 @@ NXTEST(multi_commit_manager_opens) {
     // IMultiCommitManager::Add takes the file system as an object argument: the interface travels as a move handle
     Session mgr = s.sub(s.call(1200));
     REQUIRE(mgr.valid());
-    // (Add / Commit are exercised through the file system's own Commit: the manager only forwards)
-    CHECK(fsys.call(10).ok());
+    const uint32_t passed = nxrt::kernel::handle_add(nxrt::kernel::handle_get(fsys.handle()));     // the manager's copy, moved to it
+    CHECK(mgr.call(1, Args().hmove(passed)).ok());
+    CHECK(!stdfs::exists(f.save / "account" / "03000000000000000400000000000000" / "d"));
+    CHECK(mgr.call(2).ok());
     CHECK(stdfs::is_directory(f.save / "account" / "03000000000000000400000000000000" / "d"));
+}
+
+// A second save of the same user (its number or rank is not 0) is a save of its own; one from before the numbers counted is found again.
+NXTEST(saves_of_a_user_with_a_number_are_kept_apart) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto first = attr(1, 3, 4), second = attr(1, 3, 4, 2);
+    CHECK(create_save(s, first, 1 << 20, 1 << 18).ok());
+    CHECK_EQ(open_save(s, second).result, kTargetNotFound);
+    CHECK(create_save(s, second, 1 << 20, 1 << 18).ok());
+    const stdfs::path users = f.save / "account";
+    CHECK(stdfs::is_directory(users / "03000000000000000400000000000000"));
+    CHECK(stdfs::is_directory(users / "03000000000000000400000000000000-0-2"));
+    {
+        Session fsys = s.sub(open_save(s, second));
+        CHECK(fs_call_path(fsys, 2, "/two").ok());
+        CHECK(fsys.call(10).ok());
+    }
+    CHECK(!stdfs::exists(users / "03000000000000000400000000000000" / "two"));
+    // as an earlier version kept it: under the user's name alone
+    std::error_code ec;
+    stdfs::remove_all(users / "03000000000000000400000000000000", ec);
+    stdfs::rename(users / "03000000000000000400000000000000-0-2", users / "03000000000000000400000000000000", ec);
+    stdfs::rename(users / "03000000000000000400000000000000-0-2.meta", users / "03000000000000000400000000000000.meta", ec);
+    Session old = s.sub(open_save(s, second));
+    REQUIRE(old.valid());
+    CHECK_EQ(fs_call_path(old, 2, "/two").result, kPathExists);
 }

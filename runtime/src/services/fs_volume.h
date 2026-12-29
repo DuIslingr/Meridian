@@ -79,6 +79,9 @@ public:
     // Journalled volumes; a no-op for direct ones. Refused while a changed file has a part the host could not write (kNotEnoughSpace for a
     // full disk): the committed save stays as it is until that part is written or the file is deleted.
     uint32_t commit();
+    // Commits several saves as one: every one is written out in full before the first is decided, so a full disk or a torn file in one of
+    // them leaves all of them as they were. (Deciding is one rename each: only a crash between two of those can still part them.)
+    static uint32_t commit_all(std::vector<std::shared_ptr<Volume>> volumes);
     uint64_t used_bytes();                              // files in the visible tree
     uint64_t capacity() const { return capacity_; }
     void set_capacity(uint64_t c) { capacity_ = c; }

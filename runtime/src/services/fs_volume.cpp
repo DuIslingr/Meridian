@@ -125,13 +125,53 @@ private:
     std::atomic<bool> any_{false};
 };
 
+// The open files of a save. The console refuses a commit while one is open for writing, and the game's own SDK normally sees to that before
+// it asks. Nothing is refused here: a save that was good would be lost if a title does it all the same. The log says it.
+class OpenFiles {
+public:
+    void opened(const std::string& path, bool write) {
+        std::lock_guard<std::mutex> lk(mu_);
+        Count& c = m_[path];
+        if (write ? c.readers + c.writers > 0 : c.writers > 0)
+            note("%s is opened for %s while it is open for %s: what one writes the other may not see", path, write ? "writing" : "reading",
+                 c.writers ? "writing" : "reading");
+        (write ? c.writers : c.readers)++;
+    }
+    void closed(const std::string& path, bool write) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = m_.find(path);
+        if (it == m_.end()) return;
+        (write ? it->second.writers : it->second.readers)--;
+        if (!it->second.writers && !it->second.readers) m_.erase(it);
+    }
+    void committing() {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& [path, c] : m_)
+            if (c.writers) note("commit while %s is open for %s: what is written to it from now on goes into the committed save%s", path, "writing", "");
+    }
+
+private:
+    struct Count {
+        int readers = 0, writers = 0;
+    };
+    static void note(const char* fmt, const std::string& path, const char* a, const char* b) {
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 20) NXLOG_W("fs", fmt, path.c_str(), a, b);
+    }
+    std::mutex mu_;
+    std::map<std::string, Count> m_;
+};
+
 // Positioned I/O on a Win32 handle (several threads may call it at once).
 class HostFile final : public VFile {
 public:
-    // `faults`: where a write the host refuses is noted under `path` (journalled volumes); null: nowhere.
-    HostFile(HANDLE h, uint32_t mode, std::shared_ptr<WriteFaults> faults, std::string path)
-        : h_(h), mode_(mode), faults_(std::move(faults)), path_(std::move(path)) {}
+    // `faults`: where a write the host refuses is noted under `path` (journalled volumes); null: nowhere. `open`: the same for its being open.
+    HostFile(HANDLE h, uint32_t mode, std::shared_ptr<WriteFaults> faults, std::shared_ptr<OpenFiles> open, std::string path)
+        : h_(h), mode_(mode), faults_(std::move(faults)), open_(std::move(open)), path_(std::move(path)) {
+        if (open_) open_->opened(path_, writes());
+    }
     ~HostFile() override {
+        if (open_) open_->closed(path_, writes());
         if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_);
     }
     uint32_t read(int64_t offset, void* dst, uint64_t size, uint64_t* got) override {
@@ -224,9 +264,11 @@ public:
     }
 
 private:
+    bool writes() const { return (mode_ & (kModeWrite | kModeAppend)) != 0; }
     HANDLE h_;
     uint32_t mode_;
     std::shared_ptr<WriteFaults> faults_;
+    std::shared_ptr<OpenFiles> open_;
     std::string path_;
     std::mutex size_mu_;
 };
@@ -253,14 +295,34 @@ bool flush_file(const stdfs::path& p) {
     return ok;
 }
 
+#ifdef _WIN32
+// Moves a file over one that is open, which the plain call refuses: the game may be reading the save it commits a new version of, and on the
+// console that is fine. The old file gets another name first (allowed, as every handle here has FILE_SHARE_DELETE) and is deleted under it;
+// who has it open keeps reading it. Stopped between the two steps, the commit is still decided and the next start moves the file in.
+bool move_over_open(const stdfs::path& from, const stdfs::path& to, const stdfs::path& aside) {
+    if (!MoveFileExW(to.wstring().c_str(), aside.wstring().c_str(), MOVEFILE_WRITE_THROUGH)) return false;
+    const bool ok = MoveFileExW(from.wstring().c_str(), to.wstring().c_str(), MOVEFILE_WRITE_THROUGH);
+    if (ok) DeleteFileW(aside.wstring().c_str());
+    else MoveFileExW(aside.wstring().c_str(), to.wstring().c_str(), 0);
+    return ok;
+}
+#endif
+
 // Moves a staged file over the committed one. On Windows a virus scanner or a cloud client may hold either for a moment.
-void move_over(const stdfs::path& from, const stdfs::path& to, std::error_code& ec) {
+// `root`: the committed folder; beside it is room for the old file (recover() clears away what a stopped process left there).
+void move_over(const stdfs::path& from, const stdfs::path& to, [[maybe_unused]] const stdfs::path& root, std::error_code& ec) {
     ec.clear();
     stdfs::rename(from, to, ec);
 #ifdef _WIN32
     for (int tries = 0; ec && tries < 40; ++tries) {        // 2 seconds
         const int e = ec.value();
         if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION && e != ERROR_USER_MAPPED_FILE) return;
+        static std::atomic<uint32_t> n{0};
+        const stdfs::path aside(root.wstring() + L".journal." + std::to_wstring(GetCurrentProcessId()) + L".old" + std::to_wstring(n++));
+        if (e == ERROR_ACCESS_DENIED && move_over_open(from, to, aside)) {
+            ec.clear();
+            return;
+        }
         Sleep(50);
         ec.clear();
         stdfs::rename(from, to, ec);
@@ -469,7 +531,7 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
             if (staged) {
                 stdfs::create_directories(b.parent_path(), ec);
                 ec.clear();
-                move_over(a, b, ec);
+                move_over(a, b, root, ec);
                 if (ec) {
                     NXLOG_E("fs", "commit: moving %s failed: %s", arg.c_str(), ec.message().c_str());
                     return -1;
@@ -584,9 +646,17 @@ struct Volume::Impl {
     std::set<std::string> tomb;   // committed paths deleted since the last commit (journalled volumes)
     std::set<std::string> failed_tombs;   // the deletions of this mount's last commit whose apply failed (its marker stays)
     std::shared_ptr<WriteFaults> faults = std::make_shared<WriteFaults>();     // open files keep it past the volume
+    std::shared_ptr<OpenFiles> open = std::make_shared<OpenFiles>();           // the same
+    int changes = 0;              // of the commit prepare() wrote down
     bool journal = false, ro = false, ok = false;
 
     bool direct() const { return !journal; }
+
+    // The steps of a commit, each with mu and the RootLock held: write everything out with the list of changes (*any: there are some), make
+    // that list the marker, carry it out. After the second one the commit happens, now or at the next start.
+    uint32_t prepare(bool* any);
+    uint32_t decide();
+    uint32_t apply();
     stdfs::path cpath(const std::string& path) const { return root / u8(rel_of(path)); }
     stdfs::path wpath(const std::string& path) const { return (journal ? work : root) / u8(rel_of(path)); }
 
@@ -982,7 +1052,7 @@ uint32_t Volume::open_file(const std::string& path, uint32_t mode, std::shared_p
         if (gone) return rc::kPathNotFound;
         return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_ACCESS_DENIED ? rc::kTargetLocked : rc::kGenericFailure;
     }
-    *out = std::make_shared<HostFile>(h, mode, p_->journal ? p_->faults : nullptr, path);
+    *out = std::make_shared<HostFile>(h, mode, p_->journal ? p_->faults : nullptr, p_->journal ? p_->open : nullptr, path);
     return 0;
 }
 
@@ -1013,12 +1083,50 @@ uint64_t Volume::used_bytes() {
     return p_->used("/");
 }
 
-uint32_t Volume::commit() {
-    if (!p_->journal) return 0;
-    if (read_only_) return 0;
-    Impl& s = *p_;
-    std::lock_guard<std::mutex> lk(s.mu);
-    RootLock lock(to_u8(s.root));
+uint32_t Volume::commit() { return commit_all({std::shared_ptr<Volume>(std::shared_ptr<Volume>(), this)}); }
+
+uint32_t Volume::commit_all(std::vector<std::shared_ptr<Volume>> volumes) {
+    std::erase_if(volumes, [](const std::shared_ptr<Volume>& v) { return !v || !v->p_->journal || v->read_only_; });
+    // One order for everybody, so two commits of the same saves can't wait for each other; and each save once.
+    std::sort(volumes.begin(), volumes.end(), [](const auto& a, const auto& b) { return a->p_->root != b->p_->root ? a->p_->root < b->p_->root : a < b; });
+    volumes.erase(std::unique(volumes.begin(), volumes.end()), volumes.end());
+    std::vector<std::unique_lock<std::mutex>> held;
+    std::vector<std::unique_ptr<RootLock>> locks;
+    for (const auto& v : volumes) {
+        held.emplace_back(v->p_->mu);
+        locks.push_back(std::make_unique<RootLock>(to_u8(v->p_->root)));
+    }
+    std::vector<Impl*> ready;
+    const auto drop = [](Impl* s) {
+        std::error_code rm;
+        stdfs::remove(s->journal_file, rm);
+    };
+    for (const auto& v : volumes) {
+        bool any = false;
+        if (const uint32_t r = v->p_->prepare(&any)) {
+            drop(v->p_.get());
+            for (Impl* s : ready) drop(s);
+            if (!ready.empty()) NXLOG_E("fs", "commit of %zu saves together: one of them failed, so none is committed", volumes.size());
+            return r;
+        }
+        if (any) ready.push_back(v->p_.get());
+    }
+    uint32_t result = 0;
+    size_t decided = 0;
+    while (decided < ready.size() && !(result = ready[decided]->decide())) decided++;
+    for (size_t i = decided; i < ready.size(); i++) drop(ready[i]);
+    if (result && decided) NXLOG_E("fs", "commit of %zu saves together: only %zu could be decided", ready.size(), decided);
+    if (g_crash_point == 1 && decided) return rc::kGenericFailure;   // decided, nothing applied
+    for (size_t i = 0; i < decided; i++) {
+        const uint32_t r = ready[i]->apply();
+        if (r && !result) result = r;
+    }
+    return result;
+}
+
+uint32_t Volume::Impl::prepare(bool* any) {
+    Impl& s = *this;
+    s.open->committing();
     std::error_code ec;
     // A decided commit that is not finished (this mount's apply failed, or a crashed process's was kept at start) would be replaced by
     // this one's marker and the rest of it lost: it is run once more first. Its deletions are then done, so they leave the tombstones
@@ -1056,7 +1164,7 @@ uint32_t Volume::commit() {
     // Phase 1: flush the changed files, write the change list, make it the decided marker with one rename.
     std::string body = "W " + to_u8(s.work) + "\nR " + to_u8(s.root) + "\n";
     for (const std::string& t : s.tomb) body += "D " + rel_of(t) + "\n";
-    int changes = static_cast<int>(s.tomb.size());
+    s.changes = static_cast<int>(s.tomb.size());
     std::vector<std::string> files, dirs;
     ec.clear();
     const bool have_work = stdfs::exists(s.work, ec);     // missing: nothing written; an error reading it fails the commit below
@@ -1098,7 +1206,7 @@ uint32_t Volume::commit() {
     }
     for (const std::string& d : dirs) body += "M " + d + "\n";
     for (const std::string& f : files) body += "F " + f + "\n";
-    changes += static_cast<int>(dirs.size() + files.size());
+    s.changes += static_cast<int>(dirs.size() + files.size());
     if (!s.save_root.empty() && backup::enabled()) {
         try {   // a backup problem never touches or stops the save
             std::vector<std::string> deleted;
@@ -1118,16 +1226,24 @@ uint32_t Volume::commit() {
     if (!flush_file(s.journal_file) || !sync_folder(s.root.parent_path())) {      // its folder holds the work folder's name as well
         NXLOG_E("fs", "commit %s: the change list could not be written to disk (error %lu): not committed", to_u8(s.root).c_str(),
                 static_cast<unsigned long>(GetLastError()));
-        std::error_code rm;
-        stdfs::remove(s.journal_file, rm);
         return rc::kGenericFailure;
     }
+    *any = true;
+    return 0;
+}
+
+uint32_t Volume::Impl::decide() {
+    Impl& s = *this;
     if (!MoveFileExW(s.journal_file.wstring().c_str(), s.marker.wstring().c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return rc::kGenericFailure;
     note_order("decided", to_u8(s.marker.filename()));
-    if (g_crash_point == 1) return rc::kGenericFailure;   // decided, nothing applied
+    return 0;
+}
 
-    // Phase 2: apply. A crash in here is repaired by the next recover().
+// Phase 2. A crash in here is repaired by the next recover().
+uint32_t Volume::Impl::apply() {
+    Impl& s = *this;
+    std::error_code ec;
     const int applied = apply_marker(s.marker, g_crash_point >= 2 ? g_crash_point - 1 : 0);   // tests: stop after point - 1 steps
     if (g_crash_point >= 2) return rc::kGenericFailure;
     if (applied < 0) {
@@ -1139,7 +1255,7 @@ uint32_t Volume::commit() {
     s.failed_tombs.clear();
     stdfs::remove_all(s.work, ec);
     stdfs::create_directories(s.work, ec);
-    NXLOG_D("fs", "commit %s: %d changes", to_u8(s.root).c_str(), changes);
+    NXLOG_D("fs", "commit %s: %d changes", to_u8(s.root).c_str(), s.changes);
     return 0;
 }
 
