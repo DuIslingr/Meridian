@@ -282,7 +282,7 @@ NOINLINE static void part_pmull(void) {
 /* ---- CRC32 (IEEE) and CRC32C (Castagnoli): 9-byte "123456789" in four split forms, then a 64-byte buffer ---- */
 
 static u64 ld64(const u8 *p) { u64 v = 0; for (int i = 7; i >= 0; i--) v = (v << 8) | p[i]; return v; }
-static u32 ld32(const u8 *p) { return (u32)ld64(p) & 0xffffffffu; }
+static u32 ld32(const u8 *p) { u32 v = 0; for (int i = 3; i >= 0; i--) v = (v << 8) | p[i]; return v; }
 static u16 ld16(const u8 *p) { return (u16)(p[0] | (p[1] << 8)); }
 
 NOINLINE static void part_crc(void) {

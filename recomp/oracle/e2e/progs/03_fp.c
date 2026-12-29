@@ -21,8 +21,8 @@
  * signalling NaNs with payloads, denormals, boundary normals, and values around the int conversion limits). Every
  * result is stored as its raw bit pattern (f2b / d2b), so NaN payload and sign handling are compared exactly.
  * Compiled with -fno-math-errno (so sqrt and friends never call libm) and -ffp-contract=off (no implicit fusing).
- * Conversions whose C result is undefined (NaN, out of range) use the arm_neon.h scalar conversion intrinsics, which
- * are the hardware instructions themselves, so the architectural result (saturation, NaN -> 0) is what is tested. */
+ * Conversions whose C result is undefined (NaN, out of range) use the arm_neon.h scalar conversion intrinsics or inline asm,
+ * the hardware instructions themselves, so the architectural result (saturation, NaN -> 0) is what is tested. */
 
 #define NS 25
 static volatile u32 SF[NS] = {
@@ -48,51 +48,54 @@ static NOINLINE void put(u64 x) {
 }
 #define R(x) put((u64)(x))
 
-/* ---- conversions through the arm_neon.h scalar intrinsics (each one is a single fcvt* instruction) ---- */
+/* ---- conversions through the arm_neon.h scalar intrinsics or asm (each one is a single fcvt* instruction) ---- */
 
 #define CVTF(NAME, T, DT, INTR) \
     static NOINLINE DT NAME(T a) { return INTR(a); }
+/* between different sizes older clang headers have no intrinsic */
+#define CVTX(NAME, T, DT, INSN) \
+    static NOINLINE DT NAME(T a) { DT r; __asm__(INSN : "=r"(r) : "w"(a)); return r; }
 
 CVTF(f_fcvtzs_w, float, s32, vcvts_s32_f32)
-CVTF(f_fcvtzs_x, float, s64, vcvts_s64_f32)
+CVTX(f_fcvtzs_x, float, s64, "fcvtzs %x0, %s1")
 CVTF(f_fcvtzu_w, float, u32, vcvts_u32_f32)
-CVTF(f_fcvtzu_x, float, u64, vcvts_u64_f32)
+CVTX(f_fcvtzu_x, float, u64, "fcvtzu %x0, %s1")
 CVTF(f_fcvtas_w, float, s32, vcvtas_s32_f32)
-CVTF(f_fcvtas_x, float, s64, vcvtas_s64_f32)
+CVTX(f_fcvtas_x, float, s64, "fcvtas %x0, %s1")
 CVTF(f_fcvtau_w, float, u32, vcvtas_u32_f32)
-CVTF(f_fcvtau_x, float, u64, vcvtas_u64_f32)
+CVTX(f_fcvtau_x, float, u64, "fcvtau %x0, %s1")
 CVTF(f_fcvtms_w, float, s32, vcvtms_s32_f32)
-CVTF(f_fcvtms_x, float, s64, vcvtms_s64_f32)
+CVTX(f_fcvtms_x, float, s64, "fcvtms %x0, %s1")
 CVTF(f_fcvtmu_w, float, u32, vcvtms_u32_f32)
-CVTF(f_fcvtmu_x, float, u64, vcvtms_u64_f32)
+CVTX(f_fcvtmu_x, float, u64, "fcvtmu %x0, %s1")
 CVTF(f_fcvtps_w, float, s32, vcvtps_s32_f32)
-CVTF(f_fcvtps_x, float, s64, vcvtps_s64_f32)
+CVTX(f_fcvtps_x, float, s64, "fcvtps %x0, %s1")
 CVTF(f_fcvtpu_w, float, u32, vcvtps_u32_f32)
-CVTF(f_fcvtpu_x, float, u64, vcvtps_u64_f32)
+CVTX(f_fcvtpu_x, float, u64, "fcvtpu %x0, %s1")
 CVTF(f_fcvtns_w, float, s32, vcvtns_s32_f32)
-CVTF(f_fcvtns_x, float, s64, vcvtns_s64_f32)
+CVTX(f_fcvtns_x, float, s64, "fcvtns %x0, %s1")
 CVTF(f_fcvtnu_w, float, u32, vcvtns_u32_f32)
-CVTF(f_fcvtnu_x, float, u64, vcvtns_u64_f32)
+CVTX(f_fcvtnu_x, float, u64, "fcvtnu %x0, %s1")
 
-CVTF(d_fcvtzs_w, double, s32, vcvtd_s32_f64)
+CVTX(d_fcvtzs_w, double, s32, "fcvtzs %w0, %d1")
 CVTF(d_fcvtzs_x, double, s64, vcvtd_s64_f64)
-CVTF(d_fcvtzu_w, double, u32, vcvtd_u32_f64)
+CVTX(d_fcvtzu_w, double, u32, "fcvtzu %w0, %d1")
 CVTF(d_fcvtzu_x, double, u64, vcvtd_u64_f64)
-CVTF(d_fcvtas_w, double, s32, vcvtad_s32_f64)
+CVTX(d_fcvtas_w, double, s32, "fcvtas %w0, %d1")
 CVTF(d_fcvtas_x, double, s64, vcvtad_s64_f64)
-CVTF(d_fcvtau_w, double, u32, vcvtad_u32_f64)
+CVTX(d_fcvtau_w, double, u32, "fcvtau %w0, %d1")
 CVTF(d_fcvtau_x, double, u64, vcvtad_u64_f64)
-CVTF(d_fcvtms_w, double, s32, vcvtmd_s32_f64)
+CVTX(d_fcvtms_w, double, s32, "fcvtms %w0, %d1")
 CVTF(d_fcvtms_x, double, s64, vcvtmd_s64_f64)
-CVTF(d_fcvtmu_w, double, u32, vcvtmd_u32_f64)
+CVTX(d_fcvtmu_w, double, u32, "fcvtmu %w0, %d1")
 CVTF(d_fcvtmu_x, double, u64, vcvtmd_u64_f64)
-CVTF(d_fcvtps_w, double, s32, vcvtpd_s32_f64)
+CVTX(d_fcvtps_w, double, s32, "fcvtps %w0, %d1")
 CVTF(d_fcvtps_x, double, s64, vcvtpd_s64_f64)
-CVTF(d_fcvtpu_w, double, u32, vcvtpd_u32_f64)
+CVTX(d_fcvtpu_w, double, u32, "fcvtpu %w0, %d1")
 CVTF(d_fcvtpu_x, double, u64, vcvtpd_u64_f64)
-CVTF(d_fcvtns_w, double, s32, vcvtnd_s32_f64)
+CVTX(d_fcvtns_w, double, s32, "fcvtns %w0, %d1")
 CVTF(d_fcvtns_x, double, s64, vcvtnd_s64_f64)
-CVTF(d_fcvtnu_w, double, u32, vcvtnd_u32_f64)
+CVTX(d_fcvtnu_w, double, u32, "fcvtnu %w0, %d1")
 CVTF(d_fcvtnu_x, double, u64, vcvtnd_u64_f64)
 
 /* ---- comparisons: one NOINLINE function per ARM condition code, written as the C predicate that selects it ---- */

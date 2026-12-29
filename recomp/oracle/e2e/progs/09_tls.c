@@ -105,7 +105,7 @@ void test_main(void) {
 
     /* section 2: point TPIDR_EL0 at tbuf; the TLS variables now live in tbuf */
     wsr_tp((u64)tbuf);
-    put(tp_now() - (u64)tbuf);
+    put(rsr_tp() - (u64)tbuf);          /* not tp_now(): the compiler may keep its value from before the write */
     put(tls_fill(s ^ 0x77));
     tls_dump();
     tp_access();

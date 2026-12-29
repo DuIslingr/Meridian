@@ -78,6 +78,7 @@ static uint64_t step(const NxFde *f, Regs *r) {
         if (q->pc <= pcm1) row = q;
     }
     if (!row) fail("no CFI row", r->pc);
+    if (row->cfa_reg > 31) fail("CFI no row can hold", r->pc);        // the marker of ehtables.py
     uint64_t cfa = (row->cfa_reg == 31 ? r->sp : r->x[row->cfa_reg]) + (int64_t)row->cfa_off;
     Regs n = *r;
     bool ra = false;

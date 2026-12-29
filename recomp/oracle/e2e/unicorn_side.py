@@ -213,6 +213,7 @@ def run(elf_path, model='max', entry_symbol='test_main', pokes=None, count_addrs
         uc.reg_write(getattr(A, 'UC_ARM64_REG_X%d' % i), 0)
     uc.reg_write(A.UC_ARM64_REG_SP, STACK + STACK_SIZE - 0x100)
     uc.reg_write(A.UC_ARM64_REG_X30, SENTINEL)
+    uc.reg_write(A.UC_ARM64_REG_NZCV, 0)               # as x64_runner
     uc.reg_write(A.UC_ARM64_REG_TPIDR_EL0, TLS)
     uc.reg_write(A.UC_ARM64_REG_TPIDRRO_EL0, TLSRO)
     uc.mem_map(HOST_BASE, 0x1000)
