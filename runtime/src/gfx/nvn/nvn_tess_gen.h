@@ -302,6 +302,8 @@ inline std::vector<uint32_t> passthrough_tcs(const std::vector<Copy>& per_vertex
     std::vector<uint32_t> w = {0x07230203u, 0x00010300u, 0u, next, 0u};
     op(w, kCapability, {1});   // Shader
     op(w, kCapability, {3});   // Tessellation
+    if (copy_clip) op(w, kCapability, {32});   // ClipDistance
+    if (copy_cull) op(w, kCapability, {33});   // CullDistance
     op(w, kMemoryModel, {0, 1});   // Logical GLSL450
     {
         std::vector<uint32_t> args = {1 /* TessellationControl */, f_main, 0x6e69616du /* "main" */, 0u};

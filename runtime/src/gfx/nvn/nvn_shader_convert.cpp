@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
@@ -44,7 +45,7 @@ std::string ShaderConverter::find_program() { return {}; }
 ShaderConverter::~ShaderConverter() = default;
 bool ShaderConverter::start_locked() { return false; }
 void ShaderConverter::stop_locked(std::unique_lock<std::mutex>&) {}
-void ShaderConverter::read_answers(int) {}
+void ShaderConverter::read_answers(int, int) {}
 ConvertedShader ShaderConverter::convert(const std::string&, const uint8_t*, uint32_t, const uint8_t*, uint32_t, int) {
     ConvertedShader r;
     r.error = "no shader converter on this system";
@@ -139,9 +140,13 @@ bool ShaderConverter::start_locked() {
         NXLOG_W("nvn", "shader converter: %s does not start (%s)", program_.c_str(), std::strerror(rc));
         return false;
     }
+    // One that hangs and reads nothing: the send fails (after twice this: the first one ends with what the socket took), and it is ended like
+    // one that died.
+    const timeval send_limit{2, 0};
+    ::setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &send_limit, sizeof send_limit);
     fd_ = sv[0];
     pid_ = pid;
-    reader_ = std::thread([this, fd = fd_] { read_answers(fd); });
+    reader_ = std::thread([this, fd = fd_, start = starts_] { read_answers(fd, start); });
     NXLOG_I("nvn", "shader converter: started %s (process %d)", program_.c_str(), static_cast<int>(pid));
     return true;
 }
@@ -169,7 +174,7 @@ void ShaderConverter::stop_locked(std::unique_lock<std::mutex>& lk) {
     ended_.push_back(fd);
 }
 
-void ShaderConverter::read_answers(int fd) {
+void ShaderConverter::read_answers(int fd, int start) {
     for (;;) {
         char head[20];
         if (!recv_all(fd, head, sizeof head)) break;
@@ -203,13 +208,15 @@ void ShaderConverter::read_answers(int fd) {
         }
         answered_.notify_all();
     }
-    // The connection is over: nobody else answers these.
+    // The connection is over: nobody else answers these. Requests of a later start (stop_locked lets the lock go) are not its own.
     std::lock_guard<std::mutex> lk(lock_);
-    for (auto& [id, req] : pending_) {
-        req->result.error = "the converter ended before it answered";
-        req->done = true;
+    for (auto it = pending_.begin(); it != pending_.end();) {
+        Request& req = *it->second;
+        if (req.start != start) { ++it; continue; }
+        req.result.error = "the converter ended before it answered";
+        req.done = true;
+        it = pending_.erase(it);
     }
-    pending_.clear();
     ::shutdown(fd, SHUT_RDWR);
     answered_.notify_all();
 }
@@ -274,6 +281,7 @@ ConvertedShader ShaderConverter::convert(const std::string& hash, const uint8_t*
             NXLOG_W("nvn", "shader converter: ended while it had work (start %d of %d)", starts_, kMaxStarts);
             stop_locked(lk);
         }
+        if (std::chrono::steady_clock::now() >= until) return req->result;
     }
 }
 

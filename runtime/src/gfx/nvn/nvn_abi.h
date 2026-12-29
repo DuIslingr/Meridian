@@ -179,31 +179,40 @@ public:
     uint64_t address() const { return addr_; }
     R operator()(A... args) const {
         ::Ctx c{};
-        static thread_local unsigned char fake_stack[64];
+        alignas(16) static thread_local unsigned char fake_stack[256];
         c.x[31] = reinterpret_cast<uint64_t>(fake_stack + 32);
         c.x[30] = 0x7100000100ull;   // a plausible guest return address, shown as the caller in logs
-        int ni = 0, nf = 0;
-        (put(&c, ni, nf, args), ...);
+        static_assert(sizeof...(A) <= 8 + (sizeof fake_stack - 32) / 8, "more arguments than the fake stack holds");
+        int ni = 0, nf = 0, ns = 0;
+        (put(&c, ni, nf, ns, args), ...);
         dispatch_call(&c, addr_);
         if constexpr (!std::is_void_v<R>) return get_result(&c);
     }
 
 private:
+    // The registers x0-x7 and v0-v7, then 8-byte slots on the stack, as ArgReader takes them.
     template <class T>
-    static void put(::Ctx* c, int& ni, int& nf, T v) {
+    static void put(::Ctx* c, int& ni, int& nf, int& ns, T v) {
         using U = std::remove_cv_t<T>;
-        if constexpr (std::is_same_v<U, float>) c->v[nf++].f32[0] = v;
-        else if constexpr (std::is_same_v<U, double>) c->v[nf++].f64[0] = v;
-        else if constexpr (std::is_pointer_v<U>) c->x[ni++] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(v));
-        else if constexpr (std::is_enum_v<U>) c->x[ni++] = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(v)));
-        else if constexpr (std::is_same_v<U, bool>) c->x[ni++] = v ? 1 : 0;
+        auto stack = [&](uint64_t raw) { std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(c->x[31]) + 8 * static_cast<size_t>(ns++)), &raw, 8); };
+        auto put_int = [&](uint64_t raw) { ni < 8 ? void(c->x[ni++] = raw) : stack(raw); };
+        if constexpr (std::is_same_v<U, float> || std::is_same_v<U, double>) {
+            if (nf == 8) {
+                uint64_t raw = 0;
+                std::memcpy(&raw, &v, sizeof v);
+                stack(raw);
+            } else if constexpr (std::is_same_v<U, float>) c->v[nf++].f32[0] = v;
+            else c->v[nf++].f64[0] = v;
+        } else if constexpr (std::is_pointer_v<U>) put_int(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(v)));
+        else if constexpr (std::is_enum_v<U>) put_int(static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(v))));
+        else if constexpr (std::is_same_v<U, bool>) put_int(v ? 1 : 0);
         else if constexpr (std::is_class_v<U>) {
             uint64_t raw = 0;
             std::memcpy(&raw, &v, sizeof v);
-            c->x[ni++] = raw;
+            put_int(raw);
         } else if constexpr (std::is_integral_v<U>) {
-            if constexpr (std::is_signed_v<U> && sizeof(U) < 8) c->x[ni++] = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(v)));
-            else c->x[ni++] = static_cast<uint64_t>(v);
+            if constexpr (std::is_signed_v<U> && sizeof(U) < 8) put_int(static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(v))));
+            else put_int(static_cast<uint64_t>(v));
         } else {
             static_assert(sizeof(U) == 0, "unsupported argument type");
         }

@@ -407,6 +407,7 @@ NXTEST(window_builder_textures_are_copied_and_clamped_for_decode) {
     set_textures(&w, 2, two);
     set_interval(&w, 2);
     set_active(&w, 5);
+    CHECK_EQ(decode(&w).active, 5);
     CHECK_EQ(get_interval(&w), 2);
     CHECK_EQ(get_num(&w), 2);
     CHECK(get_texture(&w, 0) == &t[5]);

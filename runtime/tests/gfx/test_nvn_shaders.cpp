@@ -334,6 +334,13 @@ NXTEST(converter_that_does_not_work) {
     const auto t0 = std::chrono::steady_clock::now();
     ask(script.string(), 200);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));   // it does not leave by itself: ended with force
+    {   // it reads nothing either, and the shader is more than the socket holds: the send gives up
+        const std::vector<uint8_t> big(4u << 20);
+        ShaderConverter c(script.string(), nullptr);
+        const auto t1 = std::chrono::steady_clock::now();
+        CHECK(!c.convert(hash, big.data(), static_cast<uint32_t>(big.size()), ctrl, sizeof ctrl, 200).ok);
+        CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds(6));
+    }
     std::error_code ec;
     fs::remove(script, ec);
 #endif
@@ -520,4 +527,23 @@ NXTEST(reflect_storage_written) {
     CHECK(b[4]->written);
     CHECK(!b[5]->written);
     CHECK(tb->written);
+}
+
+// An array type whose element is itself is damage: refused, not followed for ever.
+NXTEST(reflect_refuses_an_array_of_itself) {
+    std::vector<uint32_t> spv = {0x07230203u, 0x00010300u, 0u, 80u, 0u};
+    auto op = [&](uint32_t opcode, std::initializer_list<uint32_t> operands) {
+        spv.push_back(static_cast<uint32_t>((operands.size() + 1) << 16) | opcode);
+        spv.insert(spv.end(), operands.begin(), operands.end());
+    };
+    op(15, {5, 1, 0x6e69616du, 0});   // OpEntryPoint GLCompute %1 "main"
+    op(71, {20, 34, 1});
+    op(71, {20, 33, 0});
+    op(29, {13, 13});                 // %13 = OpTypeRuntimeArray %13
+    op(32, {14, 12, 13});             // %14 ptr StorageBuffer %13
+    op(59, {14, 20, 12});
+    ShaderReflection refl;
+    std::string err;
+    CHECK(!reflect_spirv(spv.data(), spv.size(), refl, &err));
+    CHECK(!err.empty());
 }

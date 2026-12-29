@@ -167,7 +167,7 @@ void schedule_locked(Texture* t) {
     if (e.st == Entry::Queued) return;                // the job reads the generation when it starts
     if (e.st == Entry::Running) { e.again = true; return; }
     if (e.st == Entry::Waiting) { leave_waiting_locked(t); e.st = Entry::Idle; }
-    if (e.st == Entry::Done) drop_result(e);          // its content is older than the new write
+    if (e.st == Entry::Done) { drop_result(e); e.st = Entry::Idle; }   // its content is older than the new write; not Done, or the loop below could erase it
     uint64_t est = std::min<uint64_t>(t->storage_size, 1ull << 30);
     // [gfx] astc_quality = uncompressed: a job holds the texture as RGBA8, 4 bytes a texel against 16 per ASTC block
     if (t->fmt && t->fmt->astc && !S().caps.astc && astc_quality() == AstcQuality::Uncompressed) est = std::min<uint64_t>(est * t->fmt->block_w * t->fmt->block_h / 4, 1ull << 30);
@@ -326,7 +326,10 @@ void worker_main() {
             e2.offered = false;                  // a new result: ready_textures() may offer it again
             s.has_unoffered.store(true, std::memory_order_release);
             // the image holds a quick stand-in of this content: the next use uploads this result (cpu_dirty without a new generation)
-            if (t->prep_prov.load(std::memory_order_acquire) == (gen | 0x80000000u)) t->cpu_dirty.store(true);
+            if (t->prep_prov.load(std::memory_order_acquire) == (gen | 0x80000000u)) {
+                t->cpu_dirty.store(true);
+                g_tex_scan_epoch.fetch_add(1, std::memory_order_relaxed);    // for a texture known by its handle only: looked at again
+            }
         } else {
             if (ok) s.st.stale++;
             e2.st = Entry::Idle;
@@ -499,7 +502,14 @@ bool peek_entry_format(Texture* t, VkFormat& entry) {
             continue;
         }
         if (e.st != Entry::Done || e.job_gen != t->prep_gen.load(std::memory_order_acquire) || !e.res) return false;
-        entry = is_entry_format(e.res->format) ? e.res->format : VK_FORMAT_UNDEFINED;
+        const VkFormat format = is_entry_format(e.res->format) ? e.res->format : VK_FORMAT_UNDEFINED;
+        if (format == VK_FORMAT_BC5_UNORM_BLOCK) {   // only its own entry can fill a BC5 image: the content must still be the entry's (take() looks too)
+            const uint64_t want = e.src_hash;
+            lk.unlock();
+            uint64_t h = 0;
+            if (!hash_guarded(*t, h) || h != want) return false;
+        }
+        entry = format;
         return true;
     }
 }
@@ -625,7 +635,11 @@ void provisional_uploaded(Texture* t) {
     auto it = s.map.find(t);
     if (it != s.map.end()) {
         Entry& e = it->second;
-        if (e.st == Entry::Done && e.job_gen == gen) { t->cpu_dirty.store(true); return; }   // finished meanwhile: used at the next upload
+        if (e.st == Entry::Done && e.job_gen == gen) {   // finished meanwhile: used at the next upload
+            t->cpu_dirty.store(true);
+            g_tex_scan_epoch.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (e.st == Entry::Running && e.job_gen == gen) return;                             // the worker marks the texture when it is done
         if (e.st == Entry::Queued || e.st == Entry::Waiting) return;
     }

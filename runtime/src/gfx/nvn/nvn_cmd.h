@@ -171,6 +171,7 @@ public:
     uint32_t gpu_draw_count = 0;          // DrawIndirect and DrawXfb records: draws whose primitives only the GPU can count
     uint64_t mem_start = 0, mem_end = 0;  // command memory the game believes this list occupies (GPU addresses)
     uint64_t hw_bytes = 0;                // command memory the console would have used for it (the model's estimate)
+    uint64_t mem_pass = 0;                // CommandBuffer::mem_pass it was recorded in (0: none)
     CommandBuffer* meter = nullptr;       // the buffer recording it (charged per record), null once recorded and for host-made lists
     std::atomic<uint64_t> calls{0};
 
@@ -286,6 +287,7 @@ struct CommandBuffer : Obj {
     bool ctl_group = false, seg_contig = false;      // a control group is open / the next segment continues the last one
     bool cmd_full = false, ctl_full = false;         // ran out and nothing was added: lists go to the overflow ring
     uint64_t cmd_serial = 0, ctl_serial = 0;         // AddCommandMemory / AddControlMemory calls
+    uint64_t mem_pass = 0;                           // new number at each of these calls: lists of one pass never lie over each other
     uint64_t pend_cmd = 0, pend_ctl = 0;             // bytes charged while the callback is queued (they go in the memory it adds)
     uint64_t rec_start = 0, rec_block_end = 0, rec_serial = 0;   // where the current recording began
     bool rec_unbacked = false;                       // the recording began without room in the game's command memory
@@ -294,6 +296,7 @@ struct CommandBuffer : Obj {
     // is placed in a ring of this buffer's own made-up addresses (kOverflowAddrBase), so the overlap rule still ends it.
     uint64_t overflow_base = 0, overflow_pos = 0;
     std::vector<uint64_t> handles;                   // handles of the lists recorded here (released at Finalize)
+    size_t handles_trim = 4096;                      // more than this many: the ones Finalize has nothing to do for are forgotten
     Device* device = nullptr;
     std::string label;
     std::mutex lock;
@@ -325,6 +328,7 @@ uint64_t handle_register(Ref<CmdList> list);
 Ref<CmdList> handle_lookup(uint64_t handle);
 void handle_release(uint64_t handle);            // the game finalized the handle (nvnDeviceFinalizeCommandHandle)
 void handle_release_unbacked(uint64_t handle);   // drops the handle only when its list has no region in the game's command memory
+void handles_keep_unbacked(std::vector<uint64_t>& handles);   // forgets the handles handle_release_unbacked would do nothing for
 void handles_release_pool(const MemoryPool* pool);
 size_t handles_live();
 uint64_t handles_missing();      // lookups of unknown handles so far

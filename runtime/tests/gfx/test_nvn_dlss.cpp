@@ -860,3 +860,64 @@ NXTEST(history_reset_is_honoured) {
     CHECK(dev[0] > 0.2);
     CHECK(dev[1] < 0.5 * dev[0]);
 }
+
+// A network made with "the motion vectors are jittered" (flag 0x4): a still scene's vectors then hold the jitter difference between the frames,
+// which the replay takes out. The picture has to be the one of plain zero vectors, whichever upscaler draws it (NXRT_DLSS_UPSCALER = fsr3).
+NXTEST(jittered_motion_vectors_equal_unjittered_ones) {
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 64;
+    REQUIRE(app.init(o));
+    constexpr int kIn = 128, kOut = 256;
+    std::vector<float> out[2];
+    double shimmer[2] = {};
+    for (int jittered = 0; jittered < 2; ++jittered) {
+        Pass ps(app, kIn, kIn, kOut, kOut);
+        REQUIRE(ps.ok());
+        REQUIRE(ps.init(0, jittered ? 0x6 : 0x2));
+        float px = 0, py = 0;
+        for (uint32_t frame = 0; frame < 32; ++frame) {
+            float jx, jy;
+            halton_jitter(frame, &jx, &jy);
+            ps.set_color(render(kIn, kIn, jx, jy, 1.0f, 0.0f, 1.0f));
+            const bool vectors = jittered && frame;
+            ps.evaluate(jx, jy, frame == 0, vectors ? (px - jx) / kIn : 0.0f, vectors ? (py - jy) / kIn : 0.0f);
+            px = jx;
+            py = jy;
+            std::vector<float> cur = output_red(ps);
+            if (frame >= 24) shimmer[jittered] += mean_change(cur, out[jittered]) / 8.0;
+            out[jittered] = std::move(cur);
+        }
+        ps.d.n_finalize(ps.net());
+    }
+    const double diff = mean_change(out[0], out[1]);
+    std::printf("    %s: mean difference %.5f; mean change between frames %.5f (zero vectors), %.5f (jittered vectors)\n", be::dlss_upscaler_in_use(), diff,
+                shimmer[0], shimmer[1]);
+    CHECK(diff < 0.003);
+}
+
+// Dynamic resolution that goes back to an earlier size takes the images of that size back from the cache, also when the cache is full.
+NXTEST(render_size_that_comes_back) {
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 64;
+    REQUIRE(app.init(o));
+    Pass ps(app, 128, 128, 128, 128);
+    REQUIRE(ps.ok());
+    REQUIRE(ps.init(0, 0x2));
+    const std::vector<float> grey(128 * 128 * 4, 0.5f);
+    ps.set_color(grey);
+    const int sizes[] = {128, 120, 112, 104, 96, 88, 80, 72, 64};
+    for (int round = 0; round < 3; ++round)
+        for (int i = 0; i < 17; ++i) {
+            ps.in_w = ps.in_h = sizes[i < 9 ? i : 16 - i];
+            ps.evaluate(0.0f, 0.0f, false);
+            float px[4];
+            ps.at(64, 64, px);
+            CHECK(std::fabs(px[0] - 0.5f) < 0.02f);
+        }
+    CHECK_EQ(app.validation().errors, 0ull);
+    ps.d.n_finalize(ps.net());
+}

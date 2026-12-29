@@ -27,6 +27,7 @@ namespace {
 using OverflowKey = std::pair<const MemoryPool*, int64_t>;
 std::mutex g_mu;
 std::multimap<uint64_t, Texture*> g_by_start;   // storage start -> texture
+uint64_t g_max_storage = 0;                     // the largest storage a texture in g_by_start ever had
 std::vector<Texture*> g_virtual;                // sparse textures
 std::multimap<OverflowKey, Texture*> g_overflow;   // host-backed textures: (pool, offset) -> texture
 
@@ -49,6 +50,7 @@ void texture_registry_add(Texture* t) {
     }
     if (!t->mem) return;
     std::lock_guard<std::mutex> lk(g_mu);
+    g_max_storage = std::max<uint64_t>(g_max_storage, t->storage_size);
     g_by_start.emplace(reinterpret_cast<uint64_t>(t->mem), t);
 }
 
@@ -279,7 +281,7 @@ void textures_cpu_wrote(const void* lo, uint64_t size) {
             Texture* t = it->second;
             const uint64_t ts = it->first, te = ts + std::max<uint64_t>(t->storage_size, 1);
             if (te > a && ts < b) { t->ref(); hit.emplace_back(t); }
-            else if (ts + (64ull << 20) < a) break;   // textures are far smaller than 64 MiB
+            else if (ts + g_max_storage < a) break;   // no texture that starts before this one reaches the range
         }
     }
     for (auto& t : hit) {

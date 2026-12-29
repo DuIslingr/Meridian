@@ -171,3 +171,9 @@ NXTEST(ranges_without_leaves_out_what_the_gpu_still_writes) {
     CHECK_EQ(nxrt::nvn::ranges_without(100, 200, {{50, 250}, {150, 160}}, out), 100ull);
     CHECK(out.empty());
 }
+
+NXTEST(a_size_that_wraps_is_too_big) {
+    const BindPlan p = bind(4 * MiB, UINT64_MAX - MiB);
+    CHECK_EQ(p.escape, BindEscape::TooBig);
+    CHECK_EQ(p.last_page, UINT64_MAX);
+}

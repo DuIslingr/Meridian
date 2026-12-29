@@ -50,7 +50,7 @@ template <class Fn> bool with_level(Texture* t, uint32_t level, uint32_t x, uint
     if (!tl.valid || !tl.block_linear || level >= tl.layout.levels.size() || layer >= std::max(tl.layers, 1u)) return false;
     const tegra::LevelLayout& lv = tl.layout.levels[level];
     const uint64_t at = lv.tiled_offset + static_cast<uint64_t>(layer) * tl.layout.tiled_layer_stride;
-    if (x + w > lv.width || y + h > lv.height || at + lv.tiled_size > t->storage_size) return false;
+    if (x > lv.width || w > lv.width - x || y > lv.height || h > lv.height - y || at + lv.tiled_size > t->storage_size) return false;
     std::vector<uint8_t> lin(static_cast<size_t>(lv.linear_slice_size));
     std::lock_guard<std::mutex> lk(g_mu);
     uint8_t* tiled = t->mem + at;
@@ -174,7 +174,7 @@ bool texture_put_bc7_blocks(const void* guest, uint32_t x, uint32_t y, uint32_t 
     for (uint32_t l = 0; l < n && ok; ++l) {
         const uint32_t lw = w >> l, lh = h >> l, lx = x >> l, ly = y >> l;
         const size_t row = static_cast<size_t>(lw / 4) * 16;
-        if (at + row * (lh / 4) > size) break;
+        if (at + row * (lh / 4) > size) { ok = false; break; }
         ok = with_level(t, l, lx, ly, lw, lh, true, [&](uint8_t* lin, size_t stride) {
             for (uint32_t by = 0; by < lh / 4; ++by, at += row) std::memcpy(lin + (ly / 4 + by) * stride + static_cast<size_t>(lx / 4) * 16, blocks + at, row);
         });

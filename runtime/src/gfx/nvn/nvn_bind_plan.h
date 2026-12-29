@@ -90,6 +90,11 @@ inline BindPlan plan_bind(uint64_t poff, uint64_t requested_size, uint64_t avail
     p.size = bind_plan_size(requested_size, avail);
     if (!p.size || !page_bytes) return p;                    // stays NoPool
     p.first_page = poff / page_bytes;
+    if (p.size > UINT64_MAX - poff) {                        // the end would wrap: past every page of the pool
+        p.last_page = UINT64_MAX;
+        p.escape = BindEscape::TooBig;
+        return p;
+    }
     p.last_page = (poff + p.size - 1) / page_bytes;
     if (p.last_page - p.first_page + 1 > max_pages) { p.escape = BindEscape::TooBig; return p; }
     if (!npages || p.last_page >= npages) { p.escape = BindEscape::NoMirror; return p; }

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "nvn_app.h"
+#include "nvn_gpu_internal.h"
 #include "nvn_pipeline.h"
 #include "nxrt/config.h"
 NXTEST_GROUP(gfx_nvn_prewarm)
@@ -426,4 +427,63 @@ NXTEST(pipeline_cache_of_any_size_is_read_or_refused) {
 NXTEST(reflex_timings_need_revision_two) {
     CHECK(!nxrt::gfx::reflex_has_timings(1));      // four arguments there
     CHECK(nxrt::gfx::reflex_has_timings(2));
+}
+
+// The key file by itself, with shader hashes no cache knows (nothing is built): a record cut short goes before others are appended, a record no
+// pipeline can have is left out, and records that could not be written are written with the next ones.
+NXTEST(key_file_survives_damage) {
+    TempDir td;
+    const fs::path keys = td.path / "later" / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    REQUIRE(app.init(o));
+    gpu::prewarm_shutdown();
+    nxrt::nvn::be::ShaderInfo vs;
+    vs.hash = "00000000000000a1";
+    auto key = [&](uint32_t format, uint32_t binding) {
+        gpu::GraphicsKey k;
+        std::memset(static_cast<void*>(&k), 0, sizeof k);
+        k.stage[0] = &vs;
+        k.color_count = 1;
+        k.color_format[0] = format;
+        k.samples = 1;
+        k.attr_count = 1;
+        k.attr[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+        k.attr[0].binding = static_cast<decltype(k.attr[0].binding)>(binding);
+        return k;
+    };
+    auto run = [&](std::initializer_list<gpu::GraphicsKey> record) {   // one run of the game; how many keys the file gave it
+        gpu::prewarm_init();
+        const uint64_t loaded = gpu::prewarm_stats().loaded;
+        for (const gpu::GraphicsKey& k : record) gpu::prewarm_record(k);
+        gpu::prewarm_shutdown();
+        return loaded;
+    };
+    bool exists = true;
+    gpu::prewarm_init();
+    gpu::prewarm_record(key(VK_FORMAT_R8G8B8A8_UNORM, 0));
+    gpu::flush_caches();                       // the folder is not there yet
+    file_bytes(keys, &exists);
+    CHECK(!exists);
+    std::error_code ec;
+    fs::create_directories(keys.parent_path(), ec);
+    gpu::prewarm_record(key(VK_FORMAT_R8G8B8A8_SRGB, 0));
+    gpu::prewarm_shutdown();
+    const uintmax_t two = file_bytes(keys, &exists);
+    CHECK(exists);
+    const uintmax_t rec = (two - 16) / 2;
+    CHECK_EQ(run({}), 2ull);
+    {
+        std::ofstream f(keys, std::ios::binary | std::ios::app);
+        f.write("cut short", 9);
+    }
+    CHECK_EQ(run({key(VK_FORMAT_R16G16B16A16_SFLOAT, 0)}), 2ull);
+    CHECK_EQ(file_bytes(keys, &exists), two + rec);
+    CHECK_EQ(run({key(VK_FORMAT_R32_SFLOAT, 200)}), 3ull);
+    CHECK_EQ(file_bytes(keys, &exists), two + 2 * rec);
+    CHECK_EQ(run({}), 3ull);                   // the one with binding 200 is no pipeline
+    app.shutdown();
 }

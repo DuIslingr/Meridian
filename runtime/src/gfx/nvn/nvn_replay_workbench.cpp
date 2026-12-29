@@ -72,6 +72,12 @@ bool tex_is_srgb_vk(VkFormat f) {
         case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
         case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
         case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
             return true;
         default:
             return false;
@@ -257,6 +263,9 @@ void deep_pick_try_readback() {
         std::snprintf(res.status, sizeof res.status, "ok (%u/%u hits, %u of %u queried)",
                       res.hit_count, total_hits, g_dpick_submit_start, res.queried_draws);
         NXLOG_I("dpick", "req#%u done: %s (total_draws=%u)", g_dpick_req_id, res.status, res.total_frame_draws);
+    } else if (g_dpick_used > 0) {   // draws were counted, but nothing holds the counts (deep_pick_end_submit)
+        std::snprintf(res.status, sizeof res.status, "readback_alloc_fail");
+        NXLOG_W("dpick", "req#%u: the readback buffer could not be made", g_dpick_req_id);
     } else {
         res.valid = true;
         std::snprintf(res.status, sizeof res.status, "no_queries (total=%u)", g_dpick_total_draws);
@@ -599,7 +608,8 @@ uint32_t g_tex_ovr_last_seq = 0;
 uint32_t g_tex_ovr_pack_count = 0;
 std::string g_tex_ovr_dir;
 std::unordered_map<uint64_t, TexOvrFile> g_tex_ovr_files;
-std::unordered_map<uint32_t, uint64_t> g_tex_ovr_id_hash;
+struct TexOvrIdHash { uint32_t gen = 0; uint64_t hash = 0; };   // the content hash, and Texture::prep_gen it was taken at
+std::unordered_map<uint32_t, TexOvrIdHash> g_tex_ovr_id_hash;
 std::unordered_map<TexOvrKey, TexOvrEntry, TexOvrKeyHash> g_tex_ovr_gpu;
 std::unordered_set<TexOvrKey, TexOvrKeyHash> g_tex_ovr_queued;
 std::vector<TexOvrKey> g_tex_ovr_pending;
@@ -866,6 +876,27 @@ void tex_override_scan(uint64_t retire_serial) {
     }
 }
 
+// The mean of four sRGB values as light: averaging the bytes makes the smaller levels too dark. Tables, because this runs in a frame.
+uint8_t srgb_mean(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    struct Tables {
+        float lin[256];
+        uint8_t enc[4096];
+        Tables() {
+            for (int i = 0; i < 256; ++i) {
+                const float v = static_cast<float>(i) / 255.0f;
+                lin[i] = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+            }
+            for (int i = 0; i < 4096; ++i) {
+                const float l = static_cast<float>(i) / 4095.0f;
+                const float v = l <= 0.0031308f ? 12.92f * l : 1.055f * std::pow(l, 1.0f / 2.4f) - 0.055f;
+                enc[i] = static_cast<uint8_t>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+            }
+        }
+    };
+    static const Tables t;
+    return t.enc[std::lround((t.lin[a] + t.lin[b] + t.lin[c] + t.lin[d]) * 0.25f * 4095.0f)];
+}
+
 void tex_override_upload_one(Frame& f, const TexOvrKey& key) {
     TexOvrEntry& ent = g_tex_ovr_gpu[key];
     auto fit = g_tex_ovr_files.find(key.hash);
@@ -1035,7 +1066,8 @@ void tex_override_upload_one(Frame& f, const TexOvrKey& key) {
                 const uint8_t* p11 = &prev[(static_cast<size_t>(y1) * cw + x1) * 4u];
                 uint8_t* dst = &cur[(static_cast<size_t>(y) * nw + x) * 4u];
                 for (int c = 0; c < 4; ++c) {
-                    dst[c] = static_cast<uint8_t>((uint32_t(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2);
+                    dst[c] = key.srgb && c < 3 ? srgb_mean(p00[c], p10[c], p01[c], p11[c])
+                                               : static_cast<uint8_t>((uint32_t(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2);
                 }
             }
         }
@@ -1304,6 +1336,10 @@ void scene_scan_frame_begin(Frame&) {
         g_sscan_total_draws = 0;
         g_sscan_groups.clear();
         g_sscan_hash_uses.clear();
+        if (g_dpick_phase == DeepPickPhase::Idle) {   // shared with the deep pick: textures of an earlier scan, and what they held then
+            g_dpick_tex_refs.clear();
+            g_dpick_tex_hashes.clear();
+        }
     }
 }
 
@@ -1672,14 +1708,10 @@ VkImageView replay_workbench_tex_override_lookup(Texture* t) {
     if ((!g_tex_ovr_active && !g_tex_hl.active) || !t || !t->mem || t->storage_size == 0 || t->b.target != NVN_TEXTURE_TARGET_2D) {
         return VK_NULL_HANDLE;
     }
-    uint64_t h = 0;
-    auto hit = g_tex_ovr_id_hash.find(t->id);
-    if (hit != g_tex_ovr_id_hash.end()) {
-        h = hit->second;
-    } else {
-        h = compute_tex_content_hash_raw(t);
-        g_tex_ovr_id_hash.emplace(t->id, h);
-    }
+    const uint32_t gen = t->prep_gen.load(std::memory_order_acquire);   // moves on when the game writes the texture
+    const auto [hit, first] = g_tex_ovr_id_hash.try_emplace(t->id);
+    if (first || hit->second.gen != gen) hit->second = {gen, compute_tex_content_hash_raw(t)};
+    const uint64_t h = hit->second.hash;
     if (h == 0) return VK_NULL_HANDLE;
     const bool srgb = tex_is_srgb_vk(t->fmt ? t->fmt->vk : VK_FORMAT_UNDEFINED);
     if (g_tex_hl.active) {

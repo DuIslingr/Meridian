@@ -40,6 +40,7 @@ uint64_t hudless_capture_count();     // copies made so far
 VkImageView hudless_view(Texture* presented, Frame& f, bool again);
 // present, after every user: the window's textures for the next captures; the next frame's copy goes to the other image
 void hudless_end_present(Window* w, bool again);
+void hudless_drop_frame();   // instead of hudless_end_present when the frame is not presented: its copy must not stand in for the next frame's
 void hudless_shutdown();   // frees the copies and forgets everything (render thread, GPU idle)
 
 }  // namespace nxrt::nvn::be::gpu

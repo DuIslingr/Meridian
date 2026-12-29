@@ -119,3 +119,24 @@ NXTEST(caller_round_trip_through_the_dispatcher) {
     NVNsamplerBuilder sb{};
     CHECK_EQ(g(&sb), 0.75f);
 }
+
+NXTEST(caller_puts_the_ninth_argument_on_the_stack) {
+    install();
+    static int64_t got[10];
+    static float gf[9];
+    static constexpr auto many = +[](int a, int b, int c, int d, int e, int f, int g, int h, int64_t i, int j, float f0, float f1, float f2, float f3, float f4,
+                                     float f5, float f6, float f7, float f8) {
+        const int64_t in[10] = {a, b, c, d, e, f, g, h, i, j};
+        const float fl[9] = {f0, f1, f2, f3, f4, f5, f6, f7, f8};
+        std::memcpy(got, in, sizeof got);
+        std::memcpy(gf, fl, sizeof gf);
+    };
+    abi::Caller<void(int, int, int, int, int, int, int, int, int64_t, int, float, float, float, float, float, float, float, float, float)> fn(
+        hle_register("nxrt_test_many_arguments", &abi::Thunk<many>::call));
+    REQUIRE(fn);
+    fn(1, 2, 3, 4, 5, 6, 7, 8, -9, -10, 0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f, 8.5f);
+    for (int i = 0; i < 8; ++i) CHECK_EQ(got[i], int64_t(i + 1));
+    CHECK_EQ(got[8], int64_t(-9));
+    CHECK_EQ(got[9], int64_t(-10));
+    for (int i = 0; i < 9; ++i) CHECK_EQ(gf[i], static_cast<float>(i) + 0.5f);
+}

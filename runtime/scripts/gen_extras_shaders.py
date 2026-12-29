@@ -1,6 +1,7 @@
 # Compiles the output pass shaders (GLSL below) with glslc (Vulkan SDK), validates each with spirv-val, and writes
 # src/gfx/extras/extras_shaders.inc (uint32 arrays). The .inc is committed, so building the runtime does not need the SDK.
 # Run: python -I scripts/gen_extras_shaders.py   (exit 1 and no .inc written if any shader fails to compile or validate)
+# glslc / spirv-val: the GLSLC and SPIRV_VAL environment variables, else the Vulkan SDK's, else the ones on PATH.
 #
 # The output pass encodes the game's final picture for the swapchain (sRGB, HDR10 or scRGB) and optionally upscales it with
 # AMD FidelityFX FSR 1 (EASU then RCAS, MIT, headers in third_party/ffx_fsr1, the SDK v1.1.4 copy; see its README.txt).
@@ -8,10 +9,25 @@
 import os, shutil, struct, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-glslc = r"C:\VulkanSDK\1.4.363.0\Bin\glslc.exe"
-spirv_val = r"C:\VulkanSDK\1.4.363.0\Bin\spirv-val.exe"
 fsr_inc = os.path.join(root, "third_party", "ffx_fsr1")
 out_path = os.path.join(root, "src", "gfx", "extras", "extras_shaders.inc")
+
+
+def tool(env, sdk_name):
+    if os.environ.get(env):
+        return os.environ[env]
+    sdk = os.path.join(r"C:\VulkanSDK\1.4.363.0\Bin", sdk_name + ".exe")
+    if os.path.exists(sdk):
+        return sdk
+    found = shutil.which(sdk_name)
+    if not found:
+        sys.stderr.write("%s not found (set %s)\n" % (sdk_name, env))
+        sys.exit(1)
+    return found
+
+
+glslc = tool("GLSLC", "glslc")
+spirv_val = tool("SPIRV_VAL", "spirv-val")
 
 # Vertex shader: the same full-screen triangle as scripts/gen_present_shaders.py (VERT there).
 OUT_VERT = r"""#version 450

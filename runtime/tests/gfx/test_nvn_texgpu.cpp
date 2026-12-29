@@ -1707,6 +1707,18 @@ NXTEST(hudless_copy_rules) {
             CHECK(gpu::hudless_candidate(t, true));
             gpu::hudless_end_present(&w, false);
             CHECK(!gpu::hudless_failed_this_frame());
+
+            // a frame that is not presented takes its copy along: the next one gets its own
+            CHECK(gpu::hudless_candidate(t, true));
+            gpu::hudless_capture(f, t);
+            gpu::hudless_note_scene_drawn();
+            gpu::hudless_mark_pillarbox_cleared();
+            CHECK(!gpu::hudless_candidate(t, true));
+            gpu::hudless_drop_frame();
+            CHECK(gpu::hudless_candidate(t, true));
+            CHECK(!gpu::hudless_scene_drawn_this_frame());
+            CHECK(!gpu::hudless_pillarbox_cleared());
+            CHECK(gpu::hudless_view(t, f, false) == VK_NULL_HANDLE);
             gpu::hudless_want_every_frame(false);
         });
         gpu::finish();

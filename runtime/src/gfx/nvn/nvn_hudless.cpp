@@ -163,6 +163,13 @@ void hudless_end_present(Window* w, bool again) {
     s.frame_failed = false;
 }
 
+void hudless_drop_frame() {
+    State& s = st();   // the same image is written again: `shown`, the other one, stays for a repeated present
+    s.captured = nullptr;
+    s.want_frame = s.frame_failed = false;
+    s.scene_drawn = s.pillarbox_cleared = false;
+}
+
 void hudless_shutdown() {
     State& s = st();
     for (TrackedImage& c : s.copy)

@@ -131,7 +131,10 @@ class ElfImage:
     def read(self, va, n):
         for vaddr, filesz, off in self.segs:
             if vaddr <= va and va + n <= vaddr + filesz:
-                return self.data[off + va - vaddr: off + va - vaddr + n]
+                b = self.data[off + va - vaddr: off + va - vaddr + n]
+                if len(b) != n:
+                    raise SystemExit("the file ends before address 0x%X" % va)
+                return b
         raise SystemExit("address 0x%X not in a loaded segment" % va)
 
     def cstr(self, va):

@@ -574,6 +574,7 @@ NVNboolean nvnWindowInitialize(NVNwindow* window, const NVNwindowBuilder* builde
         if (t) w->textures.push_back(be::Ref<be::Texture>::share(t));
     }
     w->present_interval = info.present_interval;
+    w->active = info.active;
     w->native_window = info.native_window;
     w->hdr = info.hdr;
     if (w->hdr.color_space >= 0 || w->hdr.has_display || w->hdr.has_content)   // the game asks for an HDR window: tell the HDR output

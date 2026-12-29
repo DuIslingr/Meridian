@@ -303,13 +303,14 @@ void retire(Img& i) {
 bool ensure(NetGpu& n, Img& i, VkExtent2D e, VkFormat fmt, const char* name) {
     if (i.img && i.img.extent.width == e.width && i.img.extent.height == e.height && i.img.format == fmt) return true;
     for (size_t k = 0; k < n.cache.size(); ++k) {   // this size came back: take the image back
-        Cached& c = n.cache[k];
+        const Cached& c = n.cache[k];
         if (c.extent.width == e.width && c.extent.height == e.height && c.format == fmt && c.name == name) {
+            const gfx::Image hit = c.img;
+            n.cache.erase(n.cache.begin() + static_cast<long>(k));   // before stash, which changes the list
             stash(n, i);
-            i.img = c.img;
+            i.img = hit;
             i.init = true;   // it was in GENERAL when it was stashed
             i.name = name;
-            n.cache.erase(n.cache.begin() + static_cast<long>(k));
             return true;
         }
     }
@@ -458,7 +459,9 @@ void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const R
     n.dump_pair = false;
     if (every <= 0 || dumps >= max_dumps || (!second && n.evals % static_cast<uint64_t>(every) != 0)) return;
     const VkExtent2D in{static_cast<uint32_t>(std::lround(c.w * c.sc)), static_cast<uint32_t>(std::lround(c.h * c.sc))};
-    if (!ensure(n, n.dump, in, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss dump")) return;
+    // takes the input first and the game's output texture after it
+    const VkExtent2D scratch{std::max(in.width, result.extent.width), std::max(in.height, result.extent.height)};
+    if (!ensure(n, n.dump, scratch, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss dump")) return;
     Texture* color = e.color.get();
     Texture* motion = e.motion.get();
     const bool mv_ok = motion && gpu::tex_gpu(motion) && gpu::tex_vk_format(motion) == VK_FORMAT_R16G16_SFLOAT && rm.w > 0 && rm.h > 0;
@@ -474,7 +477,7 @@ void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const R
         ok = device().create_buffer(static_cast<VkDeviceSize>(mv.width) * mv.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &bm,
                                     "dlss dump") == VK_SUCCESS;
     if (!ok) {
-        for (gfx::Buffer* b : {&bi, &bo, &bm})
+        for (gfx::Buffer* b : {&bi, &bo, &bm, &bf})
             if (b->buffer) device().destroy_buffer(*b);
         return;
     }
@@ -598,7 +601,8 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
         !ensure(n, n.sdk[2], in, VK_FORMAT_R16G16_SFLOAT, "dlss sdk motion") || !ensure(n, n.sdk[3], out, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss sdk output"))
         return false;
     VkDescriptorSet set = f.alloc_set(t->prep_set_layout());
-    if (!set) return false;
+    VkDescriptorSet aset = f.alloc_set(t->alpha_set_layout());   // for the alpha pass below: without it the output could come out transparent
+    if (!set || !aset) return false;
     gpu::memory_barrier(f.cb);
     for (Img& i : n.sdk) to_general(f, i);
     extras::TaauPrepFrame p = prep;
@@ -641,10 +645,8 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     // texture is RGBA8 and screens like Blade Resonance composite it onto a black swapchain with
     // SRC_ALPHA, turning the 3D scene completely black while UI renders on top. Force alpha = 1.0
     // before blit_out().
-    if (VkDescriptorSet aset = f.alloc_set(t->alpha_set_layout())) {
-        t->record_opaque_alpha(f.cb, aset, n.sdk[3].img.view, out);
-        gpu::memory_barrier(f.cb);
-    }
+    t->record_opaque_alpha(f.cb, aset, n.sdk[3].img.view, out);
+    gpu::memory_barrier(f.cb);
     return true;
 }
 
@@ -794,7 +796,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         tf.motion = tf.color;
         tf.motion_layout = tf.color_layout;
     }
-    if ((net.flags & kDlssFlagMvJittered) && h.valid) {   // the vectors carry the jitter difference: take it out
+    if ((net.flags & kDlssFlagMvJittered) && (h.valid || n.sdk_valid)) {   // the vectors carry the jitter difference: take it out
         tf.mv_offset[0] = (jx - h.prev_jitter[0]) / static_cast<float>(c.w);
         tf.mv_offset[1] = (jy - h.prev_jitter[1]) / static_cast<float>(c.h);
     }
@@ -854,6 +856,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             n.sdk_out = out_img;
             n.resets += sdk_reset ? 1 : 0;
             h.valid = false;   // the built-in history is not kept meanwhile
+            h.prev_jitter[0] = jx;
+            h.prev_jitter[1] = jy;
             ++n.evals;
             g_in_use.store(static_cast<int>(u), std::memory_order_relaxed);
             maybe_dump(f, n, *e, c, rm, n.sdk[3].img, out, ro);

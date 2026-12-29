@@ -65,6 +65,7 @@ struct WindowBuilderInfo {
     NVNdevice* device = nullptr;
     NVNnativeWindow native_window = nullptr;
     int present_interval = 1;
+    int active = 0;                  // SetNumActiveTextures (0: never set, all of them)
     int texture_count = 0;
     NVNtexture* textures[4] = {};   // copied by SetTextures (at most 4 are kept)
 };

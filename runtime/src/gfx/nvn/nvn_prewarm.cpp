@@ -218,6 +218,17 @@ void normalise_xfb(Rec& r) {
     std::memcpy(r.rest, reinterpret_cast<const uint8_t*>(&k) + kStageBytes, kRestBytes);
 }
 
+// A damaged file can hold any byte: the vertex input of a pipeline (nvn_pipeline.cpp) has 16 attributes and 16 bindings here.
+bool plausible(const Rec& r) {
+    GraphicsKey k;
+    std::memset(&k, 0, sizeof k);
+    std::memcpy(reinterpret_cast<uint8_t*>(&k) + kStageBytes, r.rest, kRestBytes);
+    if (k.attr_count > 16 || k.color_count > 8) return false;
+    for (uint32_t i = 0; i < k.attr_count; ++i)
+        if (k.attr_at(i).binding >= 16) return false;
+    return true;
+}
+
 void load_file() {
     std::ifstream f(g_path, std::ios::binary);
     if (!f) return;
@@ -235,6 +246,7 @@ void load_file() {
     }
     Rec r;
     while (g_recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
+        if (!plausible(r)) continue;
         normalise_xfb(r);
         if (!g_digests.insert(digest_of(r)).second) continue;
         for (uint64_t h : r.h)
@@ -243,27 +255,34 @@ void load_file() {
         note_xfb_shape_locked(r);
     }
     g_stats.loaded = g_recs.size();
+    f.close();
+    // A record cut short (the process ended while writing it) goes: every record appended behind it would be read shifted.
+    std::error_code ec;
+    const uint64_t bytes = std::filesystem::file_size(g_path, ec);
+    if (!ec && bytes > 16 && (bytes - 16) % sizeof(Rec)) std::filesystem::resize_file(g_path, bytes - (bytes - 16) % sizeof(Rec), ec);
 }
 
 // Appends the keys recorded since the last call to the key file. Never on the render thread, and the file is written outside g_mu: the disk may
 // take seconds to answer while another program writes to it, and a draw takes g_mu.
 void write_records() {
     std::lock_guard<std::mutex> io(g_file_mu);
-    std::vector<Rec> recs;
+    static std::vector<Rec> failed;      // could not be written: tried again with the next ones (not put back in g_unwritten, which wakes the saver)
+    static std::string failed_path;
+    std::vector<Rec> recs, fresh_recs;
     std::string path;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        recs.swap(g_unwritten);
+        fresh_recs.swap(g_unwritten);
         path = g_path;
     }
+    if (failed_path == path) recs.swap(failed);
+    failed.clear();
+    recs.insert(recs.end(), fresh_recs.begin(), fresh_recs.end());
     if (recs.empty()) return;
-    bool fresh = false;
-    {
-        std::ifstream t(path, std::ios::binary | std::ios::ate);
-        fresh = !t || t.tellg() < 16;
-    }
+    std::error_code ec;
+    const uint64_t had = std::filesystem::file_size(path, ec);
+    const bool fresh = ec || had < 16;
     std::ofstream f(path, std::ios::binary | std::ios::app);
-    if (!f) return;
     if (fresh) {
         const uint32_t size = static_cast<uint32_t>(kRestBytes), pad = 0;
         f.write(kMagic, 8);
@@ -271,6 +290,12 @@ void write_records() {
         f.write(reinterpret_cast<const char*>(&pad), 4);
     }
     f.write(reinterpret_cast<const char*>(recs.data()), static_cast<std::streamsize>(recs.size() * sizeof(Rec)));
+    f.close();
+    if (!f) {                            // a full disk: what did get written goes, or the next records would lie behind half a one
+        if (std::filesystem::exists(path, ec)) std::filesystem::resize_file(path, fresh ? 0 : had, ec);
+        failed = std::move(recs);
+        failed_path = path;
+    }
 }
 
 void worker_main() {
@@ -299,8 +324,12 @@ void worker_main() {
             j->state = 2;
             if (p) ++g_stats.built; else ++g_stats.failed;
             if (j->up) {                       // a draw linked it meanwhile: this one replaces the linked one (gpl_take_upgrade)
-                j->up->pipe = p;
-                j->up->state.store(1, std::memory_order_release);
+                if (p && j->up.use_count() == 1) {
+                    vkDestroyPipeline(vkdev(), p, nullptr);   // the linked one is gone (a shader was reloaded): nobody would take or free this one
+                } else {
+                    j->up->pipe = p;
+                    j->up->state.store(1, std::memory_order_release);
+                }
                 j->up.reset();
             } else {
                 j->pipe = p;

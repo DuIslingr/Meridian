@@ -22,7 +22,7 @@ layout(push_constant) uniform Push {
 // v / 16777215 and back, rounded correctly (a division may be off by 2.5 steps)
 float from_unorm24(uint v) {
     precise float a = float(v & 0xffffffu) * (1.0 / 16777216.0);
-    precise float r = a + a * (1.0 / 16777216.0);
+    precise float r = a + a * (1.0 / 16777215.0);
     return r;
 }
 uint to_unorm24(float v) {

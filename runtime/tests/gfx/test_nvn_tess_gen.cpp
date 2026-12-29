@@ -120,10 +120,17 @@ NXTEST(copies_clip_and_cull_only_when_asked) {
         }
         return count;
     };
+    auto declares = [](const std::vector<uint32_t>& w, uint32_t capability) {
+        for (size_t i = 5; i < w.size() && (w[i] & 0xffff) == 17; i += w[i] >> 16)
+            if (w[i + 1] == capability) return true;
+        return false;
+    };
     const auto none = tessgen::passthrough_tcs({}, {}, 3);
     const auto both = tessgen::passthrough_tcs({}, {}, 3, 7, 1, true, true);
     CHECK_EQ(chains_to_member(none, 2), 0);
     CHECK_EQ(chains_to_member(none, 3), 0);
     CHECK_EQ(chains_to_member(both, 2), 2);   // gl_in and gl_out
     CHECK_EQ(chains_to_member(both, 3), 2);
+    CHECK(!declares(none, 32) && !declares(none, 33));   // ClipDistance, CullDistance
+    CHECK(declares(both, 32) && declares(both, 33));
 }

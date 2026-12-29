@@ -392,6 +392,30 @@ NXTEST(buffer_address_map_and_flush) {
     p_fin(&pool);
 }
 
+// A texture larger than 64 MiB that starts far before the write, with a small one between: it is marked too. Addresses only, no memory.
+NXTEST(a_write_deep_inside_a_large_texture_marks_it) {
+    setup();
+    uint8_t* const base = reinterpret_cast<uint8_t*>(0x100000000000ull);
+    be::Texture *big = new be::Texture(), *small = new be::Texture();
+    big->mem = base;
+    big->storage_size = 256ull << 20;
+    small->mem = base + (8ull << 20);
+    small->storage_size = 4096;
+    NVNtexture guest[2];
+    std::memset(guest, 0, sizeof guest);
+    be::bind_guest(&guest[0], big);
+    be::bind_guest(&guest[1], small);
+    for (be::Texture* t : {big, small}) {
+        t->cpu_dirty.store(false);
+        be::texture_registry_add(t);
+    }
+    be::textures_cpu_wrote(base + (200ull << 20), 64);
+    CHECK(big->cpu_dirty.load());
+    CHECK(!small->cpu_dirty.load());
+    for (be::Texture* t : {big, small}) be::texture_registry_remove(t);
+    for (NVNtexture& g : guest) be::unbind_guest(&g);   // the textures are freed here
+}
+
 NXTEST(buffer_rejects_ranges_outside_the_pool) {
     setup();
     auto p_defaults = abi::proc<PFNNVNMEMORYPOOLBUILDERSETDEFAULTSPROC>("nvnMemoryPoolBuilderSetDefaults");

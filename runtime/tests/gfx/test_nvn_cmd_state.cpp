@@ -629,3 +629,81 @@ NXTEST(handles_outlive_their_finalized_command_buffer) {
         CHECK(!handle_lookup(backed));
     }
 }
+
+// A list of calls alone takes no command words, so the next recording starts at the same command address: it lies behind the first one, not
+// over it, and both handles stay good until the memory is given to the buffer again.
+NXTEST(a_list_of_calls_survives_the_next_recording) {
+    setup();
+    auto add_mem = abi::proc<PFNNVNCOMMANDBUFFERADDCOMMANDMEMORYPROC>("nvnCommandBufferAddCommandMemory");
+    auto add_ctl = abi::proc<PFNNVNCOMMANDBUFFERADDCONTROLMEMORYPROC>("nvnCommandBufferAddControlMemory");
+    auto begin = abi::proc<PFNNVNCOMMANDBUFFERBEGINRECORDINGPROC>("nvnCommandBufferBeginRecording");
+    auto end = abi::proc<PFNNVNCOMMANDBUFFERENDRECORDINGPROC>("nvnCommandBufferEndRecording");
+    auto width = abi::proc<PFNNVNCOMMANDBUFFERSETLINEWIDTHPROC>("nvnCommandBufferSetLineWidth");
+    auto call = abi::proc<PFNNVNCOMMANDBUFFERCALLCOMMANDSPROC>("nvnCommandBufferCallCommands");
+    alignas(16) static uint8_t ctl_inner[0x400], ctl[0x400];
+    Recorder in(false);
+    add_mem(&in.cb, nullptr, 0x40000, 0x1000);
+    add_ctl(&in.cb, ctl_inner, sizeof ctl_inner);
+    begin(&in.cb);
+    width(&in.cb, 2.0f);
+    const NVNcommandHandle inner = end(&in.cb);
+
+    Recorder r(false);
+    add_mem(&r.cb, nullptr, 0x50000, 0x1000);
+    add_ctl(&r.cb, ctl, sizeof ctl);
+    auto calls = [&] {
+        begin(&r.cb);
+        call(&r.cb, 1, &inner);
+        return end(&r.cb);
+    };
+    auto words = [&] {
+        begin(&r.cb);
+        width(&r.cb, 3.0f);
+        return end(&r.cb);
+    };
+    const NVNcommandHandle a = calls(), b = calls(), c = words(), d = words();
+    CHECK(handle_lookup(a));
+    CHECK(handle_lookup(b));
+    CHECK(handle_lookup(c));
+    CHECK(handle_lookup(d));
+    // the game ends one of them: the others stay
+    handle_release(c);
+    CHECK(!handle_lookup(c));
+    CHECK(handle_lookup(a));
+    CHECK(handle_lookup(b));
+    // the same memory from the start: all of the earlier ones end, also those of calls alone
+    add_mem(&r.cb, nullptr, 0x50000, 0x1000);
+    const NVNcommandHandle over = words();
+    CHECK(handle_lookup(over));
+    CHECK(!handle_lookup(a));
+    CHECK(!handle_lookup(b));
+    CHECK(handle_lookup(inner));
+}
+
+// Lists without command memory go with their buffer, however many there are and whether it is finalized or initialised again.
+NXTEST(unbacked_handles_go_with_their_buffer) {
+    setup();
+    auto begin = abi::proc<PFNNVNCOMMANDBUFFERBEGINRECORDINGPROC>("nvnCommandBufferBeginRecording");
+    auto end = abi::proc<PFNNVNCOMMANDBUFFERENDRECORDINGPROC>("nvnCommandBufferEndRecording");
+    auto width = abi::proc<PFNNVNCOMMANDBUFFERSETLINEWIDTHPROC>("nvnCommandBufferSetLineWidth");
+    auto init = abi::proc<PFNNVNCOMMANDBUFFERINITIALIZEPROC>("nvnCommandBufferInitialize");
+    const size_t before = handles_live();
+    {
+        Recorder r(false);
+        for (int i = 0; i < 5000; ++i) {
+            begin(&r.cb);
+            width(&r.cb, 2.0f);
+            end(&r.cb);
+        }
+    }
+    CHECK_EQ(handles_live(), before);
+    {
+        Recorder r;
+        width(&r.cb, 2.0f);
+        const NVNcommandHandle h = end(&r.cb);
+        CHECK(handle_lookup(h));
+        CHECK(init(&r.cb, nullptr));
+        CHECK(!handle_lookup(h));
+    }
+    CHECK_EQ(handles_live(), before);
+}

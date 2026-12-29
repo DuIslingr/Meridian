@@ -49,6 +49,7 @@ const CommandBuffer* cb_of(const NVNcommandBuffer* c) { return host_of<CommandBu
 nxrt::GaugeCounter g_command_buffers("nvn.command_buffers");
 nxrt::GaugeCounter g_command_memory("nvn.command_memory.bytes");
 std::atomic<uint64_t> g_overflow_serial{0};   // numbers the overflow rings (CommandBuffer::overflow_base)
+std::atomic<uint64_t> g_mem_pass{0};          // numbers CommandBuffer::mem_pass
 std::atomic<uint64_t> g_cb_calls{0}, g_cb_added{0}, g_cb_fallbacks{0};   // callbacks run, that added memory, run-outs that fell back
 
 struct CmdMemGauges {
@@ -188,7 +189,12 @@ void command_buffer_gone(const CommandBuffer* cb) {
 }
 
 NVNboolean nvnCommandBufferInitialize(NVNcommandBuffer* c, NVNdevice* device) {
-    if (CommandBuffer* old = cb_of(c)) command_buffer_gone(old);   // initialised over a live one: the old one is replaced
+    if (CommandBuffer* old = cb_of(c)) {   // initialised over a live one: the old one is replaced, as by Finalize
+        std::lock_guard<std::mutex> lk(old->lock);
+        for (uint64_t h : old->handles) handle_release_unbacked(h);
+        old->handles.clear();
+        command_buffer_gone(old);
+    }
     auto* cb = new CommandBuffer();
     cb->device = host_of<Device>(device);
     cb->guest = reinterpret_cast<uint64_t>(c);
@@ -266,6 +272,7 @@ void nvnCommandBufferAddCommandMemory(NVNcommandBuffer* c, const NVNmemoryPool* 
     cb->cmd_full = false;
     cb->last_block_addr = addr;
     ++cb->cmd_serial;
+    cb->mem_pass = g_mem_pass.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 void nvnCommandBufferAddControlMemory(NVNcommandBuffer* c, void* memory, size_t size) {
@@ -278,6 +285,7 @@ void nvnCommandBufferAddControlMemory(NVNcommandBuffer* c, void* memory, size_t 
     cb->ctl_full = false;
     if (cb->recording) cb->ctl_group = false;   // the jump entry ends the group
     ++cb->ctl_serial;
+    cb->mem_pass = g_mem_pass.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 size_t nvnCommandBufferGetCommandMemorySize(const NVNcommandBuffer* c) { const CommandBuffer* cb = cb_of(c); return cb ? cb->command_total : 0; }
@@ -472,6 +480,9 @@ NVNcommandHandle nvnCommandBufferEndRecording(NVNcommandBuffer* c) {
             } else {
                 list->mem_start = moved ? cb->last_block_addr : cb->rec_start;
                 list->mem_end = std::max(cb->last_block_addr + cb->command_used, list->mem_start + 1);
+                // A list of calls alone takes one byte too, but the next recording is not over its memory (handle_register). Without
+                // control memory nothing would ever end a pass.
+                if (!moved && cb->control_total && !cb->ctl_full) list->mem_pass = cb->mem_pass;
             }
         } else {
             // no room left (or none added) and no memory from the callback: the list goes in the buffer's overflow ring, as
@@ -489,7 +500,10 @@ NVNcommandHandle nvnCommandBufferEndRecording(NVNcommandBuffer* c) {
     {
         std::lock_guard<std::mutex> lk(cb->lock);
         cb->handles.push_back(h);
-        if (cb->handles.size() > 4096) cb->handles.erase(cb->handles.begin(), cb->handles.begin() + 2048);   // old ones are dropped by region anyway
+        if (cb->handles.size() > cb->handles_trim) {   // lists in command memory are dropped by region; one in the overflow ring needs Finalize
+            handles_keep_unbacked(cb->handles);
+            cb->handles_trim = std::max<size_t>(4096, 2 * cb->handles.size());
+        }
     }
     if (rec_start_ns) {
         const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();

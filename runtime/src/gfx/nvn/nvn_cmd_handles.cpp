@@ -26,6 +26,7 @@ namespace {
 struct Entry {
     Ref<CmdList> list;
     uint64_t start = 0, end = 0;
+    uint64_t under = 0;   // a list of calls alone recorded just before this one at the same place: it goes when this one is recorded over
 };
 
 std::shared_mutex g_mu;
@@ -39,13 +40,40 @@ std::atomic<int64_t> g_finalized{0};
 bool unbacked(const Entry& e) { return e.end <= e.start || is_overflow_addr(e.start); }
 
 void drop_locked(uint64_t handle) {
+    while (handle) {
+        auto it = g_handles.find(handle);
+        if (it == g_handles.end()) return;
+        if (it->second.end > it->second.start) {
+            auto r = g_regions.find(it->second.start);
+            if (r != g_regions.end() && r->second == handle) g_regions.erase(r);
+        }
+        handle = it->second.under;
+        g_handles.erase(it);   // the list lives on if a replay or another list still holds it
+    }
+}
+
+// The game finalized one handle: the list of calls under it is still valid and takes the place back.
+void drop_one_locked(uint64_t handle) {
     auto it = g_handles.find(handle);
     if (it == g_handles.end()) return;
-    if (it->second.end > it->second.start) {
-        auto r = g_regions.find(it->second.start);
-        if (r != g_regions.end() && r->second == handle) g_regions.erase(r);
+    const uint64_t under = it->second.under, start = it->second.start;
+    auto r = g_regions.find(start);
+    const bool has_region = r != g_regions.end() && r->second == handle;
+    it->second.under = 0;
+    drop_locked(handle);
+    if (!under || !g_handles.count(under)) return;
+    if (has_region) {
+        g_regions[start] = under;
+        return;
     }
-    g_handles.erase(it);   // the list lives on if a replay or another list still holds it
+    for (auto& [h, e] : g_handles)   // itself under a newer one (rare): that one keeps the rest
+        if (e.under == handle) { e.under = under; break; }
+}
+
+// `old` holds nothing but calls (control entries: no command words) and was recorded before `list` in the same pass through the buffer's
+// memory, so `list` was written behind it, not over it.
+bool calls_before(const CmdList& old, const CmdList& list) {
+    return old.mem_pass && old.mem_pass == list.mem_pass && old.record_count && !old.hw_bytes && old.mem_start == list.mem_start;
 }
 
 // Gauges (nxrt/gauge.h). The callbacks take g_mu; they are removed before g_mu and the tables are destroyed.
@@ -83,6 +111,7 @@ HandleGauges g_handle_gauges;
 uint64_t handle_register(Ref<CmdList> list) {
     const uint64_t h = g_next.fetch_add(8, std::memory_order_relaxed);
     list->handle = h;
+    uint64_t under = 0;
     std::unique_lock<std::shared_mutex> lk(g_mu);
     if (list->mem_end > list->mem_start) {
         // drop every older list whose region overlaps this one
@@ -93,13 +122,18 @@ uint64_t handle_register(Ref<CmdList> list) {
             if (e != g_handles.end() && e->second.end > list->mem_start) it = prev;
         }
         std::vector<uint64_t> drop;
-        for (; it != g_regions.end() && it->first < list->mem_end; ++it) drop.push_back(it->second);
+        for (; it != g_regions.end() && it->first < list->mem_end; ++it) {
+            auto e = g_handles.find(it->second);
+            if (e != g_handles.end() && calls_before(*e->second.list, *list)) under = it->second;
+            else drop.push_back(it->second);
+        }
         for (uint64_t d : drop) drop_locked(d);
         g_regions[list->mem_start] = h;
     }
     Entry e;
     e.start = list->mem_start;
     e.end = list->mem_end;
+    e.under = under;
     e.list = std::move(list);
     g_handles.emplace(h, std::move(e));
     return h;
@@ -119,13 +153,21 @@ Ref<CmdList> handle_lookup(uint64_t handle) {
 void handle_release(uint64_t handle) {
     g_finalized.fetch_add(1, std::memory_order_relaxed);
     std::unique_lock<std::shared_mutex> lk(g_mu);
-    drop_locked(handle);
+    drop_one_locked(handle);
 }
 
 void handle_release_unbacked(uint64_t handle) {
     std::unique_lock<std::shared_mutex> lk(g_mu);
     auto it = g_handles.find(handle);
     if (it != g_handles.end() && unbacked(it->second)) drop_locked(handle);
+}
+
+void handles_keep_unbacked(std::vector<uint64_t>& handles) {
+    std::shared_lock<std::shared_mutex> lk(g_mu);
+    std::erase_if(handles, [](uint64_t h) {
+        auto it = g_handles.find(h);
+        return it == g_handles.end() || !unbacked(it->second);
+    });
 }
 
 void handles_release_pool(const MemoryPool* pool) {

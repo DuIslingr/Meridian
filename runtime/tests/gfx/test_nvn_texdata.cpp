@@ -776,6 +776,27 @@ NXTEST(cache_entry_bc5_is_used) {
     CHECK_MSG(still.data == data, "BC5 entry was changed by the RGBA8 decode");
     fs::remove_all(dir, ec);
 
+    // a BC5 entry that was cut off is none: the image must not be made in a format only that entry can fill
+    {
+        const fs::path cdir = new_cache_dir("bc5_cut");
+        Built cb;
+        build_astc(cb, info, 700);
+        PreparedTexture c0;
+        CHECK_MSG(prepare_texture(*cb.tex, TexCaps(), c0), c0.error);
+        fs::path cfile;
+        uint64_t ckey = 0;
+        REQUIRE(single_entry(cdir, cfile, ckey));
+        write_entry(cfile, ckey, VK_FORMAT_BC5_UNORM_BLOCK, table, cb.L.layers, data);
+        CHECK_EQ(cache_entry_format(*cb.tex), VK_FORMAT_BC5_UNORM_BLOCK);
+        fs::resize_file(cfile, fs::file_size(cfile) - 100, ec);
+        CHECK_EQ(cache_entry_format(*cb.tex), VK_FORMAT_UNDEFINED);
+        PreparedTexture c1;
+        CHECK_MSG(prepare_texture(*cb.tex, TexCaps(), c1), c1.error);
+        CHECK(!c1.from_cache);
+        CHECK_EQ(c1.format, VK_FORMAT_BC7_UNORM_BLOCK);
+        fs::remove_all(cdir, ec);
+    }
+
     // an sRGB texture with a BC5 entry: the entry is not used, the texture is transcoded to BC7_SRGB
     const fs::path sdir = new_cache_dir("bc5_srgb");
     Built sb;

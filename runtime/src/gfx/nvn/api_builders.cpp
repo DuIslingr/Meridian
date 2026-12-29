@@ -321,6 +321,7 @@ WindowBuilderInfo decode(const NVNwindowBuilder* b) {
     i.device = ptr_of<NVNdevice>(rd<uint64_t>(b, kWDevice));
     i.native_window = ptr_of<void>(rd<uint64_t>(b, kWNative));
     i.present_interval = rd<int32_t>(b, kWInterval);
+    i.active = rd<int32_t>(b, kWActive);
     const int count = rd<int32_t>(b, kWCount);
     i.texture_count = count < 0 ? 0 : (count > kMaxWindowTextures ? kMaxWindowTextures : count);
     for (int n = 0; n < kMaxWindowTextures; ++n) {

@@ -414,7 +414,8 @@ uint64_t cache_key_of(uint64_t storage_size, const uint8_t* mem, const TexLayout
     return hash_seeded(mem, static_cast<size_t>(storage_size), meta_hash);
 }
 
-// The VkFormat a cache file declares (magic, version and key checked), VK_FORMAT_UNDEFINED when there is no valid file.
+// The VkFormat a cache file declares (magic, version, key and size checked), VK_FORMAT_UNDEFINED when there is no valid file. The size,
+// because the image is made in this format before the file is read: a cut-off BC5 entry would leave one that nothing can fill.
 VkFormat cache_peek_format(const std::string& path, uint64_t key) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec)) return VK_FORMAT_UNDEFINED;
@@ -422,6 +423,13 @@ VkFormat cache_peek_format(const std::string& path, uint64_t key) {
     uint8_t head[kCacheHeadBytes];
     if (!f || !f.read(reinterpret_cast<char*>(head), sizeof head)) return VK_FORMAT_UNDEFINED;
     if (std::memcmp(head, kCacheMagic, 4) != 0 || get32(head + 4) != kCacheVersion || get64(head + 8) != key) return VK_FORMAT_UNDEFINED;
+    const uint32_t levels = get32(head + 20);
+    if (levels == 0 || levels > 16) return VK_FORMAT_UNDEFINED;
+    uint8_t last[kCacheLevelBytes];
+    f.seekg(static_cast<std::streamoff>(kCacheHeadBytes + (levels - 1) * kCacheLevelBytes));
+    if (!f.read(reinterpret_cast<char*>(last), sizeof last)) return VK_FORMAT_UNDEFINED;
+    const uint64_t bytes = std::filesystem::file_size(path, ec);
+    if (ec || bytes != kCacheHeadBytes + levels * kCacheLevelBytes + get64(last + 12) + get64(last + 20)) return VK_FORMAT_UNDEFINED;
     return static_cast<VkFormat>(get32(head + 16));
 }
 
@@ -585,6 +593,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     Mode mode = Mode::Passthrough;
     std::string cache_file;   // empty: cache off (or not a BC7 output)
     uint64_t key = 0;
+    int key_quality = 0;
     const VkFormat rgba8_format = fmt.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     bool entry_applies = false;   // the cache file of the key holds the output format the mode needs
     VkFormat entry_format = VK_FORMAT_UNDEFINED;   // the format a valid cache file of the key declares
@@ -622,6 +631,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
             entry_applies = chosen >= 0;
             const int use = entry_applies ? chosen : nq - 1;   // no usable entry: the fast preset's file is where a transcode goes
             key = cand[use].key;
+            key_quality = q[use];
             cache_file = cand[use].path;
             entry_format = cand[use].ef;
             if (!entry_applies) {
@@ -763,6 +773,8 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     // ---- the source image: tight linear buffer --------------------------------------------------------------------------
     std::vector<uint8_t> lin;
     if (!make_linear(L, geo, fmt, src_mem, lin)) return fail("untile failed");
+    // The game may have loaded another texture there since the key was made: its data must not be stored under the first one's key.
+    if (!cache_file.empty() && cache_key_of(t.storage_size, src_mem, L, geo, fmt, key_quality) != key) cache_file.clear();
 
     if (mode == Mode::Passthrough) {
         // button prompt icons and the like: a host hook may replace the pixels of a small single-level BC7 sRGB texture

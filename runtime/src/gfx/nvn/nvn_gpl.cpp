@@ -583,8 +583,12 @@ void upgrade_main() {
             }
         }
         const double ms = ms_since(t0);
-        j.up->pipe = p;
-        j.up->state.store(1, std::memory_order_release);
+        if (p && j.up.use_count() == 1) {
+            vkDestroyPipeline(vkdev(), p, nullptr);   // the linked one is gone (a shader was reloaded): nobody would take or free this one
+        } else {
+            j.up->pipe = p;
+            j.up->state.store(1, std::memory_order_release);
+        }
         {
             std::lock_guard<std::mutex> lk(g_mu);
             --g_up_running;

@@ -515,7 +515,9 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         case OpTypeSampler: case OpTypeSampledImage: case OpTypeArray: case OpTypeRuntimeArray: case OpTypeStruct:
         case OpTypePointer:
             if (n >= 1) {
-                types[w[0]] = Type{op, std::vector<uint32_t>(w + 1, w + n)};
+                // An array of itself (a damaged file) would never end the walks through the element types below.
+                if ((op == OpTypeArray || op == OpTypeRuntimeArray) && (n < 2 || !types.count(w[1]))) return fail("array of an undeclared type");
+                types.emplace(w[0], Type{op, std::vector<uint32_t>(w + 1, w + n)});
             }
             break;
         case OpConstant:
@@ -1789,6 +1791,7 @@ bool same_interface(const ShaderReflection& a, const ShaderReflection& b) {
         const DescriptorBinding& y = b.bindings[i];
         if (x.set != y.set || x.binding != y.binding || x.type != y.type || x.count != y.count) return false;
         if (x.image.dim != y.image.dim || x.image.depth != y.image.depth || x.image.arrayed != y.image.arrayed || x.image.ms != y.image.ms) return false;
+        if ((y.used && !x.used) || (y.written && !x.written)) return false;   // the layout made for the old one has no place for it
         if (x.nvn.source != y.nvn.source || x.nvn.index != y.nvn.index || x.nvn.bank != y.nvn.bank || x.nvn.word != y.nvn.word) return false;
     }
     if (!same_io(a.inputs, b.inputs) || !same_io(a.outputs, b.outputs)) return false;
@@ -1833,6 +1836,10 @@ bool ShaderCache::reload_spirv(ShaderInfo& s, const std::string& hash) {
         NXLOG_W("nvn", "spv_hot: %s is not a drop-in for the shader the game is using (stage, local size, bindings, inputs or outputs differ): "
                        "the old words stay", hash.c_str());
         return false;
+    }
+    for (size_t i = 0; i < refl.bindings.size(); ++i) {   // what the layout was made for stays, so the first file can be put back
+        refl.bindings[i].used |= s.refl.bindings[i].used;
+        refl.bindings[i].written |= s.refl.bindings[i].written;
     }
     s.spirv = std::move(words);
     s.refl = std::move(refl);

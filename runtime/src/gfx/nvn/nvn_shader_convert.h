@@ -48,7 +48,7 @@ private:
     };
     bool start_locked();                 // lock_ held
     void stop_locked(std::unique_lock<std::mutex>& lk);   // lock_ held; let go while it waits
-    void read_answers(int fd);
+    void read_answers(int fd, int start);
     const std::string program_;
     const std::function<void(const std::string&, const ConvertedShader&)> on_result_;
     std::mutex lock_;                    // everything below; not held during socket I/O or on_result
