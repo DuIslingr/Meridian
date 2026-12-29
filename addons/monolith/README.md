@@ -14,6 +14,7 @@ For games by Monolith Soft (the Xenoblade series), kept out of the base because 
 | `graphics_config.h` | the game's own graphics file as a page of the settings menu |
 | `jpeg.h` | JPEG pictures of the menus, decoded by the host |
 | `frame.h` | the frame wait, asleep instead of spinning |
+| `regions.h` | memory regions always use their mutex: crashes at start |
 
 The headers know what to do; where in the program is up to each port, which gives the addresses of its version of the game.
 

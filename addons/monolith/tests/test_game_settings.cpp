@@ -10,6 +10,7 @@
 #include "nxrt/monolith/frame_rate.h"
 #include "nxrt/monolith/graphics_config.h"
 #include "nxrt/monolith/in_between.h"
+#include "nxrt/monolith/regions.h"
 #include "nxrt/monolith/shadows.h"
 #include "nxrt/monolith/textures.h"
 #include "nxrt/monolith/wide.h"
@@ -25,6 +26,15 @@ namespace gc = nxrt::monolith::graphics_config;
 namespace ib = nxrt::monolith::in_between;
 constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
 }  // namespace
+
+NXTEST(regions_use_their_mutex) {
+    auto c = std::make_unique<::Ctx>();
+    const auto run = [&](uintptr_t reg, uint64_t v) { c->x[reg] = v; nxrt::monolith::regions::on_flags(c.get(), 0, reinterpret_cast<void*>(reg)); return c->x[reg]; };
+    CHECK_EQ(run(9, 0x38), uint64_t{0x3a});
+    CHECK_EQ(run(8, 0x38), uint64_t{0x3a});
+    CHECK_EQ(run(9, 0x3a), uint64_t{0x3a});
+    CHECK_EQ(run(9, 0x7), uint64_t{0x7});
+}
 
 NXTEST(shadow_sizes) {
     CHECK(sh::factor_of(1.7, 2) == 1.5f && sh::factor_of(9, 2) == 2.0f && sh::factor_of(0, 2) == 1.0f && sh::factor_of(kNan, 2) == 1.0f);

@@ -20,7 +20,6 @@ ideas, and some of these projects allow no more than that.
 | Vector operations with one NaN lane without falling back to scalar code | XC3-PC-PORT 442a44e20 |
 | Pacing locked to the screen's measured refresh | Cloudiny 1034963d8 |
 | Splitting submissions when the presents wait | Cloudiny 47e4d6eb4 |
-| A thread of its own for the controllers; SDL calls can take 50 to 600 ms while a pad drops off | totk-pc-recomp 87a71e3a0d, metroid-prime-4 a89c7e93 |
 | Background threads away from the game's cache group; clock help on Linux laptops | totk-pc-recomp a5b5519619, 9f5427273a |
 | Borderless windows that let an AMD card keep its clock on Windows | totk-pc-recomp 5fa5a1ea41 |
 | Another clock when Windows keeps time by the HPET | OpenSmash-Ultimate 5004359c |
@@ -48,7 +47,6 @@ ideas, and some of these projects allow no more than that.
 | Local wireless play over a LAN | OpenSmash-Ultimate 2a9e0eb0 |
 | Code patches of mods (`.ips`, `.pchtxt`), applied when lifting | AgeOfCalamity 29f71d7e |
 | Mods with code of their own behind a stable C interface | SpaceAnimals `docs/PLUGIN-ABI.md` |
-| A limiter for mixes that go over full scale | AgeOfCalamity 54d8b21a |
 | The Switch 2's mesh shaders and shading rate image | ScarletNX 96df68ede, 49405cc4d |
 
 ## Other systems

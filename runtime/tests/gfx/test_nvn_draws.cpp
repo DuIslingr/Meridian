@@ -170,6 +170,56 @@ NXTEST(vertex_stream_divisor) {
     s.check_valid();
 }
 
+// A vertex shader fills a buffer, a long draw takes its colours from it, and another vertex shader fills it again, with no barrier in between:
+// the long draw has the colours of the first (XCX's plants). Whether the picture shows a missing wait depends on the GPU, the number of passes
+// does not: one ends for each wait, and none for a second shader that writes elsewhere in the buffer (a skinned mesh beside another).
+NXTEST(vertex_shader_writes_over_what_a_draw_reads) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("attr.vert", "varying.frag"));
+    auto& api = s.app.api;
+    auto store = s.app.make_program({synth("store.vert"), synth("varying.frag")});
+    REQUIRE(store != nullptr);
+    const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    const uint32_t green[4] = {0xff00ff00u}, red[4] = {0xff0000ffu};
+    const App::Buf p = s.app.make_buffer(sizeof pos, pos), shared = s.app.make_buffer(4096);
+    const App::Buf first = s.app.make_buffer(256, green), second = s.app.make_buffer(256, red);
+    for (const bool over : {true, false}) {
+        auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        NVNvertexAttribState a[2];
+        NVNvertexStreamState st[2];
+        for (int i = 0; i < 2; ++i) {
+            api.nvnVertexAttribStateSetDefaults(&a[i]);
+            api.nvnVertexAttribStateSetFormat(&a[i], i ? NVN_FORMAT_RGBA8 : NVN_FORMAT_RG32F, 0);
+            api.nvnVertexAttribStateSetStreamIndex(&a[i], i);
+            api.nvnVertexStreamStateSetDefaults(&st[i]);
+            api.nvnVertexStreamStateSetStride(&st[i], i ? 4 : 8);
+        }
+        api.nvnCommandBufferBindVertexAttribState(s.c, 2, a);
+        api.nvnCommandBufferBindVertexStreamState(s.c, 2, st);
+        api.nvnCommandBufferBindVertexBuffer(s.c, 0, p.address, sizeof pos);
+        api.nvnCommandBufferBindVertexBuffer(s.c, 1, shared.address, 12);
+        api.nvnCommandBufferBindStorageBuffer(s.c, NVN_SHADER_STAGE_VERTEX, 0, shared.address, 12);
+        const auto fill = [&](const App::Buf& value) {
+            api.nvnCommandBufferBindProgram(s.c, store.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+            api.nvnCommandBufferBindUniformBuffer(s.c, NVN_SHADER_STAGE_VERTEX, 0, value.address, 256);
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_POINTS, 0, 3);
+        };
+        fill(first);
+        api.nvnCommandBufferBindProgram(s.c, s.prog.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+        api.nvnCommandBufferDrawArraysInstanced(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 0, 60000);
+        if (!over) api.nvnCommandBufferBindStorageBuffer(s.c, NVN_SHADER_STAGE_VERTEX, 0, shared.address + 1024, 12);
+        fill(second);
+        const uint64_t before = nxrt::nvn::backend_stats().passes;
+        CHECK_EQ(count_other(s.read(t->obj.get()), 0xff00ff00u), size_t{0});
+        CHECK_EQ(nxrt::nvn::backend_stats().passes - before, over ? 3ull : 2ull);
+    }
+    s.check_valid();
+}
+
 // Six vertices, their colours from a stream that ends after three: the last three are zero, whatever lies behind the stream.
 NXTEST(vertices_past_the_end_of_a_stream_are_zero) {
     NEED_SYNTH();

@@ -140,6 +140,7 @@ struct ThreadParams {
     int prio = 44;
     int core = -2;                       // -2: the process default core (0)
     std::string name;
+    uint64_t fpcr = 0, fpsr = 0;        // svcCreateThread: those of the thread that makes it, as the console's kernel does
     uint64_t host_stack_bytes = 0;       // 0: [threads] host_stack_mb (default 64) MiB: lifted code nests deeply
 };
 

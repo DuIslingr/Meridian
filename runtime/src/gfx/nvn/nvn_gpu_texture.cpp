@@ -1609,8 +1609,8 @@ VkSampler create_sampler(const SamplerInfo& s) {
     ci.addressModeV = wrap_mode(s.wrap_t);
     ci.addressModeW = wrap_mode(s.wrap_r);
     ci.mipLodBias = s.lod_bias;
-    ci.minLod = mips ? s.lod_min : 0.0f;
-    ci.maxLod = mips ? s.lod_max : 0.0f;
+    ci.minLod = mips ? std::max(0.0f, s.lod_min) : 0.0f;      // a game may ask for less than 0 or for min above max; Vulkan forbids the second
+    ci.maxLod = mips ? std::max(ci.minLod, s.lod_max) : 0.0f;
     if (s.max_anisotropy > 1.0f && ft.sampler_anisotropy) {
         ci.anisotropyEnable = VK_TRUE;
         ci.maxAnisotropy = std::min(s.max_anisotropy, device().properties().limits.maxSamplerAnisotropy);
@@ -2701,10 +2701,17 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
                 : (req.depth_aspect ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT);
         }
     }
+    // The stencil value is in every component the game selects, not only in red.
+    VkComponentMapping swizzle = req.swizzle;
+    if (asp == VK_IMAGE_ASPECT_STENCIL_BIT)
+        for (VkComponentSwizzle* c : {&swizzle.r, &swizzle.g, &swizzle.b, &swizzle.a}) {
+            const bool own = *c == VK_COMPONENT_SWIZZLE_IDENTITY;
+            if (own ? c != &swizzle.r : *c >= VK_COMPONENT_SWIZZLE_G) *c = VK_COMPONENT_SWIZZLE_R;
+        }
     if (stencil_bits) {
         // The stencil plane has no float format in Vulkan; S8_UINT is the one view every driver accepts, and the shader
         // gets the raw byte, which is exactly the integer the game asks for. Bypasses the numeric-type check on purpose.
-        return view_for(*g, req.type, bl, nl, bly, nly, VK_FORMAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT, req.swizzle);
+        return view_for(*g, req.type, bl, nl, bly, nly, VK_FORMAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT, swizzle);
     }
     const int component = asp == VK_IMAGE_ASPECT_STENCIL_BIT ? 3 :
                           vk_format_is_integer(fmt) ? (vk_format_is_signed_int(fmt) ? 2 : 3) : 1;
@@ -2743,7 +2750,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
         g->last_sampled_ok = feature->second;
     }
     if (!g->last_sampled_ok) return bad_view(*t, "view format does not support sampling");
-    const VkImageView v = view_for(*g, req.type, bl, nl, bly, nly, fmt, asp, req.swizzle);
+    const VkImageView v = view_for(*g, req.type, bl, nl, bly, nly, fmt, asp, swizzle);
     if (v) {
         g->last_req = req;
         g->last_req_view = v;

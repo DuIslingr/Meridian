@@ -133,6 +133,7 @@ uint32_t thread_create(const ThreadParams& p) {
     t->ctx.ex_addr = ~0ull;
     t->ctx.x[0] = p.arg;
     t->ctx.x[31] = p.stack_top;
+    t->ctx.fpcr = p.fpcr, t->ctx.fpsr = p.fpsr;
     t->ctx.tpidr = t->tp_block;
     t->ctx.tpidrro = t->tls;
     t->handle = handle_add(t);

@@ -954,6 +954,19 @@ NXTEST(guest_thread_keeps_its_floating_point_mode) {
     CHECK_EQ(g_csr_start.load(), 0x1F80u);
     CHECK_EQ(g_csr_after.load(), 0x1F80u);
     CHECK_EQ(g_csr_fz.load(), 0xDFC0u);                 // RC up (2 << 13), FTZ and DAZ
+    // svcCreateThread hands the maker's mode on (XCX flushes denormals to zero)
+    ::Ctx c{};
+    c.fpcr = 0x01400000u;
+    c.x[1] = next_addr(), c.x[3] = next_stack_top(), c.x[4] = 44, c.x[5] = 0;
+    nxrt::fn_register(c.x[1], fn_fp_mode);
+    nxrt::svc_dispatch(&c, 0x08, 0);
+    CHECK_EQ(c.x[0], uint64_t{0});
+    const uint32_t h2 = static_cast<uint32_t>(c.x[1]);
+    _mm_setcsr(mine);
+    REQUIRE(h2);
+    CHECK_EQ(k::thread_start(h2), k::kOk);
+    CHECK(join_guest(h2, "fp-mode-2"));
+    CHECK_EQ(g_csr_start.load(), 0xDFC0u);
     end_case();
 }
 #endif

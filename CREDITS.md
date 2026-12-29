@@ -164,6 +164,24 @@ Authors: leitoga
 | [OpenSmash-Ultimate/ssbu-recomp](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | GPL-3.0 | 31cc0b08: files and folders of a dump and of mods are found in any upper and lower case on Linux (idea) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | ea045cfa: the launcher says why a game ended badly (idea) |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 9a4e31d16, c46c8b1b0, 065c0981a: streamed storage reads take a console's time (idea; as a setting) |
+| [K0NL/B2recomp](https://github.com/K0NL/B2recomp) | GPL-3.0 | 9acfba44: found that RADV cannot blit into combined depth-stencil images; solved here with a compute shader |
+| [trzz1214/RenHDrum](https://github.com/trzz1214/RenHDrum) | MIT or Apache-2.0 | what the Switch 2 rumble command 214 carries and how strong it has to feel (parts of it from Ryujinx, MIT) |
+| [peiikai/ReTri](https://github.com/peiikai/ReTri) | MIT | d5ddfb6ed1: sound frames at a steady pace |
+| [Malachiwisdom/AnkaNative](https://github.com/Malachiwisdom/AnkaNative) | MIT | the same, steered by the output queue |
+| [eliasm4r/AgeOfCalamityRecomp](https://github.com/eliasm4r/AgeOfCalamityRecomp) | GPL-3.0 | 54d8b21a: a limiter for mixes over full scale |
+| [yozander2009-stack/Metroid-Dread-Recomp](https://github.com/yozander2009-stack/Metroid-Dread-Recomp) | Apache-2.0 (SwitchRecomp by MZ Labs) | 3f99e4b6: large heap blocks given back to the system (idea; as a setting, off) |
+| [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp) | MIT | 87a71e3a0d: a thread of its own for the controllers |
+| [AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp) | MIT | c00bc8f2bd: old FSR images live until the commands that use them are done |
+| [pixl27/ProjectReLink](https://github.com/pixl27/ProjectReLink) | GPL-3.0 | 9fc9a8317d: which draws must not be left out while their shader compiles |
+| [HanYolo1/timeLink](https://github.com/HanYolo1/timeLink) | GPL-3.0 | c0ad309190: the same for the pieces of an atlas |
+| [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) | GPL-3.0-or-later | ec8b1ada9: a texture that moved keeps its image |
+| [adriadam10/mkw-recomp](https://github.com/adriadam10/mkw-recomp) | MIT | 060c0c67e: a texture written with the same bytes is not uploaded |
+| [LMWorks/CradleKit](https://github.com/LMWorks/CradleKit) | GPL-3.0 | e3699eb2: GPU results put back word by word against a picture from before |
+| [LuvAbyss/B3-Express](https://github.com/LuvAbyss/B3-Express) | GPL-3.0 | 8309e6fe: the same |
+| [Puddz/Aionios-Native](https://github.com/Puddz/Aionios-Native) | GPL-3.0-or-later | 017c23865: pool copies that nothing uses go back when video memory is short; 5fdc0aae3: the dots of Xenoblade 2 at the real pixel size |
+| [ElKiro1311/smrpg-recompiled](https://github.com/ElKiro1311/smrpg-recompiled) | MIT | 56a16106da: discarded pixels go on as helpers for their neighbours |
+| [Zexyen/Affogato](https://github.com/Zexyen/Affogato) | GPL-3.0 | 7ec2ec37cc: the same |
+| [seedds/nxnative](https://github.com/seedds/nxnative) | MIT | 1ac400bc: early tests in shaders that cut pixels out; the control flow, dead code and depth register fixes of `tools/shader-converter/harness/translator`, exact sines, SETP with its own predicate, LEA.HI.SX32; e110976e: a vertex shader waits for the draws that read what it writes over; b9be94f7: new threads take over the floating-point mode; d1ef5d7b, 51438884, 8e06d235: samplers and stencil reads; 9215a6dd, 60730379: Monolith's memory regions use their mutex |
 
 ## Ideas, without code
 

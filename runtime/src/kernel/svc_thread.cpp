@@ -71,6 +71,7 @@ void svc_create_thread(::Ctx* c) {            // x1 entry, x2 arg, x3 stack top,
     p.stack_top = X(c, 3);
     p.prio = prio;
     p.core = core;
+    p.fpcr = c->fpcr, p.fpsr = c->fpsr;
     uint32_t h = thread_create(p);
     if (!h) return svc_ret(c, kOutOfResource);
     thread_diag_note_created(h);

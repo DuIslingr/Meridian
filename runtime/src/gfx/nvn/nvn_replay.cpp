@@ -1118,6 +1118,8 @@ void split_maybe();   // [nvn] split_draws, defined after end_pass
 
 // What vertex, tessellation and geometry shaders of the open pass wrote into storage buffers, [first, last) guest addresses (vs_writes_wait).
 std::vector<std::pair<uint64_t, uint64_t>> g_vs_wrote;
+// What draws of the open pass read out of ranges that vertex shaders write (g_vs_targets: those ranges, of any pass so far).
+std::vector<std::pair<uint64_t, uint64_t>> g_vs_read, g_vs_targets;
 
 bool end_pass(bool to_pass = false) {
     if (!P.open) {
@@ -1137,6 +1139,7 @@ bool end_pass(bool to_pass = false) {
     xfb_end_in_pass();
     vkCmdEndRendering(F->cb);
     P.open = false;
+    g_vs_read.clear();
     g_vs_wrote.clear();      // such a pass ends with a full barrier (g_pass_unsafe)
     P.targets_clean = false;
     g_vp_centered = false;
@@ -2146,6 +2149,16 @@ TexResolved resolve_texture_raw(const BindingDesc& d) {
             r.smp_ptr = &sps->entries[sid].smp;
             r.vk_sampler = sps->get_vk(sid);
             r.has_sampler = true;
+        } else if (sid == 0) {      // slot 0 is the driver's own on the console: linear, one level, clamped
+            static const SamplerInfo plain = [] {
+                SamplerInfo s;
+                s.min_filter = NVN_MIN_FILTER_LINEAR, s.mag_filter = NVN_MAG_FILTER_LINEAR;
+                s.wrap_s = s.wrap_t = s.wrap_r = NVN_WRAP_MODE_CLAMP_TO_EDGE;
+                s.lod_max = 0;
+                return s;
+            }();
+            r.smp_ptr = &plain;
+            r.has_sampler = b.nvn.source != NvnSource::ImageBinding;
         }
     }
     return r;
@@ -5271,14 +5284,34 @@ bool storage_range_of(const BindingDesc& d, uint64_t* lo, uint64_t* hi) {
     *lo = bind.addr, *hi = bind.addr + bind.size;
     return bind.addr != 0 && bind.size != 0;
 }
-// Before the draw's pass: ends the open one, with a full barrier, when the draw uses what vertex shaders wrote in it.
+bool ranges_meet(const std::vector<std::pair<uint64_t, uint64_t>>& l, uint64_t lo, uint64_t hi) {
+    for (const auto& r : l) if (r.first < hi && lo < r.second) return true;
+    return false;
+}
+bool vs_stage_writes(const BindingDesc& d) {
+    return d.nvn_stage != kFragment && d.nvn_stage != kCompute && d.shader->refl.bindings[d.index].written;
+}
+// Before the draw's pass: ends the open one, with a full barrier, when the draw uses what vertex shaders wrote in it, or when its vertex
+// shader writes over what earlier draws of the pass still read. XCX places 16 plants with a vertex shader, draws them and places the next 16 in
+// the same buffer: without the second wait bushes and grass flicker (nxnative, seedds/nxnative e110976e).
 void vs_writes_wait(const ProgLayout& pl) {
+    if (!g_vs_read.empty() && pl.has_storage_writes) {
+        uint64_t lo = 0, hi = 0;
+        for (const BindingDesc& d : pl.bindings)
+            if (vs_stage_writes(d) && storage_range_of(d, &lo, &hi) && ranges_meet(g_vs_read, lo, hi)) {
+                static bool told = false;
+                if (!told) {
+                    told = true;
+                    NXLOG_I(kTag, "vertex_store_barrier: a vertex shader waits for earlier draws that read what it writes over (first: vs %s)",
+                            S.stage[kVertex] ? S.stage[kVertex]->hash.c_str() : "-");
+                }
+                end_pass();
+                break;
+            }
+    }
     if (!g_vs_wrote.empty()) {
         uint64_t lo = 0, hi = 0;
-        const auto wrote = [](uint64_t a, uint64_t b) {
-            for (const auto& w : g_vs_wrote) if (w.first < b && a < w.second) return true;
-            return false;
-        };
+        const auto wrote = [](uint64_t a, uint64_t b) { return ranges_meet(g_vs_wrote, a, b); };
         bool wait = false;
         // Two draws that only write (skinning: each its own vertices of one buffer) need no order; a pass that ends for each costs its targets.
         const bool shape = is_shape_vs(S.stage[kVertex]);
@@ -5296,12 +5329,33 @@ void vs_writes_wait(const ProgLayout& pl) {
         }
     }
 }
-// The draw's pass is open: remember what its vertex, tessellation and geometry shaders write.
+// The draw's pass is open: remember what its vertex, tessellation and geometry shaders write, and what it reads where such shaders write.
 void vs_writes_note(const ProgLayout& pl) {
-    if (!pl.has_storage_writes || !vertex_store_barrier_on()) return;
+    if (!vertex_store_barrier_on()) return;
     uint64_t lo = 0, hi = 0;
-    for (const BindingDesc& d : pl.bindings)
-        if (d.nvn_stage != kFragment && d.nvn_stage != kCompute && storage_range_of(d, &lo, &hi) && d.shader->refl.bindings[d.index].written) g_vs_wrote.emplace_back(lo, hi);
+    if (!g_vs_targets.empty()) {
+        const auto note = [&] {
+            if (ranges_meet(g_vs_targets, lo, hi) && (g_vs_read.empty() || g_vs_read.back() != std::pair{lo, hi})) g_vs_read.emplace_back(lo, hi);
+        };
+        uint32_t streams = 0;
+        for (uint32_t i = 0; i < S.attr_count; ++i) streams |= 1u << (S.attr[i].stream & 15);
+        for (; streams; streams &= streams - 1) {
+            const GState::Bind& b = S.vtx[std::countr_zero(streams)];
+            if (b.addr && b.size) lo = b.addr, hi = b.addr + b.size, note();
+        }
+        for (const BindingDesc& d : pl.bindings) if (!vs_stage_writes(d) && storage_range_of(d, &lo, &hi)) note();
+    }
+    if (!pl.has_storage_writes) return;
+    for (const BindingDesc& d : pl.bindings) {
+        if (!vs_stage_writes(d) || !storage_range_of(d, &lo, &hi)) continue;
+        g_vs_wrote.emplace_back(lo, hi);
+        bool known = false;      // g_vs_targets stays short: ranges that touch become one, and it starts over when buffers have moved a lot
+        for (auto& r : g_vs_targets) if (r.first <= hi && lo <= r.second) { r = {std::min(r.first, lo), std::max(r.second, hi)}; known = true; break; }
+        if (!known) {
+            if (g_vs_targets.size() >= 64) g_vs_targets.clear();
+            g_vs_targets.emplace_back(lo, hi);
+        }
+    }
 }
 
 #include "nvn_xfb_rec.inc"   // [nvn] xfb_rec: a record of the feedback sections (off by default)
