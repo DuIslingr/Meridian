@@ -765,17 +765,31 @@ NXTEST(load_missing_file_gives_defaults_and_no_error) {
     std::filesystem::remove_all(dir, ec);
 }
 
-NXTEST(load_invalid_file_gives_defaults_and_error) {
+NXTEST(a_line_that_makes_no_sense_costs_that_line_only) {
     const std::filesystem::path dir = fresh_test_dir("invalid");
     const std::string path = (dir / "settings.ini").string();
-    write_file(dir / "settings.ini", "[mouse]\nyaw = nope\n");
+    Settings mine = default_settings();
+    mine.mouse.invert_x = true;
+    mine.timing.tap_ms = 321;
+    std::string text = format_settings(mine);
+    REQUIRE(text.find("yaw = ") != std::string::npos && text.find("[timing]\n") != std::string::npos);
+    text.replace(text.find("yaw = "), 6, "yaw = nope");
+    text.replace(text.find("[timing]\n"), 9, "[timing\nwhat is this\n");
+    write_file(dir / "settings.ini", text);
     Settings s;
-    s.timing.tap_ms = 7;
     std::string err;
-    CHECK(!load_settings(path, &s, &err));
+    CHECK(load_settings(path, &s, &err));
     CHECK(err.find(path) != std::string::npos);
+    CHECK(err.find("line ") != std::string::npos);
+    CHECK(err.find("(and 2 more)") != std::string::npos);
+    mine.mouse.yaw_rad = default_settings().mouse.yaw_rad;
+    CHECK(same_settings(s, mine));
+
+    write_file(dir / "settings.ini", "[bindings.all]\nnothing at all\n");        // no binding left: the factory's, not none
+    CHECK(load_settings(path, &s, &err));
+    CHECK(s.bindings.size() == default_settings().bindings.size());
+    CHECK(!parse_settings("[mouse]\nyaw = nope\n", &s, &err));                    // asked strictly it is still an error
     CHECK(err.find("line 2:") != std::string::npos);
-    CHECK(same_settings(s, default_settings()));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
 }

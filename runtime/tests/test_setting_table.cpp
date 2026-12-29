@@ -166,11 +166,11 @@ NXTEST(a_failed_write_is_tried_again_with_the_same_value) {
     Folder d;
     Table t = make();
     t.start(kGame, d.p);
-    fs::create_directories(d.p / "changes.tmp");       // in the way of the file that is written first
+    fs::create_directories(d.p / "changes.txt.tmp");       // in the way of the file that is written first
     CHECK(!t.set(1, {2.5f}));
     CHECK(!t.set(1, {2.5f}));                           // still not on disk
     std::error_code ec;
-    fs::remove(d.p / "changes.tmp", ec);
+    fs::remove(d.p / "changes.txt.tmp", ec);
     CHECK(t.set(1, {2.5f}));
     CHECK(d.get("changes.txt").find("float = 2.5 ") != std::string::npos);
 }

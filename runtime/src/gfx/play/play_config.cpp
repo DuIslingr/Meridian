@@ -705,7 +705,9 @@ void apply_default_additions(Settings* s, int file_rev, std::string* added) {
 
 // The core reader. Applies `text` on top of `*s`. Only writes what it parsed into `*s`; the caller decides what to keep.
 // If the text has no [bindings.*] section and with_default_bindings is set, the factory bindings are loaded first.
-bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vector<std::string>* warnings, bool with_default_bindings) {
+// With `skipped` a line that makes no sense is left out and counted, and *err tells about the first; without it the first one ends the reading.
+bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vector<std::string>* warnings, bool with_default_bindings,
+                size_t* skipped = nullptr) {
     const std::vector<std::string> lines = split_lines(text);
 
     // Any [bindings.*] section means the file is the whole truth about bindings, so the defaults never apply.
@@ -727,8 +729,10 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         s->bindings = factory.bindings;
     }
 
+    // False: the reading ends here.
     auto bail = [&](size_t i, const std::string& m) {
-        if (err) *err = "line " + std::to_string(i + 1) + ": " + m;
+        if (err && (!skipped || !*skipped)) *err = "line " + std::to_string(i + 1) + ": " + m;
+        return skipped && ++*skipped;
     };
     auto warn = [&](size_t i, const std::string& m) {
         if (warnings) warnings->push_back("line " + std::to_string(i + 1) + ": " + m);
@@ -768,8 +772,8 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
             }
             if (!binding_line) {
                 if (line.back() != ']') {
-                    bail(i, "section header without ']'");
-                    return false;
+                    if (!bail(i, "section header without ']'")) return false;
+                    line += ']';
                 }
                 const std::string name = trim(line.substr(1, line.size() - 2));
                 const std::string key = lower(name);
@@ -784,8 +788,8 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         // Bindings keep the key before the LAST '=' (the key may itself be "="); their value never contains '='.
         const size_t eq = sec == Sec::Bindings ? line.rfind('=') : line.find('=');
         if (eq == kNpos) {
-            bail(i, "expected 'key = value', got '" + line + "'");
-            return false;
+            if (!bail(i, "expected 'key = value', got '" + line + "'")) return false;
+            continue;
         }
         const std::string key = trim(line.substr(0, eq));
         const std::string val = trim(line.substr(eq + 1));
@@ -797,33 +801,33 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         if (sec == Sec::Bindings) {
             InputId id;
             if (!parse_input(key, &id)) {
-                bail(i, "unknown input '" + key + "'");
-                return false;
+                if (!bail(i, "unknown input '" + key + "'")) return false;
+                continue;
             }
             // value: action [trigger [ms]]
             std::vector<std::string> tok;
             std::istringstream words(val);
             for (std::string w; words >> w;) tok.push_back(w);
             if (tok.empty() || tok.size() > 3) {
-                bail(i, "expected '<action> [trigger [ms]]', got '" + val + "'");
-                return false;
+                if (!bail(i, "expected '<action> [trigger [ms]]', got '" + val + "'")) return false;
+                continue;
             }
             Binding b;
             b.in = id;
             b.ctx = ctx;
             if (!parse_act(tok[0], &b.act)) {
-                bail(i, "unknown action '" + tok[0] + "'");
-                return false;
+                if (!bail(i, "unknown action '" + tok[0] + "'")) return false;
+                continue;
             }
             if (tok.size() >= 2 && !parse_trig(tok[1], &b.trig)) {
-                bail(i, "unknown trigger '" + tok[1] + "'");
-                return false;
+                if (!bail(i, "unknown trigger '" + tok[1] + "'")) return false;
+                continue;
             }
             if (tok.size() == 3) {
                 long long ms = 0;
                 if (!to_int(tok[2], &ms) || ms < 1 || ms > 5000) {
-                    bail(i, "ms must be 1..5000, got '" + tok[2] + "'");
-                    return false;
+                    if (!bail(i, "ms must be 1..5000, got '" + tok[2] + "'")) return false;
+                    continue;
                 }
                 b.ms = static_cast<int>(ms);
             }
@@ -834,8 +838,8 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
         bool known = false;
         std::string msg;
         if (!apply_fixed(sec, lower(key), val, s, &known, &msg)) {
-            bail(i, msg);
-            return false;
+            if (!bail(i, msg)) return false;
+            continue;
         }
         if (!known) warn(i, "unknown key '" + key + "' in " + sec_label(sec));
         if (sec == Sec::Pad) {
@@ -846,6 +850,8 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
 
     // A file written before right_deadzone existed has one dead zone (deadzone), so the right stick takes its value.
     if (pad_has_deadzone && !pad_has_right_deadzone) s->pad.right_deadzone = s->pad.stick_deadzone;
+
+    if (skipped && *skipped && has_bindings && s->bindings.empty()) s->bindings = default_settings().bindings;    // no line of them could be read
 
     if (has_bindings) {
         // A file with bindings written by an older revision gets the newer factory bindings it lacks (see GameDefaults).
@@ -913,13 +919,15 @@ Settings default_settings() {
     return s;
 }
 
-bool parse_settings(const std::string& text, Settings* out, std::string* err, std::vector<std::string>* warnings) {
+bool parse_settings(const std::string& text, Settings* out, std::string* err, std::vector<std::string>* warnings, size_t* skipped) {
     Settings s = builtin_settings();
     std::string perr;
-    if (!parse_onto(text, &s, &perr, warnings, true)) {
+    if (skipped) *skipped = 0;
+    if (!parse_onto(text, &s, &perr, warnings, true, skipped)) {
         if (err) *err = perr;
         return false;
     }
+    if (skipped && *skipped && err) *err = perr;
     *out = s;
     return true;
 }
@@ -1120,11 +1128,13 @@ bool load_settings(const std::string& path, Settings* out, std::string* err) {
 
     Settings s;
     std::string perr;
-    if (!parse_settings(text, &s, &perr)) {
+    size_t skipped = 0;
+    if (!parse_settings(text, &s, &perr, nullptr, &skipped)) {
         *out = default_settings();
         if (err) *err = path + ": " + perr;
         return false;
     }
+    if (skipped && err) *err = path + ": " + perr + (skipped > 1 ? " (and " + std::to_string(skipped - 1) + " more)" : "");
 #ifndef NXRT_LAUNCHER
     take_library_paths_from_config(s.extras.upscale, path);
 #endif
@@ -1158,30 +1168,7 @@ bool save_settings(const std::string& path, const Settings& s, std::string* err)
             text = ini_merge(old, text, whole);
         }
     }
-    // Write the whole file to a temp name first, then rename it over the target, so a crash never leaves half a file.
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            if (err) *err = "cannot write " + tmp;
-            return false;
-        }
-        out << text;
-        out.flush();
-        if (!out) {
-            if (err) *err = "cannot write " + tmp;
-            fs::remove(tmp, ec);
-            return false;
-        }
-    }
-    fs::rename(tmp, target, ec);   // replaces an existing file on Windows
-    if (ec) {
-        std::error_code rm_ec;
-        fs::remove(tmp, rm_ec);
-        if (err) *err = "cannot replace " + path + ": " + ec.message();
-        return false;
-    }
-    return true;
+    return write_file_safely(target, text, err);
 }
 
 }  // namespace nxrt::play

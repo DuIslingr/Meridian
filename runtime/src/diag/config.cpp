@@ -229,6 +229,7 @@ bool config_load_file(const char* path) {
     size_t n;
     while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
     std::fclose(f);
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);   // a UTF-8 byte order mark, written by some editors
     replace_ini(text);
     return true;
 }
@@ -285,7 +286,6 @@ bool config_write(const char* section, const char* key, const std::string& value
 }
 
 bool config_write_keys(const char* section, const std::vector<std::pair<std::string, std::string>>& kv, std::string* err) {
-    namespace fs = std::filesystem;
     const std::string path = config_file_path();
     if (path.empty()) {
         if (err) *err = "no ini file in use";
@@ -304,30 +304,7 @@ bool config_write_keys(const char* section, const std::vector<std::pair<std::str
     std::string upd = sec.empty() ? std::string() : "[" + sec + "]\n";
     for (const auto& [key, value] : kv) upd += key + " = " + ini_value(value) + "\n";
     const std::string text = ini_merge(base, upd);
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            if (err) *err = "cannot write " + tmp;
-            return false;
-        }
-        out << text;
-        out.flush();
-        if (!out) {
-            if (err) *err = "cannot write " + tmp;
-            std::error_code ec;
-            fs::remove(tmp, ec);
-            return false;
-        }
-    }
-    std::error_code ec;
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        std::error_code rm;
-        fs::remove(tmp, rm);
-        if (err) *err = "cannot replace " + path + ": " + ec.message();
-        return false;
-    }
+    if (!write_file_safely(path, text, err)) return false;
     for (const auto& [key, value] : kv) config_set(section, key.c_str(), value.c_str());
     return true;
 }

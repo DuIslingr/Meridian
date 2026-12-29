@@ -331,9 +331,12 @@ const char* key_alt_sens();
 // Unknown sections/keys are ignored with a warning in *warnings (not an error); a malformed value of a known key is an error.
 // parse_settings starts from default_settings() and applies the text on top. If the text has any [bindings.*] section, the default
 // bindings are dropped first (the file is then the whole truth); a file without bindings sections keeps the default bindings.
-bool parse_settings(const std::string& text, Settings* out, std::string* err, std::vector<std::string>* warnings = nullptr);
+bool parse_settings(const std::string& text, Settings* out, std::string* err, std::vector<std::string>* warnings = nullptr,
+                    size_t* skipped = nullptr);     // with it such a line is left out and counted, *err tells about the first, and the answer is true
 std::string format_settings(const Settings& s);        // canonical text, parse_settings(format_settings(s)) reproduces s
-bool load_settings(const std::string& path, Settings* out, std::string* err);   // false + defaults in *out when the file is missing (err empty) or invalid (err set)
+// False + defaults in *out when the file is missing (err empty) or cannot be read (err set). True with err set: lines that make no sense were
+// left out, everything else is as the file says.
+bool load_settings(const std::string& path, Settings* out, std::string* err);
 bool save_settings(const std::string& path, const Settings& s, std::string* err);   // writes atomically (temp file + rename)
 
 }  // namespace nxrt::play

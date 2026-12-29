@@ -506,6 +506,13 @@ NXTEST(config_load_file_roundtrip_and_missing) {
     std::fclose(f);
     CHECK(config_load_file(p.c_str()));
     CHECK(config_get_int("file", "val", 0) == 42);
+    // Notepad's "UTF-8 with BOM": the first section counts too
+    f = std::fopen(p.c_str(), "wb");
+    REQUIRE(f != nullptr);
+    std::fputs("\xEF\xBB\xBF[file]\nval = 43\n", f);
+    std::fclose(f);
+    CHECK(config_load_file(p.c_str()));
+    CHECK(config_get_int("file", "val", 0) == 43);
     std::remove(p.c_str());
     CHECK(!config_load_file(p.c_str()));  // missing file: false, and the config is left empty
     CHECK(config_get_int("file", "val", 0) == 0);

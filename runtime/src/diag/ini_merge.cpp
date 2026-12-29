@@ -4,12 +4,56 @@
 #include "nxrt/config.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace nxrt {
+
+bool write_file_safely(const std::filesystem::path& path, const std::string& text, std::string* err) {
+    std::filesystem::path tmp = path;
+    tmp += ".tmp";
+#ifdef _WIN32
+    std::FILE* f = _wfopen(tmp.c_str(), L"wb");
+#else
+    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+#endif
+    std::error_code ec;
+    if (!f) {
+        if (err) *err = "cannot write " + tmp.string();
+        return false;
+    }
+    bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size() && std::fflush(f) == 0;
+#ifdef _WIN32
+    ok = ok && _commit(_fileno(f)) == 0;
+#else
+    ok = ok && fsync(fileno(f)) == 0;
+#endif
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        if (err) *err = "cannot write " + tmp.string();
+        return false;
+    }
+    std::filesystem::rename(tmp, path, ec);        // replaces an existing file on Windows as well
+    if (ec) {
+        if (err) *err = "cannot replace " + path.string() + ": " + ec.message();
+        std::error_code rm;
+        std::filesystem::remove(tmp, rm);
+        return false;
+    }
+    return true;
+}
+
 namespace {
 
 bool is_ws(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }

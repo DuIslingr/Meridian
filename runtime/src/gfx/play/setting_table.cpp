@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nxrt/setting_table.h"
 
+#include "nxrt/config.h"
+
 #include <zstd.h>
 
 #include <algorithm>
@@ -333,17 +335,11 @@ bool Table::save(std::string* err) {
         }
     }
     if (!shown) s += "\n# nothing is changed\n";
-    const fs::path p = folder_ / kChanges, tmp = folder_ / "changes.tmp";
+    const fs::path p = folder_ / kChanges;
     std::error_code ec;
     fs::create_directories(folder_, ec);
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        f.write(s.data(), static_cast<std::streamsize>(s.size()));
-        f.flush();
-        if (!f) return fail(err, "changes.txt cannot be written");
-    }
-    fs::rename(tmp, p, ec);
-    if (ec) return fail(err, "changes.txt cannot be written: " + ec.message());
+    std::string why;
+    if (!write_file_safely(p, s, &why)) return fail(err, "changes.txt cannot be written: " + why);
     seen_time_ = fs::last_write_time(p, ec);
     seen_size_ = fs::file_size(p, ec);
     error_.clear();

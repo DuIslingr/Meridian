@@ -50,6 +50,9 @@ std::filesystem::path program_dir();
 // it lacks at the end. Comments, blank lines, key order and keys `updates` does not name are kept. A section listed in `replace_sections`
 // (lower case, e.g. "bindings.play") is replaced whole by the update's lines instead (sections whose keys repeat). An empty base gives
 // `updates` as it is. Section and key names compare case-insensitively.
+// Writes the whole file under a temporary name, waits until it is on the disk and renames it over `path`: after a crash or a power cut there
+// is the old file or the new one, never an empty one.
+bool write_file_safely(const std::filesystem::path& path, const std::string& text, std::string* err);
 std::string ini_merge(const std::string& base, const std::string& updates, const std::vector<std::string>& replace_sections = {});
 // Writes `key = value` into config_file_path() (merged as ini_merge does; a temp file renamed over it) and config_set()s it so later reads
 // see it (an environment variable still wins). False, with *err, when there is no ini path or the file cannot be written.
