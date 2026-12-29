@@ -145,7 +145,8 @@ def parse_fde(rd, off, cies):
         alen, p = rd.uleb(p)
         q = p + alen
         if cie.lsda_enc != DW_EH_PE_omit and alen:
-            lsda, _ = rd.enc(p, cie.lsda_enc)
+            if rd.enc(p, cie.lsda_enc & 0x0f)[0]:            # 0: none, also in a relative encoding
+                lsda, _ = rd.enc(p, cie.lsda_enc)
         p = q
     end = off + 4 + length
     return Fde(begin, begin + rng, cie_off, lsda, (p, end - p), cie.pers)
@@ -372,6 +373,8 @@ def parse_lsda(rd, img, fde):
                 v = rd.s32(p)
             elif sz == 4:
                 v = rd.u32(p)
+            elif sz == 2:
+                v = struct.unpack_from('<h' if ttype_enc & 0x0f == 0x0a else '<H', rd.m, p)[0]
             else:
                 v = rd.u64(p)
             if v == 0:
@@ -379,6 +382,8 @@ def parse_lsda(rd, img, fde):
                 continue
             if (ttype_enc & 0x70) == 0x10:
                 v += p
+            elif not ttype_enc & 0x70 and img.abs_is_addr:
+                v -= img.base                                     # as Reader.enc: an absolute address -> module offset
             if ttype_enc & 0x80:                                  # indirect: v is the offset of a slot holding the pointer
                 v = img.ptr_at(v)
             types.append(v)
@@ -428,7 +433,7 @@ def parse_lsda_ex(rd, img, fde):
         elif sz == 4:
             v = rd.u32(p)
         elif sz == 2:
-            v = rd.u16(p)
+            v = struct.unpack_from('<h' if ttype_enc & 0x0f == 0x0a else '<H', rd.m, p)[0]
         else:
             v = rd.u64(p)
         if v == 0:
@@ -436,6 +441,8 @@ def parse_lsda_ex(rd, img, fde):
             continue
         if (ttype_enc & 0x70) == 0x10:
             v += p
+        elif not ttype_enc & 0x70 and img.abs_is_addr:
+            v -= img.base
         if ttype_enc & 0x80:                                  # indirect: v is the offset of a slot holding the pointer
             r = rel.get(v)
             if r is None:

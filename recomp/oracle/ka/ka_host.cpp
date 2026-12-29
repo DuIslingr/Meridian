@@ -73,6 +73,7 @@ uint64_t vlo(const V128 *v) { return v->d[0]; }
 
 // ---------------------------------------------------------------- the generated cases call these
 extern "C" {
+uint64_t nx_ex_gen[NX_EX_SLOTS];     // the exclusive monitor (nxrecomp/ctx.h)
 
 void ka_run(const char *name, KaFn fn) {
     bool faulted = false;

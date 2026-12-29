@@ -13,6 +13,7 @@ The launcher only wraps compiles of c_*.cpp files of generated modules; everythi
 """
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -39,19 +40,38 @@ def function_sizes(path):
     return out
 
 
+def is_cl(compiler):
+    return re.fullmatch(r'(clang-)?cl(-\d+)?(\.exe)?', re.split(r'[\\/]', compiler)[-1].lower()) is not None
+
+
 def run(cmd, limit):
     t = time.time()
-    p = subprocess.Popen(cmd)
+    posix = os.name != 'nt'
+    p = subprocess.Popen(cmd, start_new_session=posix)      # its own group: the compiler proper is a child of the driver
+
+    def kill():
+        if posix:
+            os.killpg(p.pid, signal.SIGKILL)
+        else:
+            subprocess.run(['taskkill', '/PID', str(p.pid), '/T', '/F'], capture_output=True)
+        p.wait()
+
     try:
         return p.wait(timeout=limit), time.time() - t
     except subprocess.TimeoutExpired:
-        subprocess.run(['taskkill', '/PID', str(p.pid), '/T', '/F'], capture_output=True)
-        p.wait()
+        kill()
         return None, time.time() - t
+    except BaseException:       # the build was stopped: its signal does not reach the new group
+        if p.poll() is None:
+            kill()
+        raise
 
 
 def main():
     cmd = sys.argv[1:]
+    if os.name != 'nt':
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, lambda n, _: sys.exit(128 + n))
     src = next((a for a in cmd if re.search(r'[\\/]c_\d+\.cpp$|[\\/]c_[0-9a-f]+\.cpp$', a)), None)
     if not src:
         sys.exit(subprocess.call(cmd))
@@ -66,7 +86,7 @@ def main():
                 hdr.write('void %s(%s) __attribute__((optnone, noinline));\n' % (name, params))
             hdr.write('}\n')
             hdr.close()
-            extra = ['/clang:-include', '/clang:' + hdr.name.replace(chr(92), '/')] if 'cl' in os.path.basename(cmd[0]).lower() and 'clang++' not in cmd[0].lower() else ['-include', hdr.name]
+            extra = ['/clang:-include', '/clang:' + hdr.name.replace(chr(92), '/')] if is_cl(cmd[0]) else ['-include', hdr.name]
         elif limit != OPTNONE_LINES:
             continue
         code, secs = run(cmd + extra, TIME_LIMIT)
@@ -77,7 +97,7 @@ def main():
                 print('nx_cc_launcher: %s: %d function(s) over %d statements compiled unoptimised' % (os.path.basename(src), len(big), limit), file=sys.stderr)
             sys.exit(code)
         print('nx_cc_launcher: %s exceeded %.0fs; retrying with a lower optnone limit' % (os.path.basename(src), TIME_LIMIT), file=sys.stderr)
-    low = [('/Od' if a in ('/O1', '/O2', '-O1', '-O2') else a) for a in cmd]
+    low = [(('/Od' if is_cl(cmd[0]) else '-O0') if a in ('/O1', '/O2', '-O1', '-O2') else a) for a in cmd]
     print('nx_cc_launcher: %s: whole file unoptimised' % os.path.basename(src), file=sys.stderr)
     sys.exit(subprocess.call(low))
 

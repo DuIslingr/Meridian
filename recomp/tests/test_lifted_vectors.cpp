@@ -145,6 +145,10 @@ extern "C" { uint32_t *nx_fn_flat; uint64_t nx_fn_flat_n; uintptr_t nx_fn_flat_h
 int main() {
     three_all<0>(60000);
     one_all<0>(60000);
+    Ctx c{};
+    nx_set_fpcr(&c, 1u << 24);                              // flush to zero: the larger and the smaller are no subnormal numbers either
+    three<F_MAX, 0, 1>(60000); three<F_MIN, 0, 2>(60000); three<F_MAXNM, 0, 4>(60000); three<F_MINNM, 0, 4>(60000);
+    nx_set_fpcr(&c, 0);
     for (uint32_t a : kSpecial32) for (uint32_t b : kSpecial32) for (uint32_t c : kSpecial32) scalars(a, b, c, bits64(), bits64(), bits64());
     for (uint64_t a : kSpecial64) for (uint64_t b : kSpecial64) for (uint64_t c : kSpecial64) scalars(bits32(), bits32(), bits32(), a, b, c);
     for (int k = 0; k < 400000; ++k) scalars(bits32(), bits32(), bits32(), bits64(), bits64(), bits64());

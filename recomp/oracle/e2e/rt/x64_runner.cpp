@@ -41,6 +41,7 @@ static void *map_fixed(uint64_t addr, uint64_t size) {
 struct Region { uint64_t addr, size; };
 
 extern "C" {
+uint64_t nx_ex_gen[NX_EX_SLOTS];     // the exclusive monitor (nxrecomp/ctx.h)
 void call_indirect(Ctx *c, uint64_t addr) {
     if (eh_host_call(c, addr)) return;
     const NxModule *m = &nxmod_main;

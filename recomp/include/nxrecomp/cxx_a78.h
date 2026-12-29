@@ -168,7 +168,7 @@ inline V128 h_arith(const V128& a, const V128& b) {
     const __m256 x = _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(&a))), y = _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(&b)));
     const __m256 z = Op == H_ADD ? _mm256_add_ps(x, y) : Op == H_SUB ? _mm256_sub_ps(x, y) : Op == H_MUL ? _mm256_mul_ps(x, y) : _mm256_div_ps(x, y);
     if (!(_mm256_movemask_ps(_mm256_cmp_ps(z, z, _CMP_UNORD_Q)) & ((1 << N) - 1))) {
-        const __m128i h = _mm256_cvtps_ph(z, _MM_FROUND_TO_NEAREST_INT);
+        const __m128i h = _mm256_cvtps_ph(z, _MM_FROUND_CUR_DIRECTION);
         V128 r;
         _mm_store_si128(reinterpret_cast<__m128i*>(&r), N == 8 ? h : N == 4 ? _mm_move_epi64(h) : _mm_and_si128(h, _mm_cvtsi32_si128(0xffff)));
         return r;

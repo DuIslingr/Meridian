@@ -181,7 +181,7 @@ class Image:
         if bytes(mem[img.mod0:img.mod0 + 4]) != b'MOD0':
             raise ValueError('no MOD0 header')
         dyn_off, bss_s, bss_e, eh_off = struct.unpack_from('<iiii', mem, img.mod0 + 4)
-        img.bss = (bss_s, bss_e - bss_s)
+        img.bss = (img.mod0 + bss_s, bss_e - bss_s)      # both are relative to MOD0
         dyn = img.mod0 + dyn_off
         for k in range(dyn, min(dyn + 4096, len(mem) - 7), 8):
             entry = struct.unpack_from('<II', mem, k)

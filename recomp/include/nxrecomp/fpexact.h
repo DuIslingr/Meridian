@@ -59,6 +59,15 @@ static inline uint32_t recip_sqrt_estimate(uint32_t a) {       /* a in 128..511 
     return a - 128 < 384 ? nx_rsqrt_estimates[a - 128] : recip_sqrt_estimate_loop(a);
 }
 
+/* FPCR.FZ: arithmetic takes a subnormal operand for a zero (nx_set_fpcr puts it into MXCSR.DAZ). */
+static inline int fp_flushes(void) {
+#ifdef NX_X86_VEC
+    return (_mm_getcsr() & 0x40) != 0;
+#else
+    return 0;
+#endif
+}
+
 /* Generic implementations on (sign, biased exponent, fraction left-aligned to 52 bits). */
 static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
@@ -71,6 +80,7 @@ static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
         if (frac) return bits | (1ull << (fbits - 1));          /* NaN: quieten */
         return signbit;                                         /* infinity -> zero */
     }
+    if (exp == 0 && frac && fp_flushes()) frac = 0;
     if (exp == 0 && frac == 0) return signbit | ((uint64_t)emax << fbits);       /* zero -> infinity */
     if (exp == 0 && frac < (1ull << (fbits - 2))) return signbit | ((uint64_t)emax << fbits);  /* overflow */
     uint64_t f52 = frac << (52 - fbits);
@@ -80,6 +90,7 @@ static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
     }
     uint32_t scaled = 0x100 | (uint32_t)(f52 >> 44);
     int64_t rexp = (dbl ? 2045 : 253) - exp;
+    if (rexp <= 0 && fp_flushes()) return signbit;              /* a subnormal result */
     uint64_t rf = (uint64_t)(recip_estimate(scaled) & 0xff) << 44;
     if (rexp == 0) rf = (1ull << 51) | (rf >> 1);
     else if (rexp == -1) { rf = (1ull << 50) | (rf >> 2); rexp = 0; }
@@ -93,6 +104,7 @@ static inline uint64_t fp_rsqrte_bits(uint64_t bits, int dbl) {
     int64_t emax = (1 << ebits) - 1;
     uint64_t default_nan = ((uint64_t)emax << fbits) | (1ull << (fbits - 1));
     if (exp == emax && frac) return bits | (1ull << (fbits - 1));                 /* NaN: quieten */
+    if (exp == 0 && frac && fp_flushes()) frac = 0;
     if (exp == 0 && frac == 0) return (sign << (ebits + fbits)) | ((uint64_t)emax << fbits);  /* zero -> infinity */
     if (sign) return default_nan;                                                 /* negative -> NaN */
     if (exp == emax) return 0;                                                    /* +infinity -> +0 */
@@ -158,7 +170,7 @@ static inline uint64_t fp_from_half_bits(uint16_t h, int dbl) {
 static inline uint16_t f32_to_half(float x) {
 #ifdef NX_X86_F16C
     if (__builtin_expect(x == x, 1))
-        return (uint16_t)_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT));
+        return (uint16_t)_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_CUR_DIRECTION));
 #endif
     uint32_t b; memcpy(&b, &x, 4); return fp_to_half_bits(b, 0);
 }
@@ -181,7 +193,8 @@ static inline double half_to_f64(uint16_t h) {
 /* FMAX / FMIN / FMAXNM / FMINNM (FPMax, FPMin, FPMaxNum, FPMinNum of the Arm manual, FPCR.DN = 0), on bit patterns.
  * A signalling NaN operand wins (first operand first) and is returned quiet; then a quiet NaN (first operand first),
  * except that the NM forms return the other operand when exactly one operand is a quiet NaN and none is signalling.
- * +0 is greater than -0. The C library's fmax / fmin do neither. */
+ * +0 is greater than -0. The C library's fmax / fmin do neither. MAXSS / MINSS return the second operand unless the first is greater /
+ * smaller, and a zero for a subnormal one under FPCR.FZ. */
 static inline uint32_t fp_maxmin32_bits(uint32_t a, uint32_t b, int is_min, int num) {
     int na = (a & 0x7fffffffu) > 0x7f800000u, nb = (b & 0x7fffffffu) > 0x7f800000u;
     if (na | nb) {
@@ -192,6 +205,11 @@ static inline uint32_t fp_maxmin32_bits(uint32_t a, uint32_t b, int is_min, int 
     if (((a | b) & 0x7fffffffu) == 0) return is_min ? (a | b) : (a & b);
     float fa, fb;
     memcpy(&fa, &a, 4); memcpy(&fb, &b, 4);
+#ifdef NX_X86_VEC
+    fa = _mm_cvtss_f32(is_min ? _mm_min_ss(_mm_set_ss(fa), _mm_set_ss(fb)) : _mm_max_ss(_mm_set_ss(fa), _mm_set_ss(fb)));
+    memcpy(&a, &fa, 4);
+    return a;
+#endif
     return (is_min ? fa < fb : fa > fb) ? a : b;
 }
 static inline uint64_t fp_maxmin64_bits(uint64_t a, uint64_t b, int is_min, int num) {
@@ -204,6 +222,11 @@ static inline uint64_t fp_maxmin64_bits(uint64_t a, uint64_t b, int is_min, int 
     if (((a | b) & 0x7fffffffffffffffull) == 0) return is_min ? (a | b) : (a & b);
     double fa, fb;
     memcpy(&fa, &a, 8); memcpy(&fb, &b, 8);
+#ifdef NX_X86_VEC
+    fa = _mm_cvtsd_f64(is_min ? _mm_min_sd(_mm_set_sd(fa), _mm_set_sd(fb)) : _mm_max_sd(_mm_set_sd(fa), _mm_set_sd(fb)));
+    memcpy(&a, &fa, 8);
+    return a;
+#endif
     return (is_min ? fa < fb : fa > fb) ? a : b;
 }
 static inline float fp_maxmin32(float x, float y, int is_min, int num) {

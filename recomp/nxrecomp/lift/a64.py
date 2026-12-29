@@ -301,6 +301,8 @@ class Fn:
             imm, mode = sext(bits(w, 20, 12), 9), bits(w, 11, 10)
             if mode == 0:
                 return '', '%s + (uint64_t)%dLL' % (base, imm), ''
+            if mode in (1, 3) and not imm:               # a write-back that moves nothing
+                return '', base, ''
             if mode == 1:
                 return '', base, '%s += (uint64_t)%dLL;' % (base, imm)
             if mode == 3:
@@ -626,7 +628,7 @@ class Fn:
                     return SET(rd, sf, 'c->v[%d].%s' % (rn, 'd[0]' if sf else 'w[0]'))
                 if rmode == 0 and opcode == 7:
                     return 'vlow%d(&c->v[%d], %s);' % (64 if sf else 32, rd, R(rn, sf))
-                rnd = {(3, 0): 'trunc', (3, 1): 'trunc', (0, 0): 'rint', (0, 1): 'rint', (1, 0): 'ceil', (1, 1): 'ceil',
+                rnd = {(3, 0): 'trunc', (3, 1): 'trunc', (0, 0): '__builtin_roundeven', (0, 1): '__builtin_roundeven', (1, 0): 'ceil', (1, 1): 'ceil',
                        (2, 0): 'floor', (2, 1): 'floor', (0, 4): 'round', (0, 5): 'round'}.get((rmode, opcode))
                 if rnd is None:
                     raise Unimpl('fcvt')
@@ -814,7 +816,7 @@ class Fn:
                 return 'v_i1v(%s, %s, %s, %d, %d);' % (V(rd), V(rn), op, size, icount(size))
             if scalar and u and bits(w, 20, 17) == 8 and bits(w, 16, 12) == 0x0d and bits(w, 11, 10) == 2:
                 f, ft = ('df', 'double') if sz else ('f', 'float')   # faddp scalar
-                return '{ %s t = c->v[%d].%s[0] + c->v[%d].%s[1]; vzero(%s); c->v[%d].%s[0] = t; }' % (ft, rn, f, rn, f, V(rd), rd, f)
+                return '{ %s t = fp_add%d(c->v[%d].%s[0], c->v[%d].%s[1]); vzero(%s); c->v[%d].%s[0] = t; }' % (ft, 64 if sz else 32, rn, f, rn, f, V(rd), rd, f)
             if bits(w, 11, 10) == 0 and not scalar and size < 3:    # SMO addition: three registers, different types
                 acc = {0xc: 0, 0x8: 1, 0xa: 2}.get(bits(w, 15, 12))  # SMULL/UMULL, SMLAL/UMLAL, SMLSL/UMLSL (and the "2" forms)
                 if acc is not None:

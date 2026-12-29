@@ -80,16 +80,20 @@ def program():
     return [w | (size - i) if w == 0x14000000 else w for i, w in enumerate(out)]
 
 
+# cmp x0, x1; b.eq into the second function as the last instruction: it goes on there either way
+FIXED = [[0xeb01001f, 0x54000020], [0xeb01001f, 0x5400002b], [0xba020020, 0x54000040, 0xab01001f, 0x54000023]]
 SECOND = [0xd53b4208, 0x1a9f17e9, 0x1a9fa7ea, RET]                       # mrs x8, nzcv; cset w9, eq; cset w10, lt; ret
 
 
-def lifted(words, local, name):
+def lifted(words, local, name, split):
     mem = struct.pack('<%dI' % len(words), *words)
     cfg = GameConfig()
     cfg.local_flags = local
     env = Env(Image('main', BASE, mem, (0, len(mem))), cfg)
     second = (len(words) - len(SECOND)) * 4
     env.compute_starts((0, second))
+    if split:                                                            # unwind tables would end the first function here
+        env.starts, env.ends = [BASE, BASE + second], {BASE: BASE + second, BASE + second: BASE + len(mem)}
     todo, done, text = [BASE, BASE + second], {}, []
     while todo:
         a = todo.pop()
@@ -104,16 +108,17 @@ def lifted(words, local, name):
 
 def main():
     out, local, total = [], 0, 0
-    for i in range(COUNT):
-        words = program() + SECOND
-        out.append(lifted(words, False, 'ctx%d' % i)[0])
-        text, a, b = lifted(words, True, 'loc%d' % i)
+    programs = [program() for _ in range(COUNT)] + FIXED
+    for i, first in enumerate(programs):
+        words = first + SECOND
+        out.append(lifted(words, False, 'ctx%d' % i, i >= COUNT)[0])
+        text, a, b = lifted(words, True, 'loc%d' % i, i >= COUNT)
         out.append(text)
         local, total = local + a, total + b
     if local < total * 0.95:
         sys.exit('only %d of %d functions keep their flags in a local' % (local, total))
     out.append('static const struct { void (*ctx)(Ctx *), (*local)(Ctx *); } kPrograms[] = {')
-    out += ['    {ctx%d::f_%x, loc%d::f_%x},' % (i, BASE, i, BASE) for i in range(COUNT)]
+    out += ['    {ctx%d::f_%x, loc%d::f_%x},' % (i, BASE, i, BASE) for i in range(len(programs))]
     out.append('};\n')
     with open(sys.argv[1], 'w') as f:
         f.write('\n'.join(out))

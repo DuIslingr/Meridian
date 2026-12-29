@@ -6,19 +6,30 @@
 
 As C++ this is a loop that reads the same plain variable again and again, and a compiler may assume that no other thread writes it and that
 the loop ends: clang read the word once and went on, so the game's thread did not wait at all. A load inside a loop therefore reads through a
-volatile pointer (rdv32 and so on, nxrecomp/ctx.h) when its address does not move on from one pass to the next. The loads of a loop that walks
+volatile pointer (rdv32, nx_pollv and so on, nxrecomp/ctx.h) when its address does not move on from one pass to the next. The loads of a loop that walks
 over memory stay as they are, also when a loop around it walks over the same memory again: no compiler keeps a whole array in registers.
+Loads of vector registers count only in a loop that does nothing but look: no store, no call. Flags are hardly ever there, and arithmetic reads
+its constants and spilled registers with them in every loop.
 
 That such loops need care: mario-tennis-fever-recomp's and TotK Recomp's spin_waits.py, which look for them for the scheduler's sake.
 """
 import re
 
 GOTO = re.compile(r'\bgoto L_([0-9a-f]+);')
-LOAD = re.compile(r'\brd(8|16|32|64)\(')
+LOAD = re.compile(r'\b(rd8|rd16|rd32|rd64|rdv|nx::ld<\w+>)\(')
+VECTOR = re.compile(r'c->v\[\d+\](?:\.\w+)? = ')
+# a store, or a function that is given the context for more than the flags
+ACTS = re.compile(r'\b(?:wr\d+|wrv|nx::st\w*<\w+>)\(|__atomic|\b(?!(?:adds\d+|logic\d+|fcmp|cond|[gs]et_nzcv)\b)\w+(?:<\w+>)?\(c[,)]')
 WRITE = re.compile(r'c->x\[(\d+)\] = ')
 STEP = re.compile(r'c->x\[(\d+)\] [-+]= ')                      # a write that reads as well
 REG = re.compile(r'c->x\[(\d+)\]')
 LEAVES = ('return;', 'goto', '{ jt', '{ f_', '{ h_', '{ call_indirect', 'switch (')
+
+
+def waiting(load):
+    """The volatile form of a LOAD."""
+    name = load[1]
+    return (name.replace('nx::ld<', 'nx::ld_poll<') if '<' in name else 'nx_pollv' if name == 'rdv' else 'rdv' + name[2:]) + '('
 
 
 def accesses(stmt):
@@ -86,9 +97,10 @@ def rewrite(pcs, stmts):
         loops.setdefault(head, set()).update(loop_body(head, back, preds))
     waits, seen = set(), set()
     for head, body in sorted(loops.items(), key=lambda kv: len(kv[1])):    # the innermost loop around a load decides
-        loads = [i for i in body if i not in seen and LOAD.search(stmts[i])]
+        looks = not any(ACTS.search(stmts[i]) for i in body)
+        loads = [i for i in body if i not in seen and LOAD.search(stmts[i]) and (looks or not VECTOR.search(stmts[i]))]
         seen.update(body)
         if loads:
             move = moving(head, sorted(body), succ, acc)
             waits.update(i for i in loads if not acc[i][0] & move)
-    return [LOAD.sub(r'rdv\1(', s) if i in waits else s for i, s in enumerate(stmts)]
+    return [LOAD.sub(waiting, s) if i in waits else s for i, s in enumerate(stmts)]

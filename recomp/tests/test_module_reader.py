@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Modules other than the usual ones: python recomp/tests/test_module_reader.py
-32-bit programs, and exception tables in every form .eh_frame_hdr may have."""
+32-bit programs, exception tables in every form .eh_frame_hdr may have, and what a game config adds."""
 import os
 import struct
 import sys
+import tempfile
 import types
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from nxrecomp import eh  # noqa: E402
+from nxrecomp import eh, ehtables  # noqa: E402
+from nxrecomp.nso import nso_to_elf  # noqa: E402
 from nxrecomp.image import Image  # noqa: E402
-from nxrecomp.program import SITE_KINDS, dead_sites  # noqa: E402
+from nxrecomp.program import SITE_KINDS, dead_sites, make_env  # noqa: E402
 
 FRAME = 0x100
 STARTS = (0x10, 0x20, 0x34)
@@ -68,17 +70,67 @@ class Tables(unittest.TestCase):
         self.assertEqual(self.starts(None), STARTS)
 
 
-def nso(dynamic):
+def one_function(aug, enc, fde_aug, cfa=b''):
+    """An image with one CIE (augmentation `aug`, its data `enc`) and one FDE for [0x10, 0x20)."""
+    cie = struct.pack('<IB', 0, 1) + aug + b'\0' + bytes([4, -8 & 0x7f, 30, len(enc)]) + enc
+    cie += bytes(-len(cie) % 4)
+    body = struct.pack('<I', len(cie)) + cie
+    o = FRAME + len(body)
+    fde = struct.pack('<Iii', o + 4 - FRAME, 0x10 - (o + 8), 0x10) + bytes([len(fde_aug)]) + fde_aug + cfa
+    fde += bytes(-len(fde) % 4)
+    img = Image('m', 0x7100000000, bytes(FRAME) + body + struct.pack('<I', len(fde)) + fde + bytes(4), (0, 0x100))
+    img.eh_hdr = FRAME
+    return img
+
+
+class Functions(unittest.TestCase):
+    def test_no_exception_table_in_a_relative_encoding(self):
+        self.assertEqual(eh.all_fdes(one_function(b'zLR', b'\x1b\x1b', bytes(4)))[0][0].lsda, 0)
+        fde = eh.all_fdes(one_function(b'zLR', b'\x1b\x1b', struct.pack('<i', 0x20)))[0][0]
+        self.assertGreater(fde.lsda, FRAME)
+
+    def test_unwind_rules_no_row_can_hold(self):
+        # x30 at CFA - 8; one instruction on: the CFA is an expression; two on: x29 + 16; three on: x30 is in x9
+        cfa = bytes([0x9e, 1, 0x41, 0x0f, 1, 0x30, 0x41, 0x0c, 29, 16, 0x41, 0x09, 30, 9])
+        img, m = one_function(b'zR', b'\x1b', b'', cfa), []
+        ehtables.emit(types.SimpleNamespace(img=img, base=img.base), m)
+        rows = m[m.index('static const NxCfiRow eh_rows[] = {') + 1:]
+        self.assertEqual([r.split(', ')[:3] for r in rows[:rows.index('};')]],
+                         [['  { 0x%xULL' % (img.base + pc), reg, n] for pc, reg, n in ((0x10, '31', '1'), (0x14, '255', '0'), (0x18, '29', '1'), (0x1c, '255', '0'))])
+
+    def types(self, enc, entry, static=False):
+        """The type a catch clause names, by both readers: a table with one entry of encoding `enc`."""
+        img = Image('m', 0x7100000000, b'', (0, 0x100))
+        body = bytes([0xff, enc, 8 + len(entry), 1, 4, 0, 4, 8, 1, 1, 0]) + entry        # call site [0, 4) -> pad 8, action 1: filter 1
+        img.mem, img.abs_is_addr = bytes(0x80) + body + bytes(16), static
+        fde, rd = eh.Fde(0x10, 0x20, 0, 0x80, (0, 0), 0), eh.Reader(img)
+        return eh.parse_lsda(rd, img, fde)[2], [a - img.base for a, _ in eh.parse_lsda_ex(rd, img, fde)[2]]
+
+    def test_types_of_two_bytes(self):
+        at = 0x80 + 11
+        self.assertEqual(self.types(0x1a, struct.pack('<h', 0x40 - at)), ([0x40], [0x40]))
+        self.assertEqual(self.types(0x12, struct.pack('<H', 0x9000)), ([0x9000 + at], [0x9000 + at]))
+
+    def test_absolute_types_of_a_static_program(self):
+        self.assertEqual(self.types(0x04, struct.pack('<Q', 0x7100000040), True), ([0x40], [0x40]))
+        self.assertEqual(self.types(0x04, struct.pack('<Q', 0x40)), ([0x40], [0x40]))
+
+
+def nso(dynamic, bss=(0, 0)):
     """An uncompressed NSO whose only segment holds MOD0 and a .dynamic."""
-    text = struct.pack('<II4siiiiii', 0, 8, b'MOD0', 28, 0, 0, 0, 0, 0) + dynamic
-    text += bytes(-len(text) % 16)
+    text = struct.pack('<II4siiiiii', 0, 8, b'MOD0', 28, *bss, 0, 0, 0) + dynamic
+    return segments(text + bytes(-len(text) % 16), b'', b'')
+
+
+def segments(*parts):
     head = bytearray(0x100)
     struct.pack_into('<4sIII', head, 0, b'NSO0', 0, 0, 0)
-    n = len(text)
-    for i, (off, addr, size) in enumerate(((0x100, 0, n), (0x100 + n, n, 0), (0x100 + n, n, 0))):
-        struct.pack_into('<III', head, 0x10 + 16 * i, off, addr, size)
-        struct.pack_into('<I', head, 0x60 + 4 * i, size)
-    return bytes(head) + text
+    addr = 0
+    for i, part in enumerate(parts):
+        struct.pack_into('<III', head, 0x10 + 16 * i, 0x100 + addr, addr, len(part))
+        struct.pack_into('<I', head, 0x60 + 4 * i, len(part))
+        addr += len(part)
+    return bytes(head) + b''.join(parts)
 
 
 class Program32(unittest.TestCase):
@@ -90,6 +142,30 @@ class Program32(unittest.TestCase):
     def test_a_64_bit_one_is_not(self):
         entries = [(5, 0x40), (6, 0x40), (10, 1), (11, 24), (0, 0)]
         self.assertEqual(Image.from_nso(nso(b''.join(struct.pack('<QQ', *e) for e in entries)), 0, 'main').dt[11], 24)
+
+
+class Reader(unittest.TestCase):
+    DYNAMIC = b''.join(struct.pack('<QQ', *e) for e in [(5, 0x90), (6, 0x90), (10, 1), (0, 0)])
+
+    def test_bss_lies_where_mod0_says(self):
+        data = nso(self.DYNAMIC, (0xff8, 0x11f8))                   # from MOD0, which is at 8
+        self.assertEqual(Image.from_nso(data, 0x7100000000, 'main').bss, (0x1000, 0x200))
+        text = struct.pack('<II4siiiiii', 0, 8, b'MOD0', 0x38, 0xff8, 0x11f8, 0, 0, 0) + bytes(12)       # and with three segments
+        dynamic = b''.join(struct.pack('<QQ', *e) for e in [(5, 0x30), (6, 0x30), (10, 1), (0, 0)])
+        self.assertEqual(nso_to_elf(segments(text, bytes(16), dynamic))[1]['bss'], [0x1000, 0x200])
+
+    def test_patches_a_game_config_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            files = {n: os.path.join(d, n) for n in ('main', 'config.py', 'config.txt', 'given.txt')}
+            with open(files['main'], 'wb') as f:
+                f.write(nso(self.DYNAMIC))
+            for name, text in (('config.txt', '7100000000 00000000 d503201f'), ('given.txt', '7100000000 00000000 d65f03c0'),
+                               ('config.py', 'from nxrecomp.config import GameConfig\nclass Config(GameConfig):\n    patches = %r\n' % files['config.txt'])):
+                with open(files[name], 'w') as f:
+                    f.write(text)
+            spec = dict(kind='nso', path=files['main'], base=0x7100000000, name='main', game=files['config.py'], ends={}, jt={}, pads=[], catchers=[])
+            self.assertEqual(make_env(spec).word(0x7100000000), 0xd503201f)
+            self.assertEqual(make_env(dict(spec, patches=files['given.txt'])).word(0x7100000000), 0xd65f03c0)     # the command line's come first
 
 
 class DeadSites(unittest.TestCase):

@@ -33,13 +33,20 @@ class FpOps:
         ty = "float" if r.kind == "s" else "double"
         return f"{{ {ty} r_ = {ty}({expr}); V128 t_ = nx::vzero(); t_.{field}[0] = r_; c->v[{r.n}] = t_; }}"
 
+    def h_bits(self, r, expr):
+        """Write the 16 bits of a half (upper bits cleared)."""
+        return f"{{ uint16_t h_ = {expr}; V128 t_ = nx::vzero(); t_.u16[0] = h_; c->v[{r.n}] = t_; }}"
+
     def is_vec(self, i, o):
         return o.type == A.ARM64_OP_REG and (o.vas or o.vector_index != -1) and not self.regop(i, o).gp
 
-    def fbin(self, i, ops, expr):
+    def fbin(self, i, ops, expr, half=None):
+        """half: the function of cxx_a78.h for half precision, with the NaNs of the processor."""
         if self.is_vec(i, ops[0]):
             return self.v_bin(i, ops, expr, fp=True)
         d, n, m = (self.regop(i, o) for o in ops[:3])
+        if half and d.kind == "h" and not self.is_vec(i, ops[2]):
+            return self.h_bits(d, f"nx::{half}(c->v[{n.n}].u16[0], c->v[{m.n}].u16[0])")
         if self.is_vec(i, ops[2]):  # scalar by element: fmul s0, s1, v2.s[1]
             m_expr = self.velem(i, ops[2], "f", like=d)
         else:
@@ -60,22 +67,22 @@ class FpOps:
         return f"c->v[{r.n}].{kind}{bits}[{o.vector_index}]"
 
     def i_fadd(self, f, i, ops):
-        return self.fbin(i, ops, "a + b")
+        return self.fbin(i, ops, "a + b", "h_add")
 
     def i_fsub(self, f, i, ops):
-        return self.fbin(i, ops, "a - b")
+        return self.fbin(i, ops, "a - b", "h_sub")
 
     def i_fmul(self, f, i, ops):
-        return self.fbin(i, ops, "a * b")
+        return self.fbin(i, ops, "a * b", "h_mul")
 
     def i_fdiv(self, f, i, ops):
-        return self.fbin(i, ops, "a / b")
+        return self.fbin(i, ops, "a / b", "h_div")
 
     def i_fnmul(self, f, i, ops):
-        return self.fbin(i, ops, "-(a * b)")
+        return self.fbin(i, ops, "-(a * b)", "h_nmul")
 
     def i_fabd(self, f, i, ops):
-        return self.fbin(i, ops, "std::fabs(a - b)")
+        return self.fbin(i, ops, "std::fabs(a - b)", "h_abd")
 
     def i_fmaxnm(self, f, i, ops):
         return self.fbin(i, ops, "nx::fmaxnm(a, b)")
@@ -138,8 +145,10 @@ class FpOps:
     def i_frintn(self, f, i, ops):
         return self.fun(i, ops, "nx::round_even(a)")
 
-    i_frintx = i_frintn
-    i_frinti = i_frintn
+    def i_frintx(self, f, i, ops):               # the current rounding mode
+        return self.fun(i, ops, "std::rint(a)")
+
+    i_frinti = i_frintx
 
     def i_fcmp(self, f, i, ops):
         n = self.regop(i, ops[0])
@@ -158,6 +167,8 @@ class FpOps:
 
     def i_fcsel(self, f, i, ops):
         d, n, m = (self.regop(i, o) for o in ops[:3])
+        if d.kind == "h":                        # a copy: a signalling NaN stays one
+            return self.h_bits(d, f"({self.cond(i)}) ? c->v[{n.n}].u16[0] : c->v[{m.n}].u16[0]")
         return self.fw(d, f"({self.cond(i)}) ? {self.fr(n)} : {self.fr(m)}")
 
     def i_fmov(self, f, i, ops):
@@ -176,7 +187,7 @@ class FpOps:
             if self.is_vec(i, o) and o.vector_index != -1:  # fmov x0, v1.d[1]
                 return d.w(f"c->v[{n.n}].u64[{o.vector_index}]")
             if d.gp and not n.gp:
-                return d.w(f"c->v[{n.n}].u{d.bits}[0]")
+                return d.w(f"c->v[{n.n}].u{n.bits}[0]")
             if not d.gp and n.gp:
                 return f"{{ V128 t_ = nx::vzero(); t_.u{d.bits}[0] = {u(d.bits)}({n.r()}); c->v[{d.n}] = t_; }}"
             return f"{{ V128 t_ = nx::vzero(); t_.u{d.bits}[0] = c->v[{n.n}].u{d.bits}[0]; c->v[{d.n}] = t_; }}"

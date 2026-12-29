@@ -69,7 +69,7 @@ class NeonWideOps:
     i_uaddw2 = i_uaddw
 
     def i_saddw(self, f, i, ops):
-        return self.widen(i, ops, "{a} + {b}", True, second_wide=True)
+        return self.widen(i, ops, "uint64_t({a}) + uint64_t({b})", True, second_wide=True)
 
     i_saddw2 = i_saddw
 
@@ -79,7 +79,7 @@ class NeonWideOps:
     i_usubw2 = i_usubw
 
     def i_ssubw(self, f, i, ops):
-        return self.widen(i, ops, "{a} - {b}", True, second_wide=True)
+        return self.widen(i, ops, "uint64_t({a}) - uint64_t({b})", True, second_wide=True)
 
     i_ssubw2 = i_ssubw
 

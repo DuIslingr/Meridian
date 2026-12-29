@@ -90,12 +90,9 @@ inline F fpm_nan2(F a, F b) {
 template <typename F>
 inline F fpm_mulx(F a, F b) {
     if (fpm_is_nan(a) || fpm_is_nan(b)) return fpm_nan2(a, b);
-    if ((fpm_is_inf(a) && fpm_is_zero(b)) || (fpm_is_zero(a) && fpm_is_inf(b))) {
-        bool neg = fpm_negative(a) != fpm_negative(b);
-        F two = F(2.0);
-        return neg ? -two : two;
-    }
-    return a * b;
+    const F r = a * b;
+    if (r == r) return r;
+    return fpm_negative(a) != fpm_negative(b) ? F(-2.0) : F(2.0);      // without a NaN operand only infinity times zero gives one
 }
 
 // FPMax / FPMin: NaNs propagate; +0 is the larger zero and -0 the smaller.

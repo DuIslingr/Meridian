@@ -40,6 +40,16 @@ NX_INLINE T ld(uint64_t a) {
     return v;
 }
 
+// ld for a loop that another thread may end (nxrecomp/polls.py)
+template <typename T>
+NX_INLINE T ld_poll(uint64_t a) {
+    if constexpr (sizeof(T) == 16) return nx_pollv(a, 16);
+    else {
+        typedef T __attribute__((aligned(1), may_alias)) P;
+        return *reinterpret_cast<const volatile P*>(NX_HOST(a));
+    }
+}
+
 template <typename T>
 NX_INLINE void st(uint64_t a, T v) {
     std::memcpy(reinterpret_cast<void*>(NX_HOST(a)), &v, sizeof(T));

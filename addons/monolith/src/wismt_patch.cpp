@@ -367,8 +367,8 @@ void collect_declared_names(const uint8_t* p, size_t size, std::set<std::string>
 }
 
 // Fills names[i] with the declared uniform/sampler names of SPCH program i. The programs sit behind a top-level
-// u64 offset table (at SPCH+0x08, offsets relative to SPCH+0x18), one SLCT record each; the first program whose
-// range cannot be read ends the enumeration, leaving the rest empty (the callers then count nothing further).
+// u64 offset table (at SPCH+0x08, offsets relative to SPCH+0x18), one SLCT record each, in any order: a program ends
+// where the next one in the pool starts. One whose range cannot be read keeps an empty set.
 void enumerate_spch_names(const uint8_t* spch, uint32_t sz, uint32_t cnt, std::vector<std::set<std::string>>& names) {
     names.assign(cnt, {});
     if (sz < 0x30u) return;
@@ -379,13 +379,18 @@ void enumerate_spch_names(const uint8_t* spch, uint32_t sz, uint32_t cnt, std::v
     // names of the last program.
     uint64_t pool_end = base + rd32(spch + 0x1C);
     if (pool_end <= base || pool_end > sz) pool_end = sz;
+    std::vector<uint64_t> offs;
     for (uint32_t i = 0; i < cnt; ++i) {
         const uint64_t p = static_cast<uint64_t>(tbl) + 8ull * i;
-        if (p + 8 > sz) return;
-        const uint64_t off = base + rd64(spch + p);
-        const uint64_t nx = static_cast<uint64_t>(tbl) + 8ull * (i + 1);
-        const uint64_t end = (i + 1 < cnt && nx + 8 <= sz) ? base + rd64(spch + nx) : pool_end;
-        if (off >= end || end > sz) return;
+        if (p + 8 > sz) break;
+        offs.push_back(base + rd64(spch + p));
+    }
+    const std::set<uint64_t> starts(offs.begin(), offs.end());
+    for (size_t i = 0; i < offs.size(); ++i) {
+        const uint64_t off = offs[i];
+        const auto next = starts.upper_bound(off);
+        const uint64_t end = next != starts.end() ? *next : pool_end;
+        if (off >= end || end > sz) continue;
         collect_declared_names(spch + off, static_cast<size_t>(end - off), names[i]);
     }
 }

@@ -363,6 +363,11 @@ bool sync_wimdo_to_cache(const std::wstring& wimdo_host, const WismtTransplantRe
                          const std::filesystem::path& cache, std::wstring& out_host, uint64_t& out_size) {
     std::vector<uint8_t> wbuf;
     if (!read_whole_host_file(wimdo_host, wbuf)) return false;
+    if (wbuf.size() >= 0x28 && std::memcmp(wbuf.data(), "DMXM", 4) == 0 && std::all_of(wbuf.begin() + 0x24, wbuf.begin() + 0x28, [](uint8_t b) { return b == 0; })) {
+        out_host = wimdo_host;          // it holds no copy of the stream header: nothing to update
+        out_size = wbuf.size();
+        return true;
+    }
     if (!patch_wimdo_stream_header(wbuf, tr.prefix.data(), tr.prefix.size())) return false;
     char wnm[80];
     std::snprintf(wnm, sizeof wnm, "%016llx.wimdo", static_cast<unsigned long long>(hash));
@@ -398,7 +403,7 @@ void upgrade_slot_wismt_node(Node& f, const std::map<std::string, ArhEntryInfo>&
         if (std::memcmp(hdr.data(), "DRSM", 4) != 0) return;
         const uint32_t main_off = uint32_t(hdr[0x0C]) | (uint32_t(hdr[0x0D]) << 8) |
                                   (uint32_t(hdr[0x0E]) << 16) | (uint32_t(hdr[0x0F]) << 24);
-        if (main_off + 8u <= hdr.size()) {
+        if (static_cast<uint64_t>(main_off) + 8 <= hdr.size()) {
             const uint32_t flags = uint32_t(hdr[main_off + 4]) | (uint32_t(hdr[main_off + 5]) << 8) |
                                    (uint32_t(hdr[main_off + 6]) << 16) | (uint32_t(hdr[main_off + 7]) << 24);
             if (!is_ns1_drsm_flags(flags)) return;
@@ -459,17 +464,22 @@ void upgrade_slot_wismt_node(Node& f, const std::map<std::string, ArhEntryInfo>&
     std::snprintf(nm, sizeof nm, "%016llx.wismt", static_cast<unsigned long long>(h));
     const std::filesystem::path out_path = cache / nm;
     if (!write_cached_file(out_path, tr.prefix.data(), tr.prefix.size(), tail ? modtail.data() : nullptr, tail)) return;
-    f.host = long_path(out_path.wstring());
-    f.src = 0;
-    f.size = tr.prefix.size() + tail;
+    // The two files go together: an upgraded .wismt beside a .wimdo that still describes the old one breaks the model.
     if (parent && base.size() > 6) {
         const std::string want_wimdo = base.substr(0, base.size() - 6) + ".wimdo";
         for (Node& sib : parent->kids) {
             if (sib.is_dir || lower_ascii(sib.name) != want_wimdo) continue;
-            if (sync_wimdo_to_cache(sib.host, tr, h, cache, sib.host, sib.size)) sib.src = 0;
+            if (!sync_wimdo_to_cache(sib.host, tr, h, cache, sib.host, sib.size)) {
+                NXLOG_W("mods", "mods: slot wismt %s not upgraded (its .wimdo could not be updated)", p.c_str());
+                return;
+            }
+            sib.src = 0;
             break;
         }
     }
+    f.host = long_path(out_path.wstring());
+    f.src = 0;
+    f.size = tr.prefix.size() + tail;
     NXLOG_I("mods", "mods: slot wismt %s upgraded to NS2 (%u shaders)", p.c_str(), tr.shader_count);
 }
 
@@ -745,6 +755,16 @@ void apply_wardrobe_mods(Node& root, const std::filesystem::path& host_abs,
 
     std::map<std::string, int> next_slot;
     std::set<std::string> used_slots;
+    // Slots other mods fill with plain files are taken too.
+    for (const Node& model : root.kids) {
+        if (!model.is_dir || lower_ascii(model.name) != "model") continue;
+        for (const Node& dir : model.kids) {
+            const std::string dir_name = lower_ascii(dir.name);
+            if (!dir.is_dir || (dir_name != "bl" && dir_name != "pc")) continue;
+            for (const Node& file : dir.kids)
+                if (!file.is_dir) used_slots.insert(dir_name + "/" + lower_ascii(file.name.substr(0, file.name.find('.'))));
+        }
+    }
     unsigned mounted = 0;
     for (const std::string& folder : folders) {
         const auto wimdos = find_wardrobe_wimdos(wdir / folder);
@@ -816,11 +836,15 @@ void apply_wardrobe_mods(Node& root, const std::filesystem::path& host_abs,
                             const std::filesystem::path cached_wismt = cache / cache_name;
                             if (write_cached_file(cached_wismt, transplant.prefix.data(), transplant.prefix.size(),
                                                   tail_bytes ? mod_tail.data() : nullptr, tail_bytes)) {
-                                serve_wismt_host = long_path(cached_wismt.wstring());
-                                serve_wismt_size = transplant.prefix.size() + tail_bytes;
-                                wismt_status = "ns2(" + std::to_string(transplant.shader_count) + " shd)";
-                                sync_wimdo_to_cache(wimdo_host, transplant, cache_hash, cache,
-                                                    wimdo_host, serve_wimdo_size);
+                                // Both files or neither, as above.
+                                if (sync_wimdo_to_cache(wimdo_host, transplant, cache_hash, cache,
+                                                        wimdo_host, serve_wimdo_size)) {
+                                    serve_wismt_host = long_path(cached_wismt.wstring());
+                                    serve_wismt_size = transplant.prefix.size() + tail_bytes;
+                                    wismt_status = "ns2(" + std::to_string(transplant.shader_count) + " shd)";
+                                } else {
+                                    wismt_status = "kept(its .wimdo could not be updated)";
+                                }
                             }
                         }
                     } else if (!reject_reason.empty()) {
@@ -1284,6 +1308,7 @@ void apply(romfs::Build& b) {
     std::vector<uint8_t> arh_blob;
     bool arh_blob_dirty = false;
     std::map<std::string, ArhEntryInfo> arh_map;
+    std::map<std::string, ArhEntryInfo> stock_map;      // the index as shipped, when mods bring their own: offsets into the .ard on disk
     const bool any_wardrobe = has_wardrobe_mods();
     if (!vanilla_arh.empty() && vanilla_ard_size > 0 &&
         (!mr.recs.empty() || !b.files.empty() || mr.arh_layers.size() > 1 || any_wardrobe)) {
@@ -1296,8 +1321,11 @@ void apply(romfs::Build& b) {
         }
         if (!arh_blob.empty()) {
             arh_map = decode_arh_path_map(arh_blob);
+            std::vector<uint8_t> stock_blob;
+            if (!mr.arh_layers.empty() && read_whole_host_file(vanilla_arh, stock_blob)) stock_map = decode_arh_path_map(stock_blob);
         }
     }
+    const std::map<std::string, ArhEntryInfo>& donors = mr.arh_layers.empty() ? arh_map : stock_map;
 
     // M2 (.ard/*.rec): pre-bind full logical paths directly to their bf2.arh offsets, and warn on unmatched .rec.
     if (!mr.recs.empty() && !arh_map.empty()) {
@@ -1360,6 +1388,7 @@ void apply(romfs::Build& b) {
         });
         std::error_code m2c_ec;
         const std::filesystem::path m2c_cache = std::filesystem::current_path(m2c_ec) / ".ns2_wismt_cache";
+        std::filesystem::create_directories(m2c_cache, m2c_ec);
         std::map<std::string, std::pair<std::wstring, uint64_t>> synced_wimdos;
 
         for (const auto* kv_ptr : ordered_loose) {
@@ -1395,11 +1424,13 @@ void apply(romfs::Build& b) {
                 // shader table does not line up name-for-name with the 3.0.1 one keeps its own shaders instead.
                 static const bool wismt_strict = config_get_bool("mods", "wismt_strict", true);
                 // [mods] wismt_donor: graft against another stock identity when the basename match is wrong.
-                const ArhEntryInfo* donor_ent = &ent;
+                const auto stock = donors.find(kv.first);
+                const ArhEntryInfo* const own_ent = stock != donors.end() ? &stock->second : &ent;
+                const ArhEntryInfo* donor_ent = own_ent;
                 if (is_drsm_wismt) {
                     const auto& dn = wismt_donors();
                     if (auto it = dn.find(kv.first); it != dn.end()) {
-                        if (auto dh = arh_map.find(it->second); dh != arh_map.end() && dh->second.flags == 0) {
+                        if (auto dh = donors.find(it->second); dh != donors.end() && dh->second.flags == 0) {
                             donor_ent = &dh->second;
                         } else {
                             NXLOG_W("mods", "mods: %s: wismt_donor target %s not in bf2.arh; using same-basename donor",
@@ -1409,7 +1440,7 @@ void apply(romfs::Build& b) {
                 }
                 WismtTransplantResult tr;
                 std::string tr_reason;
-                if (is_drsm_wismt && donor_ent != &ent) {
+                if (is_drsm_wismt && donor_ent != own_ent) {
                     NXLOG_I("mods", "mods: %s: wismt_donor grafts %s against %s",
                             lf.owner.c_str(), kv.first.c_str(), wismt_donors().at(kv.first).c_str());
                 }
@@ -1419,7 +1450,6 @@ void apply(romfs::Build& b) {
                     const uint64_t new_total = tr.prefix.size() + tail_bytes;
                     if (new_total <= 0xFFFFFFFFull) {
                         sl.kind = TailSlice::Kind::PrefixAndFile;
-                        sl.prefix = std::move(tr.prefix);
                         sl.file_skip = tr.mod_file_skip;
                         sl.size = new_total;
                         new_comp = static_cast<uint32_t>(new_total);
@@ -1444,6 +1474,7 @@ void apply(romfs::Build& b) {
                                 synced_wimdos[sib_wimdo] = {std::move(synced_host), synced_size};
                             }
                         }
+                        sl.prefix = std::move(tr.prefix);       // last: the .wimdo is updated from it
                     }
                 } else if (is_drsm_wismt) {
                     NXLOG_W("mods", "mods: %s: kept the mod's own shaders in %s (%s; %u shaders looked at)",
@@ -1525,9 +1556,9 @@ void apply(romfs::Build& b) {
         if (!ec) std::filesystem::create_directories(cache, ec);
         if (!ec) {
             const bool wismt_strict = config_get_bool("mods", "wismt_strict", true);
-            upgrade_slot_wismt_node(root, arh_map, vanilla_ard, cache, wismt_strict);
+            upgrade_slot_wismt_node(root, donors, vanilla_ard, cache, wismt_strict);
             repair_slot_arc_node(root, arh_map, cache);
-            apply_wardrobe_mods(root, b.game, arh_map, vanilla_ard, cache, wismt_strict);
+            apply_wardrobe_mods(root, b.game, donors, vanilla_ard, cache, wismt_strict);
         }
     }
 }

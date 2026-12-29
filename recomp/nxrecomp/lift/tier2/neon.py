@@ -165,10 +165,10 @@ class NeonOps:
         return self.v_bin(i, ops, "std::fma(-a, b, o)", fp=True)
 
     def i_mla(self, f, i, ops):
-        return self.v_bin(i, ops, "o + a * b")
+        return self.v_bin(i, ops, "o + uint32_t(a) * uint32_t(b)")
 
     def i_mls(self, f, i, ops):
-        return self.v_bin(i, ops, "o - a * b")
+        return self.v_bin(i, ops, "o - uint32_t(a) * uint32_t(b)")
 
     def i_bsl(self, f, i, ops):
         return self.v_bin(i, ops, "(o & a) | (~o & b)", lanes="bytes")

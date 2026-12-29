@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The Switch 2 processor's additions (nxrecomp/cxx_a78.h): each instruction lifted on its own by lift_cases.py, against results worked out by hand
-// from the Arm manual, and the half-precision arithmetic against exact rational arithmetic (half_values.py).
+// from the Arm manual (and a few older instructions the tables of a64_cases.cpp do not have), and the half-precision arithmetic against exact rational arithmetic (half_values.py).
 #include "nxrecomp/cxx.h"
 #include <cstdio>
 #include <cstring>
@@ -15,8 +15,15 @@ extern "C" void guest_unimpl(uint64_t, uint32_t insn, const char*) { ++g_failure
 struct Row {
     uint32_t word;
     const char* text;
-    uint64_t v0[2], v1[2], v2[2], want[2];               // low half first; the result is in v0
+    uint64_t v0[2], v1[2], v2[2], want[2];               // low half first; the result is in v0, or in x0 (the forms with W or X for a result)
+    uint32_t fpcr = 0;
 };
+constexpr uint32_t kUp = 1u << 22, kFz = 1u << 24;       // FPCR: round up; flush to zero
+#ifdef NX_X86_F16C
+constexpr uint64_t kUlp = 1;
+#else
+constexpr uint64_t kUlp = 0;                             // to half precision, rounding is to nearest (docs/GAPS.md)
+#endif
 static const Row kRows[] = {
     {0x4e829420, "sdot v0.4s, v1.16b, v2.16b", {0x0ull, 0x0ull}, {0x0807060504030201ull, 0x100f0e0d0c0b0a09ull}, {0xffffffffffffffffull, 0xffffffffffffffffull}, {0xffffffe6fffffff6ull, 0xffffffc6ffffffd6ull}},
     {0x6e829420, "udot v0.4s, v1.16b, v2.16b", {0x0ull, 0x0ull}, {0x0807060504030201ull, 0x100f0e0d0c0b0a09ull}, {0xffffffffffffffffull, 0xffffffffffffffffull}, {0x000019e6000009f6ull, 0x000039c6000029d6ull}},
@@ -52,6 +59,43 @@ static const Row kRows[] = {
     {0x5ef9f820, "frecpx h0, h1", {0x0ull, 0x0ull}, {0x3c00ull, 0x0ull}, {0x0ull, 0x0ull}, {0x4000ull, 0x0ull}},
     {0x2ef9f820, "fsqrt v0.4h, v1.4h", {0x0ull, 0x0ull}, {0x8000bc0044004000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x80007e0040003da8ull, 0x0ull}},
     {0x2ef8f820, "fneg v0.4h, v1.4h", {0x0ull, 0xffffffffffffffffull}, {0x7e0080003c00c000ull, 0x0ull}, {0x0ull, 0x0ull}, {0xfe000000bc004000ull, 0x0ull}},
+    // half-precision scalars: the default NaN is positive, the first signalling NaN wins, a move changes nothing
+    {0x1ee22820, "fadd h0, h1, h2", {0x1ull, 0x1ull}, {0xffff7c00ull, 0x1ull}, {0xfc00ull, 0x0ull}, {0x7e00ull, 0x0ull}},
+    {0x1ee23820, "fsub h0, h1, h2", {0x0ull, 0x0ull}, {0x7e01ull, 0x0ull}, {0x7d02ull, 0x0ull}, {0x7f02ull, 0x0ull}},
+    {0x1ee20820, "fmul h0, h1, h2", {0x0ull, 0x0ull}, {0x0000ull, 0x0ull}, {0x7c00ull, 0x0ull}, {0x7e00ull, 0x0ull}},
+    {0x1ee21820, "fdiv h0, h1, h2", {0x0ull, 0x0ull}, {0x0000ull, 0x0ull}, {0x8000ull, 0x0ull}, {0x7e00ull, 0x0ull}},
+    {0x1ee28820, "fnmul h0, h1, h2", {0x0ull, 0x0ull}, {0x4000ull, 0x0ull}, {0x4200ull, 0x0ull}, {0xc600ull, 0x0ull}},
+    {0x7ec21420, "fabd h0, h1, h2", {0x0ull, 0x0ull}, {0x3c00ull, 0x0ull}, {0x4200ull, 0x0ull}, {0x4000ull, 0x0ull}},
+    {0x1ee20c20, "fcsel h0, h1, h2, eq", {0x0ull, 0x0ull}, {0x3c00ull, 0x0ull}, {0xffff7d01ull, 0x1ull}, {0x7d01ull, 0x0ull}},
+    {0x1ee60020, "fmov w0, h1", {0x0ull, 0x0ull}, {0xffffffffffff3c00ull, 0x0ull}, {0x0ull, 0x0ull}, {0x3c00ull, 0x0ull}},
+    {0x9ee60020, "fmov x0, h1", {0x0ull, 0x0ull}, {0xffffffffffff3c00ull, 0x0ull}, {0x0ull, 0x0ull}, {0x3c00ull, 0x0ull}},
+    {0x7e30d820, "faddp s0, v1.2s", {0x0ull, 0x1ull}, {0xff8000007f800000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x7fc00000ull, 0x0ull}},
+    {0x7e70d820, "faddp d0, v1.2d", {0x0ull, 0x1ull}, {0x3ff0000000000000ull, 0x4000000000000000ull}, {0x0ull, 0x0ull}, {0x4008000000000000ull, 0x0ull}},
+    // another rounding mode: FRINTX, FRINTI and the arithmetic follow it, FRINTN and FCVTNS do not
+    {0x1ee74020, "frintx h0, h1", {0x0ull, 0x0ull}, {0x3d00ull, 0x0ull}, {0x0ull, 0x0ull}, {0x4000ull, 0x0ull}, kUp},
+    {0x1ee7c020, "frinti h0, h1", {0x0ull, 0x0ull}, {0x3d00ull, 0x0ull}, {0x0ull, 0x0ull}, {0x4000ull, 0x0ull}, kUp},
+    {0x1ee44020, "frintn h0, h1", {0x0ull, 0x0ull}, {0x3d00ull, 0x0ull}, {0x0ull, 0x0ull}, {0x3c00ull, 0x0ull}, kUp},
+    {0x1e200020, "fcvtns w0, s1", {0x0ull, 0x0ull}, {0x3fa00000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x1ull, 0x0ull}, kUp},
+    {0x9e610020, "fcvtnu x0, d1", {0x0ull, 0x0ull}, {0x3ff4000000000000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x1ull, 0x0ull}, kUp},
+    {0x1ee22820, "fadd h0, h1, h2", {0x0ull, 0x0ull}, {0x3c00ull, 0x0ull}, {0x1000ull, 0x0ull}, {0x3c00ull + kUlp, 0x0ull}, kUp},
+    {0x0e421420, "fadd v0.4h, v1.4h, v2.4h", {0x0ull, 0x0ull}, {0x3c00ull, 0x0ull}, {0x1000ull, 0x0ull}, {0x3c00ull + kUlp, 0x0ull}, kUp},
+    {0x1e23c020, "fcvt h0, s1", {0x0ull, 0x0ull}, {0x3f801000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x3c00ull + kUlp, 0x0ull}, kUp},
+    // flush to zero: a subnormal operand is a zero of its sign
+    {0x5ea1d820, "frecpe s0, s1", {0x0ull, 0x0ull}, {0x80400000ull, 0x0ull}, {0x0ull, 0x0ull}, {0xff800000ull, 0x0ull}, kFz},
+    {0x5ea1d820, "frecpe s0, s1", {0x0ull, 0x0ull}, {0xfec00000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x80000000ull, 0x0ull}, kFz},
+    {0x5ea1d820, "frecpe s0, s1", {0x0ull, 0x0ull}, {0x00400000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x7eff8000ull, 0x0ull}},
+    {0x2ea1d820, "frsqrte v0.2s, v1.2s", {0x0ull, 0x0ull}, {0x8040000000400000ull, 0x0ull}, {0x0ull, 0x0ull}, {0xff8000007f800000ull, 0x0ull}, kFz},
+    {0x7ee1d820, "frsqrte d0, d1", {0x0ull, 0x0ull}, {0x0008000000000000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x7ff0000000000000ull, 0x0ull}, kFz},
+    {0x5e22dc20, "fmulx s0, s1, s2", {0x0ull, 0x0ull}, {0x80000001ull, 0x0ull}, {0x7f800000ull, 0x0ull}, {0xc0000000ull, 0x0ull}, kFz},
+    {0x5e22dc20, "fmulx s0, s1, s2", {0x0ull, 0x0ull}, {0x40000000ull, 0x0ull}, {0x40400000ull, 0x0ull}, {0x40c00000ull, 0x0ull}},
+    {0x1e224820, "fmax s0, s1, s2", {0x0ull, 0x0ull}, {0x00000001ull, 0x0ull}, {0xbf800000ull, 0x0ull}, {0x0ull, 0x0ull}, kFz},
+    {0x1e224820, "fmax s0, s1, s2", {0x0ull, 0x0ull}, {0x00000001ull, 0x0ull}, {0xbf800000ull, 0x0ull}, {0x1ull, 0x0ull}},
+    {0x1e625820, "fmin d0, d1, d2", {0x0ull, 0x0ull}, {0x3ff0000000000000ull, 0x0ull}, {0x8000000000000001ull, 0x0ull}, {0x8000000000000000ull, 0x0ull}, kFz},
+    // sums that wrap
+    {0x0e621020, "saddw v0.4s, v1.4s, v2.4h", {0x0ull, 0x0ull}, {0x800000007fffffffull, 0x0ull}, {0xffff0001ull, 0x0ull}, {0x7fffffff80000000ull, 0x0ull}},
+    {0x0ea21020, "saddw v0.2d, v1.2d, v2.2s", {0x0ull, 0x0ull}, {0x7fffffffffffffffull, 0x8000000000000000ull}, {0xffffffff00000001ull, 0x0ull}, {0x8000000000000000ull, 0x7fffffffffffffffull}},
+    {0x0ea23020, "ssubw v0.2d, v1.2d, v2.2s", {0x0ull, 0x0ull}, {0x8000000000000000ull, 0x5ull}, {0x0000000100000001ull, 0x0ull}, {0x7fffffffffffffffull, 0x4ull}},
+    {0x2e629420, "mls v0.4h, v1.4h, v2.4h", {0x0001000100010001ull, 0x0ull}, {0xffffffff80008000ull, 0x0ull}, {0xffff0002ffff0001ull, 0x0ull}, {0x0000000380018001ull, 0x0ull}},
 };
 
 enum Op { kAdd, kSub, kMul, kDiv, kMla, kMls, kRecps, kRsqrts };
@@ -76,7 +120,10 @@ int main() {
         memcpy(&c.v[2], r.v2, 16);
         V128 want;
         memcpy(&want, r.want, 16);
+        nx_set_fpcr(&c, r.fpcr);
         g_steps[i++](&c);
+        nx_set_fpcr(&c, 0);
+        if ((r.word & 0x7f20fc00) == 0x1e200000) c.v[0].d[0] = c.x[0];
         same(r.text, c.v[0], want);
     }
     const char* names[] = {"half add", "half subtract", "half multiply", "half divide", "half multiply-add", "half multiply-subtract", "half FRECPS", "half FRSQRTS"};

@@ -20,7 +20,8 @@ def emit(env, m):
             frows = []
         row_first = len(rows)
         for pc, cfa_reg, cfa_off, sv in frows:
-            if cfa_reg is None:
+            if cfa_reg is None or sv.get(30, 0) is None:    # not representable: the unwinder stops here instead of using the row before
+                rows.append((env.base + pc, 255, 0, 0, len(saved)))
                 continue
             keep = sorted((r, o) for r, o in sv.items() if o is not None and (r <= 30 or 64 <= r <= 95))
             rows.append((env.base + pc, cfa_reg, cfa_off, len(keep), len(saved)))

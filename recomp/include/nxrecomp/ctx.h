@@ -124,7 +124,8 @@ void nx_catch_call(Ctx *c, void (*body)(Ctx *, uint64_t));
 /* Unwind tables (from .eh_frame and the C++ LSDAs, see nxrecomp/eh.py and ehtables.py). All arrays are sorted by address.
  * Row: from `pc` (inclusive) to the next row of the same FDE, the CFA is x[cfa_reg] + cfa_off (cfa_reg 29 = FP, 31 = SP)
  * and each NxCfiSaved of the row says where a callee-saved register was stored: at CFA + off. reg 0..30 = x0..x30,
- * 64..95 = v0..v31 (low 64 bits). The return address is the x30 entry. */
+ * 64..95 = v0..v31 (low 64 bits). The return address is the x30 entry. cfa_reg 255: the module's CFI says something no row can
+ * hold here (an expression), and the walk ends. */
 typedef struct { uint64_t pc; uint8_t cfa_reg; uint8_t nsaved; int32_t cfa_off; uint32_t saved_first; } NxCfiRow;
 typedef struct { uint8_t reg; int32_t off; } NxCfiSaved;
 /* One FDE: the function [start, end), its CFI rows, its LSDA call sites, and where its type table starts. */
@@ -256,6 +257,18 @@ static inline V128 rdv(uint64_t a, int n) {
     if (n == 4) { _mm_storeu_ps(v.f, _mm_load_ss((const float *)p)); return v; }
 #endif
     v.d[0] = 0; v.d[1] = 0; memcpy(&v, (void *)NX_HOST(a), (size_t)n); return v;
+}
+/* rdv for a loop that another thread may end, as rdv32 above. */
+static inline V128 nx_pollv(uint64_t a, int n) {
+    V128 v;
+#ifdef NX_X86_VEC
+    typedef __m128i __attribute__((aligned(1), may_alias)) poll128;
+    typedef double __attribute__((aligned(1), may_alias)) poll64f;
+    if (n == 16) { _mm_storeu_si128((__m128i *)&v, *(const volatile poll128 *)NX_HOST(a)); return v; }
+    if (n == 8) { _mm_storeu_pd(v.df, _mm_set_sd(*(const volatile poll64f *)NX_HOST(a))); return v; }
+    if (n == 4) { _mm_storeu_si128((__m128i *)&v, _mm_cvtsi32_si128((int)rdv32(a))); return v; }
+#endif
+    v.d[0] = n == 1 ? rdv8(a) : n == 2 ? rdv16(a) : n == 4 ? rdv32(a) : rdv64(a); v.d[1] = n == 16 ? rdv64(a + 8) : 0; return v;
 }
 static inline void wrv(uint64_t a, const V128 *v, int n) {
 #ifdef NX_X86_VEC

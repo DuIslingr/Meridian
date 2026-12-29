@@ -87,6 +87,7 @@ def nso_to_elf(d):
     mod = struct.unpack_from('<I', text, 4)[0]
     assert mem[mod:mod + 4] == b'MOD0'
     dyn_off, bss_s, bss_e = struct.unpack_from('<iii', mem, mod + 4)
+    bss_s, bss_e = mod + bss_s, mod + bss_e
     dyn = mod + dyn_off
     tags, n = {}, 0
     while True:

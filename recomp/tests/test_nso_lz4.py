@@ -10,8 +10,7 @@ import lz4.block
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from nxrecomp import nso  # noqa: E402
 
-FILES = sys.argv[1:]
-del sys.argv[1:]
+FILES = []
 
 
 def own(src, size):
@@ -43,4 +42,6 @@ class Lz4(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    FILES += sys.argv[1:]
+    del sys.argv[1:]
     unittest.main()

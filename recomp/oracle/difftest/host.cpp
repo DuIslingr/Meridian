@@ -30,6 +30,7 @@ extern "C" volatile int dt_event;
 volatile int dt_event;
 
 extern "C" {
+uint64_t nx_ex_gen[NX_EX_SLOTS];     // the exclusive monitor (nxrecomp/ctx.h)
 void call_indirect(Ctx *c, uint64_t a) { (void)c; (void)a; }
 void host_import(Ctx *c, uint32_t s) { (void)c; (void)s; }
 void guest_trap(const char *what, uint64_t addr) { (void)what; (void)addr; dt_event = 2; }

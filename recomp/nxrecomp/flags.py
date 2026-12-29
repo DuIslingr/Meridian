@@ -188,7 +188,10 @@ def rewrite(pcs, stmts, open_end):
             s += ' F.nz = fnz_%s(&F);' % dk
         if leave[i]:
             p = 'set_nzcv(c, fnz_%s(&F)); ' % leave[i]
-            s = TAIL.sub(lambda m: p + m[0], s) if i in exits else s + ' ' + p.strip()
+            if i in exits:
+                s = TAIL.sub(lambda m: p + m[0], s)
+            if i not in exits or (open_end and i == n - 1):     # a conditional branch out as the last statement leaves both ways
+                s += ' ' + p.strip()
         if LEFT.search(s.replace('set_nzcv(c, fnz_', '')):
             raise Unknown('left over: ' + s)
         out.append(s)

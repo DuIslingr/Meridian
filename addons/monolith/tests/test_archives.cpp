@@ -5,10 +5,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <string>
 #include <system_error>
 #include <vector>
 
+#include "../src/wismt_patch.h"
 #include "nxrt/config.h"
 #include "nxrt/monolith/archives.h"
 #include "services/fs_romfs.h"
@@ -242,4 +245,278 @@ NXTEST(bytes_of_an_archive_are_replaced_in_place) {
     CHECK(got == want);
     REQUIRE(img.read(off + 0x4C, part.data(), part.size()));    // half in, half out
     CHECK(std::equal(part.begin(), part.end(), want.begin() + 0x4C));
+}
+
+// ---- models ------------------------------------------------------------------------------------------------------------------------------
+namespace {
+using Bytes = std::vector<uint8_t>;
+using nxrt::monolith::parse_drsm_header;
+using nxrt::monolith::transplant_wismt_shaders;
+
+void w32(Bytes& b, size_t at, uint32_t v) { for (int i = 0; i < 4; i++) b[at + i] = static_cast<uint8_t>(v >> (8 * i)); }
+uint32_t r32(const Bytes& b, size_t at) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) v |= uint32_t(b[at + i]) << (8 * i);
+    return v;
+}
+void append(Bytes& to, const Bytes& what) { to.insert(to.end(), what.begin(), what.end()); }
+void write(const std::filesystem::path& p, const Bytes& b) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+}
+
+// `raw` in an xbc1 record, not compressed (one stored block), padded to 16 bytes.
+Bytes stored(const Bytes& raw) {
+    Bytes z{0x78, 0x01, 0x01, uint8_t(raw.size()), uint8_t(raw.size() >> 8), uint8_t(~raw.size()), uint8_t(~raw.size() >> 8)};
+    append(z, raw);
+    uint32_t a = 1, b = 0;
+    for (uint8_t c : raw) a = (a + c) % 65521, b = (b + a) % 65521;
+    for (uint32_t v : {b >> 8, b, a >> 8, a}) z.push_back(static_cast<uint8_t>(v));
+    Bytes out = make_xbc1("model", static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(z.size()), z);
+    out.resize((out.size() + 15) & ~size_t{15});
+    return out;
+}
+
+// Shader programs that declare the given names; `order` is the order they lie in the pool.
+Bytes spch(const std::vector<std::string>& programs, std::vector<size_t> order = {}) {
+    if (order.empty()) for (size_t i = 0; i < programs.size(); i++) order.push_back(i);
+    const uint32_t table = 0x30, base = table + 8 * static_cast<uint32_t>(programs.size());
+    Bytes out(base, 0), pool;
+    for (size_t i : order) {
+        w32(out, table + 8 * i, static_cast<uint32_t>(pool.size()));
+        for (char c : programs[i]) pool.push_back(static_cast<uint8_t>(c));
+        pool.resize((pool.size() + 16) & ~size_t{15});
+    }
+    std::memcpy(out.data(), "HCPS", 4);
+    w32(out, 0x08, table);
+    w32(out, 0x0C, static_cast<uint32_t>(programs.size()));
+    w32(out, 0x18, base);
+    w32(out, 0x1C, static_cast<uint32_t>(pool.size()));
+    append(out, pool);
+    return out;
+}
+
+constexpr uint32_t kStreamHeader = 0x10, kStreamHeaderSize = 0x54;
+// A .wismt with the shaders in stream 0 and `rest` as stream 1.
+Bytes wismt(bool switch2, const Bytes& shaders, const Bytes& rest) {
+    const Bytes s0 = stored(shaders);
+    Bytes out(0x70, 0);
+    std::memcpy(out.data(), "DRSM", 4);
+    w32(out, 0x04, 10001);
+    w32(out, 0x0C, kStreamHeader);
+    auto sh = [&](size_t at, uint32_t v) { w32(out, kStreamHeader + at, v); };
+    sh(0x00, 0x1001), sh(0x04, switch2 ? 0x30 : 0), sh(0x08, 1), sh(0x0C, 0x28), sh(0x10, 2), sh(0x14, 0x3C);
+    sh(0x2C, static_cast<uint32_t>(shaders.size()));                                                            // entry 0: the shaders
+    sh(0x3C, static_cast<uint32_t>(s0.size())), sh(0x40, static_cast<uint32_t>(shaders.size())), sh(0x44, 0x70);     // stream 0
+    sh(0x48, static_cast<uint32_t>(rest.size())), sh(0x4C, static_cast<uint32_t>(rest.size())), sh(0x50, static_cast<uint32_t>(0x70 + s0.size()));
+    append(out, s0);
+    append(out, rest);
+    return out;
+}
+// A .wimdo with its copy of that file's stream header.
+Bytes wimdo(const Bytes& of) {
+    Bytes out(0x40, 0);
+    std::memcpy(out.data(), "DMXM", 4);
+    w32(out, 0x24, 0x40);
+    out.insert(out.end(), of.begin() + kStreamHeader, of.begin() + kStreamHeader + kStreamHeaderSize);
+    return out;
+}
+bool is_switch2(const Bytes& w) { return w.size() > 0x18 && (r32(w, kStreamHeader + 4) & 0x30) != 0; }
+bool in_step(const Bytes& wismt_file, const Bytes& wimdo_file) {
+    return wimdo_file.size() == 0x40 + kStreamHeaderSize && std::equal(wimdo_file.begin() + 0x40, wimdo_file.end(), wismt_file.begin() + kStreamHeader);
+}
+
+struct Entry { uint64_t off = 0; uint32_t size = 0; };
+// An 'arh1' index of raw entries: every character of a shared start is a node, the rest of a name is a string.
+Bytes make_index(const std::map<std::string, Entry>& files) {
+    std::vector<std::pair<int32_t, int32_t>> trie(256);
+    Bytes strings(2, 0), entries;
+    std::map<std::string, uint32_t> number;
+    for (const auto& [name, e] : files) {
+        number.emplace(name, static_cast<uint32_t>(number.size()));
+        Bytes b(24, 0);
+        w32(b, 0, static_cast<uint32_t>(e.off)), w32(b, 8, e.size), w32(b, 12, e.size);
+        append(entries, b);
+    }
+    std::function<void(size_t, const std::string&)> fill = [&](size_t node, const std::string& start) {
+        std::vector<std::string> under;
+        for (const auto& [name, e] : files) if (name.starts_with(start)) under.push_back(name);
+        if (under.size() == 1) {
+            trie[node].first = static_cast<int32_t>(strings.size()) - 1;
+            for (char c : under[0].substr(start.size())) strings.push_back(static_cast<uint8_t>(c));
+            strings.push_back(0);
+            Bytes n(4, 0);
+            w32(n, 0, number[under[0]]);
+            append(strings, n);
+            return;
+        }
+        const size_t block = trie.size();
+        trie.resize(block + 256);
+        trie[node].first = -static_cast<int32_t>(block) - 1;
+        std::string next;
+        for (const std::string& name : under) if (next.find(name[start.size()]) == std::string::npos) next += name[start.size()];
+        for (char c : next) {
+            trie[block + static_cast<uint8_t>(c)].second = -static_cast<int32_t>(node) - 1;
+            fill(block + static_cast<uint8_t>(c), start + c);
+        }
+    };
+    fill(0, "");
+    Bytes nodes(trie.size() * 8, 0);
+    for (size_t i = 0; i < trie.size(); i++) w32(nodes, i * 8, static_cast<uint32_t>(trie[i].first)), w32(nodes, i * 8 + 4, static_cast<uint32_t>(trie[i].second));
+    strings.resize((strings.size() + 3) & ~size_t{3});
+    auto scramble = [](Bytes& b, uint32_t key) { for (size_t i = 0; i < b.size(); i++) b[i] ^= static_cast<uint8_t>(key >> (8 * (i & 3))); };
+    scramble(strings, 0x0C0CACACu ^ 0xFFFFFFFFu);
+    scramble(nodes, 0x0C0CACACu);
+    Bytes out(0x28, 0);
+    std::memcpy(out.data(), "arh1", 4);
+    w32(out, 0x0C, 0x28), w32(out, 0x10, static_cast<uint32_t>(strings.size()));
+    append(out, strings);
+    w32(out, 0x14, static_cast<uint32_t>(out.size())), w32(out, 0x18, static_cast<uint32_t>(nodes.size()));
+    append(out, nodes);
+    w32(out, 0x1C, static_cast<uint32_t>(out.size())), w32(out, 0x20, static_cast<uint32_t>(files.size()));
+    append(out, entries);
+    return out;
+}
+
+// A game with a small archive, a mods folder beside it, and the current folder (where converted files go) in the same temporary place.
+struct ModelGame {
+    TempTree t;
+    std::filesystem::path was = std::filesystem::current_path(), rom = t.root / "romfs", mods = t.root / "mods", wardrobe = t.root / "wardrobe";
+    std::map<std::string, Entry> index;
+    Bytes ard;
+    Bytes stock_wismt = wismt(true, spch({"gMatCol", "gMatSkin"}), pattern(48, 1));
+    Bytes mod_wismt = wismt(false, spch({"gMatCol", "gMatSkin"}), pattern(64, 2));
+    Bytes mod_wimdo = wimdo(mod_wismt);
+    RomfsImage img;
+
+    ModelGame() {
+        add("model/bl/bl000101.arc", pattern(40, 9));
+        add("model/bl/bl000101.wimdo", wimdo(stock_wismt));
+        add("model/bl/bl000101.wismt", stock_wismt);
+        write(rom / "bf2.ard", ard);
+        write(rom / "bf2.arh", make_index(index));
+        std::filesystem::create_directories(mods);
+        std::filesystem::current_path(t.root);
+        nxrt::config_set("fs", "romfs", utf8(rom).c_str());
+        nxrt::config_set("fs", "mods", utf8(mods).c_str());
+        nxrt::monolith::install_archives();
+    }
+    ~ModelGame() {
+        nxrt::config_clear();
+        std::filesystem::current_path(was);
+    }
+    void add(const std::string& name, const Bytes& data) {
+        index[name] = {ard.size(), static_cast<uint32_t>(data.size())};
+        append(ard, data);
+    }
+    Bytes file(const std::string& path) {
+        uint64_t off = 0, size = 0;
+        if (!img.file_extent(path, &off, &size)) return {};
+        Bytes b(size);
+        return img.read(off, b.data(), size) ? b : Bytes{};
+    }
+    // What the game gets for a name in the archive, going by the index it is served.
+    Bytes entry(const std::string& name) {
+        const Bytes arh = file("/bf2.arh"), all = file("/bf2.ard");
+        const size_t at = r32(arh, 0x1C) + 24 * static_cast<size_t>(std::distance(index.begin(), index.find(name)));
+        const uint32_t off = r32(arh, at), size = r32(arh, at + 8);
+        if (uint64_t{off} + size > all.size()) return {};
+        return Bytes(all.begin() + off, all.begin() + off + size);
+    }
+};
+}  // namespace
+
+NXTEST(without_mods_the_archive_is_as_it_was) {
+    ModelGame g;
+    REQUIRE(build_from(g.rom, g.img));
+    CHECK(g.file("/bf2.ard") == g.ard);
+    CHECK(g.file("/bf2.arh") == make_index(g.index));
+    CHECK(g.entry("model/bl/bl000101.wismt") == g.stock_wismt);
+    CHECK(!std::filesystem::exists(g.t.root / ".ns2_wismt_cache"));
+}
+
+NXTEST(a_converted_model_and_its_description_agree) {
+    ModelGame g;
+    write(g.mods / "Model/romfs/model/bl/bl000101.wismt", g.mod_wismt);
+    write(g.mods / "Model/romfs/model/bl/bl000101.wimdo", g.mod_wimdo);
+    REQUIRE(build_from(g.rom, g.img));
+    const Bytes model = g.entry("model/bl/bl000101.wismt");
+    CHECK(is_switch2(model));
+    CHECK(in_step(model, g.entry("model/bl/bl000101.wimdo")));
+    CHECK(std::equal(g.ard.begin(), g.ard.end(), g.file("/bf2.ard").begin()));
+}
+
+NXTEST(shaders_come_from_the_shipped_archive_when_a_mod_brings_an_index) {
+    ModelGame g;
+    // One mod moves the model into its own data, a second one replaces it with plain files, a third adds a costume of the same character.
+    auto moved = g.index;
+    const Bytes own = pattern(96, 50);
+    moved["model/bl/bl000101.wismt"] = {g.ard.size(), 96};
+    moved["model/bl/bl000101.arc"] = {g.ard.size(), 40};
+    write(g.mods / "Index/romfs/bf2.arh", make_index(moved));
+    write(g.mods / "Index/.ard/append.bin", own);
+    write(g.mods / "Model/romfs/model/bl/bl000101.wismt", g.mod_wismt);
+    write(g.mods / "Slot/romfs/model/bl/bl170101.wismt", g.mod_wismt);
+    write(g.wardrobe / "Costume/bl000101.wimdo", g.mod_wimdo);
+    write(g.wardrobe / "Costume/bl000101.wismt", g.mod_wismt);
+    REQUIRE(build_from(g.rom, g.img));
+    CHECK(is_switch2(g.entry("model/bl/bl000101.wismt")));
+    CHECK(is_switch2(g.file("/model/bl/bl170101.wismt")));
+    CHECK(is_switch2(g.file("/model/bl/bl150101.wismt")));
+    CHECK(in_step(g.file("/model/bl/bl150101.wismt"), g.file("/model/bl/bl150101.wimdo")));
+    CHECK(g.file("/model/bl/bl150101.arc") == pattern(40, 9));
+    CHECK(g.entry("model/bl/bl000101.arc") == Bytes(own.begin(), own.begin() + 40));       // the other mod's own change stays
+}
+
+NXTEST(a_drop_in_costume_leaves_a_taken_slot_alone) {
+    ModelGame g;
+    write(g.mods / "Slot/romfs/model/bl/BL150101.wimdo", pattern(80, 7));
+    write(g.wardrobe / "Costume/bl000101.wimdo", g.mod_wimdo);
+    write(g.wardrobe / "Costume/bl000101.wismt", g.mod_wismt);
+    REQUIRE(build_from(g.rom, g.img));
+    CHECK(g.file("/model/bl/BL150101.wimdo") == pattern(80, 7));
+    CHECK(g.file("/model/bl/bl150101.wismt").empty());
+    CHECK(is_switch2(g.file("/model/bl/bl160101.wismt")));
+}
+
+NXTEST(a_model_stays_as_it_is_when_its_description_cannot_be_updated) {
+    ModelGame g;
+    Bytes other = g.mod_wimdo;
+    w32(other, 0x48, 7);                        // describes another number of entries
+    Bytes none = g.mod_wimdo;
+    w32(none, 0x24, 0);                         // holds no copy of the header
+    write(g.mods / "Slot/romfs/model/bl/bl170101.wismt", g.mod_wismt);
+    write(g.mods / "Slot/romfs/model/bl/bl170101.wimdo", other);
+    write(g.mods / "Slot/romfs/model/bl/bl180101.wismt", g.mod_wismt);
+    write(g.mods / "Slot/romfs/model/bl/bl180101.wimdo", g.mod_wimdo);
+    write(g.mods / "Slot/romfs/model/bl/bl190101.wismt", g.mod_wismt);
+    write(g.mods / "Slot/romfs/model/bl/bl190101.wimdo", none);
+    Bytes damaged = g.mod_wismt;
+    w32(damaged, 0x0C, 0xFFFFFFF8u);
+    write(g.mods / "Slot/romfs/model/bl/bl210101.wismt", damaged);
+    write(g.wardrobe / "Costume/bl000101.wimdo", other);
+    write(g.wardrobe / "Costume/bl000101.wismt", g.mod_wismt);
+    REQUIRE(build_from(g.rom, g.img));
+    CHECK(g.file("/model/bl/bl170101.wismt") == g.mod_wismt);
+    CHECK(g.file("/model/bl/bl170101.wimdo") == other);
+    CHECK(is_switch2(g.file("/model/bl/bl180101.wismt")));
+    CHECK(in_step(g.file("/model/bl/bl180101.wismt"), g.file("/model/bl/bl180101.wimdo")));
+    CHECK(is_switch2(g.file("/model/bl/bl190101.wismt")));
+    CHECK(g.file("/model/bl/bl190101.wimdo") == none);
+    CHECK(g.file("/model/bl/bl210101.wismt") == damaged);
+    CHECK(g.file("/model/bl/bl150101.wismt") == g.mod_wismt);
+    CHECK(g.file("/model/bl/bl150101.wimdo") == other);
+}
+
+NXTEST(shader_names_are_read_in_any_order_of_the_programs) {
+    const Bytes stock = wismt(true, spch({"gMatCol", "gMatSkin", "gMatHair"}), pattern(16, 1));
+    auto result = [&](const Bytes& shaders) {
+        nxrt::monolith::WismtTransplantResult out;
+        const Bytes mod = wismt(false, shaders, pattern(16, 2));
+        return transplant_wismt_shaders(mod.data(), mod.size(), stock.data(), stock.size(), out) ? static_cast<int>(out.iface.stock_only) : -1;
+    };
+    CHECK_EQ(result(spch({"gMatCol", "gMatSkin", "gMatHair"})), 0);
+    CHECK_EQ(result(spch({"gMatCol", "gMatSkin", "gMatHair"}, {2, 1, 0})), 0);
+    CHECK_EQ(result(spch({"gMatCol", "gMatSkin", "gMatOther"})), -1);
+    CHECK_EQ(result(spch({"gMatCol", "gMatSkin", "gMatOther"}, {2, 1, 0})), -1);       // the same shaders, stored the other way round
 }

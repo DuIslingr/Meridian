@@ -2,6 +2,7 @@
 """Loops that wait for another thread, lifted, for wait_programs.cpp: wait_programs.py <out.inc>
 Each waits until the word at x1 is 1. And loops that walk over memory, whose loads must stay plain."""
 import os
+import re
 import struct
 import sys
 
@@ -19,6 +20,9 @@ WAITS = {
     'leaves_in_the_middle': [0xb9400020, 0x35000060, NOP, 0x17fffffd, RET],     # ldr w0,[x1]; cbnz w0,.+12; nop; b .-12
     'address_rebuilt': [0xaa0103e5, 0xb94000a0, 0x34ffffc0, 0xd2800005, RET],   # mov x5,x1; ldr w0,[x5]; cbz w0; mov x5,#0
     'two_in_a_pair': [0x29400c20, 0x34ffffe0, RET],                             # ldp w0,w3,[x1]; cbz w0
+    'as_a_float': [0xbd400020, 0x1e260000, 0x34ffffc0, RET],                    # ldr s0,[x1]; fmov w0,s0; cbz w0
+    'unprivileged': [0xb8400820, 0x34ffffe0, RET],                              # ldtr w0,[x1]; cbz w0
+    'write_back_by_0': [0xb8400420, 0x34ffffe0, RET],                           # ldr w0,[x1],#0; cbz w0
     # for each of two entries of the list at x2: x3 = its pointer; wait until the word there is not 0
     'inside_a_walk': [0xd2800046, 0xf8408443, 0xb9400060, 0x34ffffe0, 0xd10004c6, 0xb5ffff86, RET],
 }
@@ -27,6 +31,8 @@ WALKS = {
     # mov x5,x1; { ldr w0,[x5],#4; cbnz w0 }; sub x4,x4,#1; cbnz x4,<the mov>
     'walked_again_and_again': [0xaa0103e5, 0xb84044a0, 0x35ffffe0, 0xd1000484, 0xb5ffff84, RET],
     'list': [0xf9400021, 0xb5ffffe1, RET],                                      # ldr x1,[x1]; cbnz x1
+    # ldr q0,[x1]; str q0,[x2],#16; subs x4,x4,#1; b.ne: a loop that works, with a constant
+    'a_constant': [0x3dc00020, 0x3c810440, 0xf1000484, 0x54ffffa1, RET],
     'indexed': [0xb8647820, 0x91000484, 0x35ffffc0, RET],                       # ldr w0,[x1,x4,lsl #2]; add x4,x4,#1; cbnz w0
 }
 
@@ -43,7 +49,7 @@ def main():
     for name, words in WAITS.items():
         out.append('namespace %s {\n%s\n}' % (name, lifted(words)))
     for name, words in WALKS.items():
-        if 'rdv' in lifted(words):
+        if re.search(r'rdv\d|nx_pollv|ld_poll', lifted(words)):
             sys.exit(name + ': its loads are not waits')
     out.append('static const struct { const char *name; void (*run)(Ctx *); } kWaits[] = {')
     out += ['    {"%s", %s::f_%x},' % (n, n, BASE) for n in WAITS]

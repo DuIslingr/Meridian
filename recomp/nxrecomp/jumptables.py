@@ -245,8 +245,11 @@ def resolve(env):
     env.tailbr = set()
     img = env.img
     cs = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
-    words = img.words()
     ts = env.text_lo
+    words = list(img.words())
+    for a, w in env.patches.items():
+        if ts <= a < env.text_hi:
+            words[(a - ts) // 4] = w
     # functions that contain a `br xN`: br is 0xd61f0000 | Rn << 5
     br_at = [ts + 4 * i for i, w in enumerate(words) if (w & 0xfffffc1f) == 0xd61f0000]
     if not br_at:
@@ -266,7 +269,8 @@ def resolve(env):
             continue
         f = done.get(s)
         if f is None:
-            data = img.mem[s - img.base:e - img.base]
+            at = words[(s - ts) // 4:(e - ts) // 4]
+            data = struct.pack('<%dI' % len(at), *at)
             insns = {}
             for a in range(s, e, 4):
                 ins = list(cs.disasm(data[a - s:a - s + 4], a))
