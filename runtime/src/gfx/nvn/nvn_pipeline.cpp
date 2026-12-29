@@ -352,8 +352,9 @@ bool early_fragment_tests_patched(const std::string& fs_hash) {
 }
 
 // A shader that asks for early tests and cuts pixels out: Vulkan's early tests write the depth of a pixel before the shader cuts it out, and what is
-// drawn behind the hole later is hidden. The console draws it. AMD's mode tests before and after the shader, which is that; without it a shader
-// that draws a colour and stores nothing keeps the ordinary order. (After seedds/nxnative 1ac400bc, MIT.)
+// drawn behind the hole later is hidden. The console draws it. So a shader that draws a colour and stores nothing keeps the ordinary order, which
+// the driver speeds up by itself where it may. AMD's mode is no way out: on RADV the depth stays in the holes with it as well (holes_leave_no_depth).
+// (After seedds/nxnative 1ac400bc, MIT.)
 // AMD's own compiler (amdvlk and the Windows driver) crashed on EarlyFragmentTests in shaders that write images; its extension's mode is taken.
 EarlyTests program_early_tests(const ShaderInfo& s) {
     if (!s.control.early_tests || s.stage != ShaderStage::Fragment) return EarlyTests::Off;
@@ -366,11 +367,9 @@ EarlyTests program_early_tests(const ShaderInfo& s) {
         if (drv.driverID != VK_DRIVER_ID_AMD_PROPRIETARY && drv.driverID != VK_DRIVER_ID_AMD_OPEN_SOURCE) return EarlyTests::On;
         return device().features().early_and_late_fragment_tests_amd ? EarlyTests::Amd : EarlyTests::Off;
     }();
-    if (mode != EarlyTests::On) return mode;
+    if (mode == EarlyTests::Off) return mode;
     const nxrt::nvn::FragmentFacts f = nxrt::nvn::fragment_facts(s.spirv);
-    if (!f.kills || !f.colour) return mode;
-    if (device().features().early_and_late_fragment_tests_amd) return EarlyTests::Amd;
-    return f.stores ? mode : EarlyTests::Off;
+    return f.kills && f.colour && !f.stores ? EarlyTests::Off : mode;
 }
 
 static bool keep_shader_modules() {
