@@ -113,6 +113,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] rt_size_bt` | `false` | `runtime/src/gfx/nvn/api_texture.cpp` |
 | `[nvn] same_binds` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] set_keep` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
+| `[nvn] shader_convert_wait_ms` | `4000` | `runtime/src/gfx/nvn/nvn_shaders.cpp` |
 | `[nvn] shader_dump` | `false` | `runtime/src/gfx/nvn/api_program.cpp` |
 | `[nvn] shader_order` | `shader_order.txt` | `runtime/src/gfx/nvn/nvn_shaders.cpp` |
 | `[nvn] shader_preload_mb` | `1024` | `runtime/src/gfx/nvn/nvn_shaders.cpp` |
@@ -129,6 +130,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] sparse_tiles_per_frame` | `256` | `runtime/src/gfx/nvn/nvn_gpu_texture.cpp` |
 | `[nvn] sparse_upload_mb` | `48` | `runtime/src/gfx/nvn/nvn_gpu_texture.cpp` |
 | `[nvn] split_draws` | `0` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
+| `[nvn] split_three_part_attributes` | `auto` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] split_unaligned_attributes` | `auto` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] spv_hot` | empty | `runtime/src/gfx/nvn/nvn_shaders.cpp` |
 | `[nvn] staging_ring_mb` | `128` | `runtime/src/gfx/nvn/nvn_gpu.cpp` |
@@ -151,6 +153,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] trace_vb_fs` | empty | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] ubo_only_rebind` | `false` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] ui_probe_from` | `0` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
+| `[nvn] wide_depth_range` | `false` | `runtime/src/gfx/vk_device.cpp` |
 | `[nvn] wrap_repeat_clamp` | `false` | `runtime/src/gfx/nvn/nvn_enums.cpp` |
 | `[prof] sample_threads` | empty | `runtime/src/diag/sampler.cpp` |
 | `[sched] affinity` | `soft` | `runtime/src/kernel/sched.cpp` |

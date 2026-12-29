@@ -10,6 +10,7 @@
 // neither the names nor the numbers carry is the c[0] offset a storage buffer's address was loaded from; that comes
 // from the harness's results.tsv (apply_harness).
 #include "nvn_shaders.h"
+#include "nvn_guarded.h"
 #include "nvn_spirv_blur_history.h"
 #include "nvn_spirv_dither.h"
 #include "nvn_spirv_exact_depth.h"
@@ -1483,7 +1484,8 @@ void ShaderCache::preload_worker() {
             hash = pre_list_[pre_next_++];
             pre_inflight_.insert(hash);
         }
-        std::unique_ptr<Preloaded> p = preload_one(hash);
+        std::unique_ptr<Preloaded> p;
+        guarded("preloading a shader", [&] { p = preload_one(hash); });
         {
             std::lock_guard lk(pre_mu_);
             pre_inflight_.erase(hash);
@@ -1697,6 +1699,8 @@ void ShaderCache::set_converter(const std::string& program) {
     NXLOG_I("nvn", "shader converter: shaders without a translation go to %s", program.c_str());
 }
 
+std::atomic<uint32_t> g_late_shaders{0};
+
 // The converter's reader thread. The file is complete under its own name or not there; the line comes after it, so a line always has its file.
 void ShaderCache::keep_converted(const std::string& hash, const ConvertedShader& s) {
     if (s.row.compare(0, hash.size() + 1, hash + "\t") != 0 || s.row.find_first_of("\r\n") != std::string::npos) return;
@@ -1748,17 +1752,46 @@ void ShaderCache::keep_converted(const std::string& hash, const ConvertedShader&
     static std::atomic<bool> told{false};
     if (!good && !told.exchange(true))
         NXLOG_W("nvn", "shader converter: %s cannot be written; the shaders translated in this run are translated again in the next one", dir_.c_str());
+    // Somebody gave up on it before: the entry that says "no translation" is replaced, and programs look again at their next bind.
+    std::pair<std::vector<uint8_t>, std::vector<uint8_t>> block;
+    {
+        std::lock_guard lk(lock_);
+        auto it = late_.find(hash);
+        if (it == late_.end()) return;
+        block = std::move(it->second);
+        late_.erase(it);
+    }
+    std::vector<uint32_t> words(s.spv.size() / 4);
+    std::memcpy(words.data(), s.spv.data(), words.size() * 4);
+    const std::string record = column_text(s.row, kResultsResources);
+    auto info = std::make_unique<ShaderInfo>();
+    std::string error;
+    if (!make_shader_info(block.first.data(), block.second.data(), std::move(words), &record, *info, &error, nullptr)) {
+        NXLOG_W("nvn", "shader %s: its late translation is not usable: %s", hash.c_str(), error.c_str());
+        return;
+    }
+    {
+        std::lock_guard lk(lock_);
+        auto r = by_hash_.try_emplace(hash);
+        if (r.first->second) return;
+        if (!r.second) missing_--;
+        r.first->second = std::move(info);
+        loaded_++;
+    }
+    g_late_shaders.fetch_add(1, std::memory_order_release);
+    NXLOG_I("nvn", "shader %s: its translation came late; what uses it is drawn from now on", hash.c_str());
 }
 
-bool ShaderCache::convert(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size, std::string& spv, std::string& record) {
+bool ShaderCache::convert(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size, std::string& spv, std::string& record, bool& late) {
     if (!converter_) return false;
     NXFT("shader.convert");
     const auto t0 = std::chrono::steady_clock::now();
     // The first one starts the program (some 10 ms); most take 1 ms, the largest some 100 ms.
-    constexpr int kWaitMs = 4000;
-    ConvertedShader r = converter_->convert(hash, code, code_size, control, control_bytes(read_control(control), control), kWaitMs);
+    const int wait_ms = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "shader_convert_wait_ms", 4000), 1, 60000));
+    ConvertedShader r = converter_->convert(hash, code, code_size, control, control_bytes(read_control(control), control), wait_ms);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!r.ok) {
+        late = r.late;
         NXLOG_W("nvn", "shader %s: not translated (%.0f ms): %s", hash.c_str(), ms, r.error.c_str());
         return false;
     }
@@ -1794,7 +1827,19 @@ const ShaderInfo* ShaderCache::load(const std::string& hash, const uint8_t* code
     } else {
         std::string bytes;
         if (!read_spv(hash, bytes) || bytes.empty() || bytes.size() % 4) {
-            if (!convert(hash, code, control, code_size, bytes, converted_record)) {
+            bool late = false, here = convert(hash, code, control, code_size, bytes, converted_record, late);
+            if (late) {
+                std::lock_guard keep(keep_mu_);   // the answer is either all here or has not begun to be kept
+                std::lock_guard lk(lock_);
+                if (converted_.count(hash)) {     // it came right after the wait ended
+                    here = read_spv(hash, bytes) && !bytes.empty() && bytes.size() % 4 == 0;
+                    if (auto ln = lines_.find(hash); ln != lines_.end())
+                        converted_record = column_text(std::string_view(results_.data() + ln->second.first, ln->second.second), resources_col_);
+                } else {
+                    late_.try_emplace(hash, std::vector<uint8_t>(code, code + code_size), std::vector<uint8_t>(control, control + control_bytes(read_control(control), control)));
+                }
+            }
+            if (!here) {
                 dump_missing_block(hash, code, control, code_size);
                 return miss("no usable " + dir_ + "/" + hash + ".spv");
             }

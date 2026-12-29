@@ -207,6 +207,7 @@ void mirror_span_written(uint64_t gpu_address, uint64_t size);
 bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes);
 bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use);
 void mirror_begin_submit(Frame& f, bool on);
+void pool_recording_dropped();   // the submission being recorded is thrown away: the pages it was to copy are copied again
 void mirror_end_submit();   // [nvn] mirror_cpu_snapshot: no submission is recorded any more (snapshots need one)
 void mirror_destroy(PoolGpu* p);
 // [nvn] mirror_capture (nvn_gpu_pool.cpp): every GPU access to a mirrored pool goes through its copy, filled from submit-time captures
@@ -332,6 +333,7 @@ void test_no_rgb9e5_targets(bool on);
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
 // Must be called with no render pass open on `f.cb`. Leaves the image in SHADER_READ_ONLY_OPTIMAL after an upload.
 void tex_ensure_current(Texture* t, Frame& f);
+void tex_recording_done(bool dropped);   // render thread: the commands recorded so far were submitted, or thrown away
 // tex_note_early: t was just uploaded although no draw uses it yet. tex_confirm_early, before a draw looks at cpu_dirty: hashes the storage of such
 // a texture once; true (and cpu_dirty set) when the game has written it since.
 void tex_note_early(Texture* t);

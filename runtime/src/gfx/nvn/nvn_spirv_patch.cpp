@@ -739,14 +739,19 @@ bool spirv_int_attributes(const std::vector<uint32_t>& in, const std::vector<Spv
     // One piece of work per input variable that changes. A plain variable is one vec4 at its Location; the translator also declares an Input
     // array of vec4 (a shader that indexes its attributes with a computed index), which covers Locations base .. base + length - 1.
     // kind 0 float, 1 uint, 2 sint, 3 split into 16-bit halves (comps 32-bit components; high_var: the input of components 2 and 3)
-    struct Elem { uint32_t location; int kind; uint32_t new_var; uint32_t comps = 0; bool int_fill = false; uint32_t high_var = 0; };
+    struct Elem { uint32_t location; int kind; uint32_t new_var; uint32_t comps = 0; bool int_fill = false; uint32_t high_var = 0; bool pair = false; };
     struct Work { uint32_t old_var, old_ptr, array_type; size_t var_at; std::vector<Elem> elems; };
     std::vector<Work> work;
     size_t first_var_at = SIZE_MAX;
     std::map<uint32_t, int> slot_kind;                            // Location -> 1 uint / 2 sint
+    std::set<uint32_t> pairs;                                      // Locations whose third component has an input of its own
     std::map<uint32_t, const SpvIntSlot*> split_of;               // Location -> its slot, when it is fed as 16-bit halves
     for (const SpvIntSlot& sl : slots) {
-        slot_kind[sl.location] = sl.split ? 3 : sl.is_signed ? 2 : 1;
+        slot_kind[sl.location] = sl.split ? 3 : sl.is_float ? 0 : sl.is_signed ? 2 : 1;
+        if (sl.pair) {
+            if (sl.split || sl.location >= kSplitLocation) return false;
+            pairs.insert(sl.location);
+        }
         if (!sl.split) continue;
         if (sl.split > 4 || sl.location >= kSplitLocation) return false;
         split_of[sl.location] = &sl;
@@ -775,6 +780,7 @@ bool spirv_int_attributes(const std::vector<uint32_t>& in, const std::vector<Spv
         } else {
             wk.elems.push_back({sl.location, slot_kind[sl.location], 0});
         }
+        for (Elem& el : wk.elems) el.pair = pairs.count(el.location) != 0;
         for (Elem& el : wk.elems)
             if (el.kind == 3) { el.comps = split_of[el.location]->split; el.int_fill = split_of[el.location]->int_fill; }
         work_of_var[var] = work.size();
@@ -831,6 +837,11 @@ bool spirv_int_attributes(const std::vector<uint32_t>& in, const std::vector<Spv
             el.new_var = bound++;
             decls_after_types.insert(decls_after_types.end(), {(4u << 16) | OpVariableOp, in_ptr, el.new_var, StorageInputC});
             decos.insert(decos.end(), {(4u << 16) | OpDecorateOp, el.new_var, DecorationLocation, el.location});
+            if (el.pair) {
+                el.high_var = bound++;
+                decls_after_types.insert(decls_after_types.end(), {(4u << 16) | OpVariableOp, in_ptr, el.high_var, StorageInputC});
+                decos.insert(decos.end(), {(4u << 16) | OpDecorateOp, el.high_var, DecorationLocation, el.location + kSplitLocation});
+            }
         }
         private_of(wk.old_ptr);
         old_to_work[wk.old_var] = static_cast<uint32_t>(i);
@@ -889,13 +900,21 @@ bool spirv_int_attributes(const std::vector<uint32_t>& in, const std::vector<Spv
     }
     if (!insert_at) return false;
     std::vector<uint32_t> init;
+    auto load_input = [&](const Elem& el, uint32_t vec) {          // its value; of a pair (a.x, a.y, b.x, b.w): b's fourth component is Vulkan's 1
+        enum : uint32_t { OpVectorShuffleOp = 79 };
+        const uint32_t a = bound++;
+        init.insert(init.end(), {(4u << 16) | OpLoadOp, vec, a, el.new_var});
+        if (!el.pair) return a;
+        const uint32_t b = bound++, whole = bound++;
+        init.insert(init.end(), {(4u << 16) | OpLoadOp, vec, b, el.high_var});
+        init.insert(init.end(), {(9u << 16) | OpVectorShuffleOp, vec, whole, a, b, 0u, 1u, 4u, 7u});
+        return whole;
+    };
     for (const Work& wk : work) {
         std::vector<uint32_t> values;
         for (const Elem& el : wk.elems) {
             if (!el.kind) {                                        // a float element: the new input holds the same value
-                const uint32_t loaded = bound++;
-                init.insert(init.end(), {(4u << 16) | OpLoadOp, v4, loaded, el.new_var});
-                values.push_back(loaded);
+                values.push_back(load_input(el, v4));
                 continue;
             }
             if (el.kind == 3) {                                    // join the halves: low | high << 16
@@ -919,8 +938,7 @@ bool spirv_int_attributes(const std::vector<uint32_t>& in, const std::vector<Spv
                 continue;
             }
             const uint32_t vec = el.kind == 2 ? v4i : v4u;
-            const uint32_t loaded = bound++, cast = bound++;
-            init.insert(init.end(), {(4u << 16) | OpLoadOp, vec, loaded, el.new_var});
+            const uint32_t loaded = load_input(el, vec), cast = bound++;
             init.insert(init.end(), {(4u << 16) | OpBitcastOp, v4, cast, loaded});
             values.push_back(cast);
         }
@@ -974,6 +992,7 @@ bool spirv_int_attributes(const std::vector<uint32_t>& in, const std::vector<Spv
                         nc.push_back(el.new_var);
                         if (el.high_var) nc.push_back(el.high_var);
                     }
+                    if (in[1] >= 0x00010400u) nc.push_back(c[k]);      // from SPIR-V 1.4 on a Private variable is listed too
                 } else {
                     nc.push_back(c[k]);
                 }

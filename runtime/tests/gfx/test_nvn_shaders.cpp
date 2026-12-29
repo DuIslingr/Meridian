@@ -414,6 +414,47 @@ NXTEST(converter_fills_an_empty_cache) {
     fs::remove_all(dir.parent_path(), ec);
 }
 
+// A converter that takes longer than the wait: the shader is missing at first, and there once its answer came.
+NXTEST(a_translation_that_comes_late_is_used) {
+#ifndef _WIN32
+    const char* program = std::getenv("NXRT_TEST_SHADER_CONVERTER");
+    const char* blocks = std::getenv("NXRT_TEST_SHADER_BLOCKS");
+    std::string manifest;
+    if (!program || !blocks || !read_file(fs::path(blocks) / "manifest.tsv", manifest)) {
+        nxtest::skip("NXRT_TEST_SHADER_CONVERTER / NXRT_TEST_SHADER_BLOCKS not set");
+        return;
+    }
+    const std::vector<std::string> f = split(split(manifest, '\n')[1], '\t');
+    std::string code, ctrl;
+    REQUIRE(f.size() >= 13 && read_file(fs::path(blocks) / f[11], code) && read_file(fs::path(blocks) / f[12], ctrl));
+    const fs::path root = fs::temp_directory_path() / "nxrt_test_late", dir = root / "spirv", slow = root / "slow.sh";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    CHECK(ShaderCache::create_empty(dir.string()));
+    std::ofstream(slow) << "#!/bin/sh\nsleep 1\nexec '" << program << "' \"$@\"\n";
+    fs::permissions(slow, fs::perms::owner_all);
+    nxrt::config_set("nvn", "shader_order", "");
+    nxrt::config_set("nvn", "shader_convert_wait_ms", "100");
+    {
+        ShaderCache c;
+        REQUIRE(c.open(dir.string()));
+        c.set_converter(slow.string());
+        const auto ask = [&] { return c.find(reinterpret_cast<const uint8_t*>(code.data()), reinterpret_cast<const uint8_t*>(ctrl.data())); };
+        const uint32_t before = g_late_shaders.load();
+        CHECK(ask() == nullptr);
+        CHECK_EQ(c.missing(), size_t{1});
+        for (int i = 0; i < 300 && g_late_shaders.load() == before; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK_EQ(g_late_shaders.load() - before, 1u);
+        CHECK(ask() != nullptr);
+        CHECK(c.find_by_hash(f[10]) == ask());
+        CHECK_EQ(c.missing(), size_t{0});
+    }
+    nxrt::config_set("nvn", "shader_convert_wait_ms", "4000");
+    nxrt::config_set("nvn", "shader_order", "shader_order.txt");
+    fs::remove_all(root, ec);
+#endif
+}
+
 // [nvn] shader_replacements: a file there stands in for the cache's own; broken ones and shaders the cache does not know are left out.
 NXTEST(a_folder_that_filled_itself_starts_again_with_another_converter) {
     const fs::path root = fs::temp_directory_path() / "nxrt_test_self_filled", dir = root / "spirv", program = root / "converter";

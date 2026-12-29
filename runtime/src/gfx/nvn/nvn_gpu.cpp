@@ -1335,6 +1335,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         replay_abort_submit();
         drop_commands(s);
     }
+    tex_recording_done(false);           // after a drop there is nothing left to tell
     s.pro_final = end_prologue(s);
     return finish_recording(s, serial, unsignalled, t0);
 }
@@ -1374,6 +1375,7 @@ bool split_flush(Frame& f) {
         nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
         r = queue_submit(si, "nvn split_flush(vkQueueSubmit2)");
     }
+    tex_recording_done(false);
     g->batch_wait_present = 0;
     // On failure the device is given up; the rest of the frame still needs a command buffer to be recorded into, the old one is ended.
     VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};

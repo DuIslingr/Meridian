@@ -43,6 +43,7 @@
 #include "nxrt/log.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_pipeline.h"
+#include "nvn_guarded.h"
 
 namespace nxrt::nvn::be::gpu {
 namespace {
@@ -313,12 +314,12 @@ void worker_main() {
             j->state = 1;
         }
         VkPipeline p = VK_NULL_HANDLE;
-        {
+        guarded("building a pipeline ahead", [&] {
             NXFT("prewarm.build");
             GraphicsKey k;
             const ProgLayout* pl = nullptr;
             if (stub_key(j->rec, k, pl)) p = build_graphics_pipeline(k, *pl);
-        }
+        });
         {
             std::lock_guard<std::mutex> lk(g_mu);
             j->state = 2;

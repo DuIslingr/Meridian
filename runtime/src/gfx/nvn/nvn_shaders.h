@@ -354,7 +354,7 @@ private:
     const ShaderInfo* load(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size,
                            const std::string* record);
     // The converter's answer for a block the cache lacks: SPIR-V in `spv`, its resources column in `record`. False: not translated.
-    bool convert(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size, std::string& spv, std::string& record);
+    bool convert(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size, std::string& spv, std::string& record, bool& late);
     void keep_converted(const std::string& hash, const ConvertedShader& shader);   // <dir>/<hash>.spv, its results.tsv line, the index
     // hot_poll: the .spv read again (same post-processing as load(): the resources record, the NVN2 compute table, the pool arrays), and put
     // in place only when same_interface() accepts it. False (logged) otherwise: the words on disk are then not a drop-in for these.
@@ -424,8 +424,13 @@ private:
     std::unordered_set<uintptr_t> bad_controls_;                           // malformed control pointers (logged once)
     std::unordered_map<std::string, std::unique_ptr<ShaderInfo>> stubs_;   // load_stub (see there); null: no usable .spv
     size_t loaded_ = 0, missing_ = 0;
+    // Shaders whose translation was not there in time, with their code and control section: keep_converted finishes them.
+    std::unordered_map<std::string, std::pair<std::vector<uint8_t>, std::vector<uint8_t>>> late_;
     std::unique_ptr<ShaderConverter> converter_;                            // last: its reader thread ends before the members it uses go
 };
+
+// Goes up whenever a shader that had been given up on (find() returned null) got its translation after all.
+extern std::atomic<uint32_t> g_late_shaders;
 
 // The process-wide cache. Opens itself on first use from config [nvn] shader_cache (environment NXRT_NVN_SHADER_CACHE);
 // if that is empty, the first of ./shader_cache/spirv and <executable folder>/shader_cache/spirv that has a

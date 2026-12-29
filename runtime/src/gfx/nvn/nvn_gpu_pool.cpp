@@ -3137,6 +3137,23 @@ void mirror_end_submit() {
     g_snap_ubo_blk.clear();
 }
 
+void pool_recording_dropped() {
+    const uint32_t now = presents_now(), stamp = now ? now : 1;
+    for (Mirror* mp : g_mirrors) {
+        Mirror& m = *mp;
+        m.known.forget();
+        for (uint64_t p = 0; p < m.npages;) {      // by the present of their copy: a few pages of other submissions are copied once more
+            if (m.copied_at[static_cast<size_t>(p)] != stamp) { ++p; continue; }
+            uint64_t q = p + 1;
+            while (q < m.npages && m.copied_at[static_cast<size_t>(q)] == stamp) ++q;
+            mem::ww::invalidate(m.ww, p, q - p);
+            p = q;
+        }
+    }
+    g_cap_pc = VK_NULL_HANDLE;
+    mirror_end_submit();
+}
+
 void mirror_begin_submit(Frame& f, bool on) {
     NXFT_MIN("mirror.begin", 2000000);   // [prof] trace: only the submissions where the copies and the write-watch poll took 2 ms or more
     g_cur_frame = nullptr;

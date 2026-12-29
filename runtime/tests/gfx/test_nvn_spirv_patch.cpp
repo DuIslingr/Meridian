@@ -545,6 +545,26 @@ NXTEST(split_attributes_join_the_halves) {
     CHECK(!gpu::spirv_int_attributes(in, {far_slot}, out));
 }
 
+// Three 8 or 16-bit components in two inputs: the third comes from the second input, the fourth is that input's own (Vulkan's 1).
+NXTEST(three_part_attributes_in_two_inputs) {
+    CHECK(gpu::three_part_as(VK_FORMAT_R16G16B16_SFLOAT, 2) == VK_FORMAT_R16G16_SFLOAT && gpu::three_part_as(VK_FORMAT_R16G16B16_SFLOAT, 1) == VK_FORMAT_R16_SFLOAT);
+    CHECK(gpu::three_part_as(VK_FORMAT_R16G16B16_SFLOAT, 4) == VK_FORMAT_R16G16B16A16_SFLOAT && gpu::three_part_as(VK_FORMAT_R8G8B8_SNORM, 4) == VK_FORMAT_R8G8B8A8_SNORM);
+    CHECK(gpu::three_part_as(VK_FORMAT_R8G8B8_UINT, 2) == VK_FORMAT_R8G8_UINT && gpu::three_part_as(VK_FORMAT_R8G8B8_UINT, 1) == VK_FORMAT_R8_UINT);
+    CHECK(gpu::three_part_as(VK_FORMAT_R32G32B32_SFLOAT, 2) == VK_FORMAT_R32G32B32_SFLOAT);
+    CHECK_EQ(gpu::three_part_bytes(VK_FORMAT_R8G8B8_SRGB), 0u);
+    gpu::GraphicsKey key;
+    key.attr_count = 2;
+    key.attr[0] = {static_cast<uint8_t>(0 | gpu::kAttrSplit), 1, 4, VK_FORMAT_R16G16B16_SFLOAT};
+    key.attr[1] = {static_cast<uint8_t>(3 | gpu::kAttrSplit), 1, 10, VK_FORMAT_R8G8B8_UNORM};
+    gpu::VertexInputDesc d;
+    gpu::key_vertex_input(key, d);
+    REQUIRE(d.nva == 4 && d.nvb == 1);
+    CHECK(d.va[0].location == 0 && d.va[0].offset == 4 && d.va[0].format == VK_FORMAT_R16G16_SFLOAT);
+    CHECK(d.va[1].location == gpu::kSplitLocation && d.va[1].offset == 8 && d.va[1].format == VK_FORMAT_R16_SFLOAT);
+    CHECK(d.va[2].location == 3 && d.va[2].offset == 10 && d.va[2].format == VK_FORMAT_R8G8_UNORM);
+    CHECK(d.va[3].location == 3 + gpu::kSplitLocation && d.va[3].offset == 12 && d.va[3].format == VK_FORMAT_R8_UNORM);
+}
+
 // The Vulkan vertex input of a split attribute: 16-bit formats that cover exactly the attribute's bytes, no more.
 NXTEST(split_attributes_cover_their_own_bytes) {
     CHECK_EQ(gpu::components32(VK_FORMAT_R32_SFLOAT), 1u);

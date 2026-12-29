@@ -361,10 +361,7 @@ EarlyTests program_early_tests(const ShaderInfo& s) {
     static const EarlyTests mode = [] {
         const std::string v = config_get_str("nvn", "program_early_tests", "auto");
         if (v != "auto") return config_get_bool("nvn", "program_early_tests", true) ? EarlyTests::On : EarlyTests::Off;
-        VkPhysicalDeviceDriverProperties drv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
-        vkGetPhysicalDeviceProperties2(device().physical(), &p2);
-        if (drv.driverID != VK_DRIVER_ID_AMD_PROPRIETARY && drv.driverID != VK_DRIVER_ID_AMD_OPEN_SOURCE) return EarlyTests::On;
+        if (driver_id() != VK_DRIVER_ID_AMD_PROPRIETARY && driver_id() != VK_DRIVER_ID_AMD_OPEN_SOURCE) return EarlyTests::On;
         return device().features().early_and_late_fragment_tests_amd ? EarlyTests::Amd : EarlyTests::Off;
     }();
     if (mode == EarlyTests::Off) return mode;
@@ -609,7 +606,7 @@ VkShaderModule shader_module(const ShaderInfo* s) {
 }
 
 // What a split attribute adds to the identity of a patched module (0 for an ordinary integer attribute).
-static uint32_t split_bits(const SpvIntSlot& n) { return (n.split << 8) | (n.split && n.int_fill ? 1u << 11 : 0u); }
+static uint32_t split_bits(const SpvIntSlot& n) { return (n.split << 8) | (n.split && n.int_fill ? 1u << 11 : 0u) | (n.pair ? 1u << 12 : 0u) | (n.is_float ? 1u << 13 : 0u); }
 
 // The transform feedback variant, and on top of it the integer vertex attributes when this draw feeds any: a
 // stream-out draw still has to declare a uint input where the attribute is an integer format, or the pipeline is
@@ -1107,6 +1104,29 @@ uint32_t components32(VkFormat f) {
     return f >= VK_FORMAT_R32_UINT && f <= VK_FORMAT_R32G32B32A32_SFLOAT ? (static_cast<uint32_t>(f) - VK_FORMAT_R32_UINT) / 3 + 1 : 0;
 }
 
+uint32_t three_part_bytes(VkFormat f) {
+    return f >= VK_FORMAT_R8G8B8_UNORM && f <= VK_FORMAT_R8G8B8_SINT ? 1 : f >= VK_FORMAT_R16G16B16_UNORM && f <= VK_FORMAT_R16G16B16_SFLOAT ? 2 : 0;
+}
+VkFormat three_part_as(VkFormat f, uint32_t components) {          // each group of the enumeration lists its seven number types in the same order
+    static_assert(VK_FORMAT_R8G8B8_UNORM - VK_FORMAT_R8G8_UNORM == 7 && VK_FORMAT_R8G8B8_UNORM - VK_FORMAT_R8_UNORM == 14 &&
+                  VK_FORMAT_R8G8B8A8_UNORM - VK_FORMAT_R8G8B8_UNORM == 14 && VK_FORMAT_R16G16B16_UNORM - VK_FORMAT_R16G16_UNORM == 7 &&
+                  VK_FORMAT_R16G16B16_UNORM - VK_FORMAT_R16_UNORM == 14 && VK_FORMAT_R16G16B16A16_UNORM - VK_FORMAT_R16G16B16_UNORM == 7);
+    const uint32_t bytes = three_part_bytes(f);
+    if (!bytes || components == 3) return f;
+    const int step = components == 4 ? (bytes == 1 ? 14 : 7) : -7 * static_cast<int>(3 - components);
+    return static_cast<VkFormat>(static_cast<int>(f) + step);
+}
+
+VkDriverId driver_id() {
+    static const VkDriverId id = [] {
+        VkPhysicalDeviceDriverProperties drv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+        vkGetPhysicalDeviceProperties2(device().physical(), &p2);
+        return drv.driverID;
+    }();
+    return id;
+}
+
 void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d) {
     d.nvb = d.nva = 0;
     d.divisors = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT, nullptr, 0, d.div};
@@ -1115,8 +1135,10 @@ void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d) {
         const KeyAttr& a = key.attr_at(i);
         const VkFormat f = static_cast<VkFormat>(a.format);
         const uint32_t loc = a.location & ~kAttrSplit, comps = (a.location & kAttrSplit) ? components32(f) : 0;
+        const uint32_t part = (a.location & kAttrSplit) ? three_part_bytes(f) : 0;
         auto halves = [](uint32_t n) { return n > 1 ? VK_FORMAT_R16G16B16A16_UINT : VK_FORMAT_R16G16_UINT; };
-        d.va[d.nva++] = {loc, a.binding, comps ? halves(comps) : f, a.offset};
+        d.va[d.nva++] = {loc, a.binding, comps ? halves(comps) : part ? three_part_as(f, 2) : f, a.offset};
+        if (part) d.va[d.nva++] = {loc + kSplitLocation, a.binding, three_part_as(f, 1), a.offset + 2 * part};
         if (comps > 2) d.va[d.nva++] = {loc + kSplitLocation, a.binding, halves(comps - 2), a.offset + 8u};
         if (!seen[a.binding]) {
             seen[a.binding] = true;
@@ -1142,7 +1164,9 @@ std::vector<SpvIntSlot> key_int_slots(const GraphicsKey& key) {
                 if (in.type == ScalarType::Float && loc >= in.location && loc < in.location + (in.array ? in.array : 1)) {
                     SpvIntSlot sl;
                     sl.location = loc;
-                    sl.is_signed = !split && vk_format_is_signed_int(f);
+                    sl.is_signed = !(split && components32(f)) && vk_format_is_signed_int(f);
+                    sl.is_float = split && three_part_bytes(f) && !vk_format_is_integer(f);
+                    sl.pair = split && three_part_bytes(f);
                     sl.split = split ? components32(f) : 0;
                     sl.int_fill = split && vk_format_is_integer(f);
                     int_slots.push_back(sl);
@@ -2489,12 +2513,17 @@ VkDescriptorSet pool_set(TexturePool* tp, SamplerPool* sp, Frame& f) {
         ai.descriptorPool = pp->dpool;
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &g_pool_layout;
-        if (vkAllocateDescriptorSets(vkdev(), &ai, &c.set) == VK_SUCCESS) {
+        if (!gfx::fault_hit(gfx::Fault::DescriptorSet) && vkAllocateDescriptorSets(vkdev(), &ai, &c.set) == VK_SUCCESS) {
             device().set_name(VK_OBJECT_TYPE_DESCRIPTOR_SET, reinterpret_cast<uint64_t>(c.set), "nvn pool arrays");
             pp->copies.push_back(std::move(c));
             g_pool_sets.add(1);
             pick = static_cast<int>(pp->copies.size() - 1);
         }
+    }
+    if (pick < 0 && pp->copies.empty()) {
+        static bool told = false;
+        if (!told) { told = true; NXLOG_W(kTag, "pool arrays: no memory for the first descriptor set of a texture pool; its draws are left out until there is"); }
+        return VK_NULL_HANDLE;
     }
     if (pick < 0) {
         // every copy is in flight or bound in this recording: wait for the oldest prior submission (never wait on f.serial itself, which is still recording!)

@@ -62,6 +62,7 @@
 #include "nxrt/overlay.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_pipeline.h"
+#include "nvn_guarded.h"
 
 namespace nxrt::nvn::be::gpu {
 namespace {
@@ -408,14 +409,16 @@ VkPipeline get_part(const std::string& key, bool render, const std::function<VkP
     if (!render) e.owner = self_handle();
     lk.unlock();
     const auto t0 = Clock::now();
-    VkPipeline p;
-    if (render) {
-        NXFT("pipe.lib");
-        p = build();
-    } else {
-        NXFT("lib.build");
-        p = build();
-    }
+    VkPipeline p = VK_NULL_HANDLE;
+    guarded("building a pipeline part", [&] {      // whoever waits for this part has to be told in any case
+        if (render) {
+            NXFT("pipe.lib");
+            p = build();
+        } else {
+            NXFT("lib.build");
+            p = build();
+        }
+    });
     const double ms = ms_since(t0);
     if (e.boosted.load()) set_compile_thread_priority();                 // a draw lent this thread its speed: back to the background settings
     if (p && g_discard.load(std::memory_order_relaxed)) {
@@ -544,7 +547,7 @@ void worker_main() {
             ++g_running;
             publish_backlog_locked();
         }
-        run_job(j);
+        guarded("preparing a program's pipeline parts", [&] { run_job(j); });
         {
             std::lock_guard<std::mutex> lk(g_mu);
             --g_running;
@@ -569,7 +572,7 @@ void upgrade_main() {
         }
         VkPipeline p = VK_NULL_HANDLE;
         const auto t0 = Clock::now();
-        {
+        guarded("replacing a linked pipeline", [&] {
             NXFT("pipe.upgrade");
             if (g_up_mode == UpMode::Lto) {
                 VkPipelineLibraryCreateInfoKHR lci = {VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR};
@@ -585,7 +588,7 @@ void upgrade_main() {
             } else {
                 p = build_graphics_pipeline(j.key, *j.layout);
             }
-        }
+        });
         const double ms = ms_since(t0);
         if (p && j.up.use_count() == 1) {
             vkDestroyPipeline(vkdev(), p, nullptr);   // the linked one is gone (a shader was reloaded): nobody would take or free this one
@@ -607,7 +610,11 @@ void init_once() {
     if (g_inited) return;
     g_inited = true;
     g_stop = false;
-    g_enabled = config_get_bool("nvn", "gpl", true) && device().features().graphics_pipeline_library;
+    // AMD's own Windows driver announces pipeline libraries, but players of other ports crashed in it while it linked or loaded them (2.0.373 and
+    // others), and quickly linked pipelines drew white fringes around blended surfaces. LittleHeadchii's port ended with them off on that driver
+    // as well (1c63b2b2, 834026ac, GPL-3.0). A player's own setting is taken as it is.
+    const bool wanted = config_get_bool("nvn", "gpl", driver_id() != VK_DRIVER_ID_AMD_PROPRIETARY);
+    g_enabled = wanted && device().features().graphics_pipeline_library;
     g_lto = config_get_bool("nvn", "gpl_lto", false);
     g_cold = config_get_bool("nvn", "gpl_cold", true);
     {
@@ -617,7 +624,7 @@ void init_once() {
     }
     g_on.store(g_enabled, std::memory_order_release);
     if (!g_enabled) {
-        NXLOG_I(kTag, "pipeline libraries off (%s)", device().features().graphics_pipeline_library ? "[nvn] gpl is false" : "the GPU or driver does not support them");
+        NXLOG_I(kTag, "pipeline libraries off (%s)", device().features().graphics_pipeline_library ? "[nvn] gpl is false, or AMD's own driver, where that is the default" : "the GPU or driver does not support them");
         return;
     }
     g_rasters.assign(1, RasterKey{});
@@ -794,7 +801,7 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
     r.neg = key.depth_neg_one;
     learn_raster(r);
     for (const SpvIntSlot& sl : key_int_slots(key))
-        if (!sl.split) { g_pred_signed.store(sl.is_signed, std::memory_order_relaxed); break; }
+        if (!sl.split && !sl.is_float) { g_pred_signed.store(sl.is_signed, std::memory_order_relaxed); break; }
     StageModules sm;
     static const bool async = config_get_bool("nvn", "gpl_async", true);
     if (async && pending && frames_flowing()) {

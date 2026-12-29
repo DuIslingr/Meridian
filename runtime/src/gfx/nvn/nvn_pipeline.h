@@ -79,7 +79,7 @@ uint64_t prog_layout_gen();
 
 // Vertex input for the key.
 constexpr uint32_t kMaxVertexAttrs = 32;       // what nvnCommandBufferBindVertexAttribState takes on a Switch 2 (a Switch: 16)
-constexpr uint8_t kAttrSplit = 0x80;           // in KeyAttr::location: fetched as 16-bit halves (SpvIntSlot::split)
+constexpr uint8_t kAttrSplit = 0x80;           // in KeyAttr::location: fetched in two parts (SpvIntSlot::split, or ::pair for three 8 or 16-bit components)
 struct KeyAttr {
     uint8_t location = 0, binding = 0;
     uint16_t offset = 0;
@@ -177,6 +177,10 @@ struct VertexInputDesc {
 void key_vertex_input(const GraphicsKey& key, VertexInputDesc& d);
 // Components of a format made of 32-bit components, 0 for every other format.
 uint32_t components32(VkFormat f);
+// The bytes of a component of a vertex format with three 8 or 16-bit components, 0 for every other format; and its forms with two, one and four.
+uint32_t three_part_bytes(VkFormat f);
+VkFormat three_part_as(VkFormat f, uint32_t components);
+VkDriverId driver_id();
 // The dynamic state list every graphics pipeline and pipeline library uses.
 const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state();
 // The pNext of every translated shader stage and of the vertex input: which reads past a buffer's end give zero ([nvn] robust_ubo, robust_vertex,

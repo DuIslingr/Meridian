@@ -221,6 +221,86 @@ NXTEST(vertex_shader_writes_over_what_a_draw_reads) {
     s.check_valid();
 }
 
+// Colours of three 16-bit floats and of three bytes, packed tightly, with the driver's format and in two parts: the same picture, alpha 1 and the
+// last vertex right to its last byte.
+namespace nxrt::nvn::be::gpu { void test_three_part_mode(int mode); }
+NXTEST(three_small_components_whatever_the_driver_has) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("attr.vert", "varying.frag"));
+    auto& api = s.app.api;
+    const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+    const App::Buf p = s.app.make_buffer(sizeof pos, pos);
+    uint16_t half[9];
+    uint8_t bytes[9];
+    for (int i = 0; i < 9; ++i) { half[i] = i % 3 == 0 ? 0x3c00 : i % 3 == 1 ? 0 : 0x3800; bytes[i] = i % 3 == 0 ? 255 : i % 3 == 1 ? 0 : 128; }      // 1, 0, 0.5
+    for (const int mode : {1, 0, 1}) {
+        for (const bool floats : {true, false}) {
+            if (!mode) {                                  // the driver's own format, if it has one
+                VkFormatProperties fp = {};
+                vkGetPhysicalDeviceFormatProperties(s.app.dev->physical(), floats ? VK_FORMAT_R16G16B16_SFLOAT : VK_FORMAT_R8G8B8_UNORM, &fp);
+                if (!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) continue;
+            }
+            nxrt::nvn::be::gpu::test_three_part_mode(mode);
+            const App::Buf c = floats ? s.app.make_buffer(sizeof half, half) : s.app.make_buffer(sizeof bytes, bytes);
+            auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+            s.begin();
+            set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+            api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+            NVNvertexAttribState a[2];
+            NVNvertexStreamState st[2];
+            for (int i = 0; i < 2; ++i) {
+                api.nvnVertexAttribStateSetDefaults(&a[i]);
+                api.nvnVertexAttribStateSetFormat(&a[i], !i ? NVN_FORMAT_RG32F : floats ? NVN_FORMAT_RGB16F : NVN_FORMAT_RGB8, 0);
+                api.nvnVertexAttribStateSetStreamIndex(&a[i], i);
+                api.nvnVertexStreamStateSetDefaults(&st[i]);
+                api.nvnVertexStreamStateSetStride(&st[i], !i ? 8 : floats ? 6 : 3);
+            }
+            api.nvnCommandBufferBindVertexAttribState(s.c, 2, a);
+            api.nvnCommandBufferBindVertexStreamState(s.c, 2, st);
+            api.nvnCommandBufferBindVertexBuffer(s.c, 0, p.address, sizeof pos);
+            api.nvnCommandBufferBindVertexBuffer(s.c, 1, c.address, floats ? sizeof half : sizeof bytes);
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            const auto px = s.read(t->obj.get());
+            nxrt::nvn::be::gpu::test_three_part_mode(-1);
+            CHECK_EQ(count_other(px, 0xff8000ffu), size_t{0});
+        }
+    }
+    s.check_valid();
+}
+
+// A submission whose commands are thrown away for want of memory: what it uploaded is uploaded by the next one, and no image is left in a layout
+// it never got.
+NXTEST(a_dropped_submission_leaves_nothing_behind) {
+    using nxrt::gfx::Fault;
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "texture.frag"));
+    auto& api = s.app.api;
+    const int smp = s.app.make_sampler([](NVNsamplerBuilder&) {});
+    for (const int size : {16, 512}) {                    // the second is large enough for the upload on the GPU
+        auto src = s.app.make_texture_2d(NVN_FORMAT_RGBA8, size, size);
+        const std::vector<uint32_t> texels(static_cast<size_t>(size) * size, 0xff20c040u);
+        const NVNcopyRegion all{0, 0, 0, size, size, 1};
+        api.nvnTextureWriteTexels(src->obj.get(), nullptr, &all, texels.data());
+        auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+        for (const bool fail : {true, false}) {
+            s.begin();
+            set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+            api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+            api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, s.app.texture_handle(src->id, smp));
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            if (fail) nxrt::gfx::fault_arm(Fault::EndCommands, 1, 1);
+            const auto px = s.read(t->obj.get());
+            CHECK_EQ(nxrt::gfx::g_faults_armed.load(), 0u);
+            nxrt::gfx::fault_disarm_all();
+            if (!fail) CHECK_EQ(count_other(px, 0xff20c040u), size_t{0});
+        }
+    }
+    CHECK(!s.app.dev->device_lost());
+    s.check_valid();
+}
+
 // Six vertices, their colours from a stream that ends after three: the last three are zero, whatever lies behind the stream.
 NXTEST(vertices_past_the_end_of_a_stream_are_zero) {
     NEED_SYNTH();

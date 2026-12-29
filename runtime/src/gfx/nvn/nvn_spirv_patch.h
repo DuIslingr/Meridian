@@ -62,6 +62,9 @@ struct SpvIntSlot {
     // `location` + kSplitLocation components 2 and 3; the entry point joins the halves. 0: an ordinary integer attribute.
     uint32_t split = 0;
     bool int_fill = false;      // split: a missing fourth component is the integer 1, not 1.0
+    // An attribute of three 8 or 16-bit components on a GPU that cannot fetch such a format: Location `location` carries the first two,
+    // `location` + kSplitLocation the third (and the 1 Vulkan puts in the missing fourth). is_float: its input stays a float one.
+    bool pair = false, is_float = false;
 };
 constexpr uint32_t kSplitLocation = 16;
 bool spirv_int_attributes(const std::vector<uint32_t>& in, const std::vector<SpvIntSlot>& slots, std::vector<uint32_t>& out);

@@ -272,6 +272,7 @@ ConvertedShader ShaderConverter::convert(const std::string& hash, const uint8_t*
         }
         if (!answered_.wait_until(lk, until, [&] { return req->done; })) {
             fail.error = "no answer in " + std::to_string(timeout_ms) + " ms";   // still pending: on_result keeps it when it comes
+            fail.late = true;
             return fail;
         }
         if (req->result.error != "the converter ended before it answered") return req->result;

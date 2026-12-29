@@ -118,6 +118,7 @@ struct TexGpu {
     // What happened to the image's content (trace_dump_prepared writes it into the texdump .txt: "never uploaded" vs "uploaded zeros" vs
     // "the GPU wrote it" vs "a copy that did not land" are told apart there; XC2 port, 2026-11-10).
     uint32_t h_uploads = 0, h_zero_fills = 0, h_gpu_writes = 0, h_fail_clears = 0;
+    uint64_t rec_id = 0, rec_filled = 0;               // the recordings that last moved the image's layout, and filled it from the storage
     uint32_t h_ensure = 0, h_skip_uploaded = 0, h_skip_gpu = 0, h_overflow = 0;
     uint32_t h_last_layers = 0, h_last_regions = 0;
     uint64_t h_last_bytes = 0, h_last_nonzero = 0;
@@ -1115,10 +1116,21 @@ float attachment_scale(const Texture& t) {
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------
+// What the recording in progress says about images is true once its commands run. When they are dropped (out of memory), the images are as they
+// were: the layout they had is noted at the first change (after ObeliskChamber cdb03b2a and 41b4a2cb, GPL-3.0-or-later).
+struct RecTouched { TexGpu* g; VkImageLayout layout; };
+std::vector<RecTouched> g_rec_touched;      // render thread
+uint64_t g_rec_id = 1;
+void rec_touch(TexGpu& g, VkImageLayout was) {
+    if (g.rec_id == g_rec_id) return;
+    g_rec_touched.push_back({&g, was});
+    g.rec_id = g_rec_id;
+}
 void move_layout(Frame& f, TexGpu& g, VkImageLayout to) {
     if (g.layout == to) return;
     // A 3D image created with 2D_ARRAY_COMPATIBLE: without maintenance9 the layer range of a barrier means all depth slices.
     const uint32_t layer_count = g.type == VK_IMAGE_TYPE_3D ? VK_REMAINING_ARRAY_LAYERS : g.layers;
+    rec_touch(g, g.layout);
     image_barrier(f.cb, g.img.image, g.layout, to, g.aspect, 0, g.levels, 0, layer_count);
     g.layout = to;
 }
@@ -1140,6 +1152,7 @@ void push_layer_regions(std::vector<VkBufferImageCopy>& out, const VkBufferImage
 // Copies buffer regions (already offset to the staging buffer) into every level of the image, then leaves it readable by shaders.
 void copy_regions_to_image(Frame& f, TexGpu& g, VkBuffer buf, const std::vector<VkBufferImageCopy>& regions) {
     move_layout(f, g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    g.rec_filled = g_rec_id;
     vkCmdCopyBufferToImage(f.cb, buf, g.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
     move_layout(f, g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
@@ -1345,6 +1358,7 @@ void sparse_update(Texture* t, TexGpu& g, Frame& f) {
 // The image gets zeros (transparent black). Block formats are filled from a zeroed staging buffer; uncompressed ones are cleared.
 void fill_zero(Frame& f, TexGpu& g) {
     ++g.h_zero_fills;
+    g.rec_filled = g_rec_id;
     if (!(g.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return;
     if (is_block_format(g.format)) {
         uint32_t bw = 0, bh = 0, bytes = 0;
@@ -1995,6 +2009,9 @@ static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gf
         for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
         device().destroy_image(old);
     });
+    for (RecTouched& r : g_rec_touched)
+        if (r.g == g) r.layout = VK_IMAGE_LAYOUT_UNDEFINED;      // the old image goes in any case
+    rec_touch(*g, VK_IMAGE_LAYOUT_UNDEFINED);
     g->img = ni;
     g->base = s.base;
     g->layout = nl;
@@ -2211,7 +2228,7 @@ bool gpu_pitch_copy(Texture* t, TexGpu& g, Frame& f, const TexLayout& L) {
 bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why);
 bool gpu_untile(Texture* t, TexGpu& g, Frame& f) {
     const char* why = "";
-    if (gpu_untile_impl(t, g, f, &why)) return true;
+    if (gpu_untile_impl(t, g, f, &why)) { g.rec_filled = g_rec_id; return true; }
     static int logged = 0;
     if (t->storage_size >= (1u << 20) && logged < 12) {
         ++logged;
@@ -2318,6 +2335,24 @@ bool tex_confirm_early(Texture* t) {
                 t->fmt ? t->fmt->name : "?", t->b.width, t->b.height, n);
     mark_texture_cpu_dirty(t);
     return true;
+}
+
+// The end of a recording or of a part of one: its commands went to the queue, or they were dropped.
+void tex_recording_done(bool dropped) {
+    if (dropped) {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        for (const RecTouched& r : g_rec_touched) {
+            if (!g_live_set.count(r.g) || r.g->rec_id != g_rec_id) continue;       // gone
+            r.g->layout = r.layout;
+            if (r.g->sparse) continue;                                              // its tiles come again when they are written again
+            if (r.layout == VK_IMAGE_LAYOUT_UNDEFINED || r.g->rec_filled == g_rec_id) {
+                r.g->uploaded = r.g->gpu_written = false;                           // the next use fills it from the storage
+                r.g->up_hashed = false;
+            }
+        }
+    }
+    g_rec_touched.clear();
+    ++g_rec_id;
 }
 
 void tex_ensure_current(Texture* t, Frame& f) {

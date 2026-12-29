@@ -4325,6 +4325,25 @@ uint32_t unaligned_attrs() {
     }
     return mask;
 }
+// Vertex formats of three 8 or 16-bit components are optional in Vulkan. AMD's Windows driver crashes in the pipeline's creation on one it does
+// not have (cobesz/Xenoblade3-Switch2-Port 74f70452, GPL-3.0). Such an attribute is fetched in two parts, two components and one, which read no
+// byte more than the attribute has; four components would run past the end of a tightly packed buffer at its last vertex.
+int g_three_part_mode = -1;            // tests: 0 as they are, 1 in two parts, whatever the driver says
+bool three_part_fetched(VkFormat f) {
+    if (g_three_part_mode >= 0) return g_three_part_mode == 0;
+    // [nvn] split_three_part_attributes = auto (the formats the driver does not list, and all of them on AMD's own driver) | true | false
+    static const int mode = nxrt::config_get_str("nvn", "split_three_part_attributes", "auto") == "auto"
+        ? (driver_id() == VK_DRIVER_ID_AMD_PROPRIETARY ? 1 : -1) : nxrt::config_get_bool("nvn", "split_three_part_attributes", true) ? 1 : 0;
+    if (mode >= 0) return mode == 0;
+    static int8_t known[VK_FORMAT_R16G16B16_SFLOAT + 1] = {};       // render thread
+    int8_t& k = known[f];
+    if (!k) {
+        VkFormatProperties fp = {};
+        vkGetPhysicalDeviceFormatProperties(device().physical(), f, &fp);
+        k = (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) ? 1 : -1;
+    }
+    return k > 0;
+}
 // A colour blend factor where the target's alpha is 1.
 uint8_t opaque_dst_factor(uint8_t f) {
     switch (f) {
@@ -4383,8 +4402,15 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
             else if ((in.type == ScalarType::Uint || in.type == ScalarType::Sint) && !is_int_format(f))
                 log_once("attr-type-mismatch", "a vertex attribute with a float format feeds an integer shader input (needs a SPIR-V variant)");
             if (key.attr_count >= kMaxVertexAttrs) break;
+            bool two_parts = loc < 32 && ((split >> loc) & 1u) && in.type == ScalarType::Float && components32(f);
+            if (three_part_bytes(f) && !three_part_fetched(f)) {
+                two_parts = in.type == ScalarType::Float && loc < kSplitLocation && loc + kSplitLocation < max_attrs;
+                for (const ShaderIo& o : vs->refl.inputs)          // unless the shader reads the location of the second part itself
+                    if (loc + kSplitLocation >= o.location && loc + kSplitLocation < o.location + (o.array ? o.array : 1)) two_parts = false;
+                if (!two_parts) f = three_part_as(f, 4);
+            }
             KeyAttr& k = key.attr_at(key.attr_count++);
-            k.location = static_cast<uint8_t>(loc | (((split >> loc) & 1u) && in.type == ScalarType::Float && components32(f) ? kAttrSplit : 0u));
+            k.location = static_cast<uint8_t>(loc | (two_parts ? kAttrSplit : 0u));
             k.binding = static_cast<uint8_t>(a->stream & 15);
             k.offset = static_cast<uint16_t>(a->relative_offset);
             k.format = f;
@@ -8454,6 +8480,24 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
 bool keeps_vertex_stage(const P_BindProgram& p) {
     return (p.stages & (1u << kVertex)) && !(p.program && (p.program->stage[kVertex] || (p.program->missing_stages & (1u << kVertex))));
 }
+// A shader whose translation came after the program gave up on it (ShaderCache::keep_converted) is put in at the program's next bind.
+void take_late_shaders(Program* p) {
+    if (!p || !p->missing_stages) return;
+    const uint32_t gen = g_late_shaders.load(std::memory_order_acquire);
+    if (gen == p->late_seen) return;
+    p->late_seen = gen;
+    for (int st = 0; st < 6; ++st) {
+        if (!((p->missing_stages >> st) & 1u) || !p->missing_hash[st]) continue;
+        char hash[17];
+        std::snprintf(hash, sizeof hash, "%016llx", static_cast<unsigned long long>(p->missing_hash[st]));
+        const ShaderInfo* si = shader_cache().find_by_hash(hash);
+        if (!si) continue;
+        p->stage[st] = si;
+        p->code_hash[st] = p->missing_hash[st];
+        p->missing_stages &= static_cast<uint8_t>(~(1u << st));
+    }
+    if (!p->missing_stages) p->missing[0] = 0;
+}
 // GState::missing_stages once `p` is bound.
 uint8_t missing_after(const P_BindProgram& p) {
     uint32_t stages = p.stages & 0x3fu;
@@ -8461,6 +8505,7 @@ uint8_t missing_after(const P_BindProgram& p) {
     return static_cast<uint8_t>((S.missing_stages & ~stages) | (p.program ? p.program->missing_stages & stages : 0u));
 }
 void apply_bind_program(const P_BindProgram& p) {
+    take_late_shaders(p.program);
     for (int st = 0; st < 6; ++st)
         if ((p.stages & (1u << st)) && !(st == kVertex && keeps_vertex_stage(p))) S.stage[st] = p.program ? p.program->stage[st] : nullptr;
     S.missing_stages = missing_after(p);
@@ -8516,6 +8561,7 @@ bool bind_is_same(const RecordReader& r) {
     switch (r.op()) {
         case Op::BindProgram: {
             const auto& p = r.payload<P_BindProgram>();
+            take_late_shaders(p.program);
             for (int st = 0; st < 6; ++st)
                 if ((p.stages & (1u << st)) && S.stage[st] != (p.program ? p.program->stage[st] : nullptr)) return false;
             return S.missing_stages == missing_after(p);
@@ -8663,6 +8709,7 @@ void run_list(const CmdList& list, int depth) {
             case Op::Nop: break;
             case Op::BindProgram: {
                 const auto& p = r.payload<P_BindProgram>();
+                take_late_shaders(p.program);
                 bool same = check_same;
                 if (check_same) ++g_rs.binds;
                 for (int st = 0; st < 6; ++st) {
@@ -9843,7 +9890,11 @@ void replay_end_submit(Frame& f) {
 
 // A recording that threw: its command buffer is thrown away, so nothing is ended in it. The state that would otherwise make the next
 // submission end a pass, query or label it never began is cleared.
+void test_three_part_mode(int mode) { g_three_part_mode = mode; }
+
 void replay_abort_submit() {
+    tex_recording_done(true);
+    pool_recording_dropped();
     flush_sub_counters();
     P.open = false;
     P.targets_clean = false;

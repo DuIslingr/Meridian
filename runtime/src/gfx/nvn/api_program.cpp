@@ -147,7 +147,9 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
     for (int s = 0; s < 6; ++s) {
         p->stage[s] = nullptr;
         p->code_hash[s] = 0;
+        p->missing_hash[s] = 0;
     }
+    p->late_seen = g_late_shaders.load(std::memory_order_acquire);       // before the shaders are looked for
     p->missing[0] = 0;
     p->missing_stages = 0;
     ++p->serial;
@@ -167,6 +169,7 @@ NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderD
             p->missing_stages |= lost >= 0 && lost < 6 ? static_cast<uint8_t>(1u << lost) : 0x1fu;   // stage not told: no draw of the program can be whole
             if (code && control) {   // remembered for the trace of the program's binds and dispatches
                 const std::string key = missing_key(code, control);
+                if (lost >= 0 && lost < 6 && key.size() == 16) p->missing_hash[lost] = parse_hash(key);
                 const size_t used = std::strlen(p->missing);
                 std::snprintf(p->missing + used, sizeof p->missing - used, "%s%s", used ? "," : "", key.c_str());
             }
