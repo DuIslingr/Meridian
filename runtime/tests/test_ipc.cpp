@@ -47,7 +47,7 @@ uint32_t g_copy_handle = 0;   // handed back as a copy handle by test:svc comman
 // A 16-byte aligned 0x1000-byte message buffer, like the TLS region.
 struct Buf {
     uint32_t* p;
-    Buf() : p(static_cast<uint32_t*>(_aligned_malloc(0x1000, 16))) { std::memset(p, 0, 0x1000); }
+    Buf() : p(static_cast<uint32_t*>(_aligned_malloc(0x1000, 0x1000))) { std::memset(p, 0, 0x1000); }
     ~Buf() { _aligned_free(p); }
     Buf(const Buf&) = delete;
     Buf& operator=(const Buf&) = delete;
@@ -567,13 +567,51 @@ NXTEST(svc_connect_and_send_sync_request) {
     char name[8] = {'t', 'e', 's', 't', ':', 's', 'v', 'c'};
     CHECK(build_into(ub, cmif(1, std::vector<uint8_t>(name, name + 8))));
     c.x[0] = ub.addr();
-    c.x[1] = 0x100;
+    c.x[1] = 0x1000;
     c.x[2] = sm;
     nxrt::svc_dispatch(&c, 0x22);
     CHECK_EQ(c.x[0], 0u);
     Reply r = reply_of(ub);
     REQUIRE(r.ok);
     CHECK_EQ(r.msg.move.size(), 1u);
+}
+
+// SendAsyncRequestWithUserBuffer: the same message, and an event that says the reply is there.
+NXTEST(svc_send_async_request) {
+    fresh();
+    nxrt::svc_init();
+    const uint32_t sm = connect("sm:");
+    Buf ub;
+    char name[8] = {'t', 'e', 's', 't', ':', 's', 'v', 'c'};
+    const auto call = [&](uint32_t svc, uint64_t at, uint64_t size, uint32_t session, ::Ctx& c) {
+        c = ::Ctx{};
+        const size_t first = svc == 0x23 ? 1 : 0;
+        c.x[first] = at;
+        c.x[first + 1] = size;
+        c.x[first + 2] = session;
+        nxrt::svc_dispatch(&c, svc);
+        return static_cast<uint32_t>(c.x[0]);
+    };
+    ::Ctx c{};
+    CHECK(build_into(ub, cmif(1, std::vector<uint8_t>(name, name + 8))));
+    CHECK_EQ(call(0x23, ub.addr(), 0x1000, sm, c), 0u);
+    Reply r = reply_of(ub);
+    REQUIRE(r.ok);
+    CHECK_EQ(r.msg.move.size(), 1u);
+    const auto done = nxrt::kernel::handle_as<nxrt::kernel::KEvent>(static_cast<uint32_t>(c.x[1]));
+    REQUIRE(done != nullptr);
+    CHECK(done->waitable() && done->signaled());
+    const size_t handles = nxrt::kernel::handle_count();
+    for (const uint32_t svc : {0x22u, 0x23u}) {
+        CHECK_EQ(call(svc, ub.addr() + 0x10, 0x1000, sm, c), 0xCC01u);
+        CHECK_EQ(call(svc, ub.addr(), 0, sm, c), 0xCA01u);
+        CHECK_EQ(call(svc, ub.addr(), 0x100, sm, c), 0xCA01u);
+        CHECK_EQ(call(svc, ~0ull << 12, 0x2000, sm, c), 0xD401u);
+        CHECK_EQ(call(svc, ub.addr(), 0x1000, 0xDEAD, c), 0xE401u);
+    }
+    CHECK_EQ(nxrt::kernel::handle_count(), handles);       // a request that was not sent leaves no event behind
+    CHECK_EQ(call(0x20, 0, 0, sm, c), 0xE401u);
+    CHECK_EQ(call(0x2F, 0, 0, 0, c), nxrt::kernel::kNoThread);
 }
 
 NXTEST(connect_name_rules_truncate_and_reject_empty) {

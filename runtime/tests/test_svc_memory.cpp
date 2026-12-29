@@ -474,6 +474,31 @@ NXTEST(invalid_handles_and_unmapped_views) {
     teardown();
 }
 
+// CreateTransferMemory takes whole pages and one of three permissions.
+NXTEST(transfer_memory_arguments) {
+    setup();
+    const uint64_t at = mem::kHeapBase;
+    CHECK_EQ(svc(0x15, 0, at + 0x10, 0x1000, 3).rc, kRcCc01);
+    CHECK_EQ(svc(0x15, 0, at, 0, 3).rc, kRcCa01);
+    CHECK_EQ(svc(0x15, 0, at, 0x1010, 3).rc, kRcCa01);
+    CHECK_EQ(svc(0x15, 0, ~0ull << 12, 0x2000, 3).rc, kRcD401);
+    CHECK_EQ(svc(0x15, 0, at, 0x1000, 2).rc, kRcD801);
+    CHECK_EQ(svc(0x15, 0, at, 0x1000, 5).rc, kRcD801);
+    for (const uint32_t perm : {0u, 1u, 3u}) CHECK_EQ(svc(0x15, 0, at, 0x1000, perm).rc, 0u);
+    while (kernel::handle_add(std::make_shared<kernel::KEvent>())) {}
+    CHECK_EQ(svc(0x15, 0, at, 0x1000, 3).rc, kernel::kOutOfHandles);
+    kernel::handles_reset();
+    teardown();
+}
+
+NXTEST(flush_process_data_cache) {
+    setup();
+    CHECK_EQ(svc(0x5F, kernel::kPseudoCurrentProcess, mem::kHeapBase, 0x1000).rc, 0u);
+    CHECK_EQ(svc(0x5F, kernel::kPseudoCurrentProcess, mem::kHeapBase, 0).rc, kRcCa01);
+    CHECK_EQ(svc(0x5F, 0xDEAD, mem::kHeapBase, 0x1000).rc, kRcE401);
+    teardown();
+}
+
 NXTEST(map_physical_memory_commit_write_unmap) {
     setup();
     const uint64_t addr = mem::kAliasBase + 0x40000;

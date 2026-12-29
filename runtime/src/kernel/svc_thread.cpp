@@ -366,6 +366,10 @@ void svc_output_debug_string(::Ctx* c) {       // x0 pointer, x1 length
     svc_ret(c, kOk);
 }
 
+// GetLastThreadInfo: which thread a profiler's thread took the processor from. Threads run side by side here, so there is none to name, an
+// answer the call also has on the console (ResultNoThread).
+void svc_get_last_thread_info(::Ctx* c) { svc_ret(c, kNoThread); }
+
 void svc_return_from_exception(::Ctx* c) {
     NXLOG_E("svc", "svcReturnFromException(0x%llx): guest exception handlers are not supported", (unsigned long long)X(c, 0));
     log_flush();
@@ -399,6 +403,7 @@ void svc_register_thread_group() {
     svc_register(0x26, svc_break);
     svc_register(0x27, svc_output_debug_string);
     svc_register(0x28, svc_return_from_exception);
+    svc_register(0x2F, svc_get_last_thread_info);
     svc_register(0x32, svc_set_thread_activity);
     svc_register(0x33, svc_get_thread_context3);
     svc_register(0x34, svc_wait_for_address);

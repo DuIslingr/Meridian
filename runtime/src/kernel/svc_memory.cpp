@@ -574,7 +574,7 @@ static_assert(sizeof(MemoryInfo) == 0x28, "MemoryInfo is 0x28 bytes");
 void query_memory(::Ctx* c) {
     const uint64_t out = reg(c, 0), addr = reg(c, 2);
     if (!out) {
-        fail(c, "QueryMemory", kernel::kInvalidAddress, out, addr, 0);
+        fail(c, "QueryMemory", kernel::kInvalidPointer, out, addr, 0);
         return;
     }
     MemoryInfo info{};
@@ -718,14 +718,25 @@ void create_shared_memory(::Ctx* c) {
 }
 
 // ---- CreateTransferMemory (0x15) ---------------------------------------------------------------------------------------------
-// x1 owner address, x2 size, w3 permission (recorded by the guest, not enforced); handle in x1.
+// x1 owner address, x2 size, w3 permission the owner keeps (none, read, read and write; not enforced); handle in x1.
 void create_transfer_memory(::Ctx* c) {
+    const uint64_t addr = reg(c, 1), size = reg(c, 2);
+    const uint32_t perm = static_cast<uint32_t>(reg(c, 3));
+    const uint32_t bad = (addr & kPageMask)                                  ? kernel::kInvalidAddress
+                         : !size || (size & kPageMask)                       ? kernel::kInvalidSize
+                         : addr + size <= addr                               ? kernel::kInvalidCurrentMemory
+                         : perm != 0 && perm != 1 && perm != 3               ? kernel::kInvalidPermission
+                                                                             : 0;
+    if (bad) {
+        fail(c, "CreateTransferMemory", bad, addr, size, perm);
+        return;
+    }
     auto tm = std::make_shared<kernel::KTransferMemory>();
-    tm->addr = reg(c, 1);
-    tm->size = reg(c, 2);
+    tm->addr = addr;
+    tm->size = size;
     const uint32_t h = kernel::handle_add(tm);
     if (!h) {
-        fail(c, "CreateTransferMemory (handle table full)", kernel::kOutOfResource, tm->addr, tm->size, 0);
+        fail(c, "CreateTransferMemory (handle table full)", kernel::kOutOfHandles, tm->addr, tm->size, 0);
         return;
     }
     reg(c, 1) = h;
@@ -1011,7 +1022,22 @@ void unmap_physical_memory(::Ctx* c) {
     svc_ret(c, kernel::kOk);
 }
 
-// ---- cache maintenance (0x2A, 0x2B): nothing to do on the host -------------------------------------------------------------
+// ---- cache maintenance (0x2A, 0x2B, 0x5F): nothing to do on the host -------------------------------------------------------
+// FlushProcessDataCache: w0 process handle, x1 address, x2 size.
+bool is_process(uint32_t h) {
+    const auto o = kernel::handle_get(h);
+    return o && o->type() == kernel::ObjType::Process;
+}
+void flush_process_data_cache(::Ctx* c) {
+    const uint32_t h = static_cast<uint32_t>(reg(c, 0));
+    const uint64_t addr = reg(c, 1), size = reg(c, 2);
+    const uint32_t bad = !size                                                                     ? kernel::kInvalidSize
+                         : h != kernel::kPseudoCurrentProcess && !is_process(h)                        ? kernel::kInvalidHandle
+                         : addr + size < addr                                                      ? kernel::kInvalidCurrentMemory
+                                                                                                   : 0;
+    if (bad) return fail(c, "FlushProcessDataCache", bad, h, addr, size);
+    svc_ret(c, kernel::kOk);
+}
 void flush_entire_data_cache(::Ctx* c) {
     NXLOG_D(kTag, "FlushEntireDataCache: no-op");
     svc_ret(c, kernel::kOk);
@@ -1069,6 +1095,7 @@ void svc_register_memory_group() {
     svc_register(0x15, create_transfer_memory);
     svc_register(0x2A, flush_entire_data_cache);
     svc_register(0x2B, flush_data_cache);
+    svc_register(0x5F, flush_process_data_cache);
     svc_register(0x2C, map_physical_memory);
     svc_register(0x2D, unmap_physical_memory);
     svc_register(0x50, create_shared_memory);

@@ -51,18 +51,51 @@ void svc_send_sync_request(::Ctx* c) {
     svc_ret(c, rc);
 }
 
+// A message in a buffer of the caller's own is whole pages.
+uint32_t check_user_buffer(uint64_t at, uint64_t size) {
+    if (at & 0xFFF) return kernel::kInvalidAddress;
+    if (!size || (size & 0xFFF)) return kernel::kInvalidSize;
+    if (at + size <= at) return kernel::kInvalidCurrentMemory;
+    return kernel::kOk;
+}
+
 // SendSyncRequestWithUserBuffer(void* buffer, size_t size, Handle session).
 void svc_send_sync_request_with_user_buffer(::Ctx* c) {
     const uint32_t session = static_cast<uint32_t>(c->x[2]);
+    if (const uint32_t rc = check_user_buffer(c->x[0], c->x[1])) return svc_ret(c, rc);
     svc_ret(c, ipc::send_sync_request(c, session, c->x[0], c->x[1]));
 }
+
+// SendAsyncRequestWithUserBuffer: x1 buffer, x2 size, w3 session -> w1 an event that is signaled once the reply is in the buffer. Our services
+// answer at once, so the reply is there and the event signaled when the call returns; the caller finds both when it looks.
+void svc_send_async_request_with_user_buffer(::Ctx* c) {
+    const uint64_t at = c->x[1], size = c->x[2];
+    const uint32_t session = static_cast<uint32_t>(c->x[3]);
+    if (const uint32_t rc = check_user_buffer(at, size)) return svc_ret(c, rc);
+    auto done = std::make_shared<kernel::KEvent>();
+    const uint32_t h = kernel::handle_add(done);
+    if (!h) return svc_ret(c, kernel::kOutOfHandles);
+    if (const uint32_t rc = ipc::send_sync_request(c, session, at, size)) {
+        kernel::handle_close(h);
+        return svc_ret(c, rc);
+    }
+    kernel::signal_event(*done->state);
+    c->x[1] = h;
+    svc_ret(c, kernel::kOk);
+}
+
+// SendSyncRequestLight(Handle session, words in x1..x7): for "light" sessions, which only CreateSession makes. No service here or on the console
+// gives an application one, so no handle it can have is right.
+void svc_send_sync_request_light(::Ctx* c) { svc_ret(c, kernel::kInvalidHandle); }
 
 }  // namespace
 
 void svc_register_ipc_group() {
     svc_register(0x1F, svc_connect_to_named_port);
+    svc_register(0x20, svc_send_sync_request_light);
     svc_register(0x21, svc_send_sync_request);
     svc_register(0x22, svc_send_sync_request_with_user_buffer);
+    svc_register(0x23, svc_send_async_request_with_user_buffer);
 }
 
 }  // namespace nxrt

@@ -128,16 +128,32 @@ bool inheritance_on() {      // first called before g_k is taken (config reads l
     return on;
 }
 
-// w joins the waiters of the mutex that the thread with this handle holds. g_k held.
-void add_mutex_waiter(KThread& w, uint32_t owner) {
-    w.lock_owner = nullptr;
-    g_mutex_waiters.push_back(&w);
-    if (!inheritance_on()) return;
+// A mutex whose holder is gone will never be let go. The console gives its waiters an error, which ends the game there and then; without it
+// they stand still and nothing says why. Logged here, where the cause is still known. g_k held.
+void note_lost_owner(const KThread& w, uint64_t addr, uint32_t owner, const char* what) {
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 20)
+        NXLOG_E("kernel", "%s waits for the mutex at 0x%llx, held by thread handle 0x%x, which %s: the wait ends with an error", w.name.c_str(),
+                static_cast<unsigned long long>(addr), owner, what);
+}
+
+// w joins the waiters of the mutex that the thread with this handle holds. False: that thread is gone. A value that never was a handle is no
+// error here, unlike on the console: a port that starts its program without the SDK's boot parameters can have a main thread that signs its
+// locks with 0, and it lets go of them like any other. g_k held.
+bool add_mutex_waiter(KThread& w, uint32_t owner) {
     const auto o = handle_as<KThread>(owner);
+    if (!o && handle_was_closed(owner)) {
+        note_lost_owner(w, w.wait_mutex, owner, "is closed");
+        return false;
+    }
+    w.lock_owner = nullptr;
+    w.lock_owner_handle = owner;
+    g_mutex_waiters.push_back(&w);
     // The pointer stays good: a thread object lives until its thread has ended, and that takes it out of here (thread_mark_exited).
-    if (!o || o->exited || o.get() == &w) return;
+    if (!inheritance_on() || !o || o->exited || o.get() == &w) return true;
     w.lock_owner = o.get();
     if (w.prio < o->prio) restore_priority(o.get());
+    return true;
 }
 
 void remove_mutex_waiter(KThread& w) {
@@ -158,6 +174,7 @@ bool unlock_mutex(uint64_t addr) {
     for (KThread* t : g_mutex_waiters)
         if (t != next && t->wait_mutex == addr) {
             more++;
+            t->lock_owner_handle = next->wait_tag & ~kHandleWaitMask;
             if (inheritance_on()) t->lock_owner = next;        // the best of them, so nothing it would have to be lent now
         }
     remove_mutex_waiter(*next);
@@ -422,11 +439,36 @@ void set_aged(KThread& t, bool aged) {
     if (t.host_handle && !t.exited) SetThreadPriority(static_cast<HANDLE>(t.host_handle), wanted_host_priority(t));
 }
 
+namespace {
+// The waiters of the mutexes the thread with this handle held get the error of the console for a holder that is gone. g_k held.
+void fail_waiters_of(uint32_t h) {
+    for (size_t i = 0; i < g_mutex_waiters.size();) {
+        KThread* const w = g_mutex_waiters[i];
+        if (w->lock_owner_handle != h) {
+            i++;
+            continue;
+        }
+        note_lost_owner(*w, w->wait_mutex, h, "ended without letting go");
+        w->lock_owner = nullptr;
+        g_mutex_waiters.erase(g_mutex_waiters.begin() + static_cast<std::ptrdiff_t>(i));
+        wake_thread(*w, kInvalidState);
+    }
+}
+}  // namespace
+
+// The handle of a thread that has ended is closed: nobody can let go of its mutexes for it now. Until then the waiters wait on, as on the
+// console: a program may still put things right.
+void thread_handle_closed(uint32_t h) {
+    Guard g;
+    fail_waiters_of(h);
+}
+
 void thread_mark_exited(KThread& t) {
     Guard g;
     t.exited = true;
     for (KThread* w : g_mutex_waiters)
         if (w->lock_owner == &t) w->lock_owner = nullptr;      // it ended with the mutex held: nobody left to lend a priority to
+    if (t.handle && !handle_get(t.handle)) fail_waiters_of(t.handle);     // its handle was closed while it still ran
     if (g_occ_on) occ_exit(t);
     for (KThread* w : g_sync_waiters) WakeConditionVariable(thread_cv(*w));
 }
@@ -516,7 +558,7 @@ uint32_t arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) {
     me.wait_result = 0;
     me.wait_mutex = addr;
     me.wait_tag = tag;
-    add_mutex_waiter(me, owner);
+    if (!add_mutex_waiter(me, owner)) return kInvalidHandle;
     block_on_wake(me, -1, 1);
     return me.wait_result;
 }
@@ -531,7 +573,8 @@ uint32_t arbitrate_unlock(uint64_t addr) {
 }
 
 uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout_ns) {
-    if (mutex & 3 || key & 3) return kInvalidAddress;
+    if (mutex & 3) return kInvalidAddress;
+    key &= ~uint64_t{3};
     if (no_word(mutex) || no_word(key)) return kInvalidCurrentMemory;
     wait_tuning();
     inheritance_on();
@@ -626,7 +669,7 @@ void signal_system_event(uint64_t ev) {
 }
 
 uint32_t signal_process_wide_key(uint64_t key, int32_t count) {
-    if (key & 3) return kInvalidAddress;
+    key &= ~uint64_t{3};
     if (no_word(key)) return kInvalidCurrentMemory;
     inheritance_on();
     Guard g;
@@ -644,7 +687,7 @@ uint32_t signal_process_wide_key(uint64_t key, int32_t count) {
             if (done == Cas::Other) continue;
             if (done == Cas::Gone) wake_thread(*t, kInvalidCurrentMemory);     // the mutex's page has gone since: the waiter gets the error
             else if (v == 0) wake_thread(*t);
-            else add_mutex_waiter(*t, v & ~kHandleWaitMask);
+            else if (!add_mutex_waiter(*t, v & ~kHandleWaitMask)) wake_thread(*t, kInvalidState);
             break;
         }
     }

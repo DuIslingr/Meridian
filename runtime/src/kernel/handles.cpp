@@ -9,6 +9,7 @@
 #include <functional>
 #include <unordered_map>
 
+#include "kernel_internal.h"
 #include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
 
@@ -53,6 +54,14 @@ void handle_close(uint32_t h) {
         g_handles.erase(it);
     }
     ReleaseSRWLockExclusive(&g_lock);
+    if (dying && dying->type() == ObjType::Thread && static_cast<KThread&>(*dying).exited) detail::thread_handle_closed(h);
+}
+
+bool handle_was_closed(uint32_t h) {
+    AcquireSRWLockShared(&g_lock);
+    const bool gone = h >= 0x10000 && h < g_next && !g_handles.count(h);
+    ReleaseSRWLockShared(&g_lock);
+    return gone;
 }
 
 size_t handle_count() {

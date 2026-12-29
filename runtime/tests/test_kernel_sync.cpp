@@ -98,6 +98,7 @@ uint32_t my_tag() {
 }
 
 uint32_t load_word(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+void store_word(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
 bool cas_word(uint32_t* p, uint32_t expected, uint32_t desired) {
     return __atomic_compare_exchange_n(p, &expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
@@ -342,8 +343,10 @@ NXTEST(alignment_and_immediate_return) {
     CHECK_EQ(ks::arbitrate_lock(0x55, bad, 1), ks::kInvalidAddress);
     CHECK_EQ(ks::arbitrate_unlock(bad), ks::kInvalidAddress);
     CHECK_EQ(ks::wait_process_wide_key(bad, good, 1, 0), ks::kInvalidAddress);   // misaligned mutex
-    CHECK_EQ(ks::wait_process_wide_key(good, bad, 1, 0), ks::kInvalidAddress);   // misaligned key
-    CHECK_EQ(ks::signal_process_wide_key(bad, 1), ks::kInvalidAddress);
+    CHECK_EQ(ks::wait_process_wide_key(good, bad, 1, 0), ks::kTimedOut);         // a misaligned key means the word it is in
+    CHECK_EQ(words[0], 1u);
+    CHECK_EQ(ks::signal_process_wide_key(bad, 1), ks::kOk);
+    CHECK_EQ(words[0], 0u);
     CHECK_EQ(ks::wait_for_address(bad, 2, 0, 0), ks::kInvalidAddress);
     CHECK_EQ(ks::signal_to_address(bad, 0, 0, 1), ks::kInvalidAddress);
 
@@ -1499,6 +1502,48 @@ NXTEST(a_holder_that_ends_takes_nothing_with_it) {
     CHECK_EQ(ks::arbitrate_unlock(addr_of(&m.word)), ks::kOk);
     join_guest(test, w);
     CHECK(got);
+    end();
+}
+
+// A thread ends with a mutex held and its handle is closed: who waits for the mutex is told, in the queue already or coming later.
+NXTEST(waiters_of_a_holder_that_is_gone_get_an_error) {
+    const char* test = "waiters_of_a_holder_that_is_gone_get_an_error";
+    begin();
+    alignas(4) uint32_t word = 0, key = 0;
+    std::atomic<bool> go{false};
+    std::atomic<uint32_t> queued{99}, late{99}, signaled{99}, stranger{99};
+    const uint32_t gone = guest_spawn(44, 0, [&] {
+        while (!go) sleep_ms(1);
+    });
+    store_word(&word, gone | kWaitMask);
+    const uint32_t w = guest_spawn(44, 1, [&] { queued = ks::arbitrate_lock(gone, addr_of(&word), my_tag()); });
+    alignas(4) uint32_t own = 0;
+    const uint32_t cv = guest_spawn(44, 1, [&] {
+        store_word(&own, my_tag());
+        signaled = ks::wait_process_wide_key(addr_of(&own), addr_of(&key), my_tag(), -1);
+    });
+    sleep_ms(50);
+    go = true;
+    join_guest(test, gone);
+    sleep_ms(50);
+    CHECK_EQ(queued.load(), 99u);                          // the handle is still there: as on the console it waits on
+    ks::handle_close(gone);
+    join_guest(test, w);
+    CHECK_EQ(queued.load(), ks::kInvalidState);
+    store_word(&own, gone);                                // a signal finds the mutex signed by the thread that is gone
+    CHECK_EQ(ks::signal_process_wide_key(addr_of(&key), 1), ks::kOk);
+    join_guest(test, cv);
+    CHECK_EQ(signaled.load(), ks::kInvalidState);
+    const uint32_t l = guest_spawn(44, 1, [&] { late = ks::arbitrate_lock(gone, addr_of(&word), my_tag()); });
+    join_guest(test, l);
+    CHECK_EQ(late.load(), ks::kInvalidHandle);
+    // A holder that signs with something that never was a handle still lets go.
+    alignas(4) uint32_t zero = kWaitMask;
+    const uint32_t s = guest_spawn(44, 1, [&] { stranger = ks::arbitrate_lock(0, addr_of(&zero), my_tag()); });
+    sleep_ms(50);
+    CHECK_EQ(ks::arbitrate_unlock(addr_of(&zero)), ks::kOk);
+    join_guest(test, s);
+    CHECK_EQ(stranger.load(), ks::kOk);
     end();
 }
 

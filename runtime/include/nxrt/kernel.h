@@ -43,6 +43,7 @@ constexpr uint32_t kBusy = 0xF401;               // 122
 constexpr uint32_t kNotFound = 0xF201;           // 121
 constexpr uint32_t kSessionClosed = 0xF601;      // 123
 constexpr uint32_t kInvalidState = 0xFA01;       // 125
+constexpr uint32_t kNoThread = 0x10201;          // 129
 constexpr uint32_t kStubService = make_result(0x1D5, 0x5E5);   // 0x0BCBD5: "an nxrt stub service answered": never a real Horizon result
 
 constexpr uint32_t kPseudoCurrentThread = 0xFFFF8000;
@@ -94,6 +95,7 @@ struct KTransferMemory : KObject {
 uint32_t handle_add(std::shared_ptr<KObject> o);          // 0 when the table is full; handles start at 0x10000 (Horizon-like opaque values)
 std::shared_ptr<KObject> handle_get(uint32_t h);          // resolves kPseudoCurrentThread to the calling guest thread
 void handle_close(uint32_t h);
+bool handle_was_closed(uint32_t h);                        // it named something once and does no more
 size_t handle_count();
 template <class T>
 std::shared_ptr<T> handle_as(uint32_t h) { return std::dynamic_pointer_cast<T>(handle_get(h)); }
@@ -111,6 +113,7 @@ struct KThread : KObject {
     int prio = 44;                      // HOS priority 0 (highest) .. 63; applications use 28..59 (nn::os 0..31 = prio - 28): the one in force
     int base_prio = 44;                 // the one the game gave it. prio is higher while a more important thread waits for a mutex this one holds
     KThread* lock_owner = nullptr;      // while it waits for a guest mutex: the thread that holds it. All three written under the kernel lock
+    uint32_t lock_owner_handle = 0;     // ... and that thread's handle, which outlives the thread itself (0: not known)
     int ideal_core = 0;                 // console core 0..2 the thread prefers (-1 none)
     uint64_t core_mask = 1;             // console cores the thread may run on (bit n = core n)
     void* host_handle = nullptr;        // Win32 thread handle (owned by the thread object)
