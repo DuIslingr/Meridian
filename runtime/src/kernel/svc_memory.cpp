@@ -138,6 +138,15 @@ bool in_map_region(uint64_t addr, uint64_t size) {
     if (within(addr, size, mem::kSysResBase, mem::kSysResSize)) return true;
     return within(addr, size, kMapRegionBase, mem::kSdkBase - kMapRegionBase) || within(addr, size, mem::alias_base(), mem::kAliasSize);
 }
+// Shared and transfer memory: anywhere in the region but in the heap's part of it, as on the console, where QueryMemory calls it free. libnx
+// takes a random free address once and ends the program when it is refused.
+bool in_share_region(uint64_t addr, uint64_t size) {
+    if (in_map_region(addr, size)) return true;
+    if (!within(addr, size, mem::kSdkBase, kMapRegionBase + kMapRegionSize - mem::kSdkBase)) return false;
+    auto apart = [&](uint64_t base, uint64_t len) { return addr + size <= base || addr >= base + len; };
+    return apart(mem::kHeapBase, mem::kHeapMax) && apart(mem::kKernelBase, mem::kKernelSize) &&
+           (in_stack(addr, size) || apart(mem::kStackBase, mem::kStackSize));
+}
 
 std::map<uint64_t, uint64_t> g_reserve_base;   // window address -> base of its host reservation (differs when addr is not 64 KiB aligned)
 
@@ -260,6 +269,10 @@ void release_wait() {
 // Reserves and commits [addr, addr+size) at exactly addr. A host reservation starts on a 64 KiB boundary, so a page-aligned address is
 // served by reserving the enclosing 64 KiB range and committing the pages. False when any of it is taken by something else.
 bool alias_alloc(uint64_t addr, uint64_t size) {
+    if (in_stack(addr, size)) {                         // the host holds that whole region already: only its pages are missing
+        const mem::VmInfo at = mem::vm_query(addr);
+        return at.state == mem::kMemFree && addr + size <= at.addr + at.size && mem::commit(addr, size, mem::Prot::RW);
+    }
     const uint64_t base = addr & ~(mem::kAllocGranularity - 1);
     const uint64_t end = (addr + size + mem::kAllocGranularity - 1) & ~(mem::kAllocGranularity - 1);
     release_wait();   // a granule unmapped just before may still be reserved
@@ -275,7 +288,11 @@ bool alias_alloc(uint64_t addr, uint64_t size) {
 }
 
 // Releases a window made by alias_alloc (its base address, whole allocation).
-void alias_free(uint64_t addr) {
+void alias_free(uint64_t addr, uint64_t size) {
+    if (in_stack(addr, size)) {
+        mem::decommit(addr, size);
+        return;
+    }
     uint64_t base = addr;
     auto it = g_reserve_base.find(addr);
     if (it != g_reserve_base.end()) {
@@ -594,6 +611,19 @@ void query_memory(::Ctx* c) {
             }
             vi.addr = lo, vi.size = hi - lo;
         };
+        if (vi.state == mem::kMemFree) {
+            // What the runtime keeps for itself is the kernel's: a program looking for a free address goes elsewhere.
+            for (const auto& [at, size] : {std::pair{mem::kHleBase, mem::kHleSize}, std::pair{mem::kKernelBase, mem::kKernelSize}}) {
+                const uint64_t lo = vi.addr, hi = vi.addr + vi.size;
+                if (addr >= at && addr < at + size) {
+                    vi.state = mem::kMemKernel;
+                    vi.addr = std::max(lo, at), vi.size = std::min(hi, at + size) - vi.addr;
+                    break;
+                }
+                if (addr < at && hi > at) vi.size = at - lo;
+                if (addr >= at + size && lo < at + size) vi.addr = at + size, vi.size = hi - vi.addr;
+            }
+        }
         if (vi.state != mem::kMemFree && vi.state != mem::kMemInaccessible) {
             for (const auto& [at, size] : g_perm_locked) cut(at, size, kAttrPermissionLocked);
             for (const MapRec& r : g_maps) cut(r.src, r.size, kAttrLocked);     // the source of MapMemory
@@ -631,7 +661,7 @@ void map_shared_memory(::Ctx* c) {
         return;
     }
     std::lock_guard lk(g_mu);
-    if (!in_map_region(addr, size) || !alias_alloc(addr, size)) {
+    if (!in_share_region(addr, size) || !alias_alloc(addr, size)) {
         fail(c, "MapSharedMemory (address)", kernel::kInvalidMemoryState, addr, size, h);
         return;
     }
@@ -679,7 +709,7 @@ void unmap_shared_memory(::Ctx* c) {
     } else {
         newer->second.saved = it->second.saved;
     }
-    alias_free(addr);
+    alias_free(addr, size);
     g_windows.erase(it);
     mem::vm_set(addr, size, mem::kMemFree, 0);
     NXLOG_D(kTag, "UnmapSharedMemory(handle %x, addr %llx, size %llx)", h, U(addr), U(size));
@@ -764,7 +794,7 @@ void map_transfer_memory(::Ctx* c) {
         return;
     }
     std::lock_guard lk(g_mu);
-    if (!in_map_region(addr, size) || !mem::is_mapped(tm->addr, size) || !alias_alloc(addr, size)) {
+    if (!in_share_region(addr, size) || !mem::is_mapped(tm->addr, size) || !alias_alloc(addr, size)) {
         fail(c, "MapTransferMemory (address or owner)", kernel::kInvalidMemoryState, addr, tm->addr, size);
         return;
     }
@@ -803,7 +833,7 @@ void unmap_transfer_memory(::Ctx* c) {
         return;
     }
     std::memcpy(reinterpret_cast<void*>(tm->addr), reinterpret_cast<const void*>(addr), size);
-    alias_free(addr);
+    alias_free(addr, size);
     g_windows.erase(it);
     mem::vm_set(addr, size, mem::kMemFree, 0);
     NXLOG_D(kTag, "UnmapTransferMemory(handle %x, addr %llx, size %llx)", h, U(addr), U(size));
@@ -1108,7 +1138,7 @@ void svc_register_memory_group() {
 void svc_memory_reset_for_tests() {
     release_wait();
     std::lock_guard lk(g_mu);
-    for (auto& kv : g_windows) alias_free(kv.first);
+    for (auto& kv : g_windows) alias_free(kv.first, kv.second.size);
     g_windows.clear();
     for (auto& kv : g_phys) VirtualFree(reinterpret_cast<void*>(kv.first), 0, MEM_RELEASE);
     g_phys.clear();

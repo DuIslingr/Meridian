@@ -102,7 +102,7 @@ bool heap_offset_of(uint64_t addr, uint64_t* offset);
 enum MemState : uint32_t {
     kMemFree = 0x00, kMemIo = 0x01, kMemStatic = 0x02, kMemCode = 0x03, kMemCodeData = 0x04, kMemHeap = 0x05,
     kMemShared = 0x06, kMemAliasCode = 0x08, kMemAliasCodeData = 0x09, kMemStack = 0x0B, kMemThreadLocal = 0x0C, kMemTransfer = 0x0D, kMemAlias = 0x0E,
-    kMemInaccessible = 0x10,
+    kMemInaccessible = 0x10, kMemKernel = 0x13,
 };
 struct VmInfo {
     uint64_t addr = 0, size = 0;

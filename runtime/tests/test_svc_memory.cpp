@@ -417,6 +417,43 @@ NXTEST(shared_memory_mapped_twice_unmaps_in_any_order) {
     }
 }
 
+// libnx asks QueryMemory about a random address and maps there without a second try.
+NXTEST(shared_memory_fits_wherever_a_query_says_free) {
+    setup();
+    CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
+    const uint32_t h = static_cast<uint32_t>(svc(0x50, 0, 0x40000, 3, 3).x1);
+    // below the sdk, between it and the heap, behind the heap, in the stack region, in the system resource region, behind the kernel's
+    for (const uint64_t addr : {0x6012345000ull, 0x7616225000ull, 0x7BFF000000ull, 0x7C35EE3000ull, 0x7D95099000ull, 0x7F23456000ull}) {
+        const MemInfo q = query(addr);
+        CHECK_EQ(q.type, kTypeFree);
+        CHECK(q.base <= addr && addr + 0x40000 <= q.base + q.size);
+        for (int round = 0; round < 2; round++) {
+            CHECK_EQ(svc(0x13, h, addr, 0x40000, 3).rc, 0u);
+            word_at(addr)[5] = 0x55u;
+            CHECK_EQ(query(addr).type, 0x06u);
+            CHECK_EQ(svc(0x13, h, addr, 0x40000, 3).rc, kRcD401);       // taken now
+            CHECK_EQ(svc(0x14, h, addr, 0x40000).rc, 0u);
+            CHECK_EQ(touch(addr, false), 0);
+        }
+        CHECK_EQ(query(addr).type, kTypeFree);
+    }
+    for (const uint64_t addr : {mem::kHleBase + 0x100000, mem::kKernelBase + 0x40000000, mem::kKernelBase + mem::kKernelSize - kPg}) {
+        CHECK_EQ(query(addr).type, 0x13u);
+        CHECK_EQ(svc(0x13, h, addr, 0x1000, 3).rc, kRcD401);
+    }
+    CHECK_EQ(svc(0x13, h, mem::kHeapBase + 0x100000000ull, 0x40000, 3).rc, kRcD401);
+    CHECK_EQ(svc(0x13, h, mem::kStackBase - 0x10000, 0x40000, 3).rc, kRcD401);      // across the edge
+    int blocks = 0;                                                                 // the blocks join up to the last one
+    for (uint64_t at = 0; blocks < 1000; blocks++) {
+        const MemInfo q = query(at);
+        CHECK_EQ(q.base, at);
+        if (q.type == 0x10u) break;
+        at = q.base + q.size;
+    }
+    CHECK(blocks > 5 && blocks < 1000);
+    teardown();
+}
+
 NXTEST(query_past_the_address_space) {
     setup();
     const MemInfo q = query(~0ull);
