@@ -124,6 +124,7 @@ struct GState {
 
 GState S;
 UploadAlloc g_push_buf[8];          // this submission's copy of each graphics push constant slot (made when a draw binds it)
+UploadAlloc g_push_cs_buf[8];       // the same of the compute slots, for a compute shader that reads them as bank 24 + n
 UploadAlloc g_cs_c0;                // the c[0] of the dispatch being recorded (NVN2 compute: work-group counts, push constants)
 
 struct Target {
@@ -3447,10 +3448,11 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 case NvnSource::PushConstants: {                     // graphics push constant slot n (Op::PushConstants)
                     const int slot = b.nvn.index;
                     if (slot < 0 || slot >= 8) break;
-                    UploadAlloc& u = g_push_buf[slot];
+                    const bool cs = d.nvn_stage == kCompute;             // some compilers read a compute slot as bank 24 + n too, not in c[0]
+                    UploadAlloc& u = cs ? g_push_cs_buf[slot] : g_push_buf[slot];
                     if (!u) {
                         u = F->upload(256, std::max<VkDeviceSize>(device().properties().limits.minUniformBufferOffsetAlignment, 256));
-                        if (u) std::memcpy(u.ptr, S.push_gfx[slot], 256);
+                        if (u) std::memcpy(u.ptr, cs ? S.push_cmp + 256 * slot : S.push_gfx[slot], 256);
                     }
                     if (u) bi = {u.buffer, u.offset, 256};
                     break;
@@ -8048,26 +8050,65 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     P_CopyRegion r = p.has_region ? p.region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(ext.width), static_cast<int32_t>(ext.height), static_cast<int32_t>(ext.depth)};
     const FormatInfo* fi = t->fmt;
     const uint32_t bw = fi ? fi->block_w : 1, bh = fi ? fi->block_h : 1, bpb = fi ? fi->bytes : 4;
-    uint32_t rw = static_cast<uint32_t>(r.w), rh = static_cast<uint32_t>(r.h), rd = std::max<int32_t>(1, r.d);
+    if (r.w <= 0 || r.h <= 0 || r.x < 0 || r.y < 0 || r.z < 0) return;
+    const uint32_t rw = static_cast<uint32_t>(r.w), rh = static_cast<uint32_t>(r.h);
+    // An array's layers are the region's z and depth, as a volume's slices are; a copy without region or view takes them all.
+    const bool volume = t->b.target == NVN_TEXTURE_TARGET_3D;
+    const uint32_t first_slice = static_cast<uint32_t>(r.z);
+    const uint32_t all_slices = volume ? ext.depth : tex_layers(t) - std::min(s.layer, tex_layers(t));
+    const uint32_t rd = !volume && !p.has_region && !p.has_view ? all_slices : static_cast<uint32_t>(std::max<int32_t>(1, r.d));
+    if (static_cast<uint32_t>(r.x) >= ext.width || static_cast<uint32_t>(r.y) >= ext.height || first_slice >= all_slices) return;
+    // The buffer is laid out for the region as given; what lies outside the level is not copied.
+    const uint32_t cw = std::min(rw, ext.width - r.x), ch = std::min(rh, ext.height - r.y), cd = std::min(rd, all_slices - first_slice);
     VkBufferImageCopy c = {};
     const uint64_t row_blocks = (rw + bw - 1) / bw;
     const uint64_t row_bytes = row_blocks * bpb;
     const uint64_t stride = p.row_stride > 0 ? static_cast<uint64_t>(p.row_stride) : row_bytes;
     c.bufferRowLength = static_cast<uint32_t>(stride / bpb * bw);
-    c.bufferImageHeight = p.image_stride > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(p.image_stride) / stride * bh) : 0;
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, s.level, s.layer, 1};
     const bool convert = fi && depth_copy_converts(fi->nvn, tex_vk_format(t));      // texels Vulkan has in another layout, or in two planes
     if (tex_is_depth(t)) c.imageSubresource.aspectMask = tex_aspect(t);
-    c.imageOffset = {r.x, r.y, r.z};
-    c.imageExtent = {rw, rh, rd};
-    if (t->b.target != NVN_TEXTURE_TARGET_3D && t->layers > 1 && !p.has_view) { c.imageSubresource.layerCount = tex_layers(t); c.imageExtent.depth = 1; }
-    if (t->b.target != NVN_TEXTURE_TARGET_3D && rd > 1) { c.imageSubresource.layerCount = rd; c.imageSubresource.baseArrayLayer = s.layer + static_cast<uint32_t>(std::max(0, r.z)); c.imageOffset.z = 0; c.imageExtent.depth = 1; }
-    const uint64_t slice_bytes = stride * ((rh + bh - 1) / bh);
+    c.imageOffset = {r.x, r.y, volume ? r.z : 0};
+    if (!volume) c.imageSubresource.baseArrayLayer = s.layer + first_slice;
+    c.imageExtent = {cw, ch, 1};
+    const uint32_t block_rows = (rh + bh - 1) / bh, copy_rows = (ch + bh - 1) / bh;
+    const uint64_t slice_bytes = stride * block_rows;
     const uint64_t slice_stride = p.image_stride > 0 ? static_cast<uint64_t>(p.image_stride) : slice_bytes;
-    const uint64_t buf_bytes = slice_stride * (std::max(rd, c.imageSubresource.layerCount) - 1) + slice_bytes;
+    const uint64_t buf_bytes = slice_stride * (rd - 1) + slice_bytes;
+    // One region where Vulkan can describe the copy; one for each slice, or for each row, where it is mirrored or the strides do not divide.
+    const bool flip_y = (p.flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) != 0 && block_rows > 1;
+    const bool flip_z = (p.flags & NVN_COPY_FLAGS_MIRROR_Z_BIT) != 0 && rd > 1;
+    if (p.flags & NVN_COPY_FLAGS_MIRROR_X_BIT) note_unsupported("a copy between a buffer and a texture mirrored along x: copied unmirrored");
+    static thread_local std::vector<VkBufferImageCopy> regions;
+    regions.clear();
+    if (!flip_y && !flip_z && slice_stride % stride == 0) {
+        c.bufferImageHeight = static_cast<uint32_t>(slice_stride / stride * bh);
+        if (volume) c.imageExtent.depth = cd;
+        else c.imageSubresource.layerCount = cd;
+        regions.push_back(c);
+    } else {
+        for (uint32_t z = 0; z < cd; ++z) {
+            VkBufferImageCopy one = c;
+            if (volume) one.imageOffset.z = r.z + static_cast<int32_t>(z);
+            else one.imageSubresource.baseArrayLayer = c.imageSubresource.baseArrayLayer + z;
+            const uint64_t slice_at = slice_stride * (flip_z ? rd - 1 - z : z);
+            if (!flip_y) {
+                one.bufferOffset = slice_at;
+                regions.push_back(one);
+                continue;
+            }
+            for (uint32_t y = 0; y < copy_rows; ++y) {
+                VkBufferImageCopy row = one;
+                row.bufferOffset = slice_at + stride * (block_rows - 1 - y);
+                row.imageOffset.y = r.y + static_cast<int32_t>(y * bh);
+                row.imageExtent.height = std::min(bh, ch - y * bh);
+                regions.push_back(row);
+            }
+        }
+    }
     if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
     BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_command(p.address, buf_bytes, true);
-    c.bufferOffset = br.offset;
+    uint64_t base = br.offset;
     gfx::Buffer tmp;
     std::vector<PoolCopyRegion> copies;
     if (!br.ok) {
@@ -8083,27 +8124,34 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
             NXLOG_W(kTag, "cross-chunk texture copy buffer (%llu bytes) allocation failed", static_cast<unsigned long long>(buf_bytes));
             return;
         }
-        if (to_texture) {
-            for (const auto& copy : copies)
-                vkCmdCopyBuffer(F->cb, copy.buffer, tmp.buffer, 1, &copy.region);
+        // Read back, what the copy leaves alone (between the rows, past a clipped region) goes round trip through the buffer in between.
+        if (to_texture || stride != row_bytes || slice_stride != slice_bytes || cw != rw || ch != rh || cd != rd) {
+            for (const auto& copy : copies) {
+                const VkBufferCopy in = {to_texture ? copy.region.srcOffset : copy.region.dstOffset, to_texture ? copy.region.dstOffset : copy.region.srcOffset, copy.region.size};
+                vkCmdCopyBuffer(F->cb, copy.buffer, tmp.buffer, 1, &in);
+            }
             memory_barrier(F->cb);
         }
         br.buffer = tmp.buffer;
-        c.bufferOffset = 0;
+        base = 0;
     }
+    for (VkBufferImageCopy& one : regions) one.bufferOffset += base;
+    const uint32_t region_count = static_cast<uint32_t>(regions.size());
     bool failed = false;
     auto copy_converted = [&] {
-        DepthCopy d;
-        d.nvn_format = fi->nvn;
-        d.vk_format = tex_vk_format(t);
-        d.image = tex_image(t);
-        d.region = c;
-        d.buffer = br.buffer;
-        d.offset = c.bufferOffset;
-        d.row_stride = stride;
-        d.image_stride = slice_stride;
-        d.to_image = to_texture;
-        failed = !record_depth_copy(*F, d);
+        for (const VkBufferImageCopy& one : regions) {
+            DepthCopy d;
+            d.nvn_format = fi->nvn;
+            d.vk_format = tex_vk_format(t);
+            d.image = tex_image(t);
+            d.region = one;
+            d.buffer = br.buffer;
+            d.offset = one.bufferOffset;
+            d.row_stride = stride;
+            d.image_stride = slice_stride;
+            d.to_image = to_texture;
+            if (!record_depth_copy(*F, d)) failed = true;
+        }
         if (failed) log_once("depth-copy-failed", "a depth-stencil copy to or from a buffer was left out: no memory for its conversion");
     };
     if (to_texture) {
@@ -8111,15 +8159,15 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         tev(t, "copy_buffer_to_texture", p.address, p.has_view ? 1 : 0);
-        for (uint32_t i = 0; i < c.imageSubresource.layerCount; ++i) tex_sparse_before_copy(t, c.imageSubresource.baseArrayLayer + i, s.level);
+        for (uint32_t i = 0; i < (volume ? 1u : cd); ++i) tex_sparse_before_copy(t, c.imageSubresource.baseArrayLayer + i, s.level);
         tex_mark_gpu_written(t);
         if (convert) copy_converted();
-        else vkCmdCopyBufferToImage(F->cb, br.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        else vkCmdCopyBufferToImage(F->cb, br.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region_count, regions.data());
     } else {
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         if (convert) copy_converted();
-        else vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
+        else vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, region_count, regions.data());
         if (tmp.buffer && !failed) {
             memory_barrier(F->cb);
             for (const auto& copy : copies)
@@ -8160,6 +8208,8 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     const VkExtent3D se = tex_extent(s, ss.level), de = tex_extent(d, ds.level);
     P_CopyRegion sr = p.has_src_region ? p.src_region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(se.width), static_cast<int32_t>(se.height), static_cast<int32_t>(se.depth)};
     P_CopyRegion dr = p.has_dst_region ? p.dst_region : P_CopyRegion{0, 0, 0, static_cast<int32_t>(de.width), static_cast<int32_t>(de.height), static_cast<int32_t>(de.depth)};
+    if (!p.has_src_region && !p.has_src_view && s->b.target != NVN_TEXTURE_TARGET_3D) sr.d = static_cast<int32_t>(tex_layers(s));     // every layer
+    if (!p.has_dst_region && !p.has_dst_view && d->b.target != NVN_TEXTURE_TARGET_3D) dr.d = static_cast<int32_t>(tex_layers(d));
     // scaled images: the NVN regions in image texels (x, y and the size times each image's scale, clipped to the image)
     auto scale_region = [](P_CopyRegion& r, Texture* t, uint32_t level) {
         const float sc = tex_scale(t);
@@ -8180,11 +8230,15 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
         tex_before_gpu_copy(d);
         tex_ensure_current(d, *F);
     }
+    // An array's layers are the region's z and depth.
+    const bool sv = s->b.target == NVN_TEXTURE_TARGET_3D, dv = d->b.target == NVN_TEXTURE_TARGET_3D;
+    const uint32_t s_layer = ss.layer + (sv ? 0u : static_cast<uint32_t>(std::max(0, sr.z))), d_layer = ds.layer + (dv ? 0u : static_cast<uint32_t>(std::max(0, dr.z)));
+    if (s_layer >= tex_layers(s) || d_layer >= tex_layers(d)) return;
     const bool same = s == d;
     tex_transition(s, *F, same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!same) tex_transition(d, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tev(d, "copy_texture_to_texture", reinterpret_cast<uint64_t>(s), 0);
-    for (int32_t i = 0; i < std::max(1, d->b.target != NVN_TEXTURE_TARGET_3D ? dr.d : 1); ++i) tex_sparse_before_copy(d, ds.layer + static_cast<uint32_t>(i), ds.level);
+    for (int32_t i = 0; i < std::max(1, d->b.target != NVN_TEXTURE_TARGET_3D ? dr.d : 1); ++i) tex_sparse_before_copy(d, d_layer + static_cast<uint32_t>(i), ds.level);
     tex_mark_gpu_written(d);
     const VkImageLayout sl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const VkImageLayout dl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -8203,22 +8257,25 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
         device().cmd_checkpoint(F->cb, cp);
     }
     if (copy_only) {
+        const uint32_t depth = static_cast<uint32_t>(std::max(1, sr.d));
         VkImageCopy c = {};
-        c.srcSubresource = {sa, ss.level, ss.layer, 1};
-        c.dstSubresource = {da, ds.level, ds.layer, 1};
-        c.srcOffset = {sr.x, sr.y, sr.z};
-        c.dstOffset = {dr.x, dr.y, dr.z};
-        c.extent = {static_cast<uint32_t>(sr.w), static_cast<uint32_t>(sr.h), static_cast<uint32_t>(std::max(1, sr.d))};
-        if (s->b.target != NVN_TEXTURE_TARGET_3D && sr.d > 1) { c.srcSubresource.layerCount = c.dstSubresource.layerCount = sr.d; c.extent.depth = 1; c.srcOffset.z = c.dstOffset.z = 0; }
+        c.srcSubresource = {sa, ss.level, s_layer, sv ? 1u : std::min(depth, tex_layers(s) - s_layer)};
+        c.dstSubresource = {da, ds.level, d_layer, dv ? 1u : std::min(depth, tex_layers(d) - d_layer)};
+        if (!sv && !dv) c.srcSubresource.layerCount = c.dstSubresource.layerCount = std::min(c.srcSubresource.layerCount, c.dstSubresource.layerCount);
+        c.srcOffset = {sr.x, sr.y, sv ? sr.z : 0};
+        c.dstOffset = {dr.x, dr.y, dv ? dr.z : 0};
+        c.extent = {static_cast<uint32_t>(sr.w), static_cast<uint32_t>(sr.h), !sv && !dv ? 1u : sv && dv ? depth : std::min(sv ? c.dstSubresource.layerCount : c.srcSubresource.layerCount, depth)};
         vkCmdCopyImage(F->cb, tex_image(s), sl, tex_image(d), dl, 1, &c);
     } else {
         VkImageBlit b = {};
-        b.srcSubresource = {sa, ss.level, ss.layer, 1};
-        b.dstSubresource = {da, ds.level, ds.layer, 1};
-        b.srcOffsets[0] = {sr.x, sr.y, sr.z};
-        b.srcOffsets[1] = {sr.x + sr.w, sr.y + sr.h, sr.z + std::max(1, sr.d)};
-        b.dstOffsets[0] = {dr.x, dr.y, dr.z};
-        b.dstOffsets[1] = {dr.x + dr.w, dr.y + dr.h, dr.z + std::max(1, dr.d)};
+        b.srcSubresource = {sa, ss.level, s_layer, 1};
+        b.dstSubresource = {da, ds.level, d_layer, 1};
+        if (!sv && !dv && sr.d == dr.d && sr.d > 1)
+            b.srcSubresource.layerCount = b.dstSubresource.layerCount = std::min({static_cast<uint32_t>(sr.d), tex_layers(s) - s_layer, tex_layers(d) - d_layer});
+        b.srcOffsets[0] = {sr.x, sr.y, sv ? sr.z : 0};
+        b.srcOffsets[1] = {sr.x + sr.w, sr.y + sr.h, sv ? sr.z + std::max(1, sr.d) : 1};
+        b.dstOffsets[0] = {dr.x, dr.y, dv ? dr.z : 0};
+        b.dstOffsets[1] = {dr.x + dr.w, dr.y + dr.h, dv ? dr.z + std::max(1, dr.d) : 1};
         if (mirror & NVN_COPY_FLAGS_MIRROR_X_BIT) std::swap(b.dstOffsets[0].x, b.dstOffsets[1].x);
         if (mirror & NVN_COPY_FLAGS_MIRROR_Y_BIT) std::swap(b.dstOffsets[0].y, b.dstOffsets[1].y);
         if (mirror & NVN_COPY_FLAGS_MIRROR_Z_BIT) std::swap(b.dstOffsets[0].z, b.dstOffsets[1].z);
@@ -9020,6 +9077,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 if (p.compute) {
                     std::memcpy(S.push_cmp + 256 * (p.slot & 7) + off, src, n);
+                    g_push_cs_buf[p.slot & 7] = UploadAlloc();
                 } else {
                     std::memcpy(S.push_gfx[p.slot & 7] + off, src, n);
                     g_push_buf[p.slot & 7] = UploadAlloc();
@@ -9447,6 +9505,7 @@ void replay_begin_submit(Frame& f) {
     g_split_since = 0;
     g_split_t0 = std::chrono::steady_clock::now();
     for (UploadAlloc& u : g_push_buf) u = UploadAlloc();   // the upload memory of the last submission
+    for (UploadAlloc& u : g_push_cs_buf) u = UploadAlloc();
     g_cs_c0 = UploadAlloc();
     g_aligned_vb.clear();
     // one support buffer per submission (Ryujinx SupportBuffer: render scales 1.0, no BGRA remap)

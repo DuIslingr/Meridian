@@ -145,6 +145,74 @@ NXTEST(clear_texture_region_picks_layers_of_an_array) {
     check_validation(app);
 }
 
+// Copies between a buffer and an array: the region's z and depth are layers, MIRROR_Y and MIRROR_Z turn the picture and the order of the
+// layers around, a region past the level's edge is cut off there, and the bytes between the rows stay.
+NXTEST(buffer_copies_of_layers_mirrored_and_clipped) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    constexpr int W = 16, H = 8, L = 3;
+    constexpr uint64_t row = 96, layer_bytes = row * H;      // 64 bytes of texels a row
+    auto obj = std::make_unique<NVNtexture>();
+    std::memset(obj.get(), 0, sizeof(NVNtexture));
+    NVNtextureBuilder b;
+    api.nvnTextureBuilderSetDevice(&b, app.device.get());
+    api.nvnTextureBuilderSetDefaults(&b);
+    api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_2D_ARRAY);
+    api.nvnTextureBuilderSetSize3D(&b, W, H, L);
+    api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+    const size_t off = app.pool_main->take(api.nvnTextureBuilderGetStorageSize(&b), api.nvnTextureBuilderGetStorageAlignment(&b));
+    api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), static_cast<ptrdiff_t>(off));
+    REQUIRE(api.nvnTextureInitialize(obj.get(), &b));
+    NVNtexture* tex = obj.get();
+    auto texel = [](int x, int y, int z) { return 0x01000000u * static_cast<uint32_t>(z + 1) + static_cast<uint32_t>(y * 256 + x); };
+    App::Buf in = app.make_buffer(layer_bytes * L);
+    for (int z = 0; z < L; ++z)
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const uint32_t v = texel(x, y, z);
+                std::memcpy(in.ptr + static_cast<uint64_t>(z) * layer_bytes + static_cast<uint64_t>(y) * row + static_cast<uint64_t>(x) * 4, &v, 4);
+            }
+    App::Buf whole = app.make_buffer(layer_bytes * L), second = app.make_buffer(layer_bytes), turned = app.make_buffer(layer_bytes * 2),
+             clipped = app.make_buffer(layer_bytes), moved = app.make_buffer(layer_bytes);
+    for (App::Buf* o : {&whole, &second, &turned, &clipped, &moved}) std::memset(o->ptr, 0xee, o->size);
+    const NVNcopyRegion one{0, 0, 1, W, H, 1}, two{0, 0, 1, W, H, 2}, past{W - 4, H - 2, 2, W, H, 1}, last{0, 0, 2, W, H, 1}, first{0, 0, 0, W, H, 1};
+    auto cb = app.make_cmdbuf();
+    NVNcommandBuffer* c = cb->obj.get();
+    api.nvnCommandBufferBeginRecording(c);
+    api.nvnCommandBufferSetCopyRowStride(c, static_cast<ptrdiff_t>(row));
+    for (int z = 0; z < L; ++z) {
+        const NVNcopyRegion r{0, 0, z, W, H, 1};
+        api.nvnCommandBufferCopyBufferToTexture(c, in.address + static_cast<uint64_t>(z) * layer_bytes, tex, nullptr, &r, NVN_COPY_FLAGS_NONE);
+    }
+    api.nvnCommandBufferCopyTextureToBuffer(c, tex, nullptr, nullptr, whole.address, NVN_COPY_FLAGS_NONE);
+    api.nvnCommandBufferCopyTextureToBuffer(c, tex, nullptr, &one, second.address, NVN_COPY_FLAGS_NONE);
+    api.nvnCommandBufferCopyTextureToBuffer(c, tex, nullptr, &two, turned.address, NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_MIRROR_Z_BIT);
+    api.nvnCommandBufferCopyTextureToBuffer(c, tex, nullptr, &past, clipped.address, NVN_COPY_FLAGS_NONE);
+    api.nvnCommandBufferCopyTextureToTexture(c, tex, nullptr, &last, tex, nullptr, &first, NVN_COPY_FLAGS_NONE);
+    api.nvnCommandBufferCopyTextureToBuffer(c, tex, nullptr, &first, moved.address, NVN_COPY_FLAGS_NONE);
+    app.end_and_submit(*cb);
+    app.finish();
+    auto wrong = [&](const App::Buf& o, int layers, auto want) {       // want(x, y, z of the buffer): the word, or 0xeeeeeeee where nothing is written
+        int bad = 0;
+        for (int z = 0; z < layers; ++z)
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < static_cast<int>(row / 4); ++x) {
+                    uint32_t got = 0;
+                    std::memcpy(&got, o.ptr + static_cast<uint64_t>(z) * layer_bytes + static_cast<uint64_t>(y) * row + static_cast<uint64_t>(x) * 4, 4);
+                    const uint32_t w = x < W ? want(x, y, z) : 0xeeeeeeeeu;
+                    if (got != w && !bad++) std::printf("    (%d,%d,%d): %08x, want %08x\n", x, y, z, got, w);
+                }
+        return bad;
+    };
+    CHECK_EQ(wrong(whole, L, [&](int x, int y, int z) { return texel(x, y, z); }), 0);
+    CHECK_EQ(wrong(second, 1, [&](int x, int y, int) { return texel(x, y, 1); }), 0);
+    CHECK_EQ(wrong(turned, 2, [&](int x, int y, int z) { return texel(x, H - 1 - y, 2 - z); }), 0);
+    CHECK_EQ(wrong(clipped, 1, [&](int x, int y, int) { return x < 4 && y < 2 ? texel(W - 4 + x, H - 2 + y, 2) : 0xeeeeeeeeu; }), 0);
+    CHECK_EQ(wrong(moved, 1, [&](int x, int y, int) { return texel(x, y, 2); }), 0);
+    check_validation(app);
+}
+
 // Two whole clears and a copy with no barrier between them: the back end orders them itself.
 NXTEST(clears_in_a_row_are_ordered) {
     App app;
