@@ -41,6 +41,11 @@ inline float ease(float part, float frames) {
     return r == 1.0f ? part : 1.0f - std::pow(1.0f - part, r);
 }
 
+// A change that lasts for some time: `part` = 1 / what is left of it, the part to go in this frame, and `step` = this frame, in the unit in which
+// the rest is counted. The engine's lights use the part as it is, which is right for a step of 1 (30 fps) only: at 60 and above they jump and
+// then creep. Its other changes multiply the two, as here.
+inline float part_of_rest(float part, float step) { return part > 0.0f && part < 1.0f && step > 0.0f && step < 1.0f ? part * step : part; }
+
 // For counters that are to count frames of 1/60 s: true in the frames that count.
 struct Tick {
     float sum = 0.0f;

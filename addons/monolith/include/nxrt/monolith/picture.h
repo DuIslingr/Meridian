@@ -29,7 +29,7 @@ enum class Kind : uint8_t {
     Squared1,       // s1 = the same
     Sum10,          // about to add s1 and s0 to a squared distance (where the comparison is repeated or uses a stored copy)
     Sum21,          // the same with s2 and s1
-    Area0,          // s0 = the part of the screen that a model covers, about to be used to pick its detail
+    Area0,          // s0 = the part of the screen that a model covers, about to be used to pick its detail, or to decide if its textures are loaded
     BlurX8,         // w8 = motion blur is wanted
     FieldX9,        // w9 = depth of field is wanted
     OutlineS0,      // s0 = the width of an outline, about to be stored for its shader; without a width it lies inside the model

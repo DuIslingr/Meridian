@@ -9,6 +9,7 @@
 #include "nxrt/monolith/fov.h"
 #include "nxrt/monolith/frame_rate.h"
 #include "nxrt/monolith/graphics_config.h"
+#include "nxrt/monolith/in_between.h"
 #include "nxrt/monolith/shadows.h"
 #include "nxrt/monolith/textures.h"
 #include "test_framework.h"
@@ -20,6 +21,7 @@ namespace sh = nxrt::monolith::shadows;
 namespace fr = nxrt::monolith::frame_rate;
 namespace tx = nxrt::monolith::textures;
 namespace gc = nxrt::monolith::graphics_config;
+namespace ib = nxrt::monolith::in_between;
 constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
 }  // namespace
 
@@ -66,6 +68,124 @@ NXTEST(what_counts_frames_keeps_its_speed) {
     CHECK_EQ(counted(0.5f, 100), 50);
     CHECK(std::abs(counted(2.0f / 3, 90) - 60) <= 1);
     CHECK_EQ(counted(kNan, 10), 10);
+}
+
+NXTEST(a_change_that_lasts) {
+    CHECK(fr::part_of_rest(0.1f, 1.0f) == 0.1f && fr::part_of_rest(1.0f, 0.5f) == 1.0f && fr::part_of_rest(0.0f, 0.5f) == 0.0f);
+    CHECK(fr::part_of_rest(0.5f, 0.0f) == 0.5f && fr::part_of_rest(kNan, 0.5f) != fr::part_of_rest(kNan, 0.5f));
+    // Two seconds, at three rates: half of the way after half of the time, and there at the end.
+    for (const float step : {1.0f, 0.5f, 0.25f}) {
+        float at = 0.0f, left = 60.0f, half = 0.0f;
+        while (left > 0.0f) {
+            at += (1.0f - at) * fr::part_of_rest(left > 1.0f ? 1.0f / left : 1.0f, step);
+            left -= step;
+            if (left == 30.0f) half = at;
+        }
+        CHECK(std::fabs(half - 0.5f) < 0.02f && at > 0.999f);
+    }
+}
+
+NXTEST(pictures_in_between_are_counted) {
+    ib::Pictures p;
+    CHECK(!p.more() && p.less() == 1.0f && p.longer() == 1.0f);
+    int k = 2, asked = 0;
+    const auto pick = [&] { ++asked; return k; };
+    bool between = false;
+    const auto next = [&] { return between = p.next(between, pick); };
+    // As the game does it: every other picture.
+    CHECK(next() && p.last() && p.part() == 1.0f);
+    CHECK(!next() && p.phase() == 0 && p.part() == 0.5f && asked == 1);
+    // A new number counts from the next step on, and lasts for whole steps.
+    k = 4;
+    CHECK(next() && !p.more());
+    CHECK(!next() && p.more() && p.per_step() == 4 && p.less() == 0.5f && p.longer() == 2.0f && p.part() == 0.25f);
+    const uint32_t step = p.step();
+    k = 3;
+    CHECK(next() && p.phase() == 1 && !p.last() && p.part() == 0.5f);
+    CHECK(next() && p.phase() == 2 && p.part() == 0.75f && p.step() == step);
+    CHECK(next() && p.last() && p.part() == 1.0f && p.per_step() == 4);
+    CHECK(!next() && p.per_step() == 3 && p.step() == step + 1);
+    // The game's flag wins: when it says that a step was drawn, a picture in between follows, whatever was counted.
+    CHECK(next() && p.phase() == 1);
+    between = false;
+    CHECK(next() && p.phase() == 1);
+    // A picture in between where a step was counted: the next one is a step.
+    CHECK(next() && !next() && p.phase() == 0);
+    between = true;
+    CHECK(!next() && p.phase() == 0);
+    k = 99;
+    while (next()) {}
+    CHECK(p.per_step() == 8);
+    p.off();
+    CHECK(!p.more() && p.phase() == 0);
+}
+
+NXTEST(too_many_pictures_for_the_machine) {
+    constexpr double kStep = 1.0 / 30.0;
+    double now = 100.0;
+    ib::Governor g;
+    int k = 0;
+    const auto steps = [&](int n, double took) { for (int i = 0; i < n; ++i) k = g.pick(4, now += took); };
+    steps(600, kStep);
+    CHECK(k == 4);
+    steps(1, 3.0);              // a loading screen
+    steps(23, kStep);
+    steps(3, kStep * 1.5);      // a hitch
+    steps(60, kStep);
+    CHECK(k == 4);
+    steps(48, kStep * 1.3);     // too slow for good
+    CHECK(k < 4 && k >= 2);
+    steps(200, kStep * 1.3);
+    CHECK(k == 2);              // the game's own 60 is the least
+    // Fast again: back up one at a time, after the wait.
+    steps(30 * 200, kStep);
+    CHECK(k == 4);
+    CHECK(g.pick(2, now += kStep) == 2 && g.pick(4, now += kStep) == 4);   // a cutscene ends: at once
+    // Four are always too many here, three are not: it stays at three most of the time and tries four less and less often.
+    ib::Governor h;
+    int fours = 0, all = 30 * 600;
+    k = 4;
+    for (int i = 0; i < all; ++i) { k = h.pick(4, now += k == 4 ? kStep * 1.3 : kStep); fours += k == 4; }
+    CHECK(fours < all / 20);
+}
+
+NXTEST(places_between_two_steps) {
+    CHECK(ib::mix(0, 1, 4, 0.25f) == 0.5f && ib::mix(0, 1, 4, 0.5f) == 1.0f && ib::mix(0, 1, 4, 0.75f) == 2.5f && ib::mix(0, 1, 4, 1) == 4.0f);
+    // Over the seam of a circle, the short way.
+    const float a = ib::mix_angle(3.1f, -3.1f, -3.0f, 0.25f);
+    CHECK(std::fabs(std::fabs(a) - 3.1415926f) < 0.01f);
+    float p[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, m[16], c[16], out[16];
+    const auto turned = [&](float* to, float angle, float x, float size) {
+        std::copy(p, p + 16, to);
+        to[0] = to[5] = std::cos(angle) * size, to[1] = std::sin(angle) * size, to[4] = -to[1], to[10] = size, to[12] = x;
+    };
+    turned(m, 0.6f, 10, 1);
+    turned(c, 1.2f, 20, 2);
+    ib::mix_matrix(out, p, m, c, 0.25f);
+    CHECK(out[12] == 5.0f && out[15] == 1.0f && std::fabs(std::hypot(out[0], out[1]) - 1.0f) < 1e-5f && std::fabs(std::atan2(out[1], out[0]) - 0.3f) < 1e-4f);
+    ib::mix_matrix(out, p, m, c, 0.75f);
+    CHECK(out[12] == 15.0f && std::fabs(std::hypot(out[0], out[1]) - 1.5f) < 1e-5f);
+    ib::mix_matrix(out, p, m, c, 1.0f);
+    for (int i = 0; i < 16; ++i) CHECK(std::fabs(out[i] - c[i]) < 1e-5f);
+    std::fill(m, m + 12, 0.0f);         // something shrunk to nothing
+    ib::mix_matrix(out, p, m, c, 0.5f);
+    for (const float f : out) CHECK(std::isfinite(f));
+    ib::mix_matrix(p, p, c, c, 0.5f);   // into the place it comes from
+    CHECK(p[12] == 20.0f);
+}
+
+NXTEST(notes_last_for_a_step) {
+    ib::Notes<int> n;
+    int v = 0;
+    CHECK(!n.get(0x1000, 1, v));
+    n.put(0x1000, 1, 7);
+    CHECK(n.get(0x1000, 1, v) && v == 7 && !n.get(0x1000, 2, v));
+    n.drop(0x1000);
+    CHECK(!n.get(0x1000, 1, v));
+    for (uint64_t i = 0; i < 4000; ++i) n.put(0x10000 + i * 0x940, 5, 1);       // objects that are gone later
+    for (uint32_t s = 100; s < 103; ++s)
+        for (uint64_t i = 0; i < 200; ++i) n.put(0x9000000 + i * 0x940, s, 1);
+    CHECK(n.size() < 1500);
 }
 
 NXTEST(texture_budget) {
