@@ -27,6 +27,7 @@
 #include "../Utils/Mailbox.h"
 #include "../audren_common.h"
 #include "nxrt/audio_queue_pacing.h"
+#include "nxrt/config.h"
 #include "nxrt/log.h"
 
 namespace nxrt::audren {
@@ -37,6 +38,7 @@ class AudioProcessor {
     static constexpr int32_t TargetBufferedFrames = 3;
     // Queue level the renderer keeps on a device that has a clock (see Wait): eight frames of 5 ms, more for a while after the device ran dry.
     ::nxrt::audio::AudioQueuePacing _pacing;
+    ::nxrt::audio::AudioFrameClock _frameClock;
 
     enum class MailboxMessage : uint32_t {
         Start,
@@ -169,6 +171,7 @@ class AudioProcessor {
         _sessionCommandList.resize(static_cast<size_t>(Constants::AudioRendererSessionCountMax));
         _lastTime = ElapsedNanoseconds();
         _pacing.reset(_lastTime, 0);
+        _frameClock.reset();
 
         StartThread();
 
@@ -257,8 +260,8 @@ class AudioProcessor {
     // Wait for the end of the processing and pace the caller to the 5 ms frame clock (C# Wait).
     //
     // Deviation from the C#: when the output device has a clock of its own (XAudio2, or the paced sink) the device sets the pace. The
-    // renderer keeps about 40 ms (AudioQueuePacing) of audio queued: it waits while the queue holds more and renders at once when it
-    // holds less. A host clock and a sound card never run at exactly the same rate; pacing by the host clock alone slowly fills the queue
+    // renderer keeps about 40 ms (AudioQueuePacing) of audio queued: its frames come 5 ms apart, a little faster or slower as the level
+    // asks (AudioFrameClock); it waits for the device while the queue holds far more, and catches up when it holds far less. A host clock and a sound card never run at exactly the same rate; pacing by the host clock alone slowly fills the queue
     // (frames are dropped) or empties it (a click). The Ryujinx devices get this for free because their AppendBuffer blocks.
     void Wait() {
         if (_mailbox.ReceiveResponse() != MailboxMessage::RenderEnd) {
@@ -282,11 +285,21 @@ class AudioProcessor {
             // Longest wait is a few frames' worth, so a stuck device (the voice stopped, the queue never drains) cannot stall the guest.
             const int64_t giveUp = now + 8 * increment;
 
-            while (level > target && ElapsedNanoseconds() < giveUp) {
-                const int64_t sleep_ms = std::clamp<int64_t>((level - target) / 2000000, 1, 3);
+            static const bool steady = ::nxrt::config_get_bool("audio", "steady_frames", true);
+            const int64_t limit = steady ? target + ::nxrt::audio::AudioFrameClock::kPeriodNs : target;
+
+            if (steady && level <= limit) {
+                if (const int64_t wait = _frameClock.wait_ns(level, target, now); wait > 0) {
+                    std::this_thread::sleep_for(std::chrono::nanoseconds(wait));
+                }
+            }
+
+            while (level > limit && ElapsedNanoseconds() < giveUp) {
+                const int64_t sleep_ms = std::clamp<int64_t>((level - limit) / 2000000, 1, 3);
                 std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
 
                 level = DeviceQueuedNanoseconds();
+                _frameClock.restart(ElapsedNanoseconds());
             }
 
             // Keep the host-clock bookkeeping current for the moment the device goes away.

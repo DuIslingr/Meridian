@@ -2,12 +2,17 @@
 // Port of Ryujinx.Audio/Integration/IHardwareDevice.cs (Ryubing fork, MIT): the output device a DeviceSinkCommand writes PCM16 to.
 #pragma once
 #include "../Constants.h"
+#include "../Dsp/OutputLimiter.h"
 #include "../audren_common.h"
 
 namespace nxrt::audren {
 
 class IHardwareDevice {
   public:
+    // Not in the Ryujinx interface: whether DeviceSinkCommand limits a mix that is too loud, and the gain it keeps from one frame to the next.
+    bool Limit = false;
+    OutputLimiter Limiter;
+
     virtual ~IHardwareDevice() = default;
     virtual void SetVolume(float volume) = 0;
     virtual float GetVolume() = 0;

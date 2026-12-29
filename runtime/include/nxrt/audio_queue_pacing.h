@@ -75,4 +75,39 @@ class AudioQueuePacing {
     uint64_t last_underruns_ = 0;
 };
 
+// When the renderer makes its next 5 ms frame. The queue of a sound card falls in steps of a device period (21 ms is usual), so rendering
+// whenever there is room makes four frames in a row and then none for 21 ms. The game updates its audio once per frame: in a burst all but the
+// first are rendered from one and the same state (a voice whose next buffer the game was about to queue runs dry), and a thread that waits for
+// the next update waits up to 21 ms. So the frames keep a clock of their own, and the queue level only steers it. After ReTri d5ddfb6ed1 and the
+// update gate of AnkaNative (both MIT).
+class AudioFrameClock {
+  public:
+    static constexpr int64_t kFrameNs = 5'000'000;
+    static constexpr int64_t kPeriodNs = 22'000'000;     // the step a queue level falls in, about
+    static constexpr int64_t kEmptyNs = 10'000'000;      // less than this queued: no time to lose
+
+    void reset() { *this = AudioFrameClock(); }
+
+    // A frame has just been queued. How long to wait before the next one is made; `target_ns`: the level to keep (AudioQueuePacing).
+    int64_t wait_ns(int64_t queued_ns, int64_t target_ns, int64_t now_ns) {
+        const double level = static_cast<double>(queued_ns);
+        average_ = average_ < 0 ? static_cast<double>(target_ns) : average_ + (level - average_) / 64;
+        if (queued_ns < target_ns - kPeriodNs) filling_ = true;
+        else if (queued_ns >= target_ns - kFrameNs) filling_ = false;
+        // At most 1 % faster or slower: enough for any two clocks, and nobody is woken noticeably early or late.
+        const double off = std::clamp((average_ - static_cast<double>(target_ns)) / static_cast<double>(target_ns), -1.0, 1.0);
+        int64_t step = kFrameNs + static_cast<int64_t>(off * static_cast<double>(kFrameNs / 100));
+        if (filling_) step = queued_ns < kEmptyNs ? 0 : kFrameNs / 2;      // catch up, but leave the game time to answer each frame
+        next_ = next_ && now_ns - next_ < 2 * kFrameNs ? next_ + step : now_ns + step;
+        return std::max<int64_t>(0, next_ - now_ns);
+    }
+    // The queue was so full that the renderer had to wait for the device: go on from now.
+    void restart(int64_t now_ns) { next_ = now_ns; }
+
+  private:
+    int64_t next_ = 0;
+    double average_ = -1;
+    bool filling_ = true;                                // at the start the queue is empty
+};
+
 }  // namespace nxrt::audio

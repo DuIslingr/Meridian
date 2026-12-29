@@ -25,6 +25,7 @@ uint32_t gOpenChannels = 0;
 
 HostAudioDevice::HostAudioDevice(uint32_t sampleRate, uint32_t channelCount) : _sampleRate(sampleRate), _channelCount(channelCount) {
     NXAUDREN_ASSERT(channelCount == 2 || channelCount == 6);
+    Limit = ::nxrt::config_get_bool("audio", "limiter", true);
 }
 
 void HostAudioDevice::SetVolume(float volume) { _volume = volume; }

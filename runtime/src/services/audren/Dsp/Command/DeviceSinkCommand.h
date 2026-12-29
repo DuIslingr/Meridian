@@ -6,7 +6,9 @@
 // Output: the C# writes PcmHelper.Saturate(sample) with no scale factor. Saturate truncates toward zero ((short) cast), so the device
 // receives trunc(clamp(x)), not a rounded value scaled by 32768.
 #pragma once
+
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -71,12 +73,25 @@ class DeviceSinkCommand : public ICommand {
 
             const size_t outputSize = static_cast<size_t>(inputCount) * SampleCount;
             std::vector<int16_t> outputBuffer(outputSize, int16_t{0});
+            // Deviation from the C#: a frame that goes over full scale is turned down (OutputLimiter), not only cut off.
+            if (device->Limit) {
+                float peak = 0.0f;
+                for (uint32_t i = 0; i < bufferCount; i++) {
+                    Span<float> inputBuffer = GetBuffer(static_cast<int32_t>(InputBufferIndices[i]), SampleCount);
+                    for (int32_t j = 0; j < SampleCount; j++) {
+                        peak = std::max(peak, std::fabs(inputBuffer[j]));
+                    }
+                }
+                device->Limiter.Frame(peak);
+            }
+            const OutputLimiter& limiter = device->Limiter;
+            const bool scaled = limiter.Active();
             for (uint32_t i = 0; i < bufferCount; i++) {
                 Span<float> inputBuffer = GetBuffer(static_cast<int32_t>(InputBufferIndices[i]), SampleCount);
                 for (int32_t j = 0; j < SampleCount; j++) {
                     const size_t index = i + static_cast<size_t>(j) * channelCount;
                     NXAUDREN_ASSERT(index < outputSize);
-                    outputBuffer[index] = PcmHelper::Saturate(inputBuffer[j]);
+                    outputBuffer[index] = PcmHelper::Saturate(scaled ? inputBuffer[j] * limiter.Gain(j, SampleCount) : inputBuffer[j]);
                 }
             }
 

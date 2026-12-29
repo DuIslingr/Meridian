@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nxrt/runtime.h"
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#include <pthread.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 #include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
@@ -36,6 +44,32 @@ namespace nxrt {
 void install_switch2_hle();   // src/core/switch2.cpp
 void trace_sites_install();   // src/diag/trace_sites.cpp
 namespace {
+#ifdef __GLIBC__
+// glibc raises its limit for blocks with a mapping of their own (to 32 MB) as larger ones are freed. Big short-lived buffers then lie
+// between small blocks and leave gaps the heap keeps: Metroid-Dread-Recomp 3f99e4b6 saw 0.3 GB in 43 minutes, and fixed the limit at 1 MB.
+// That has a price, every such buffer is mapped and faulted in anew (8 threads doing nothing else: 5 times slower), so it is a setting, and
+// one line every ten minutes says how much the heap holds without using it.
+void heap_setup() {
+    if (const int64_t mb = config_get_int("memory", "large_block_mb", 0); mb > 0) {
+        mallopt(M_MMAP_THRESHOLD, static_cast<int>(std::min<int64_t>(mb, 32) << 20));
+        mallopt(M_TRIM_THRESHOLD, 64 << 20);
+        NXLOG_I("runtime", "heap: blocks of %lld MB and more get a mapping of their own", static_cast<long long>(std::min<int64_t>(mb, 32)));
+    }
+    if (const int64_t minutes = config_get_int("memory", "heap_log_minutes", 10); minutes > 0) {
+        std::thread([minutes] {
+            pthread_setname_np(pthread_self(), "nxrt-heaplog");
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::minutes(minutes));
+                const struct mallinfo2 m = mallinfo2();
+                NXLOG_I("runtime", "heap: %zu MB in use, %zu MB free inside it, %zu MB in blocks of their own", m.uordblks >> 20, m.fordblks >> 20, m.hblkhd >> 20);
+            }
+        }).detach();
+    }
+}
+#else
+void heap_setup() {}
+#endif
+
 std::mutex g_lock;
 bool g_up = false;
 }  // namespace
@@ -53,6 +87,7 @@ bool init(const InitOptions& opt) {
     // otherwise, and a launcher that starts the game elsewhere silently loses every ini setting ([system] language
     // included) - measured 2026-11-18, so the line stays.
     NXLOG_I("config", "file: '%s'", config_file_path().c_str());
+    heap_setup();
     {
         const std::string lang = config_get_str("system", "language", "<none>");
         const char* env = std::getenv("NXRT_SYSTEM_LANGUAGE");
