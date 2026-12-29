@@ -34,6 +34,7 @@
 #include "nvn_enums.h"
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_spirv_demote.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_spirv_quad_slope.h"
 #include "nvn_subgroup.h"
@@ -350,6 +351,9 @@ bool early_fragment_tests_patched(const std::string& fs_hash) {
     return g_early_ft_hashes.find(fs_hash) != g_early_ft_hashes.end();
 }
 
+// A shader that asks for early tests and cuts pixels out: Vulkan's early tests write the depth of a pixel before the shader cuts it out, and what is
+// drawn behind the hole later is hidden. The console draws it. AMD's mode tests before and after the shader, which is that; without it a shader
+// that draws a colour and stores nothing keeps the ordinary order. (After seedds/nxnative 1ac400bc, MIT.)
 // AMD's own compiler (amdvlk and the Windows driver) crashed on EarlyFragmentTests in shaders that write images; its extension's mode is taken.
 EarlyTests program_early_tests(const ShaderInfo& s) {
     if (!s.control.early_tests || s.stage != ShaderStage::Fragment) return EarlyTests::Off;
@@ -362,7 +366,11 @@ EarlyTests program_early_tests(const ShaderInfo& s) {
         if (drv.driverID != VK_DRIVER_ID_AMD_PROPRIETARY && drv.driverID != VK_DRIVER_ID_AMD_OPEN_SOURCE) return EarlyTests::On;
         return device().features().early_and_late_fragment_tests_amd ? EarlyTests::Amd : EarlyTests::Off;
     }();
-    return mode;
+    if (mode != EarlyTests::On) return mode;
+    const nxrt::nvn::FragmentFacts f = nxrt::nvn::fragment_facts(s.spirv);
+    if (!f.kills || !f.colour) return mode;
+    if (device().features().early_and_late_fragment_tests_amd) return EarlyTests::Amd;
+    return f.stores ? mode : EarlyTests::Off;
 }
 
 static bool keep_shader_modules() {
@@ -525,6 +533,13 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const Sh
     static const bool exact_half = config_get_bool("nvn", "exact_pack_half", false);
     std::vector<uint32_t> with_exact_half;
     if (exact_half && spirv_exact_pack_half(*code, with_exact_half)) code = &with_exact_half;
+    // [nvn] demote_discards (default true): pixels that are cut out run on for their neighbours (nvn_spirv_demote.h). The last one that looks at the code.
+    static const bool demote = config_get_bool("nvn", "demote_discards", true) && device().features().demote_to_helper;
+    std::vector<uint32_t> demoted;
+    if (demote && of.stage == ShaderStage::Fragment) {
+        demoted = *code;
+        if (nxrt::nvn::demote_discards(demoted)) code = &demoted;
+    }
     // [nvn] spirv_salt (measurement only): an OpSourceExtension with the salt in every module gives the driver a new shader hash, so a run
     // compiles every shader from scratch without touching the driver's own cache on disk.
     static const std::string salt = config_get_str("nvn", "spirv_salt", "");

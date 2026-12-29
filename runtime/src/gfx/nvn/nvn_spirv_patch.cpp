@@ -1444,7 +1444,7 @@ bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector
     enum : uint32_t {
         OpExtensionOp = 10, OpEntryPointOp = 15, OpExecutionModeOp = 16, OpCapabilityOp = 17, OpDecorateOp = 71,
         OpImageTexelPointerOp = 60, OpImageWriteOp = 99, OpBitCountOp = 205, OpAtomicOrOp = 241,
-        OpKillOp = 252, OpTerminateInvocationOp = 4416, OpDemoteToHelperInvocationOp = 5338,
+        OpKillOp = 252, OpTerminateInvocationOp = 4416, OpDemoteToHelperInvocationOp = 5380,
         ModelFragment = 4, ExecutionModeEarlyFragmentTests = 9, ExecutionModeDepthReplacing = 10, DecorationBuiltIn = 11, BuiltInFragDepth = 22,
         ExecutionModeEarlyAndLateFragmentTestsAMD = 5017,
     };

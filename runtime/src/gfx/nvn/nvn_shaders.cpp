@@ -914,7 +914,14 @@ int pool_binding_of(const DescriptorBinding& b) {
 bool move_pool_arrays(std::vector<uint32_t>& w, ShaderReflection& refl, std::string* error) {
     // Changes to what a shader does, each off unless the game or the player asks for it. From Aionios Native (Puddz, GPL-3.0).
     static const bool fine_dither = nxrt::config_get_bool("nvn", "dither_per_pixel", false);
-    if (fine_dither && refl.stage == ShaderStage::Fragment && nxrt::nvn::dither_per_pixel(w))
+    const auto finer = [&w] {
+        if (nxrt::nvn::dither_per_pixel(w)) return true;
+        std::vector<uint32_t> out;
+        if (!nxrt::nvn::clip_dither_per_pixel(w, out)) return false;
+        w = std::move(out);
+        return true;
+    };
+    if (fine_dither && refl.stage == ShaderStage::Fragment && finer())
         for (DescriptorBinding& b : refl.bindings)
             if (b.nvn.source == NvnSource::SupportBuffer) b.used = true;   // declared by every translated shader, read by this one from now on
     static const float history = static_cast<float>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "blur_history", 1), 1, 60));
