@@ -614,7 +614,7 @@ NXTEST(initialize_getters_and_finalize) {
     CHECK_EQ(sparse.tileWidth, 0);
     CHECK_EQ(sparse.tileHeight, 0);
     CHECK_EQ(sparse.tileDepth, 0);
-    CHECK(a.debug_id(&tex) != 0);
+    CHECK_EQ(a.debug_id(&tex), 0u);                             // only a debug layer numbers its objects
     a.label(&tex, "test texture");   // accepted, nothing to read back
     CHECK_EQ(a.compare(&tex, &tex), 1);
 
@@ -1027,7 +1027,6 @@ NXTEST(flush_marks_dirty_and_views_and_compare) {
     std::memset(&t2, 0, sizeof t2);
     CHECK_EQ(a.init(&t1, &bld), 1);
     CHECK_EQ(a.init(&t2, &bld), 1);   // same storage, different host object
-    CHECK(a.debug_id(&t1) != a.debug_id(&t2));
     CHECK_EQ(a.compare(&t1, &t2), 1);   // same storage address and size
     CHECK_EQ(a.compare(&t1, &t1), 1);
 

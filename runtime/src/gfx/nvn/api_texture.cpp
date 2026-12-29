@@ -664,10 +664,8 @@ NVNboolean nvnTextureCompare(const NVNtexture* a, const NVNtexture* b) {
             std::equal(p.swizzle, p.swizzle + 4, q.swizzle)) ? 1 : 0;
 }
 
-uint64_t nvnTextureGetDebugID(const NVNtexture* texture) {
-    Texture* t = tex_of(texture);
-    return t ? t->id : 0;
-}
+// As nvnBufferGetDebugID: a release driver numbers nothing
+uint64_t nvnTextureGetDebugID(const NVNtexture*) { return 0; }
 
 // ---- builder queries that need the layout (the rest of the builder is in api_texture_builder.cpp) -----------------------
 size_t nvnTextureBuilderGetStorageSize(const NVNtextureBuilder* builder) { return static_cast<size_t>(storage_of(builder).size); }
