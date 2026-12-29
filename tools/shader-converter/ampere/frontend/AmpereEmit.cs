@@ -487,6 +487,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         static BoolOp BopOf(SassInst i) => Has(i, "OR") ? BoolOp.Or : Has(i, "XOR") ? BoolOp.Xor : Has(i, "AND") ? BoolOp.And : throw Unsup("no boolean op");
 
+        // The two results of a SETP. Both are worked out before either is written: the first may go into the predicate that both combine with.
+        static void SetPredPair(EmitterContext ctx, Op d0, Op d1, BoolOp bop, IrOperand cmp, IrOperand pc)
+        {
+            bool second = !(IsPredKind(d1) && d1.Reg == 7);
+            IrOperand r0 = GetPredLogicalOp(ctx, bop, cmp, pc);
+            IrOperand r1 = second ? GetPredLogicalOp(ctx, bop, ctx.Add(Instruction.LogicalNot, Local(), cmp), pc) : null;
+            Dst(ctx, d0, r0);
+            if (second) Dst(ctx, d1, r1);
+        }
+
         static void EmitFsetpAmpere(EmitterContext ctx, SassInst i, bool setp)
         {
             int c = Array.FindIndex(FCompNames, n => i.Mods.Contains(n));
@@ -498,9 +508,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 // FSETP Pd, Pd2, a, b, Pc
                 IrOperand cmp = GetFPComparison(ctx, (FComp)c, FSrc(ctx, o[2]), FSrc(ctx, o[3]));
                 IrOperand pc = Src(ctx, o[4]);
-                Dst(ctx, o[0], GetPredLogicalOp(ctx, bop, cmp, pc));
-                if (!(o[1].Kind == OperandKind.Pred && o[1].Reg == 7))
-                    Dst(ctx, o[1], GetPredLogicalOp(ctx, bop, ctx.Add(Instruction.LogicalNot, Local(), cmp), pc));
+                SetPredPair(ctx, o[0], o[1], bop, cmp, pc);
             }
             else
             {
@@ -528,9 +536,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             BoolOp bop = BopOf(i);
             IrOperand pc = Src(ctx, o[4]);
-            Dst(ctx, o[0], GetPredLogicalOp(ctx, bop, cmp, pc));
-            if (!(IsPredKind(o[1]) && o[1].Reg == 7))
-                Dst(ctx, o[1], GetPredLogicalOp(ctx, bop, ctx.Add(Instruction.LogicalNot, Local(), cmp), pc));
+            SetPredPair(ctx, o[0], o[1], bop, cmp, pc);
         }
 
         static void EmitPlop3Ampere(EmitterContext ctx, SassInst i)
@@ -709,14 +715,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Op co = null;
             if (IsPredKind(o[1])) { co = o[1]; k = 2; }
             IrOperand a = Src(ctx, o[k]), b = Src(ctx, o[k + 1]);
-            bool hi = Has(i, "HI");
-            Op shOp = o[hi ? k + 3 : k + 2];
+            bool hi = Has(i, "HI"), sx = Has(i, "SX32");        // .SX32: the high word is a's sign, not a source
+            int at = hi && !sx ? k + 3 : k + 2;
+            Op shOp = o[at];
             if (shOp.Kind != OperandKind.Imm) throw Unsup("register shift");
             int sh = (int)shOp.ImmBits & 31;
             IrOperand shifted;
             if (hi)
             {
-                IrOperand c = Src(ctx, o[k + 2]);
+                IrOperand c = sx ? ctx.ShiftRightS32(a, Const(31)) : Src(ctx, o[k + 2]);
                 shifted = sh == 0 ? c : ctx.BitwiseOr(ctx.ShiftLeft(c, Const(sh)), ctx.ShiftRightU32(a, Const(32 - sh)));
             }
             else
@@ -727,7 +734,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IrOperand carries = co != null ? Bool(ctx, ctx.ICompareLessUnsigned(r, b)) : null;
             if (Has(i, "X"))
             {
-                for (int n = (hi ? k + 4 : k + 3); n < o.Count; n++)
+                for (int n = at + 1; n < o.Count; n++)
                 {
                     if (!IsPredKind(o[n])) continue;
                     IrOperand prev = r;
@@ -878,12 +885,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
             else if (Has(i, "LG2")) r = ctx.FPLogarithmB2(a);
             // Volta+ MUFU.SIN/COS take the angle in turns (sin(2*pi*x)): there is no RRO, the compiler emits
             // FMUL.RZ x, 1/(2*pi) before them (Mesa NAK builder.rs fsin/fcos, sm >= 70). Maxwell's MUFU took radians after RRO.
-            else if (Has(i, "SIN")) r = ctx.FPSine(ctx.FPMultiply(a, ConstF(TwoPi)));
-            else if (Has(i, "COS")) r = ctx.FPCosine(ctx.FPMultiply(a, ConstF(TwoPi)));
+            // Only the fraction of the turns counts: 2*pi times a large number of turns is a float with steps of a tenth of a turn and more.
+            else if (Has(i, "SIN")) r = ctx.FPSine(ctx.FPMultiply(FractionOfTurns(ctx, a), ConstF(TwoPi)));
+            else if (Has(i, "COS")) r = ctx.FPCosine(ctx.FPMultiply(FractionOfTurns(ctx, a), ConstF(TwoPi)));
             else throw Unsup();
             if (f16) r = ctx.PackHalf2x16(r, ConstF(0));   // inferred: the F16 result is in the low half
             Dst(ctx, o[0], r);
         }
+
+        static IrOperand FractionOfTurns(EmitterContext ctx, IrOperand t) => ctx.FPSubtract(t, ctx.FPRound(t));   // exact: -0.5 .. 0.5
 
         static void EmitF2iAmpere(EmitterContext ctx, SassInst i)
         {
@@ -1036,9 +1046,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IReadOnlyList<Op> o = i.Operands;
             IrOperand cmp = GetFPComparison(ctx, (FComp)c, DSrc(ctx, o[2]), DSrc(ctx, o[3]), Instruction.FP64);
             IrOperand pc = Src(ctx, o[4]);
-            Dst(ctx, o[0], GetPredLogicalOp(ctx, bop, cmp, pc));
-            if (!(o[1].Kind == OperandKind.Pred && o[1].Reg == 7))
-                Dst(ctx, o[1], GetPredLogicalOp(ctx, bop, ctx.Add(Instruction.LogicalNot, Local(), cmp), pc));
+            SetPredPair(ctx, o[0], o[1], bop, cmp, pc);
         }
 
         static void EmitF2fAmpere(EmitterContext ctx, SassInst i)
@@ -1200,6 +1208,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             string name = i.Operands[1].Text;
             // the factors of clip space w scaling, which NVN has no call for: no scaling
             if (name is "SR_WSCALEFACTOR_XY" or "SR_WSCALEFACTOR_Z") { Dst(ctx, d, ConstF(1)); return; }
+            if (name == "SR_VARIABLE_RATE") { Dst(ctx, d, Const(0x10100)); return; }      // one pixel per invocation
             if (!SRegs.TryGetValue(name, out SReg sr)) throw Unsup(name);
             if (sr is SReg.ClockLo or SReg.ClockHi) { Dst(ctx, d, Const(0)); return; }
             // Ryujinx's S2R on a transcoded Maxwell opcode, writing a scratch-free destination: use the Gpr directly when

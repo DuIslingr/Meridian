@@ -35,14 +35,14 @@ namespace Nx.Shaders.Ampere
                 c.Add(c.SrcA()); var (b, d) = c.SrcBC(); c.Add(b, d);
                 if (x) c.Add(c.Pr(87, 90), c.Pr(77, 80));
             });
-            // LEA [NAK] 0x011: .HI 80, .X 74, shift 75..80, neg A 72, carry-out 81, carry-in 87 (.X)
+            // LEA [NAK] 0x011: .HI 80, .X 74, .SX32 73 (with .HI: no third source), shift 75..80, neg A 72, carry-out 81, carry-in 87 (.X)
             Op9(0x011, c =>
             {
-                c.Op = "LEA"; bool hi = c.B(80), x = c.B(74); c.Mod(hi, "HI"); c.Mod(x, "X"); IntSrcMods(c, true, true, false); c.NegIsNot = x; c.ImmK = ImmKind.Hex;
+                c.Op = "LEA"; bool hi = c.B(80), x = c.B(74); c.Mod(hi, "HI"); c.Mod(x, "X"); bool sx = hi && c.B(73); c.Mod(sx, "SX32"); IntSrcMods(c, true, true, false); c.NegIsNot = x; c.ImmK = ImmKind.Hex;
                 c.Add(c.D()); c.Dst = 1;
                 if (!IsPT(c, 81)) { c.Add(c.Pr(81)); c.Dst++; }
                 c.Add(c.SrcA());
-                var (b, d) = c.SrcBC(); c.Add(b); if (hi) c.Add(d);
+                var (b, d) = c.SrcBC(); c.Add(b); if (hi && !sx) c.Add(d);
                 c.Add(c.Hex(75, 5));
                 if (x) c.Add(c.Pr(87, 90));
             });

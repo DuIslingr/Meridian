@@ -1,0 +1,13 @@
+For goto-elimination-conditions.patch: where it gets its variables from.
+From nxnative (seedds/nxnative, MIT); the Ryujinx code in the context lines is MIT.
+--- a/StructuredIr/StructuredProgram.cs
++++ b/StructuredIr/StructuredProgram.cs
+@@ -68,7 +68,7 @@
+                     }
+                 }
+ 
+-                GotoElimination.Eliminate(context.GetGotos());
++                GotoElimination.Eliminate(context.GetGotos(), context.NewTemp);
+ 
+                 AstOptimizer.Optimize(context);
+ 

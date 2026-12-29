@@ -4,6 +4,7 @@ uniform block's size is not known offline (Fire Emblem Fortune's Weave reads han
 fixed guess). Those handles go to the pool lookup instead (ampere-bindless-pool.patch). Applied at build time by
 translator/Ryujinx.Graphics.Shader.csproj to a copy under the build folder. The Ryujinx code in the context lines is MIT.
 Second change: WarpValueReuse (ampere/frontend) after the first optimization round.
+Also: removing a node no longer takes the inputs of a producer that stays (RemoveNode). From nxnative (seedds/nxnative, MIT); the Ryujinx code in the context lines is MIT.
 --- a/Translation/Optimizations/Optimizer.cs
 +++ b/Translation/Optimizations/Optimizer.cs
 @@ -16,6 +16,11 @@
@@ -29,3 +30,18 @@ Second change: WarpValueReuse (ampere/frontend) after the first optimization rou
  
                  BindlessElimination.RunPass(context.Blocks[blkIndex], context.ResourceManager, context.GpuAccessor);
  
+@@ -384,7 +385,13 @@
+                     if (src.UseOps.Remove(node) && src.UseOps.Count == 0)
+                     {
+                         Debug.Assert(src.AsgOp != null);
+-                        nodes.Enqueue(src.AsgOp);
++
++                        // Follow only into a producer that goes away itself. One that stays (an atomic or a call whose result nobody reads,
++                        // an image read of which one component is still used) needs its sources: without their uses the next pass deletes them.
++                        if (!HasSideEffects(src.AsgOp) && DestHasNoUses(src.AsgOp))
++                        {
++                            nodes.Enqueue(src.AsgOp);
++                        }
+                     }
+                 }
+             }

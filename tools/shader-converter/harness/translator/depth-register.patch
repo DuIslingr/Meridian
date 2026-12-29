@@ -1,0 +1,26 @@
+The register a pixel shader leaves its depth in, when a colour target is written only in part.
+From nxnative (seedds/nxnative, MIT); the Ryujinx code in the context lines is MIT.
+--- a/Translation/TranslatorContext.cs
++++ b/Translation/TranslatorContext.cs
+@@ -159,8 +159,19 @@
+ 
+         internal int GetDepthRegister()
+         {
+-            // The depth register is always two registers after the last color output.
+-            return BitOperations.PopCount((uint)Definitions.OmapTargets) + 1;
++            // Every colour target with a component in use takes four registers, then come the sample mask and the depth. Counting the
++            // components in use is the same only while each target has all four.
++            int targets = 0;
++
++            for (int rt = 0; rt < 8; rt++)
++            {
++                if ((Definitions.OmapTargets & (0xf << (rt * 4))) != 0)
++                {
++                    targets++;
++                }
++            }
++
++            return targets * 4 + 1;
+         }
+ 
+         public void SetLayerOutputAttribute(int attr)

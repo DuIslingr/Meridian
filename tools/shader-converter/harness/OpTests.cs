@@ -122,6 +122,22 @@ namespace SpirvHarness
             Test("f2i_u64_nan", New().Set(8, F(float.NaN)).Set(9, F(3e10f)).Add("F2I", "U64.TRUNC", R(0), R(8)).Add("F2I", "U64.TRUNC", R(2), R(9)),
                  0, 0, unchecked((uint)30000001024UL), (uint)(30000001024UL >> 32));
 
+            // The second result of a SETP combines with the predicate as it was, also when the first goes into it.
+            Code True() => D().Add("ISETP", "EQ.U32.AND", P(0), P(7), R(3), R(3), P(7));
+            Code Both(Code c) => c.Add("SEL", "", R(0), I(5), I(6), P(0)).Add("SEL", "", R(1), I(5), I(6), P(1));
+            Test("isetp_own_predicate", Both(True().Set(14, 5).Set(15, 9).Add("ISETP", "GT.AND", P(0), P(1), R(14), R(15), P(0))), 6, 5);
+            Test("fsetp_own_predicate", Both(True().Set(14, F(5)).Set(15, F(9)).Add("FSETP", "GT.AND", P(0), P(1), R(14), R(15), P(0))), 6, 5);
+            Test("dsetp_own_predicate", Both(True().Add("DSETP", "GT.AND", P(0), P(1), R(10), R(8), P(0))), 6, 5);
+
+            // Sine and cosine of many turns, a quarter past: the fraction alone counts.
+            Code c1 = New().Set(8, F(1048576.25f)).Set(9, F(-1048576f)).Set(10, F(0.9999f)).Add("MUFU", "SIN", R(8), R(8)).Add("MUFU", "COS", R(9), R(9));
+            for (int k = 0; k < 2; k++) c1.Add("FSETP", "GT.AND", P(0), P(7), R(8 + k), R(10), P(7)).Add("SEL", "", R(k), I(1), I(2), P(0));
+            Test("sin_cos_many_turns", c1, 1, 1);
+
+            // LEA.HI.SX32 R0, R8, R9, 0x2: the high word of an address and a negative 32-bit index
+            Test("lea_hi_sx32", New().Set(8, unchecked((uint)-3)).Set(9, 7).Word(0x0000000908007211, 0x00000000000f1200, "LEA.HI.SX32"), 6);
+            Test("variable_rate", New().Add("S2R", "", R(0), SR("SR_VARIABLE_RATE")), 0x10100);
+
             // 64-bit sums: the carry in and out of IMAD.WIDE.X
             ulong product = 0xffffffffUL * 0xffffffffUL, addend = 0x1fffffffeUL;
             Test("imad_wide_x", New().Set(8, 0xffffffff).Set(10, (uint)addend).Set(11, (uint)(addend >> 32)).Add("ISETP", "EQ.U32.AND", P(1), P(7), R(8), R(8), P(7))

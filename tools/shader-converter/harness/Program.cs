@@ -46,7 +46,7 @@ namespace SpirvHarness
     {
         // Raise this when the same shader block comes out differently than before (a fix in the translator): installs whose
         // cache was made by another version convert their dump again.
-        const int TranslationVersion = 2;
+        const int TranslationVersion = 3;
 
         const uint ComputeMagic = 0x12345679;
         static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
