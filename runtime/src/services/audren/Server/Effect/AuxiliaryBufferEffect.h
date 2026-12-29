@@ -56,7 +56,8 @@ class AuxiliaryBufferEffect : public BaseEffect {
             bool sendBufferUnmapped = !mapper.TryAttachBuffer(sendErrorInfo, WorkBuffers[0], Parameter.send_buffer_info_address, bufferSize);
             bool returnBufferUnmapped = !mapper.TryAttachBuffer(updateErrorInfo, WorkBuffers[1], Parameter.return_buffer_info_address, bufferSize);
 
-            BufferUnmapped = sendBufferUnmapped && returnBufferUnmapped;
+            // The command uses both buffers.
+            BufferUnmapped = sendBufferUnmapped || returnBufferUnmapped;
 
             if (!BufferUnmapped) {
                 DspAddress sendDspAddress = WorkBuffers[0].GetReference(false);

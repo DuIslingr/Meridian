@@ -364,3 +364,17 @@ NXTEST(acc_u1_system_commands) {
     CHECK(r.out.size() >= 4);
     CHECK_EQ(r.get<uint32_t>(0), 0u);
 }
+
+// A reset takes the user of the settings as they are now, also when they changed since the profile was last read.
+NXTEST(acc_reset_reads_the_new_settings) {
+    nxsvc::Env env;
+    fresh_profile();
+    config_set("account", "uid", "00000000000000030000000000000003");
+    services::reset_all();
+    nxsvc::Session s = nxsvc::connect("acc:u0");
+    REQUIRE(s.valid());
+    uint8_t buf[0xA0] = {};
+    CHECK(s.call(3, Args().buf_c(buf, sizeof buf)).ok());   // ListOpenUsers
+    CHECK(std::memcmp(buf, kOtherUid, 16) == 0);
+    fresh_profile();
+}

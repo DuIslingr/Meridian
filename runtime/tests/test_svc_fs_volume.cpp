@@ -5,6 +5,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include <csignal>
+
 #include "nxrt/win_compat.h"
 #endif
 
@@ -504,3 +509,141 @@ NXTEST(journal_space_accounting) {
     CHECK_EQ(v.delete_file("/f"), 0u);
     CHECK_EQ(v.used_bytes(), 0u);
 }
+
+// A folder deleted and a file of the same name made before the commit: the commit deletes the folder first, and later commits work.
+NXTEST(journal_file_in_place_of_a_deleted_folder) {
+    TempDir t("dirfile");
+    {
+        Volume v(t.root("s"), true, false, 0);
+        CHECK_EQ(v.create_dir("/slot"), 0u);
+        CHECK(put(v, "/slot/a", "old"));
+        CHECK(put(v, "/other", "stays"));
+        CHECK_EQ(v.commit(), 0u);
+        CHECK_EQ(v.delete_dir_recursive("/slot"), 0u);
+        CHECK(put(v, "/slot", "a file now"));
+        CHECK_EQ(read_all(v, "/slot"), std::string("a file now"));
+        uint32_t type = 9;
+        CHECK_EQ(v.entry_type("/slot/a", &type), rc::kPathNotFound);    // the deleted folder's file does not show below the new one
+        CHECK_EQ(v.commit(), 0u);
+        CHECK(put(v, "/later", "x"));
+        CHECK_EQ(v.commit(), 0u);
+    }
+    Volume v(t.root("s"), true, false, 0);
+    CHECK(names_are(v, "/", {"later", "other", "slot"}));
+    CHECK_EQ(read_all(v, "/slot"), std::string("a file now"));
+    CHECK_EQ(read_all(v, "/other"), std::string("stays"));
+}
+
+// The same, killed after the folder's deletion was applied: the next open finishes it.
+NXTEST(journal_crash_after_file_replaced_folder) {
+    for (int point = 1; point <= 3; ++point) {
+        TempDir t("dirfile2");
+        {
+            Volume v(t.root("s"), true, false, 0);
+            CHECK_EQ(v.create_dir("/slot"), 0u);
+            CHECK(put(v, "/slot/a", "old"));
+            CHECK_EQ(v.commit(), 0u);
+            CHECK_EQ(v.delete_dir_recursive("/slot"), 0u);
+            CHECK(put(v, "/slot", "a file now"));
+            Volume::set_crash_point_for_tests(point);
+            v.commit();
+            Volume::set_crash_point_for_tests(0);
+        }
+        Volume v(t.root("s"), true, false, 0);
+        CHECK_EQ(read_all(v, "/slot"), std::string("a file now"));
+        CHECK(put(v, "/later", "x"));
+        CHECK_EQ(v.commit(), 0u);
+    }
+}
+
+// A save folder as earlier versions left it, with a decided commit in it: opened, finished, changed and committed as before.
+NXTEST(journal_folder_of_an_earlier_version) {
+    TempDir t("earlier");
+    stdfs::create_directories(t.p / "s" / "dir");
+    std::ofstream(t.p / "s" / "keep") << "kept";
+    std::ofstream(t.p / "s" / "dir" / "a") << "one";
+    std::ofstream(t.p / "s" / "gone") << "gone";
+    stdfs::create_directories(t.p / "s.work.999999999" / "dir");
+    std::ofstream(t.p / "s.work.999999999" / "dir" / "a") << "two";
+    std::ofstream(t.p / "s.commit") << "W " << (t.p / "s.work.999999999").string() << "\nR " << (t.p / "s").string() << "\nD gone\nM dir\nF dir/a\n";
+    {
+        Volume v(t.root("s"), true, false, 0);
+        REQUIRE(v.ok());
+        CHECK(names_are(v, "/", {"dir", "keep"}));
+        CHECK_EQ(read_all(v, "/dir/a"), std::string("two"));
+        CHECK(put(v, "/dir/a", "three", false));
+        CHECK_EQ(v.delete_file("/keep"), 0u);
+        CHECK_EQ(v.commit(), 0u);
+    }
+    Volume v(t.root("s"), true, false, 0);
+    CHECK(names_are(v, "/", {"dir"}));
+    CHECK_EQ(read_all(v, "/dir/a"), std::string("three"));
+}
+
+#ifndef _WIN32
+// A copy that stops half way (here the file size limit, as a full disk would) leaves the committed file as it is, now and at the next commit.
+NXTEST(journal_half_a_copy_is_not_kept) {
+    TempDir t("half");
+    const std::string whole(200000, 'w');
+    {
+        Volume v(t.root("s"), true, false, 0);
+        CHECK(put(v, "/f", whole));
+        CHECK_EQ(v.commit(), 0u);
+        rlimit old{};
+        REQUIRE(getrlimit(RLIMIT_FSIZE, &old) == 0);
+        const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+        rlimit small = old;
+        small.rlim_cur = 100000;
+        REQUIRE(setrlimit(RLIMIT_FSIZE, &small) == 0);
+        std::shared_ptr<VFile> f;
+        const uint32_t r = v.open_file("/f", kModeWrite, &f);
+        setrlimit(RLIMIT_FSIZE, &old);
+        std::signal(SIGXFSZ, handler);
+        CHECK(r != 0u);
+        CHECK_EQ(read_all(v, "/f"), whole);
+        CHECK(put(v, "/g", "x"));
+        CHECK_EQ(v.commit(), 0u);
+    }
+    Volume v(t.root("s"), true, false, 0);
+    CHECK_EQ(read_all(v, "/f"), whole);
+    CHECK_EQ(read_all(v, "/g"), std::string("x"));
+}
+
+// A folder that can't be read is not taken for an empty one: deleting or renaming it fails and nothing of it is lost at the commit.
+NXTEST(journal_unreadable_folder_is_not_empty) {
+    if (geteuid() == 0) return;     // root reads everything
+    TempDir t("unread");
+    Volume v(t.root("s"), true, false, 0);
+    CHECK_EQ(v.create_dir("/d"), 0u);
+    CHECK(put(v, "/d/a", "data"));
+    CHECK_EQ(v.commit(), 0u);
+    stdfs::permissions(t.p / "s" / "d", stdfs::perms::none);
+    std::vector<DirItem> items;
+    CHECK_EQ(v.list_dir("/d", &items), 0u);     // a listing for the game still answers
+    CHECK(v.delete_dir("/d") != 0u);
+    CHECK(v.rename_dir("/d", "/e") != 0u);
+    stdfs::permissions(t.p / "s" / "d", stdfs::perms::owner_all);
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(read_all(v, "/d/a"), std::string("data"));
+}
+
+// A delete that did not happen says so, and works once it can.
+NXTEST(journal_failed_staged_delete_is_reported) {
+    if (geteuid() == 0) return;
+    TempDir t("nodel");
+    Volume v(t.root("s"), true, false, 0);
+    CHECK_EQ(v.create_dir("/d"), 0u);
+    CHECK_EQ(v.create_dir("/d/sub"), 0u);
+    CHECK(put(v, "/d/a", "data"));
+    const stdfs::path held = t.p / ("s.work." + std::to_string(GetCurrentProcessId())) / "d";
+    REQUIRE(stdfs::is_directory(held));
+    stdfs::permissions(held, stdfs::perms::owner_read | stdfs::perms::owner_exec);
+    CHECK(v.delete_file("/d/a") != 0u);
+    CHECK(v.delete_dir("/d/sub") != 0u);
+    CHECK(v.delete_dir_recursive("/d/sub") != 0u);
+    stdfs::permissions(held, stdfs::perms::owner_all);
+    CHECK_EQ(v.delete_file("/d/a"), 0u);
+    CHECK_EQ(v.delete_dir("/d/sub"), 0u);
+    CHECK_EQ(v.delete_file("/d/a"), rc::kPathNotFound);
+}
+#endif

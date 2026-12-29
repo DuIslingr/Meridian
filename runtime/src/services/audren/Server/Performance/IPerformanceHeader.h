@@ -13,6 +13,7 @@ template <class T>
 concept IPerformanceHeader = std::is_trivially_copyable_v<T> && requires(T& t, const T& ct, bool flag, uint32_t u32, uint64_t u64, int32_t i32) {
     // Get the entry count offset in this structure.
     { ct.GetEntryCountOffset() } -> std::same_as<int32_t>;
+    { ct.GetEntryDetailCountOffset() } -> std::same_as<int32_t>;
     // Set the DSP running behind flag.
     t.SetDspRunningBehind(flag);
     // Set the count of voices that were dropped.

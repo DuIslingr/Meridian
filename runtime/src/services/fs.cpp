@@ -229,6 +229,37 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
     return 0;
 }
 
+// Deletes a save. When a file of it can't go, its .meta stays and the caller is told: without the .meta the rest would come back as part
+// of the next save made there.
+uint32_t delete_save(const std::string& key) {
+    std::error_code ec;
+    stdfs::remove_all(root_of(key), ec);
+    if (ec) {
+        NXLOG_E("fs", "save data %s: deleting it failed: %s", key.c_str(), ec.message().c_str());
+        return fs::rc::kGenericFailure;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st().mu);
+        st().saves.erase(key);
+    }
+    stdfs::remove(meta_of(key), ec);
+    return 0;
+}
+
+// Grows the stored sizes of a save (never shrinks them), and what an open file system of it reports.
+uint32_t extend_save(const std::string& key, int64_t size, int64_t journal) {
+    SaveMeta m = read_meta(key);
+    if (size <= m.size && journal <= m.journal && m.ok) return 0;
+    m.size = std::max(m.size, size);
+    m.journal = std::max(m.journal, journal);
+    if (!write_meta(key, m)) return fs::rc::kGenericFailure;
+    std::lock_guard<std::mutex> lk(st().mu);
+    auto it = st().saves.find(key);
+    if (it != st().saves.end())
+        if (auto v = it->second.lock()) v->set_capacity(static_cast<uint64_t>(m.size));
+    return 0;
+}
+
 // Player progress (account and device saves) gets backups; cache, temporary and system saves do not.
 bool backs_up(const std::string& key) {
     std::string k = key;
@@ -788,9 +819,11 @@ void collect_saves(std::vector<std::string>* keys) {
     std::sort(keys->begin(), keys->end());
 }
 
-std::shared_ptr<Service> make_info_reader() {
+std::shared_ptr<Service> make_info_reader(bool cache_only) {
     auto keys = std::make_shared<std::vector<std::string>>();
     collect_saves(keys.get());
+    if (cache_only)     // the keys of save_key: "cache/N", or "app.../cache/N" for another title
+        std::erase_if(*keys, [](const std::string& k) { return k.rfind("cache/", 0) != 0 && k.find("/cache/") == std::string::npos; });
     {
         std::lock_guard<std::mutex> lk(st().mu);
         for (const std::string& k : *keys) st().ids[save_id_of(k)] = k;
@@ -894,12 +927,8 @@ std::shared_ptr<Service> make_fsp() {
             auto it = st().ids.find(req.arg<uint64_t>(8));
             if (it == st().ids.end()) return fs::rc::kTargetNotFound;
             key = it->second;
-            st().saves.erase(key);
         }
-        std::error_code ec;
-        stdfs::remove_all(root_of(key), ec);
-        stdfs::remove(meta_of(key), ec);
-        return 0;
+        return delete_save(key);
     });
     s->add_cmd(27, "IsExFatSupported", [](Request&, Response& rsp) -> uint32_t {
         rsp.push<uint8_t>(0);
@@ -909,14 +938,7 @@ std::shared_ptr<Service> make_fsp() {
         if (req.in_size < 0x48) return fs::rc::kInvalidArgument;
         const std::string key = save_key(parse_attr(req.in + 8));
         if (!save_exists(key)) return fs::rc::kTargetNotFound;
-        {
-            std::lock_guard<std::mutex> lk(st().mu);
-            st().saves.erase(key);
-        }
-        std::error_code ec;
-        stdfs::remove_all(root_of(key), ec);
-        stdfs::remove(meta_of(key), ec);
-        return 0;
+        return delete_save(key);
     });
     s->add_cmd(32, "ExtendSaveDataFileSystem", [](Request& req, Response&) -> uint32_t {
         std::string key;
@@ -926,10 +948,7 @@ std::shared_ptr<Service> make_fsp() {
             if (it == st().ids.end()) return fs::rc::kTargetNotFound;
             key = it->second;
         }
-        SaveMeta m = read_meta(key);
-        m.size = std::max<int64_t>(m.size, req.arg<int64_t>(16));
-        m.journal = std::max<int64_t>(m.journal, req.arg<int64_t>(24));
-        return write_meta(key, m) ? 0 : fs::rc::kGenericFailure;
+        return extend_save(key, req.arg<int64_t>(16), req.arg<int64_t>(24));
     });
     s->add_cmd(33, "DeleteCacheStorage", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(34, "GetCacheStorageSize", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
@@ -979,12 +998,15 @@ std::shared_ptr<Service> make_fsp() {
     s->add_cmd(59, "WriteSaveDataFileSystemExtraData", [](Request&, Response&) -> uint32_t { return 0; });
     s->add_cmd(66, "WriteSaveDataFileSystemExtraData2", [](Request&, Response&) -> uint32_t { return 0; });
     auto reader = [](Request&, Response& rsp) -> uint32_t {
-        rsp.push_object(make_info_reader());
+        rsp.push_object(make_info_reader(false));
         return 0;
     };
     s->add_cmd(60, "OpenSaveDataInfoReader", reader);
     s->add_cmd(61, "OpenSaveDataInfoReaderBySaveDataSpaceId", reader);
-    s->add_cmd(62, "OpenSaveDataInfoReaderOnlyCacheStorage", reader);
+    s->add_cmd(62, "OpenSaveDataInfoReaderOnlyCacheStorage", [](Request&, Response& rsp) -> uint32_t {
+        rsp.push_object(make_info_reader(true));
+        return 0;
+    });
     s->add_cmd(100, "OpenImageDirectoryFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(110, "OpenContentStorageFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     auto rom_storage = [](Request&, Response& rsp) -> uint32_t {
@@ -1121,6 +1143,17 @@ uint32_t account_save_size(uint64_t uid_hi, uint64_t uid_lo, int64_t* size, int6
     if (size) *size = m.size;
     if (journal) *journal = m.journal;
     return 0;
+}
+
+uint32_t extend_account_save(uint64_t uid_hi, uint64_t uid_lo, int64_t size, int64_t journal) {
+    SaveAttr a;
+    std::memcpy(a.uid, &uid_hi, 8);
+    std::memcpy(a.uid + 8, &uid_lo, 8);
+    a.type = 1;
+    a.application_id = profile().program_id;
+    const std::string key = save_key(a);
+    if (!save_exists(key)) return fs::rc::kTargetNotFound;
+    return extend_save(key, size, journal);
 }
 
 void set_save_io_hook(SaveIoHook hook) { g_save_io_hook.store(hook, std::memory_order_release); }

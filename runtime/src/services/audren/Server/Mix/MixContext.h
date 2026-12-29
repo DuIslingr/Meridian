@@ -141,7 +141,7 @@ class MixContext {
                         MixInfo& distanceMix = GetState(mixId);
 
                         if (distanceMix.DistanceFromFinalMix != MixInfo::InvalidDistanceFromFinalMix) {
-                            distance = distanceMix.DistanceFromFinalMix + 1;
+                            distance += distanceMix.DistanceFromFinalMix;
                             break;
                         }
 
@@ -169,6 +169,12 @@ class MixContext {
         uint32_t offset = 0;
 
         for (MixInfo& mix : _mixes) {
+            // An unused mix has no buffers. A voice still sent to it is not heard, and does not end up in another mix.
+            if (!mix.IsUsed) {
+                mix.BufferCount = 0;
+                continue;
+            }
+
             mix.BufferOffset = offset;
 
             offset += mix.BufferCount;

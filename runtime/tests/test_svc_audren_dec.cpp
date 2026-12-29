@@ -470,6 +470,12 @@ NXTEST(data_source_channel_remap_round_trip) {
     CHECK_EQ(idx[2], 2);
 }
 
+// The byte offset of a late sample in a long buffer does not fit in 32 bits.
+NXTEST(pcm_buffer_offset_past_32_bits) {
+    CHECK_EQ(PcmHelper::GetBufferOffset<int16_t>(200'000'000, 5, 6), 2'400'000'060ull);
+    CHECK_EQ(PcmHelper::GetBufferOffset<int16_t>(10, 5, 2), 60ull);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // DataSourceHelper.ProcessWaveBuffers. Every case uses SkipPitchAndSampleRateConversion, so the resampler (not ported
 // here) is not called. In that path the output is the raw int16 values as floats (C#: `outputBuffer[j] = tempBuffer[j]`),
@@ -538,7 +544,7 @@ NXTEST(data_source_played_sample_count_without_end_of_stream) {
 }
 
 // Only buffer 0 is valid and holds 6 samples; 10 are requested. Trace: after buffer 0, index 1 is not valid, so the voice
-// starves (C# line 97-101): 6 samples written, the rest of the output stays untouched, index 1, consumed 1.
+// starves (C# line 97-101): 6 samples written, the rest of the output is silence, index 1, consumed 1.
 NXTEST(data_source_starvation_stops_at_invalid_buffer) {
     const int16_t a[6] = {100, 200, 300, 400, 500, 600};
     WaveBuffer wb[4] = {};
@@ -550,7 +556,7 @@ NXTEST(data_source_starvation_stops_at_invalid_buffer) {
     VoiceState voice{};
     voice.is_wave_buffer_valid[0] = true;
 
-    float out[10] = {};
+    float out[10] = {9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
     auto info = MakeInfo(SampleFormat::PcmInt16, DecodingBehaviour::SkipPitchAndSampleRateConversion);
     DataSourceHelper::ProcessWaveBuffers(Span<float>(out, 10), info, wbs, voice, 48000, 10);
     for (int k = 0; k < 6; k++) CHECK_EQ(out[k], static_cast<float>(a[k]));

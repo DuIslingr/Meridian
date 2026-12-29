@@ -3,9 +3,11 @@
 // The header is written with zero sizes, then patched: at the first write() that brings the data past another second of audio and
 // at close(). Every patch flushes the data before it, so the sizes in the header never claim bytes that are not in the file.
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <cstring>
@@ -77,7 +79,7 @@ public:
             push(std::move(j));
             Job o;
             o.kind = Job::Open;
-            o.path = file_for(next_index_++);
+            o.path = file_for(next_index(path_));
             o.rate = rate;
             o.channels = channels;
             push(std::move(o));
@@ -99,7 +101,7 @@ public:
     }
 
     uint32_t write(const int16_t* pcm, uint32_t frames) override {
-        frames_written_ += frames;
+        frames_written_.fetch_add(frames, std::memory_order_relaxed);
         if (file_open_ && channels_ != 0) {   // every frame, whether or not the inner sink queues it
             Job j;
             j.kind = Job::Data;
@@ -116,7 +118,7 @@ public:
 
     SinkStats stats() override {
         SinkStats s = inner_->stats();
-        s.frames_written = frames_written_;
+        s.frames_written = frames_written_.load(std::memory_order_relaxed);
         return s;
     }
 
@@ -176,6 +178,15 @@ private:
         }
     }
 
+    // One count per path for the whole process: the game's sink, audout's own sink and a sink opened again after a device change all dump to
+    // the configured path, and none may overwrite another's file.
+    static uint32_t next_index(const std::string& path) {
+        static std::mutex mu;
+        static std::map<std::string, uint32_t> next;
+        std::lock_guard<std::mutex> lk(mu);
+        return next[path]++;
+    }
+
     // Index 0 is the configured path; index n >= 1 is <stem>.<n><ext> next to it.
     std::string file_for(uint32_t index) const {
         if (index == 0) return path_;
@@ -189,8 +200,7 @@ private:
     // renderer thread only
     bool file_open_ = false;
     uint32_t rate_ = 0, channels_ = 0;
-    uint32_t next_index_ = 0;
-    uint64_t frames_written_ = 0;
+    std::atomic<uint64_t> frames_written_{0};   // read by the statistics thread too
     // writer thread
     WavWriter wav_;
     std::mutex mu_;
@@ -256,7 +266,11 @@ void WavWriter::write(const int16_t* pcm, uint32_t frames) {
     if (frames == 0) return;
 
     const size_t values = static_cast<size_t>(frames) * channels_;
-    if (std::fwrite(pcm, sizeof(int16_t), values, file_) != values) return;
+    if (std::fwrite(pcm, sizeof(int16_t), values, file_) != values) {   // a full disk: what follows would not line up with the frames
+        NXLOG_W("audio", "wav_dump: writing failed after %llu frames, the file ends here", static_cast<unsigned long long>(frames_));
+        close();
+        return;
+    }
     data_bytes_ += frames * block;
     frames_ += frames;
     if (data_bytes_ - bytes_at_patch_ >= bytes_per_second_) patch_header();

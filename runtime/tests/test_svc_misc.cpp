@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -22,6 +23,7 @@
 
 #include "nxrt/config.h"
 #include "../src/services/amiibo.h"
+#include "../src/services/services_internal.h"
 
 NXTEST_GROUP(svc_misc)
 
@@ -265,6 +267,36 @@ NXTEST(misc_caps_su_saves_png) {
     std::filesystem::remove_all(dir, ec);
     config_clear();
 }
+
+#ifndef _WIN32
+// The colours of a screenshot, read back from the file (deflate's fixed codes, literals only, as album.cpp writes them).
+NXTEST(misc_album_png_colours) {
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "nxrt_album_colours.png";
+    const uint8_t rgba[8] = {200, 100, 50, 255, 1, 2, 3, 0};
+    std::string err;
+    REQUIRE(services::album_write_png(file, rgba, 2, 1, &err));
+    std::ifstream in(file, std::ios::binary);
+    const std::vector<uint8_t> png((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::filesystem::remove(file);
+    size_t at = 8, bit = 0;
+    while (at + 8 <= png.size() && std::memcmp(&png[at + 4], "IDAT", 4) != 0)
+        at += 12 + ((size_t{png[at]} << 24) | (size_t{png[at + 1]} << 16) | (size_t{png[at + 2]} << 8) | png[at + 3]);
+    REQUIRE(at + 10 < png.size());
+    at += 10;                                        // length, name and the two bytes of zlib's header
+    auto bits = [&](uint32_t code, int n) {          // Huffman codes come highest bit first
+        for (; n > 0; --n, ++bit) code = code * 2 + (at + bit / 8 < png.size() ? (png[at + bit / 8] >> (bit % 8)) & 1u : 0u);
+        return code;
+    };
+    bits(0, 3);                                      // the block's header
+    std::vector<uint32_t> got;
+    for (int i = 0; i < 7; ++i) {
+        const uint32_t c = bits(0, 8);
+        got.push_back(c < 0xC0 ? c - 0x30 : bits(c, 1) - 0x190 + 144);
+    }
+    CHECK(got == std::vector<uint32_t>({0, 200, 100, 50, 1, 2, 3}));   // filter None, then R, G, B
+}
+#endif
 
 NXTEST(misc_mii_empty_database) {
     nxsvc::Env env;

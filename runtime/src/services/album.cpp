@@ -214,7 +214,7 @@ void zlib_fixed(std::vector<uint8_t>& out, const std::vector<uint8_t>& raw) {
 }  // namespace
 
 bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uint32_t width, uint32_t height, std::string* err) {
-    // 24-bit BGR rows (the album keeps no alpha; the game's alpha channel is whatever its render target held).
+    // 24-bit RGB rows (the album keeps no alpha; the game's alpha channel is whatever its render target held).
     if (width == 0 || height == 0) { if (err) *err = "empty image"; return false; }
     const size_t stride = static_cast<size_t>(width) * 3;
     std::vector<uint8_t> raw((stride + 1) * height);
@@ -223,9 +223,9 @@ bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uin
         uint8_t* dst = raw.data() + y * (stride + 1);
         dst[0] = 0;   // filter None
         for (size_t x = 0; x < width; ++x) {
-            dst[1 + x * 3 + 0] = src[x * 4 + 2];
+            dst[1 + x * 3 + 0] = src[x * 4 + 0];
             dst[1 + x * 3 + 1] = src[x * 4 + 1];
-            dst[1 + x * 3 + 2] = src[x * 4 + 0];
+            dst[1 + x * 3 + 2] = src[x * 4 + 2];
         }
     }
     std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};

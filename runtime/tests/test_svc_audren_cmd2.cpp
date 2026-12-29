@@ -673,3 +673,81 @@ NXTEST(disabled_effects_copy_input) {
         ExpectBuf(m.buf(1), in);
     }
 }
+
+// Each early mode has its own ten taps. At 1000 Hz 1 ms is 1000 samples (see reverb_silence_and_impulse_tail), and a tap is one more.
+NXTEST(reverb_early_taps_follow_the_mode_and_stay_in_the_line) {
+    ReverbParameter rp{};
+    rp.channel_count_max = 6;
+    rp.channel_count = 1;
+    rp.sample_rate = static_cast<int32_t>(1000u << 14);
+    rp.early_gain = static_cast<int32_t>(Q14(1.0f));
+    rp.decay_time = static_cast<int32_t>(Q14(1.0f));
+    rp.high_frequency_decay_ratio = static_cast<int32_t>(Q14(1.0f));
+
+    rp.early_mode = ReverbEarlyMode::Room;
+    ReverbState room(rp, 0, false);
+    CHECK_EQ(room.EarlyDelayTime[1], 3501u);
+    CHECK_EQ(room.EarlyGain[0], 0.70f);
+
+    rp.early_mode = ReverbEarlyMode::Hall;
+    ReverbState hall(rp, 0, false);
+    CHECK_EQ(hall.EarlyDelayTime[1], 41501u);
+    CHECK_EQ(hall.EarlyDelayTime[9], 1u);
+    CHECK_EQ(hall.EarlyGain[0], 0.50f);
+    CHECK_EQ(hall.EarlyGain[9], 0.0f);
+
+    rp.early_mode = ReverbEarlyMode::Disabled;
+    ReverbState disabled(rp, 0, false);
+    for (size_t i = 0; i < 10; i++) CHECK_EQ(disabled.EarlyGain[i], 0.0f);
+
+    // The longest pre-delay: a tap past the end of the line would read outside its memory.
+    rp.early_mode = ReverbEarlyMode::Cathedral;
+    rp.pre_delay_time = static_cast<decltype(rp.pre_delay_time)>(Q14(150.0f));
+    ReverbState longest(rp, 0, false);
+    for (size_t i = 0; i < 10; i++) CHECK(longest.EarlyDelayTime[i] <= longest.PreDelayLine.SampleCountMax());
+}
+
+// Reverb 3d with 6 channels. The late part is turned down to nothing, so the output is the early reflections: taps 17, 18 and 19 go to
+// channel 3. The centre (4) is written, not added to what was in the buffer.
+NXTEST(reverb3d_surround_channels) {
+    Reverb3dParameter r3{};
+    r3.channel_count_max = 6;
+    r3.channel_count = 6;
+    for (uint8_t i = 0; i < 6; i++) {
+        r3.input[i] = i;
+        r3.output[i] = static_cast<uint8_t>(6 + i);
+    }
+    r3.sample_rate = 48000;
+    r3.hf_reference = 1000.0f;
+    r3.decay_time = 1.0f;
+    r3.hf_decay_ratio = 1.0f;
+    r3.reverb_gain = -200000.0f;
+    r3.reverb_delay_time = 0.05f;
+    r3.density = 100.0f;
+    r3.parameter_status = UsageState::Invalid;
+
+    const uint32_t N = 4000;
+    for (float impulse : {0.0f, 1.0f}) {
+        Mix m(N, 12);
+        m.buf(0)[0] = impulse;
+        for (int32_t c = 6; c < 12; c++) std::fill(m.buf(c), m.buf(c) + N, 5.0f);  // left over from the frame before
+
+        Reverb3dParameter init = r3;
+        Reverb3dState st(init, 0);
+        Reverb3dCommand cmd;
+        cmd.Initialize(0, r3, Span<Reverb3dState>(&st, 1), true, 0, 1, true);
+        cmd.Process(m.list);
+
+        // The channel order of the buffers may be remapped, so look at them all: every channel is heard, and none keeps the 5.
+        for (int32_t c = 6; c < 12; c++) {
+            float peak = 0.0f;
+            for (uint32_t i = 0; i < N; i++) peak = std::max(peak, std::fabs(m.buf(c)[i]));
+            if (impulse == 0.0f) {
+                CHECK(peak < 0.001f);
+            } else {
+                CHECK(peak > 0.1f);
+                CHECK(peak < 4.0f);
+            }
+        }
+    }
+}

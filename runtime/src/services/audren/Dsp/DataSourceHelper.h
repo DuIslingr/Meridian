@@ -243,8 +243,14 @@ struct DataSourceHelper {
                 Span<int32_t> outputSpanInt = outputBuffer.Slice(static_cast<size_t>(i)).Cast<int32_t>();
 
                 if (HasFlag(info.DecodingBehaviour, ::nxrt::audren::DecodingBehaviour::SkipPitchAndSampleRateConversion)) {
-                    for (int32_t j = 0; j < y; j++) {
+                    // A source rate above the output's, or a pitch above 1, decodes more than the buffer holds.
+                    for (int32_t j = 0; j < y && j < sampleCountToProcess; j++) {
                         outputBuffer[static_cast<size_t>(j)] = static_cast<float>(tempBuffer[j]);
+                    }
+
+                    // Out of samples: silence, not what the last voice left in the buffer.
+                    for (int32_t j = y; j < sampleCountToProcess; j++) {
+                        outputBuffer[static_cast<size_t>(j)] = 0.0f;
                     }
                 } else {
                     Span<int16_t> tempSpanRest(tempBuffer + tempBufferIndex + y, static_cast<size_t>(TempBufferSize - tempBufferIndex - y));

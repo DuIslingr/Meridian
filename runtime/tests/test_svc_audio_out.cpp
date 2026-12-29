@@ -3,8 +3,10 @@
 // (command ids, AudioOutParameter / AudioOutParameterInternal / AudioOutBuffer layouts, result 153-2 = 0x499, 153-1 = 0x299).
 #include "svc_test_util.h"
 
+#include <chrono>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "nxrt/audio_sink.h"
@@ -350,4 +352,36 @@ NXTEST(audin_list_open_and_silent_capture) {
     CHECK(all_zero);
     CHECK(in.call(2).ok());   // Stop
     CHECK_EQ(in.call(0).get<uint32_t>(0), 1u);
+}
+
+// A buffer appended right after a flush plays at once: the flushed one no longer holds the clock.
+NXTEST(audout_append_right_after_a_flush) {
+    nxsvc::Env env;
+    use_null_sink();
+    nxsvc::Session audout = nxsvc::connect("audout:u");
+    REQUIRE(audout.valid());
+    nxsvc::Session out;
+    REQUIRE(open_out(audout, kRate48k, 2, out).ok());
+    nxsvc::Reply ev = out.call(4);
+    REQUIRE(ev.ok() && ev.copy.size() == 1);
+    REQUIRE(out.call(1).ok());
+    static std::vector<int16_t> sec(48000 * 2 * 2);
+    OutBuffer big{0, reinterpret_cast<uint64_t>(sec.data()), sec.size() * 2, sec.size() * 2, 0};   // two seconds
+    OutBuffer small{0, reinterpret_cast<uint64_t>(sec.data()), kBytes10ms, kBytes10ms, 0};
+    bool released = true;
+    for (int round = 0; round < 40 && released; ++round) {        // it depends on which thread is first
+        CHECK(out.call(3, nxsvc::Args().u64(0x4001).buf_a(&big, sizeof big)).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));   // the pacing thread has taken it
+        CHECK_EQ(out.call(11).get<uint8_t>(0), 1u);
+        CHECK(out.call(3, nxsvc::Args().u64(0x4002).buf_a(&small, sizeof small)).ok());
+        released = false;
+        for (int i = 0; i < 500 && !released; ++i) {
+            uint64_t tags[6] = {};
+            out.call(5, nxsvc::Args().buf_b(tags, sizeof tags));
+            for (uint64_t t : tags) released = released || t == 0x4002;
+            if (!released) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    CHECK(released);
+    CHECK(out.call(2).ok());
 }

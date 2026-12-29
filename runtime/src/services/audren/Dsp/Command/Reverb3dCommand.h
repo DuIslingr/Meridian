@@ -193,7 +193,7 @@ class Reverb3dCommand : public ICommand {
 
             for (size_t i = 0; i < targetEarlyDelayLineIndicesTable.Length; i++) {
                 int32_t earlyDelayIndex = targetEarlyDelayLineIndicesTable[i];
-                int32_t outputIndex = outputEarlyIndicesTable[static_cast<size_t>(earlyDelayIndex)];
+                int32_t outputIndex = outputEarlyIndicesTable[i];
 
                 float tempTapOut = state.PreDelayLine->TapUnsafe(state.EarlyDelayTime[earlyDelayIndex], DelayLineSampleIndexOffset);
 
@@ -252,7 +252,8 @@ class Reverb3dCommand : public ICommand {
             }
 
             if (isSurround) {
-                outputBuffers[4][sampleIndex] +=
+                // The loop above writes nothing to channel 4 (its table entry is -1).
+                outputBuffers[4][sampleIndex] =
                     (outputValues[4] + state.FrontCenterDelayLine->Update((values[2] - values[3]) * 0.5f) + channelInput[4] * state.DryGain);
             }
         }

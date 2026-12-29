@@ -327,7 +327,7 @@ NXTEST(pcm_float_data_source_converts_to_int16_scale) {
 // ---- ADPCM data source: one hand-built 14-sample frame, zero coefficients (no prediction), scale 0 ----
 
 NXTEST(adpcm_data_source_decodes_one_frame_pass_through) {
-    std::vector<float> mix(2 * 240, 99.0f);  // sentinel: samples past the decoded frame must stay untouched
+    std::vector<float> mix(2 * 240, 99.0f);  // what another voice left in the buffer
     CommandList list(Span<float>(mix), 240, 48000, 1, 1);
 
     // Frame: header 0x00 (coefficient index 0, scale 0), then 7 bytes of nibble pairs (high nibble first), signed 4-bit values.
@@ -354,7 +354,8 @@ NXTEST(adpcm_data_source_decodes_one_frame_pass_through) {
 
     const float expected[14] = {1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2};
     for (int j = 0; j < 14; j++) CHECK_EQ(mix[j], expected[j]);
-    CHECK_EQ(mix[14], 99.0f);
+    for (int j = 14; j < 240; j++) CHECK_EQ(mix[j], 0.0f);  // out of samples: silence
+    CHECK_EQ(mix[240], 99.0f);                               // the next buffer
 }
 
 // ---- DataSourceVersion2: the command type follows the sample format ----
@@ -508,4 +509,46 @@ NXTEST(performance_command_writes_entry_fields) {
     CHECK_EQ(entry[1], 1);  // one entry counted
     CHECK(entry[2] >= 0);   // processing time = end elapsed - start elapsed
     CHECK(entry[2] < 1000000);
+}
+
+// ---- CaptureBuffer: the DSP counters are the second 0x40 bytes of the header, the samples come after both ----
+
+NXTEST(capture_buffer_keeps_its_counters_and_samples_apart) {
+    std::vector<float> mix(2 * 4, 0.0f);
+    CommandList list(Span<float>(mix), 4, 48000, 1, 1);
+
+    alignas(16) uint32_t memory[(sizeof(AuxiliaryBufferHeader) + 6 * sizeof(int32_t)) / sizeof(uint32_t)] = {};
+    auto* header = reinterpret_cast<AuxiliaryBufferHeader*>(memory);
+    int32_t* samples = reinterpret_cast<int32_t*>(memory + sizeof(AuxiliaryBufferHeader) / sizeof(uint32_t));
+    const uint64_t base = reinterpret_cast<uint64_t>(memory);
+
+    auto run = [&](float first) {
+        for (int j = 0; j < 4; j++) mix[static_cast<size_t>(j)] = first + static_cast<float>(j);
+        CaptureBufferCommand cmd;
+        cmd.Initialize(0, 0, base, true, 6, base + sizeof(AuxiliaryBufferHeader), 4, 0, 1);
+        cmd.Process(list);
+    };
+
+    run(10.0f);
+    CHECK_EQ(header->DspBufferInfo.WriteOffset, 4u);
+    CHECK_EQ(header->DspBufferInfo.TotalSampleCount, 4u);
+    CHECK_EQ(header->CpuBufferInfo.WriteOffset, 0u);
+    for (int j = 0; j < 4; j++) CHECK_EQ(samples[j], 10 + j);
+
+    // The game read those 4. The next 4 wrap around the 6 samples of the buffer, and the total goes on counting.
+    header->CpuBufferInfo.TotalSampleCount = 4;
+    run(20.0f);
+    CHECK_EQ(header->DspBufferInfo.WriteOffset, 2u);
+    CHECK_EQ(header->DspBufferInfo.TotalSampleCount, 8u);
+    CHECK_EQ(header->DspBufferInfo.LostSampleCount, 0u);
+    const int32_t expected[6] = {22, 23, 12, 13, 20, 21};
+    for (int j = 0; j < 6; j++) CHECK_EQ(samples[j], expected[j]);
+
+    // Nothing read since: 8 unread samples do not fit, so the next ones count as lost, on top of what the game already knows of.
+    header->DspBufferInfo.TotalSampleCount = 12;
+    header->DspBufferInfo.LostSampleCount = 100;
+    header->CpuBufferInfo.LostSampleCount = 100;
+    run(30.0f);
+    CHECK_EQ(header->DspBufferInfo.TotalSampleCount, 16u);
+    CHECK_EQ(header->DspBufferInfo.LostSampleCount, 104u);
 }

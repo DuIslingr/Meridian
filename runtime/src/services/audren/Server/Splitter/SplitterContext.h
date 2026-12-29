@@ -346,6 +346,9 @@ inline void SplitterState::Update(SplitterContext& context, const SplitterInPara
             destination.Link(nextDestination);
             destination = nextDestination;
         }
+
+        // The last one may still be linked from another splitter it was part of.
+        destination.Unlink();
     }
 
     if (destinationCount < parameter.destination_count) {

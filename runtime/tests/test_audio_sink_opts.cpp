@@ -331,3 +331,57 @@ NXTEST(a_device_that_appears_later_is_used) {
     nxrt::audio::set_device_retry_for_test(3000);
     nxrt::audio::set_sink(nullptr);
 }
+
+// The game's sink and audout's own one dump to the same setting: each gets its own file.
+NXTEST(wav_tees_with_one_path_write_two_files) {
+    const std::string path = temp_wav("two");
+    const std::string path1 = temp_wav("two.1");
+    std::filesystem::remove(path);
+    std::filesystem::remove(path1);
+    auto a = nxrt::audio::make_wav_tee(std::make_shared<nxrt::audio::NullSink>(), path);
+    auto b = nxrt::audio::make_wav_tee(std::make_shared<nxrt::audio::NullSink>(), path);
+    REQUIRE(a->open(kRate, 2) && b->open(kRate, 2));
+    const std::vector<int16_t> pa = make_ramp(480, 2), pb = make_ramp(96, 2);
+    a->write(pa.data(), 480);
+    b->write(pb.data(), 96);
+    a->close();
+    b->close();
+    CHECK_EQ(parse_wav(read_bytes(path)).data_size, 480u * 4);
+    CHECK_EQ(parse_wav(read_bytes(path1)).data_size, 96u * 4);
+    std::filesystem::remove(path);
+    std::filesystem::remove(path1);
+}
+
+// The null sink that stands in for a lost device dumps too.
+NXTEST(wav_dump_goes_on_without_a_device) {
+    struct Device : nxrt::audio::NullSink {
+        bool open(uint32_t r, uint32_t c) override { return g_plugged && NullSink::open(r, c); }
+        bool lost() override { return !g_plugged; }
+    };
+    const std::string path = temp_wav("standin");
+    const std::string path1 = temp_wav("standin.1");
+    nxrt::config_clear();
+    nxrt::config_set("audio", "wav_dump", path.c_str());
+    g_plugged = true;
+    nxrt::audio::set_sink(nullptr);
+    nxrt::audio::set_device_retry_for_test(3600000);
+    nxrt::audio::set_device_sink_factory([]() -> std::shared_ptr<nxrt::audio::AudioSink> { return std::make_shared<Device>(); });
+    const std::vector<int16_t> pcm = make_ramp(96, 2);
+    auto s = nxrt::audio::sink();
+    CHECK(s->open(kRate, 2));
+    s->write(pcm.data(), 96);
+    g_plugged = false;
+    auto stand_in = nxrt::audio::sink();
+    CHECK(stand_in != s);
+    CHECK(stand_in->open(kRate, 2));
+    stand_in->write(pcm.data(), 96);
+    nxrt::audio::set_device_sink_factory(nullptr);
+    nxrt::audio::set_device_retry_for_test(3000);
+    nxrt::audio::set_sink(nullptr);
+    stand_in->close();
+    CHECK_EQ(parse_wav(read_bytes(path1)).data_size, 96u * 4);
+    g_plugged = true;
+    nxrt::config_clear();
+    std::filesystem::remove(path);
+    std::filesystem::remove(path1);
+}

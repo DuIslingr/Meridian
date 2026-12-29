@@ -787,7 +787,7 @@ void swkbd_answer(AppletState& a, bool ok) {
         swkbd_submit(a, kSwkbdResultCancel);
         return;
     }
-    NXLOG_I("am", "swkbd: answering \"%s\"%s", utf16_to_utf8(a.text).c_str(), a.text_check ? " (to the game's text check first)" : "");
+    NXLOG_I("am", "swkbd: answering \"%s\"%s", a.req.password ? "<hidden>" : utf16_to_utf8(a.text).c_str(), a.text_check ? " (to the game's text check first)" : "");
     if (!a.text_check) {
         swkbd_submit(a, kSwkbdResultOk);
         return;
@@ -802,6 +802,13 @@ void swkbd_answer(AppletState& a, bool ok) {
     a.interactive_out_event.signal();
 }
 
+// At most `n` UTF-16 units, without leaving half of a character at the end.
+void cut_text(std::u16string& t, size_t n) {
+    if (t.size() <= n) return;
+    t.resize(n);
+    if (!t.empty() && t.back() >= 0xD800 && t.back() <= 0xDBFF) t.pop_back();
+}
+
 // Asks the on-screen keyboard on its own thread; the answer arrives with mu() taken there.
 void swkbd_prompt_async(const std::shared_ptr<AppletState>& ap) {
     swkbdui::Request r = ap->req;
@@ -812,7 +819,7 @@ void swkbd_prompt_async(const std::shared_ptr<AppletState>& ap) {
         std::lock_guard<std::mutex> lk(mu());
         if (ok) {
             const uint32_t max_len = r.max_len ? r.max_len : kSwkbdDefaultMaxLength;
-            if (u.size() > max_len) u.resize(max_len);
+            cut_text(u, max_len);
             ap->text = u;
         }
         swkbd_answer(*ap, ok);
@@ -830,6 +837,7 @@ void swkbd_start(const std::shared_ptr<AppletState>& ap) {
     uint32_t max_len = kSwkbdDefaultMaxLength;
     swkbdui::Request& r = a.req;
     r.title = profile().name;
+    r.cancelled = std::make_shared<std::atomic<bool>>(false);
     if (cfg && cfg->size() >= kCfgCommonSize) {
         const SwkbdCfgLayout& l = cfg->size() == kCfgPackedSize ? kCfgLayoutPacked : kCfgLayoutOld;
         const uint32_t m = read_at<uint32_t>(*cfg, kCfgMaxTextLength, 0);
@@ -851,7 +859,7 @@ void swkbd_start(const std::shared_ptr<AppletState>& ap) {
     r.max_len = max_len;
     NXLOG_I("am", "swkbd: version 0x%x, config %zu bytes, work %zu bytes, max length %u, utf8 %d, text check %d, header \"%s\", guide \"%s\", initial \"%s\"",
             version, cfg ? cfg->size() : size_t{0}, work ? work->size() : size_t{0}, max_len, a.utf8 ? 1 : 0, a.text_check ? 1 : 0,
-            r.header.c_str(), r.guide.c_str(), r.initial.c_str());
+            r.header.c_str(), r.guide.c_str(), r.password && !r.initial.empty() ? "<hidden>" : r.initial.c_str());
     if (nxrt::config_has("applet", "swkbd_text")) {
         a.text = utf8_to_utf16(nxrt::config_get_str("applet", "swkbd_text", ""));
     } else if (prompt_flag().load()) {
@@ -860,7 +868,7 @@ void swkbd_start(const std::shared_ptr<AppletState>& ap) {
     } else {
         a.text = utf8_to_utf16(r.initial.empty() ? std::string("Player") : r.initial);
     }
-    if (a.text.size() > max_len) a.text.resize(max_len);
+    cut_text(a.text, max_len);
     swkbd_answer(a, true);
 }
 
@@ -1063,15 +1071,17 @@ ServicePtr make_library_applet_accessor(uint32_t full_id, uint32_t mode) {
             }
             return 0;
         });
-        // RequestExit / Terminate: the applet ends at once.
+        // RequestExit / Terminate: the applet ends at once, and its on-screen keyboard closes.
         s.add_cmd(20, "RequestExit", [a](Request&, Response&) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
             if (!a->completed) applet_finish(*a);
+            swkbdui::cancel(a->req);
             return 0;
         });
         s.add_cmd(25, "Terminate", [a](Request&, Response&) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
             if (!a->completed) applet_finish(*a);
+            swkbdui::cancel(a->req);
             return 0;
         });
         // The cancelled applets answer LibraryAppletCanceled (128-22: exit reason Canceled in nn::applet::JoinLibraryApplet, a failure
@@ -1328,10 +1338,14 @@ ServicePtr make_application_functions() {
             const int64_t normal = req.arg<int64_t>(24);
             const int64_t journal = req.arg<int64_t>(32);
             if (type == kSaveDataTypeAccount) {
-                std::lock_guard<std::mutex> lk(mu());
-                st().save_extended = true;
-                st().save_normal = normal;
-                st().save_journal = journal;
+                {
+                    std::lock_guard<std::mutex> lk(mu());
+                    st().save_extended = true;
+                    st().save_normal = normal;
+                    st().save_journal = journal;
+                }
+                // Kept with the save too, for the next start. The game is not told when that fails: its save works at any size here.
+                fsapi::extend_account_save(req.arg<uint64_t>(8), req.arg<uint64_t>(16), normal, journal);
             }
             rsp.push<int64_t>(0);
             return 0;

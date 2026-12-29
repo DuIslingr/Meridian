@@ -15,7 +15,7 @@ struct PcmHelper {
 
     template <class T>
     static uint64_t GetBufferOffset(int32_t startSampleOffset, int32_t offset, int32_t channelCount) {
-        return static_cast<uint64_t>(static_cast<int32_t>(sizeof(T)) * channelCount * (startSampleOffset + offset));
+        return static_cast<uint64_t>(static_cast<int64_t>(sizeof(T)) * channelCount * (static_cast<int64_t>(startSampleOffset) + offset));
     }
 
     template <class T>

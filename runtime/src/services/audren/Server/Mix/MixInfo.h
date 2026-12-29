@@ -138,6 +138,11 @@ class alignas(0x10) MixInfo {
             if (effect.MixId == MixId) {
                 NXAUDREN_ASSERT(effect.ProcessingOrder <= EffectProcessingOrderArrayMaxCount);
 
+                // One past the end: only this effect is left out.
+                if (effect.ProcessingOrder == EffectProcessingOrderArrayMaxCount) {
+                    continue;
+                }
+
                 if (effect.ProcessingOrder > EffectProcessingOrderArrayMaxCount) {
                     return isDirty;
                 }

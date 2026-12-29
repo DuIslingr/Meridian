@@ -140,9 +140,14 @@ struct ReverbState {
         float coloration = FixedPointHelper::ToFloat(parameter.coloration, FixedPointPrecision);
         float decayTime = FixedPointHelper::ToFloat(parameter.decay_time, FixedPointPrecision);
 
-        for (int32_t i = 0; i < 10; i++) {
-            EarlyDelayTime[i] = std::min(IDelayLine::GetSampleCount(sampleRate, _earlyDelayTimes[i] + preDelayTimeInMilliseconds), PreDelayLine.SampleCountMax()) + 1;
-            EarlyGain[i] = _earlyGainBase[i] * earlyGain;
+        // The tables hold EarlyModeCount taps for each early mode.
+        const size_t earlyMode = std::min(static_cast<size_t>(static_cast<uint32_t>(parameter.early_mode)), static_cast<size_t>(ReverbEarlyMode::Disabled));
+        const size_t earlyRow = earlyMode * static_cast<size_t>(EarlyModeCount);
+
+        for (size_t i = 0; i < static_cast<size_t>(EarlyModeCount); i++) {
+            // The limit comes last: a tap past SampleCountMax reads outside the delay line.
+            EarlyDelayTime[i] = std::min(IDelayLine::GetSampleCount(sampleRate, _earlyDelayTimes[earlyRow + i] + preDelayTimeInMilliseconds) + 1, PreDelayLine.SampleCountMax());
+            EarlyGain[i] = _earlyGainBase[earlyRow + i] * earlyGain;
         }
 
         if (parameter.channel_count == 2) {
@@ -150,7 +155,7 @@ struct ReverbState {
             EarlyGain[5] = EarlyGain[5] * 0.5f;
         }
 
-        PreDelayLineDelayTime = std::min(IDelayLine::GetSampleCount(sampleRate, _preDelayTimes[static_cast<size_t>(static_cast<uint32_t>(parameter.early_mode))] + preDelayTimeInMilliseconds), PreDelayLine.SampleCountMax());
+        PreDelayLineDelayTime = std::min(IDelayLine::GetSampleCount(sampleRate, _preDelayTimes[earlyMode] + preDelayTimeInMilliseconds), PreDelayLine.SampleCountMax());
 
         Span<const float> fdnDelayTimes = GetFdnDelayTimesByLateMode(parameter.late_mode);
         Span<const float> decayDelayTimes = GetDecayDelayTimesByLateMode(parameter.late_mode);

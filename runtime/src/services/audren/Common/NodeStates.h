@@ -24,6 +24,8 @@ private:
 
         int32_t GetCurrentCount() const { return _index; }
 
+        void Clear() { _index = 0; }
+
         void Push(int32_t data) {
             NXAUDREN_ASSERT(_index + 1 <= _nodeCount);
 
@@ -146,6 +148,8 @@ private:
         _finished.Reset();
         _tsortResultIndex = 0;
         _resultArray.Fill(-1);
+        // A sort that stopped at a loop leaves nodes on the stack.
+        _stack.Clear();
     }
 
     NodeState GetState(int32_t index) const {

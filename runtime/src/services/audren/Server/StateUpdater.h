@@ -192,6 +192,11 @@ class StateUpdater {
             if (parameter.in_use) {
                 VoiceInfo& currentVoiceInfo = context.GetState(static_cast<int32_t>(i));
 
+                // The voice states below are set for 1 to VoiceChannelCountMax channels only.
+                if (parameter.channel_count == 0 || parameter.channel_count > static_cast<uint32_t>(VoiceChannelCountMax)) {
+                    return ResultCode::InvalidUpdateInfo;
+                }
+
                 for (uint32_t channelResourceIndex = 0; channelResourceIndex < parameter.channel_count; channelResourceIndex++) {
                     int32_t channelId = parameter.channel_resource_ids[channelResourceIndex];
 
@@ -266,6 +271,11 @@ class StateUpdater {
 
             if (parameter.in_use) {
                 VoiceInfo& currentVoiceInfo = context.GetState(static_cast<int32_t>(i));
+
+                // The voice states below are set for 1 to VoiceChannelCountMax channels only.
+                if (parameter.channel_count == 0 || parameter.channel_count > static_cast<uint32_t>(VoiceChannelCountMax)) {
+                    return ResultCode::InvalidUpdateInfo;
+                }
 
                 for (uint32_t channelResourceIndex = 0; channelResourceIndex < parameter.channel_count; channelResourceIndex++) {
                     int32_t channelId = parameter.channel_resource_ids[channelResourceIndex];
@@ -481,7 +491,12 @@ class StateUpdater {
             if (mix.IsUsed) {
                 EffectContextForMixUpdate effectView(effectContext);
 
+                const uint32_t oldBufferCount = mix.BufferCount;
+
                 isMixContextDirty |= mix.Update(mixContext.EdgeMatrix, parameter, effectView, splitterContext, *_behaviourInfo);
+
+                // The buffer offsets of the mixes follow from the counts.
+                isMixContextDirty |= mix.BufferCount != oldBufferCount;
             }
         }
 
@@ -665,7 +680,7 @@ class StateUpdater {
             if (parameter.is_used) {
                 // C# compares the signed DestinationMixId with the unsigned count; a 64-bit compare keeps the sign.
                 if (parameter.destination_mix_id != Constants::UnusedMixId &&
-                    static_cast<int64_t>(parameter.destination_mix_id) > static_cast<int64_t>(maxMixStateCount) &&
+                    static_cast<int64_t>(parameter.destination_mix_id) >= static_cast<int64_t>(maxMixStateCount) &&
                     parameter.mix_id != Constants::FinalMixId) {
                     return true;
                 }

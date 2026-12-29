@@ -32,7 +32,7 @@ class CaptureBufferCommand : public ICommand {
         NodeId = nodeId;
         InputBufferIndex = bufferOffset + inputBufferOffset;
         CpuBufferInfoAddress = sendBufferInfo;
-        DspBufferInfoAddress = sendBufferInfo + static_cast<uint64_t>(sizeof(AuxiliaryBufferHeader));
+        DspBufferInfoAddress = sendBufferInfo + static_cast<uint64_t>(sizeof(AuxiliaryBufferHeader::AuxiliaryBufferInfo));
         OutputBuffer = outputBuffer;
         CountMax = countMax;
         UpdateCount = updateCount;
@@ -95,8 +95,8 @@ class CaptureBufferCommand : public ICommand {
                 uint32_t cpuLostSampleCount = Info::GetLostSampleCount(CpuBufferInfoAddress);
                 uint32_t lostSampleCountDiff = dspLostSampleCount - cpuLostSampleCount;
 
-                uint32_t newLostSampleCount = lostSampleCountDiff + updateCount;
-                if (lostSampleCountDiff > newLostSampleCount) {
+                uint32_t newLostSampleCount = dspLostSampleCount + updateCount;
+                if (lostSampleCountDiff > lostSampleCountDiff + updateCount) {
                     newLostSampleCount = cpuLostSampleCount - 1;
                 }
 
@@ -106,8 +106,7 @@ class CaptureBufferCommand : public ICommand {
             uint32_t newWriteOffset = (Info::GetWriteOffset(DspBufferInfoAddress) + updateCount) % countMax;
             Info::SetWriteOffset(DspBufferInfoAddress, newWriteOffset);
 
-            uint32_t newTotalSampleCount = totalSampleCountDiff + newWriteOffset;
-            Info::SetTotalSampleCount(DspBufferInfoAddress, newTotalSampleCount);
+            Info::SetTotalSampleCount(DspBufferInfoAddress, dspTotalSampleCount + updateCount);
         }
 
         return count;

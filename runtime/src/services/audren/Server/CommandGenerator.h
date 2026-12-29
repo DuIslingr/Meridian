@@ -292,20 +292,20 @@ class CommandGenerator {
                 if (bqf0.enable && bqf1.enable) {
                     _commandBuffer.GenerateMultiTapBiquadFilterAndMix(
                         previousMixVolume, mixVolume, bufferIndex, bufferOffset + i, static_cast<int32_t>(i), state, bqf0, bqf1, bqfState.Slice(0, 1),
-                        bqfState.Slice(1, 1), bqfState.Slice(2, 1), bqfState.Slice(3, 1), !destination.IsBiquadFilterEnabledPrev(),
-                        !destination.IsBiquadFilterEnabledPrev(), true, isFirstMixBuffer, nodeId);
+                        bqfState.Slice(1, 1), bqfState.Slice(2, 1), bqfState.Slice(3, 1), !destination.IsBiquadFilterEnabledPrev(0),
+                        !destination.IsBiquadFilterEnabledPrev(1), true, isFirstMixBuffer, nodeId);
 
                     destination.UpdateBiquadFilterEnabledPrev(0);
                     destination.UpdateBiquadFilterEnabledPrev(1);
                 } else if (bqf0.enable) {
                     _commandBuffer.GenerateBiquadFilterAndMix(previousMixVolume, mixVolume, bufferIndex, bufferOffset + i, static_cast<int32_t>(i), state,
-                                                              bqf0, bqfState.Slice(0, 1), bqfState.Slice(1, 1), !destination.IsBiquadFilterEnabledPrev(),
+                                                              bqf0, bqfState.Slice(0, 1), bqfState.Slice(1, 1), !destination.IsBiquadFilterEnabledPrev(0),
                                                               true, isFirstMixBuffer, nodeId);
 
                     destination.UpdateBiquadFilterEnabledPrev(0);
                 } else if (bqf1.enable) {
                     _commandBuffer.GenerateBiquadFilterAndMix(previousMixVolume, mixVolume, bufferIndex, bufferOffset + i, static_cast<int32_t>(i), state,
-                                                              bqf1, bqfState.Slice(0, 1), bqfState.Slice(1, 1), !destination.IsBiquadFilterEnabledPrev(),
+                                                              bqf1, bqfState.Slice(0, 1), bqfState.Slice(1, 1), !destination.IsBiquadFilterEnabledPrev(1),
                                                               true, isFirstMixBuffer, nodeId);
 
                     destination.UpdateBiquadFilterEnabledPrev(1);
@@ -371,9 +371,7 @@ class CommandGenerator {
                 GeneratePerformance(performanceEntry, PerformanceCommand::Type::End, nodeId);
             }
 
-            if (voiceInfo.WasPlaying) {
-                voiceInfo.PreviousVolume = 0.0f;
-            } else if (voiceInfo.HasAnyDestination()) {
+            if (!voiceInfo.WasPlaying && voiceInfo.HasAnyDestination()) {
                 performanceInitialized = false;
 
                 if (_performanceManager != nullptr && _performanceManager->IsTargetNodeId(nodeId) &&
@@ -404,8 +402,6 @@ class CommandGenerator {
                 if (performanceInitialized) {
                     GeneratePerformance(performanceEntry, PerformanceCommand::Type::End, nodeId);
                 }
-
-                voiceInfo.PreviousVolume = voiceInfo.Volume;
 
                 if (voiceInfo.MixId == Constants::UnusedMixId) {
                     if (voiceInfo.SplitterId != Constants::UnusedSplitterId) {
@@ -463,11 +459,18 @@ class CommandGenerator {
 
                     channelResource.UpdateState();
                 }
+            }
+        }
 
-                Span<bool> needInitialization = voiceInfo.BiquadFilterNeedInitialization();
-                for (size_t i = 0; i < needInitialization.Length; i++) {
-                    needInitialization[i] = biquadFiltersSpan[i].enable;
-                }
+        // After the last channel: all of them ramp from the old volume and start a new filter from a clear state.
+        if (voiceInfo.WasPlaying) {
+            voiceInfo.PreviousVolume = 0.0f;
+        } else if (voiceInfo.HasAnyDestination()) {
+            voiceInfo.PreviousVolume = voiceInfo.Volume;
+
+            Span<bool> needInitialization = voiceInfo.BiquadFilterNeedInitialization();
+            for (size_t i = 0; i < needInitialization.Length; i++) {
+                needInitialization[i] = biquadFiltersSpan[i].enable;
             }
         }
     }
@@ -748,19 +751,19 @@ class CommandGenerator {
         if (bqf0.enable && bqf1.enable) {
             _commandBuffer.GenerateMultiTapBiquadFilterAndMix(0.0f, volume, inputBufferIndex, outputBufferIndex, 0, Span<VoiceState>(), bqf0, bqf1,
                                                               bqfState.Slice(0, 1), bqfState.Slice(1, 1), bqfState.Slice(2, 1), bqfState.Slice(3, 1),
-                                                              !destination.IsBiquadFilterEnabledPrev(), !destination.IsBiquadFilterEnabledPrev(), false,
+                                                              !destination.IsBiquadFilterEnabledPrev(0), !destination.IsBiquadFilterEnabledPrev(1), false,
                                                               isFirstMixBuffer, nodeId);
 
             destination.UpdateBiquadFilterEnabledPrev(0);
             destination.UpdateBiquadFilterEnabledPrev(1);
         } else if (bqf0.enable) {
             _commandBuffer.GenerateBiquadFilterAndMix(0.0f, volume, inputBufferIndex, outputBufferIndex, 0, Span<VoiceState>(), bqf0, bqfState.Slice(0, 1),
-                                                      bqfState.Slice(1, 1), !destination.IsBiquadFilterEnabledPrev(), false, isFirstMixBuffer, nodeId);
+                                                      bqfState.Slice(1, 1), !destination.IsBiquadFilterEnabledPrev(0), false, isFirstMixBuffer, nodeId);
 
             destination.UpdateBiquadFilterEnabledPrev(0);
         } else if (bqf1.enable) {
             _commandBuffer.GenerateBiquadFilterAndMix(0.0f, volume, inputBufferIndex, outputBufferIndex, 0, Span<VoiceState>(), bqf1, bqfState.Slice(0, 1),
-                                                      bqfState.Slice(1, 1), !destination.IsBiquadFilterEnabledPrev(), false, isFirstMixBuffer, nodeId);
+                                                      bqfState.Slice(1, 1), !destination.IsBiquadFilterEnabledPrev(1), false, isFirstMixBuffer, nodeId);
 
             destination.UpdateBiquadFilterEnabledPrev(1);
         }
@@ -881,17 +884,20 @@ class CommandGenerator {
             for (uint32_t bufferIndex = 0; bufferIndex < finalMix.BufferCount; bufferIndex++) {
                 bool performanceSubInitialized = false;
 
+                // Its own entry: performanceEntry is still open for the whole mix.
+                PerformanceEntryAddresses volumeEntry;
+
                 if (_performanceManager != nullptr && _performanceManager->IsTargetNodeId(nodeId) &&
-                    _performanceManager->GetNextEntry(performanceEntry, PerformanceDetailType::VolumeRamp, PerformanceEntryType::FinalMix, nodeId)) {
+                    _performanceManager->GetNextEntry(volumeEntry, PerformanceDetailType::VolumeRamp, PerformanceEntryType::FinalMix, nodeId)) {
                     performanceSubInitialized = true;
 
-                    GeneratePerformance(performanceEntry, PerformanceCommand::Type::Start, nodeId);
+                    GeneratePerformance(volumeEntry, PerformanceCommand::Type::Start, nodeId);
                 }
 
                 _commandBuffer.GenerateVolume(finalMix.Volume, finalMix.BufferOffset + bufferIndex, nodeId);
 
                 if (performanceSubInitialized) {
-                    GeneratePerformance(performanceEntry, PerformanceCommand::Type::End, nodeId);
+                    GeneratePerformance(volumeEntry, PerformanceCommand::Type::End, nodeId);
                 }
             }
         }

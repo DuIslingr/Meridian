@@ -354,6 +354,7 @@ uint32_t Stream::append(uint64_t tag, const Desc& d) {
     if (d.size && d.size <= d.capacity && guest_readable(d.buffer, d.size)) {
         e.samples = d.buffer;
     } else if (d.size) {
+        e.frames = std::min(e.frames, rate_ * 10u);     // the size may be as wrong as the address: no more than 10 s of silence
         static std::atomic<uint64_t> unread_warns{0};
         const uint64_t w = unread_warns.fetch_add(1, std::memory_order_relaxed);
         if (w < 4 || (w % 1000) == 0)
@@ -431,7 +432,8 @@ void Stream::sync_event_locked() {
     else ev_.signal();
 }
 
-// The samples of one buffer: written to the sink (out) or zeroed (in). Runs without mu_ held.
+// The samples of one buffer: written to the sink (out; runs without mu_ held) or zeroed (in; with mu_ held, since a flush gives the
+// buffer back to the game, which may use the memory for something else at once).
 HostMark Stream::play(const Entry& e) {
     if (e.frames == 0) return {};
     const uint64_t n = static_cast<uint64_t>(e.frames) * channels_ * 2u;
@@ -466,6 +468,7 @@ void Stream::pace() {
     uint64_t dev_gen = 0;
     Clock::time_point dev_moved{};
     bool idle = true;                // nothing submitted and unreleased: the clocks restart with the next buffer
+    uint64_t seen_epoch = epoch_;
 
     while (started_) {
         if (queue_.empty()) {
@@ -474,6 +477,10 @@ void Stream::pace() {
             continue;
         }
         const uint64_t epoch = epoch_;
+        if (epoch != seen_epoch) {   // flushed, and appended to again before this thread saw the empty queue
+            seen_epoch = epoch;
+            idle = true;
+        }
 
         // Submit what was appended, in order. References into the deque stay valid while epoch_ is unchanged (only this thread pops,
         // every other removal bumps epoch_, and push_back keeps references).
@@ -487,9 +494,9 @@ void Stream::pace() {
                 idle = false;
             }
             const Entry copy = queue_[i];
-            lk.unlock();
+            if (dir_ == Dir::Out) lk.unlock();
             const HostMark m = play(copy);
-            lk.lock();
+            if (dir_ == Dir::Out) lk.lock();
             if (!started_ || epoch_ != epoch) {
                 restart = true;
                 break;

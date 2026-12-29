@@ -453,3 +453,35 @@ NXTEST(lm_fatal_state_resets) {
     }
     config_clear();
 }
+
+// A chunk key of ten bytes whose last one has bits past the 64th: malformed, not key 2 (TextLog).
+NXTEST(lm_number_past_64_bits_is_malformed) {
+    nxsvc::Env env;
+    quiet_log();
+    Capture cap;
+    SinkGuard sg(&cap);
+    nxsvc::Session lm = nxsvc::connect("lm");
+    uint32_t rc = 0xFFFFFFFFu;
+    nxsvc::Session logger = open_logger(lm, rc);
+    REQUIRE(logger.valid());
+    std::vector<uint8_t> chunks = {0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 5, 'w', 'r', 'o', 'n', 'g'};
+    const std::vector<uint8_t> p = packet(3, 1, chunks);
+    CHECK_EQ(logger.call(0, nxsvc::Args().buf_a(p.data(), p.size())).result, 0u);
+    CHECK_EQ(count_lines(cap, "wrong"), 0);
+    CHECK_EQ(count_lines(cap, "malformed log chunk"), 1);
+}
+
+NXTEST(fatal_report_that_cannot_be_written) {
+    nxsvc::Env env;
+    quiet_log();
+    Capture cap;
+    SinkGuard sg(&cap);
+    config_set("fatal", "terminate", "false");
+    config_set("fatal", "report_path", "nxrt_no_such_folder/fatal.txt");
+    nxsvc::Session fu = nxsvc::connect("fatal:u");
+    REQUIRE(fu.valid());
+    CHECK_EQ(fu.call(0, nxsvc::Args().u64(0x201)).result, 0u);
+    CHECK_EQ(count_lines(cap, "cannot write the fatal report"), 1);
+    CHECK_EQ(count_lines(cap, "report written to"), 0);
+    config_clear();
+}

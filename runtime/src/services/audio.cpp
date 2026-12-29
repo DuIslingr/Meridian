@@ -224,7 +224,7 @@ std::shared_ptr<Service> make_audio_device(uint32_t revision) {
         auto find_device = [](const Request& req) -> int {
             const ipc::Buffer in = req.in_buf(0);
             if (!in.addr || in.size < 1) return -1;
-            const std::string name(reinterpret_cast<const char*>(buf_ptr(in)), strnlen(reinterpret_cast<const char*>(buf_ptr(in)), 0x100));
+            const std::string name(reinterpret_cast<const char*>(buf_ptr(in)), strnlen(reinterpret_cast<const char*>(buf_ptr(in)), std::min<uint64_t>(in.size, 0x100)));
             for (size_t i = 0; i < std::size(kDevices); ++i)
                 if (name == kDevices[i].name) return static_cast<int>(i);
             return -1;

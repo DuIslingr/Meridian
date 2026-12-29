@@ -120,8 +120,12 @@ class SplitterDestinationVersion2 {
     // Checks if any biquad filter is enabled.
     bool IsBiquadFilterEnabled() const { return _biquadFilters[0].enable || _biquadFilters[1].enable; }
 
-    // Checks if any biquad filter was previously enabled.
-    bool IsBiquadFilterEnabledPrev() const { return _isPreviousBiquadFilterEnabled[0]; }
+    // Checks if the biquad filter at index was previously enabled. index: biquad filter index (0 or 1).
+    bool IsBiquadFilterEnabledPrev(int32_t index) const {
+        NXAUDREN_ASSERT(index >= 0 && index < 2);
+
+        return _isPreviousBiquadFilterEnabled[index];
+    }
 
     // Gets the biquad filter parameters. index: biquad filter index (0 or 1).
     BiquadFilterParameter2& GetBiquadFilterParameter(int32_t index) {

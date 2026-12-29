@@ -411,6 +411,35 @@ NXTEST(am_swkbd_packed_config_utf8) {
     clear_config();
 }
 
+// A length limit in the middle of an emoji (two UTF-16 units) leaves all of it out, not one half.
+NXTEST(am_swkbd_cut_keeps_whole_characters) {
+    nxsvc::Env env;
+    config_set("applet", "swkbd_text", "Jos\xF0\x9F\x98\x80");
+    nxsvc::Session proxy = open_proxy();
+    REQUIRE(proxy.valid());
+    nxsvc::Session creator = proxy.sub(proxy.call(11));
+    REQUIRE(creator.valid());
+    nxsvc::Session kb = creator.sub(creator.call(0, nxsvc::Args().u32(0x11).u32(0)));
+    REQUIRE(kb.valid());
+    std::vector<uint8_t> common(0x20, 0), cfg(0x530, 0);
+    const uint32_t version = 0x140010, max_len = 4;
+    std::memcpy(common.data() + 8, &version, 4);
+    std::memcpy(cfg.data() + 0x3AC, &max_len, 4);
+    cfg[0x3AA] = 1;                                   // use_utf8
+    CHECK_EQ(kb.call(100, nxsvc::Args().hmove(make_storage(creator, common))).result, 0u);
+    CHECK_EQ(kb.call(100, nxsvc::Args().hmove(make_storage(creator, cfg))).result, 0u);
+    CHECK_EQ(kb.call(10).result, 0u);
+    nxsvc::Reply out = kb.call(101);
+    REQUIRE(out.ok());
+    nxsvc::Session os = kb.sub(out);
+    nxsvc::Session acc = os.sub(os.call(0));
+    uint8_t buf[12] = {0xEE};
+    CHECK_EQ(acc.call(11, nxsvc::Args().i64(0).buf_b(buf, sizeof buf)).result, 0u);
+    const uint8_t want[12] = {0, 0, 0, 0, 'J', 'o', 's', 0, 0, 0, 0, 0};
+    CHECK(std::memcmp(buf, want, sizeof want) == 0);
+    clear_config();
+}
+
 // With use_text_check on (0x48D of the 0x530 config), the text goes to the game's check first, in the config's encoding: UTF-8 "Josh"
 // with its byte size (NUL included). Before this, UTF-16 here made the game read "J" and refuse the name (fork issue #6).
 NXTEST(am_swkbd_text_check_utf8) {
@@ -504,6 +533,41 @@ NXTEST(swkbdui_ask_answer) {
     CHECK(sk::pending(nullptr) == 0);
 }
 
+// The game closes its keyboard while the question is open, and while it still waits behind another one.
+NXTEST(swkbdui_cancel) {
+    namespace sk = services::swkbdui;
+    auto wait_open = [] {
+        uint64_t id = 0;
+        for (int i = 0; i < 5000 && !(id = sk::pending(nullptr)); ++i) Sleep(1);
+        return id;
+    };
+    sk::Request a, b;
+    a.header = "a";
+    b.header = "b";
+    a.cancelled = std::make_shared<std::atomic<bool>>(false);
+    b.cancelled = std::make_shared<std::atomic<bool>>(false);
+    std::string ta = "a", tb = "b";
+    bool oka = true, okb = true;
+    std::thread first([&] { oka = sk::ask(a, &ta); });
+    const uint64_t id = wait_open();
+    CHECK(id != 0);
+    std::thread second([&] { okb = sk::ask(b, &tb); });
+    Sleep(20);
+    sk::cancel(b);                                   // still behind the first one
+    second.join();
+    CHECK(!okb);
+    CHECK(sk::pending(nullptr) == id);
+    sk::cancel(a);
+    first.join();
+    CHECK(!oka);
+    CHECK(sk::pending(nullptr) == 0);
+    sk::answer(id, true, "late");
+    CHECK(ta == "a");
+    CHECK(tb == "b");
+    CHECK(!sk::ask(a, &ta));                         // cancelled before it was asked
+    CHECK(sk::pending(nullptr) == 0);
+}
+
 NXTEST(am_desired_language) {
     nxsvc::Env env;
     clear_config();
@@ -573,6 +637,9 @@ NXTEST(am_application_functions_fixed_replies) {
 
 NXTEST(am_save_data_extend_and_size) {
     nxsvc::Env env;
+    const std::string dir = (std::filesystem::temp_directory_path() / ("nxrt_am_extend_" + std::to_string(GetCurrentProcessId()))).string();
+    std::filesystem::remove_all(dir);
+    config_set("fs", "save_dir", dir.c_str());
     nxsvc::Session proxy = open_proxy();
     REQUIRE(proxy.valid());
     nxsvc::Session app = proxy.sub(proxy.call(20));
@@ -584,6 +651,17 @@ NXTEST(am_save_data_extend_and_size) {
     CHECK_EQ(sz.result, 0u);
     CHECK_EQ(sz.get<int64_t>(0), 0x1000ll);
     CHECK_EQ(sz.get<int64_t>(8), 0x200ll);
+    // With a save there, the new sizes are kept in it: the next start (am without its state) still sees them.
+    int64_t size = 0, journal = 0;
+    CHECK_EQ(services::fsapi::ensure_account_save(2, 1, nullptr), 0u);
+    CHECK_EQ(services::fsapi::account_save_size(2, 1, &size, &journal), 0u);
+    const int64_t more = size + 0x10000, more_journal = journal + 0x4000;
+    CHECK_EQ(app.call(25, nxsvc::Args().u8(1).pad(7).u64(lo).u64(hi).i64(more).i64(more_journal)).result, 0u);
+    CHECK_EQ(services::fsapi::account_save_size(2, 1, &size, &journal), 0u);
+    CHECK_EQ(size, more);
+    CHECK_EQ(journal, more_journal);
+    std::filesystem::remove_all(dir);
+    clear_config();
 }
 
 NXTEST(am_ensure_save_data) {

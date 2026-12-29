@@ -12,6 +12,7 @@
 // The idea (committed folder + copy-on-write work folder + tombstones + a decided-by-rename two-phase commit) is from smo-recomp
 // runtime/fs/nnfs.c (GPL-3.0); the code is new.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -57,10 +58,10 @@ struct FileTimes {
 class Volume {
 public:
     // `root`: the folder (UTF-8). `journal`: save-data semantics (see above); `read_only`: every mutation answers kReadOnlyFileSystem.
-    // `capacity`: bytes reported by GetTotalSpaceSize and enforced on growth for journalled volumes (0 = unlimited).
+    // `capacity`: bytes reported by GetTotalSpaceSize (0 = unlimited). Only reported: a save may grow past it.
     Volume(const std::string& root, bool journal, bool read_only, uint64_t capacity);
     ~Volume();
-    bool ok() const;                                    // the root exists (or was created) and recovery finished
+    bool ok() const;                                    // the root exists (or was created); an interrupted commit may still wait for its next try
 
     uint32_t create_file(const std::string& path, int64_t size);
     uint32_t delete_file(const std::string& path);
@@ -95,7 +96,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> p_;
-    uint64_t capacity_;
+    std::atomic<uint64_t> capacity_;
     bool journal_, read_only_;
 };
 

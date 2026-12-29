@@ -467,10 +467,6 @@ class VoiceInfo {
 
     // C# ShouldUpdateParameters1 / ShouldUpdateParameters2 (identical bodies in C#).
     bool ShouldUpdateDataSourceState(uint64_t dataSourceStateAddress, uint64_t dataSourceStateSize) const {
-        if (DataSourceStateAddressInfo.CpuAddress == dataSourceStateAddress) {
-            return DataSourceStateAddressInfo.Size != dataSourceStateSize;
-        }
-
         return DataSourceStateAddressInfo.CpuAddress != dataSourceStateAddress || DataSourceStateAddressInfo.Size != dataSourceStateSize ||
                DataSourceStateUnmapped;
     }

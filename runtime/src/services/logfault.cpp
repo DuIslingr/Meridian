@@ -67,6 +67,7 @@ bool read_uleb(const uint8_t*& p, const uint8_t* end, uint64_t& out) {
     for (;;) {
         if (p >= end || shift >= 64) return false;
         const uint8_t b = *p++;
+        if (shift == 63 && (b & 0x7E)) return false;   // only one bit is left
         out |= static_cast<uint64_t>(b & 0x7F) << shift;
         if (!(b & 0x80)) return true;
         shift += 7;
@@ -363,14 +364,15 @@ std::string build_report(uint64_t code, uint32_t policy, uint64_t pid, const uin
     return out;
 }
 
-void write_file(const std::string& path, const std::string& text) {
+bool write_file(const std::string& path, const std::string& text) {
     FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) {
-        NXLOG_E("fatal", "cannot write the fatal report to %s", path.c_str());
-        return;
+    bool ok = f != nullptr;
+    if (f) {
+        ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+        if (std::fclose(f) != 0) ok = false;
     }
-    std::fwrite(text.data(), 1, text.size(), f);
-    std::fclose(f);
+    if (!ok) NXLOG_E("fatal", "cannot write the fatal report to %s", path.c_str());
+    return ok;
 }
 
 // The whole flow of a fatal throw: report (log, file), fatal event, terminate unless [fatal] terminate is false.
@@ -385,8 +387,7 @@ uint32_t throw_fatal(uint64_t code, uint32_t policy, uint64_t pid, const uint8_t
     }
     const std::string path = report_path();
     if (!path.empty()) {
-        write_file(path, report);
-        NXLOG_E("fatal", "report written to %s", path.c_str());
+        if (write_file(path, report)) NXLOG_E("fatal", "report written to %s", path.c_str());
     }
     {
         State& g = state();

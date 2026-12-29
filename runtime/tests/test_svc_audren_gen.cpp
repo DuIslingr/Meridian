@@ -531,3 +531,137 @@ NXTEST(voice_pcm16_data_source_version2) {
     }
     CHECK(actual == FinalMixVoiceSequence(CommandType::PcmInt16DataSourceVersion2));
 }
+
+// A stereo voice whose volume goes from 0 to 1 while its first biquad filter is switched on. Both channels ramp over the same volumes and
+// start the filter from a clear state; in the next frame both go on from there.
+NXTEST(stereo_voice_treats_both_channels_alike) {
+    Rig rig(BehaviourInfo::Revision7, 2, 1, 0, 0);
+    SetFinalMix(rig, 2);
+    rig.sortedVoices = {0, 1};
+    rig.voices.resize(2);
+    rig.channelResources.resize(2);
+    rig.voiceStatesCpu.resize(2);
+    rig.voiceStatesDsp.resize(2);
+    rig.voiceContext.Initialize(Span<int32_t>(rig.sortedVoices), Span<VoiceInfo>(rig.voices), Span<VoiceChannelResource>(rig.channelResources),
+                                Span<VoiceState>(rig.voiceStatesCpu), Span<VoiceState>(rig.voiceStatesDsp), 2);
+    SetVoice(rig, 48000, 1.0f, Constants::FinalMixId);
+    VoiceInfo& voice = rig.voices[0];
+    voice.ChannelsCount = 2;
+    voice.ChannelResourceIds[1] = 1;
+    voice.BiquadFilters[0].enable = true;
+
+    auto check = [&](size_t firstCommand, float from, bool clear) {
+        int ramps = 0;
+        int filters = 0;
+        const auto& commands = rig.commandList->Commands;
+        for (size_t i = firstCommand; i < commands.size(); i++) {
+            if (auto* ramp = dynamic_cast<const VolumeRampCommand*>(commands[i].get())) {
+                CHECK_EQ(ramp->Volume0, from);
+                CHECK_EQ(ramp->Volume1, 1.0f);
+                ramps++;
+            }
+            if (auto* filter = dynamic_cast<const BiquadFilterCommand*>(commands[i].get())) {
+                CHECK_EQ(filter->NeedInitialization, clear);
+                filters++;
+            }
+        }
+        CHECK_EQ(ramps, 2);
+        CHECK_EQ(filters, 2);
+    };
+
+    rig.generator->GenerateVoices();
+    check(0, 0.0f, true);
+    CHECK_EQ(voice.PreviousVolume, 1.0f);
+
+    const size_t second = rig.commandList->Commands.size();
+    for (VoiceState& state : rig.voiceStatesDsp) state.is_wave_buffer_valid[0] = true;  // still playing
+    for (VoiceState& state : rig.voiceStatesCpu) state.is_wave_buffer_valid[0] = true;
+    rig.generator->GenerateVoices();
+    check(second, 1.0f, false);
+}
+
+// A splitter destination with only its second biquad filter on. The state is cleared once, for the first buffer of the first frame. Clearing
+// it in every frame would be heard as buzzing.
+NXTEST(splitter_second_filter_alone_keeps_its_state) {
+    Rig rig(BehaviourInfo::Revision12, 2, 1, 0, 0);
+    SetFinalMix(rig, 2);
+    SetVoice(rig, 48000, 1.0f, Constants::UnusedMixId);
+    rig.voices[0].SplitterId = 0;
+
+    AudioRendererConfiguration config{};
+    config.splitter_count = 1;
+    config.splitter_destination_count = 1;
+    std::vector<uint8_t> work(static_cast<size_t>(SplitterContext::GetWorkBufferSize(0, rig.behaviour, config)) + 0x40, 0);
+    std::vector<BiquadFilterState> states(SplitterContext::BqfStatesPerDestination);
+    WorkBufferAllocator allocator{Span<uint8_t>(work)};
+    REQUIRE(rig.splitterContext.Initialize(rig.behaviour, config, allocator, Span<BiquadFilterState>(states)));
+
+    SplitterDestination destination = rig.splitterContext.GetDestination(0);
+    SplitterDestinationVersion2* data = destination.GetV2RefOrNull();
+    REQUIRE(data != nullptr);
+    data->DestinationId = Constants::FinalMixId;
+    data->IsUsed = true;
+    data->MixBufferVolume()[0] = 1.0f;
+    data->MixBufferVolume()[1] = 1.0f;
+    data->GetBiquadFilterParameter(1).enable = true;
+    rig.splitterContext.GetState(0).SetDestination(destination);
+
+    auto needs = [&](size_t firstCommand) {
+        std::vector<bool> list;
+        const auto& commands = rig.commandList->Commands;
+        for (size_t i = firstCommand; i < commands.size(); i++) {
+            if (auto* filter = dynamic_cast<const BiquadFilterAndMixCommand*>(commands[i].get())) list.push_back(filter->NeedInitialization);
+        }
+        return list;
+    };
+
+    rig.generator->GenerateVoices();
+    CHECK(needs(0) == (std::vector<bool>{true, false}));
+
+    const size_t second = rig.commandList->Commands.size();
+    rig.voiceStatesDsp[0].is_wave_buffer_valid[0] = true;
+    rig.voiceStatesCpu[0].is_wave_buffer_valid[0] = true;
+    rig.generator->GenerateVoices();
+    CHECK(needs(second) == (std::vector<bool>{false, false}));
+}
+
+// Every performance entry is closed with the addresses it was opened with, also the one around the volume commands of the final mix.
+NXTEST(performance_entries_are_closed_where_they_were_opened) {
+    class NumberingPerformanceManager : public FakePerformanceManager {
+      public:
+        bool GetNextEntry(PerformanceEntryAddresses& entry, PerformanceEntryType, int32_t) override { return Next(entry); }
+        bool GetNextEntry(PerformanceEntryAddresses& entry, PerformanceDetailType, PerformanceEntryType, int32_t) override { return Next(entry); }
+
+      private:
+        bool Next(PerformanceEntryAddresses& entry) {
+            entry.StartTimeOffset = ++_last;
+            return true;
+        }
+        uint32_t _last = 0;
+    };
+
+    Rig rig(BehaviourInfo::Revision7, 2, 1, 0, 0);
+    SetFinalMix(rig, 2);
+    rig.mixes[0].Volume = 0.5f;
+    NumberingPerformanceManager performance;
+    CommandGenerator generator(*rig.commandBuffer, rig.renderer, rig.voiceContext, rig.mixContext, rig.effectContext, rig.sinkContext, rig.splitterContext,
+                               &performance);
+    generator.GenerateFinalMixes();
+
+    std::vector<uint32_t> open;
+    int pairs = 0;
+    for (const auto& command : rig.commandList->Commands) {
+        auto* perf = dynamic_cast<const PerformanceCommand*>(command.get());
+        if (perf == nullptr) continue;
+        if (perf->PerformanceType == PerformanceCommand::Type::Start) {
+            open.push_back(perf->PerformanceEntryAddresses_.StartTimeOffset);
+        } else {
+            REQUIRE(!open.empty());
+            CHECK_EQ(perf->PerformanceEntryAddresses_.StartTimeOffset, open.back());
+            open.pop_back();
+            pairs++;
+        }
+    }
+    CHECK(open.empty());
+    CHECK_EQ(pairs, 4);  // the final mix, its mix step, and the volume of 2 buffers
+}

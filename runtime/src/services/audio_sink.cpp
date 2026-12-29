@@ -109,7 +109,7 @@ std::shared_ptr<AudioSink> sink() {
     if (g_sink && g_sink->lost()) {
         NXLOG_W("audio", "the output device of %s is gone or another one was chosen: opening a device again", g_sink->name());
         g_sink->close();
-        g_sink = g_stand_in = std::make_shared<NullSink>();   // it paces the game while there is none
+        g_sink = g_stand_in = with_wav_dump(std::make_shared<NullSink>());   // it paces the game while there is none
         g_next_try = {};
     }
     if (!g_sink) {
@@ -201,6 +201,7 @@ private:
         using Clock = std::chrono::steady_clock;
         constexpr auto kSample = std::chrono::milliseconds(50);
         SinkStats last{};
+        std::weak_ptr<AudioSink> last_sink;
         auto window_start = Clock::now();
         uint64_t sum = 0, samples = 0;
         uint32_t qmin = UINT32_MAX, qmax = 0;
@@ -213,6 +214,14 @@ private:
             {
                 std::lock_guard<std::mutex> g(g_mu);
                 s = g_sink;
+            }
+            if (s != last_sink.lock()) {       // another sink counts from zero
+                last_sink = s;
+                last = SinkStats{};
+                window_start = Clock::now();
+                sum = samples = 0;
+                qmin = UINT32_MAX;
+                qmax = 0;
             }
             if (s) {
                 const uint32_t q = s->queued_frames();

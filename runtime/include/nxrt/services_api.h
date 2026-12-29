@@ -2,7 +2,9 @@
 // Cross-service and host-facing entry points of the service library (S3c): what one service asks of another, and what the PC
 // layers (window focus, settings UI) call to change console state. Implemented in the .cpp of the service named in each comment.
 #pragma once
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace nxrt::services {
@@ -15,6 +17,8 @@ namespace fsapi {
 uint32_t ensure_account_save(uint64_t uid_hi, uint64_t uid_lo, bool* created);
 // Size and journal size of the account save data (the values nn::fs::GetSaveDataSize reports); the fs "path not found" result when absent.
 uint32_t account_save_size(uint64_t uid_hi, uint64_t uid_lo, int64_t* size, int64_t* journal);
+// Grows both stored sizes of that save data (a smaller value changes nothing); the fs "target not found" result when there is none.
+uint32_t extend_account_save(uint64_t uid_hi, uint64_t uid_lo, int64_t size, int64_t journal);
 // A title hook over save-data file I/O. Called after every save-data IFile::Read on the bytes returned, and before every Write on a
 // private copy of the guest's bytes, so a hook can repair what is loaded and what is stored without touching the game's own buffer.
 // `path` is the path inside the save ("/bf2savefile.sav"). `written`: when the file had last been written as it was opened (posix seconds,
@@ -54,11 +58,14 @@ struct Request {
     uint32_t max_len = 0;     // characters, 0 = no limit
     uint32_t min_len = 0;
     bool password = false;
+    std::shared_ptr<std::atomic<bool>> cancelled;   // set by cancel(); null: this question can't be cancelled
 };
 void enable_prompt(bool on);
 bool prompt_enabled();
 // Posts the question and waits until the keyboard answers it. True with *text set on OK, false on cancel. Any thread but the one drawing.
 bool ask(const Request& r, std::string* text);
+// Ends the question asked (or about to be asked) with this request as cancelled: the game closed its keyboard itself.
+void cancel(const Request& r);
 // For the keyboard: the open question's id (0 = none), with *r set when there is one; answer() closes it (a stale id is ignored).
 uint64_t pending(Request* r);
 void answer(uint64_t id, bool ok, const std::string& text);

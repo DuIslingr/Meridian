@@ -51,6 +51,7 @@ NXTEST(node_id_helper_unpacks_type_and_base) {
     CHECK(NodeIdHelper::GetType(0x10000000) == NodeIdType::Voice);
     CHECK_EQ(NodeIdHelper::GetBase(0x10000000), 0);
     CHECK(NodeIdHelper::GetType(0x30000000) == NodeIdType::Sink);
+    CHECK_EQ(static_cast<int32_t>(NodeIdHelper::GetType(static_cast<int32_t>(0xF0000000u))), 0xF);
 }
 
 // Hand-derived: bit 9 is byte 1, mask 0x02. Bit 8 is byte 1, mask 0x01. Bit 31 is byte 3, mask 0x80.
@@ -162,6 +163,31 @@ NXTEST(node_states_sort_diamond) {
     CHECK_EQ(order[1], 2);
     CHECK_EQ(order[2], 1);
     CHECK_EQ(order[3], 0);
+}
+
+// A sort that stopped at a loop (1 -> 2 -> 1) leaves nothing behind for the next one: without edges the nodes finish in index order.
+NXTEST(node_states_sort_after_a_loop_starts_clean) {
+    alignas(64) uint8_t loopBuf[64] = {};
+    alignas(64) uint8_t plainBuf[64] = {};
+    alignas(64) uint8_t nodeBuf[240] = {};
+
+    EdgeMatrix loop;
+    loop.Initialize(Span<uint8_t>(loopBuf, sizeof loopBuf), 3);
+    loop.Connect(1, 2);
+    loop.Connect(2, 1);
+    EdgeMatrix plain;
+    plain.Initialize(Span<uint8_t>(plainBuf, sizeof plainBuf), 3);
+
+    NodeStates ns;
+    ns.Initialize(Span<uint8_t>(nodeBuf, sizeof nodeBuf), 3);
+    CHECK(!ns.Sort(loop));
+    CHECK(ns.Sort(plain));
+
+    Span<const int32_t> result = ns.GetTsortResult();
+    REQUIRE(result.Length == 3);
+    for (int32_t i = 0; i < 3; i++) {
+        CHECK_EQ(result[static_cast<size_t>(i)], i);
+    }
 }
 
 // Hand-derived: chain 0->1->2 finishes 2, 1, 0.

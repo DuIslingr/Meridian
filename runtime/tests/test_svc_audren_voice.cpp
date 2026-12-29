@@ -619,3 +619,29 @@ NXTEST(is_sample_offset_valid_pcm16_and_float) {
     w.end_sample_offset = 0x41;
     CHECK(!IsSampleOffsetValid(w, SampleFormat::PcmFloat));
 }
+
+// The coefficients of an ADPCM voice may be mapped after the voice was first sent. The same parameters are then tried again, and the
+// voice is heard. Once mapped, nothing is attached again.
+NXTEST(data_source_state_mapped_later_is_found) {
+    BehaviourInfo bi = MakeRev5();
+    std::vector<MemoryPoolInfo> pools(1, MemoryPoolInfo::Create(MemoryPoolInfo::LocationType::Cpu));
+    PoolMapper mapper(0, Span<MemoryPoolInfo>(pools), false);
+
+    VoiceInfo voice;
+    voice.Initialize();
+    VoiceInParameter1 p = MakeParam1();
+    p.data_source_state_address = 0x3000;
+    p.data_source_state_size = 0x20;
+
+    BehaviourParameter::ErrorInfo err{};
+    voice.UpdateParameters1(err, p, mapper, bi);
+    CHECK(err.error_code == ResultCode::InvalidAddressInfo);
+    CHECK(voice.DataSourceStateUnmapped);
+
+    AttachPool(mapper, pools);
+    p.is_new = false;
+    voice.UpdateParameters1(err, p, mapper, bi);
+    CHECK(err.error_code == ResultCode::Success);
+    CHECK(!voice.DataSourceStateUnmapped);
+    CHECK(voice.DataSourceStateAddressInfo.HasMappedMemoryPool());
+}

@@ -589,10 +589,10 @@ NXTEST(aux_resolves_send_and_return_through_pool) {
     CHECK_EQ(effect.GetWorkBuffer(1), 0x2000u);
 }
 
-// C# AuxiliaryBufferEffect.Update with the return buffer outside the pool: only the return attach fails, so BufferUnmapped stays false
-// (the send buffer attached). The error info is the return attach's: InvalidAddressInfo with extra 0x2000. The failed buffer's DSP
-// address is ForceMappedDspAddress = 0, so return_buffer_info = 0 + 0x40 = 0x40 and return_buffer_info_base = 0x80.
-NXTEST(aux_return_outside_pool_reports_error_but_stays_mapped) {
+// AuxiliaryBufferEffect.Update with the return buffer outside the pool: the return attach fails and its error is reported. The command
+// reads and writes both buffers, so the effect counts as unmapped and is skipped (the C# needs both to fail, and then uses address 0x40).
+// The next update tries again: once the buffer is inside the pool, the effect runs.
+NXTEST(aux_return_outside_pool_reports_error_and_is_skipped) {
     std::vector<MemoryPoolInfo> pools = MakeAttachedPool();
     PoolMapper mapper(0, Span<MemoryPoolInfo>(pools), false);
 
@@ -606,14 +606,22 @@ NXTEST(aux_return_outside_pool_reports_error_but_stays_mapped) {
     AuxiliaryBufferEffect effect;
     BehaviourParameter::ErrorInfo err{};
     effect.Update(err, in, mapper);
-    CHECK(!effect.BufferUnmapped);
+    CHECK(effect.BufferUnmapped);
+    CHECK(effect.ShouldSkip());
     CHECK(err.error_code == ResultCode::InvalidAddressInfo);
     uint64_t extra = err.extra_error_info;
     CHECK_EQ(extra, 0x9000u);
     uint64_t returnInfo = effect.State.return_buffer_info;
-    uint64_t returnBase = effect.State.return_buffer_info_base;
-    CHECK_EQ(returnInfo, 0x40u);
-    CHECK_EQ(returnBase, 0x80u);
+    CHECK_EQ(returnInfo, 0u);
+
+    ap.return_buffer_info_address = 0x2000;
+    in.is_new = false;
+    SetSpecific(in, ap);
+    effect.Update(err, in, mapper);
+    CHECK(!effect.BufferUnmapped);
+    CHECK(err.error_code == ResultCode::Success);
+    returnInfo = effect.State.return_buffer_info;
+    CHECK_EQ(returnInfo, 0x2040u);
 }
 
 // C# CaptureBufferEffect.Update resolves only the send buffer. [0x1000, 0x10C0) attaches: send_buffer_info = 0x1000,

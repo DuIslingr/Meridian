@@ -92,8 +92,8 @@ std::shared_ptr<AudioSink> make_xaudio2_sink();       // src/services/audio_xaud
 std::shared_ptr<AudioSink> make_paced_sink(double skew_ppm = 0.0);
 
 // A sink that forwards everything to `inner` and also writes every frame passed to write() into a 16-bit PCM WAV file at `path`.
-// The file is opened at the rate and channel count of each open(); a later open() with different parameters starts a new file
-// named <stem>.1<ext>, <stem>.2<ext>, and so on. The WAV header is patched about once per second of audio and at close().
+// The file is opened at the rate and channel count of each open(); a later open() with different parameters, or another tee with the same
+// path, starts a new file named <stem>.1<ext>, <stem>.2<ext>, and so on. The WAV header is patched about once per second of audio and at close().
 // src/services/audio_wav.cpp.
 std::shared_ptr<AudioSink> make_wav_tee(std::shared_ptr<AudioSink> inner, const std::string& path);
 

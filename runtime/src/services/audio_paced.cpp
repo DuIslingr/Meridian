@@ -80,7 +80,6 @@ public:
         s.underruns = underruns_;
         s.queued_peak_frames = static_cast<uint32_t>(peak_);
         s.queued_low_frames = low_ < 0 ? 0 : static_cast<uint32_t>(low_);
-        s.queued_peak = s.queued_peak_frames;
         s.sample_rate = rate_;
         return s;
     }

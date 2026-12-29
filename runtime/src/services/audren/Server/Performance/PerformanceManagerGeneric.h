@@ -45,6 +45,8 @@ class PerformanceManagerGeneric : public PerformanceManager {
     int32_t _entryDetailIndex = 0;
     int32_t _indexHistoryWrite = 0;
     int32_t _indexHistoryRead = 0;
+    // How many frames wait in the history: with equal indices it is either empty or full.
+    int32_t _historyCount = 0;
     uint32_t _historyFrameIndex = 0;
 
     // C# `CurrentBuffer => _buffer[.._frameSize]`
@@ -120,7 +122,7 @@ class PerformanceManagerGeneric : public PerformanceManager {
 
         int32_t nextOffset = 0;
 
-        while (_indexHistoryRead != _indexHistoryWrite) {
+        while (_historyCount > 0) {
             if (static_cast<size_t>(nextOffset) >= performanceOutput.Length) {
                 break;
             }
@@ -188,6 +190,7 @@ class PerformanceManagerGeneric : public PerformanceManager {
             outputHeader.SetEntryDetailCount(effectiveEntryDetailCount);
 
             _indexHistoryRead = (_indexHistoryRead + 1) % _availableFrameCount;
+            _historyCount--;
         }
 
         if (static_cast<size_t>(nextOffset) < performanceOutput.Length &&
@@ -237,7 +240,7 @@ class PerformanceManagerGeneric : public PerformanceManager {
         }
 
         performanceEntry.BaseMemory = CurrentBuffer().template Cast<int32_t>();
-        performanceEntry.EntryCountOffset = static_cast<uint32_t>(CurrentHeader().GetEntryCountOffset());
+        performanceEntry.EntryCountOffset = static_cast<uint32_t>(CurrentHeader().GetEntryDetailCountOffset());
 
         uint32_t baseEntryOffset = static_cast<uint32_t>(sizeof(THeader) + static_cast<size_t>(GetEntriesSize()) +
                                                          sizeof(TEntryDetail) * static_cast<size_t>(_entryDetailIndex));
@@ -266,6 +269,13 @@ class PerformanceManagerGeneric : public PerformanceManager {
             int32_t targetIndexForHistory = _indexHistoryWrite;
 
             _indexHistoryWrite = (_indexHistoryWrite + 1) % _availableFrameCount;
+
+            if (_historyCount < _availableFrameCount) {
+                _historyCount++;
+            } else {
+                // The oldest frame is written over.
+                _indexHistoryRead = _indexHistoryWrite;
+            }
 
             THeader& targetHeader = GetHeaderFromBuffer(_historyBuffer, targetIndexForHistory);
 

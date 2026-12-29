@@ -51,11 +51,14 @@ struct MemoryPoolInfo {
 
     // Check if the given CpuAddress and size are contained in the MemoryPoolInfo.
     bool Contains(uint64_t targetCpuAddress, uint64_t size) const {
-        if (CpuAddress <= targetCpuAddress && size + targetCpuAddress <= Size + CpuAddress) {
-            return true;
+        if (targetCpuAddress < CpuAddress) {
+            return false;
         }
 
-        return false;
+        // Compared as offsets, so that a huge size cannot wrap around.
+        uint64_t offset = targetCpuAddress - CpuAddress;
+
+        return offset <= Size && size <= Size - offset;
     }
 
     // Translate the given CPU address to a DSP address (0 when not contained or not mapped).

@@ -5,6 +5,7 @@
 #include "nxrt/memory.h"
 
 #ifdef _WIN32
+#include <iterator>
 #include <windows.h>
 #else
 #include "nxrt/win_compat.h"
@@ -666,9 +667,18 @@ NXTEST(write_watch_reset_protects_only_what_was_written) {
         for (size_t i = 0; i < n; ++i) pages.push_back((static_cast<uint8_t*>(out[i]) - p) / kPg);
         return pages;
     };
+    const auto matches = [&](const std::vector<size_t>& got, const std::vector<size_t>& want) {   // says which pages differ
+        if (got == want) return true;
+        std::vector<size_t> extra, missed;
+        std::set_difference(got.begin(), got.end(), want.begin(), want.end(), std::back_inserter(extra));
+        std::set_difference(want.begin(), want.end(), got.begin(), got.end(), std::back_inserter(missed));
+        std::printf("    pages reported but not written: %zu (first %zu, last %zu); written but not reported: %zu (first %zu)\n", extra.size(),
+                    extra.empty() ? 0 : extra.front(), extra.empty() ? 0 : extra.back(), missed.size(), missed.empty() ? 0 : missed.front());
+        return false;
+    };
     std::memset(p, 1, kSize);
     take();
-    CHECK(take().empty());
+    CHECK(matches(take(), {}));
     nxrt_gpu_hold(p + (32u << 20), 8u << 20);
     uint64_t n = 0, ns = 0;
     nxrt_ww_held_stats(&n, &ns);
@@ -676,17 +686,17 @@ NXTEST(write_watch_reset_protects_only_what_was_written) {
     for (size_t g : outside) p[g * kPg + 5]++;
     CHECK(nxrt_ww_page_written(p + 9 * kPg) && !nxrt_ww_page_written(p + 10 * kPg));
     CHECK(nxrt_ww_page_written(p + 9 * kPg));   // looking changes nothing
-    CHECK(take() == outside);
+    CHECK(matches(take(), outside));
     nxrt_ww_held_stats(&n, &ns);
     CHECK_EQ(n, uint64_t{0});                  // the import's pages were left alone
     CHECK(!nxrt_ww_page_written(p + 9 * kPg));
-    CHECK(take().empty());
+    CHECK(matches(take(), {}));
     const std::vector<size_t> inside = {8191, 8192, 9000, 9002, 10239, 10240};
     for (size_t g : inside) p[g * kPg]++;
-    CHECK(take() == inside);
+    CHECK(matches(take(), inside));
     nxrt_ww_held_stats(&n, &ns);
     CHECK(n > 0);
-    CHECK(take().empty());
+    CHECK(matches(take(), {}));
     // More written pages than the caller has room for: the rest comes with the next calls, each page once.
     for (size_t g = 0; g < 3000; ++g) p[g * 2 * kPg]++;
     size_t got = 0;

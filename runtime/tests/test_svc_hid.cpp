@@ -3,12 +3,16 @@
 // Every request byte and every shared-memory offset in this file is written out by hand from the Ryujinx struct layouts
 // (refs ryubing Types/SharedMemory: SharedMemory.cs, Common/RingLifo.cs, Npad/NpadInternalState.cs, Npad/NpadCommonState.cs,
 // TouchScreen/*.cs) and from the Switchbrew "HID services" argument tables. None of them is read from the service's own code.
+#include <chrono>
 #include <cstring>
 #include <memory>
+#include <thread>
+#include <vector>
 
 #include "../src/services/hid_shm.h"
 #include "nxrt/config.h"
 #include "nxrt/input_source.h"
+#include "nxrt/jc2_mouse.h"
 #include "svc_test_util.h"
 
 NXTEST_GROUP(svc_hid)
@@ -321,4 +325,183 @@ NXTEST(hid_capture_button_assignment) {
     REQUIRE(open_hid(h));
     CHECK_EQ(h.service.call(135, nxsvc::Args().with_pid().u32(1).align(8).u64(kAruid).u64(1)).result, 0u);
     CHECK_EQ(h.service.call(136, nxsvc::Args().with_pid().u64(kAruid)).result, 0u);
+}
+
+// PermitVibration (204) with false: the pad is stopped, and later values are kept but not sent.
+NXTEST(hid_vibration_not_permitted) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    VibrationSinkGuard guard;
+    VibrationSeen seen;
+    hid::set_vibration_sink(&record_vibration, &seen);
+    Hid h;
+    REQUIRE(open_hid(h));
+    const uint32_t handle = 0x3;
+    const float value[4] = {0.5f, 160.0f, 0.25f, 320.0f};
+    auto send = [&] {
+        CHECK(h.service.call(201, nxsvc::Args().with_pid().u32(handle).bytes(value, sizeof value).align(8).u64(kAruid)).ok());
+        for (uint32_t cmd : {206u, 214u})
+            CHECK(h.service.call(cmd, nxsvc::Args().u64(kAruid).u64(2).buf_a(&handle, sizeof handle).buf_a(value, sizeof value)).ok());
+    };
+    send();
+    CHECK_EQ(seen.calls, 3);
+    REQUIRE(h.service.call(204, nxsvc::Args().u8(0)).ok());
+    CHECK_EQ(seen.calls, 4);
+    CHECK_EQ(seen.v.amp_low, 0.0f);
+    CHECK_EQ(seen.v.amp_high, 0.0f);
+    send();
+    CHECK_EQ(seen.calls, 4);
+    REQUIRE(h.service.call(204, nxsvc::Args().u8(1)).ok());
+    CHECK_EQ(seen.calls, 4);
+    send();
+    CHECK_EQ(seen.calls, 7);
+    CHECK_EQ(seen.v.amp_low, 0.5f);
+}
+
+// What a game sets for a six-axis sensor handle is what it reads back; another handle and a reset one answer zeros.
+NXTEST(hid_six_axis_settings_are_kept) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    Hid h;
+    REQUIRE(open_hid(h));
+    const uint32_t a = 0x10003, b = 0x20003;
+    auto read = [&](uint32_t cmd, uint32_t handle) { return h.service.call(cmd, nxsvc::Args().with_pid().u32(handle).align(8).u64(kAruid)); };
+    for (uint32_t cmd : {70u, 73u}) {                    // two floats
+        CHECK_EQ(read(cmd + 1, a).get<uint64_t>(0), 0ull);
+        REQUIRE(h.service.call(cmd, nxsvc::Args().with_pid().u32(a).f32(0.75f).f32(0.5f).align(8).u64(kAruid)).ok());
+        CHECK_EQ(read(cmd + 1, a).get<float>(0), 0.75f);
+        CHECK_EQ(read(cmd + 1, a).get<float>(4), 0.5f);
+        CHECK_EQ(read(cmd + 1, b).get<uint64_t>(0), 0ull);
+    }
+    for (uint32_t cmd : {76u, 79u}) {                    // a mode
+        REQUIRE(h.service.call(cmd, nxsvc::Args().with_pid().u32(a).u32(cmd).align(8).u64(kAruid)).ok());
+        CHECK_EQ(read(cmd + 1, a).get<uint32_t>(0), cmd);
+        CHECK_EQ(read(cmd + 1, b).get<uint32_t>(0), 0u);
+    }
+    REQUIRE(read(81, a).ok());                           // ResetGyroscopeZeroDriftMode leaves the rest alone
+    CHECK_EQ(read(80, a).get<uint32_t>(0), 0u);
+    CHECK_EQ(read(77, a).get<uint32_t>(0), 76u);
+    CHECK_EQ(read(71, a).get<float>(0), 0.75f);
+}
+
+// SetNpadCommunicationMode (1000): the aruid, then the mode.
+NXTEST(hid_communication_mode) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    Hid h;
+    REQUIRE(open_hid(h));
+    REQUIRE(h.service.call(1000, nxsvc::Args().with_pid().u64(kAruid).i64(2)).ok());
+    CHECK_EQ(h.service.call(1001).get<int64_t>(0), 2ll);
+}
+
+// GetMouseState (3150) answers the last sample, and zeros without a mouse.
+NXTEST(hid_mouse_state) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    SourceGuard guard;
+    auto src = std::make_shared<hid::ManualInputSource>();
+    hid::set_input_source(src);
+    Hid h;
+    REQUIRE(open_hid(h));
+    hid::InputSnapshot s = src->get();
+    s.mouse.x = 300;
+    s.mouse.y = 200;
+    s.mouse.buttons = 1;
+    s.mouse.connected = true;
+    src->set(s);
+    services::hid_sample_once();
+    nxsvc::Reply r = h.service.call(3150, nxsvc::Args().u64(kAruid).pad(12));
+    REQUIRE(r.ok());
+    CHECK_EQ(r.get<int32_t>(0x8), 300);
+    CHECK_EQ(r.get<int32_t>(0xC), 200);
+    CHECK_EQ(r.get<uint32_t>(0x20), 1u);
+    CHECK_EQ(r.get<uint32_t>(0x24), 2u);                 // connected
+    s.mouse.connected = false;
+    src->set(s);
+    services::hid_sample_once();
+    r = h.service.call(3150, nxsvc::Args().u64(kAruid).pad(12));
+    REQUIRE(r.ok());
+    CHECK_EQ(r.get<int32_t>(0x8), 0);
+    CHECK_EQ(r.get<uint32_t>(0x24), 0u);
+}
+
+// The time in a motion sample: the real one when a sample is a little late, one step (5 ms) after a pause.
+NXTEST(hid_motion_sample_time) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    Hid h;
+    REQUIRE(open_hid(h));
+    REQUIRE(activate_npad(h, kTagFullKey));
+    constexpr uint64_t kSixAxisLifo = 0x1758, kSixAxisStorage = 0x68;   // Ryujinx NpadInternalState.FullKeySixAxisSensor
+    auto delta = [&] { return rd64(latest_entry(h.shm + kNpads + kSixAxisLifo, kSixAxisStorage), 8); };
+    using Clock = std::chrono::steady_clock;
+    services::hid_sample_once();
+    CHECK_EQ(delta(), 5000000ull);
+    bool late = false;
+    for (int i = 0; i < 20 && !late; ++i) {              // again when this machine was too slow for a short gap
+        services::hid_sample_once();
+        const Clock::time_point after = Clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(9));
+        const uint64_t least = static_cast<uint64_t>(std::chrono::nanoseconds(Clock::now() - after).count());
+        services::hid_sample_once();
+        if (least > 15000000ull || delta() == 5000000ull) continue;
+        late = true;
+        CHECK(delta() >= least && delta() <= 20000000ull);
+    }
+    CHECK(late);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    services::hid_sample_once();
+    CHECK_EQ(delta(), 5000000ull);
+}
+
+namespace {
+struct MouseModeGuard {
+    hid::Jc2MouseMode was = hid::jc2_mouse_mode();
+    ~MouseModeGuard() { hid::jc2_mouse_set_mode(was); }
+};
+}  // namespace
+
+// The Joy-Con 2 mouse: a wheel turned while the camera holds the mouse is not mouse use later, and a second InitializeNmouse without a
+// usable block leaves no device behind.
+NXTEST(hid_nmouse_wheel_and_second_setup) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    MouseModeGuard mode;
+    hid::jc2_mouse_set_mode(hid::Jc2MouseMode::On);
+    SourceGuard guard;
+    hid::set_input_source(std::make_shared<hid::ManualInputSource>());
+    Hid h;
+    REQUIRE(open_hid(h));
+    alignas(0x1000) static uint8_t block[0xC000];
+    auto tm = std::make_shared<kernel::KTransferMemory>();
+    tm->addr = reinterpret_cast<uint64_t>(block);
+    tm->size = sizeof block;
+    const uint32_t th = kernel::handle_add(tm);
+    auto args = [] { return nxsvc::Args().u32(0).i32(1920).i32(1080).u32(1).u64(kAruid).u64(sizeof block); };
+    REQUIRE(h.service.call(3139, args().hcopy(th)).ok());
+    const uint8_t* ring = block + 0x220;                 // the first device's ring, 0x78 bytes per entry
+    auto attributes = [&] { return rd32(latest_entry(ring, 0x78), 8 + 0x2C); };
+    hid::HostMouse m;
+    m.u = m.v = 0.5f;
+    m.focused = true;
+    m.captured = true;
+    m.wheel_y = 3;
+    hid::jc2_mouse_feed(m);
+    services::hid_sample_once();
+    CHECK_EQ(attributes(), 0u);
+    m.captured = false;
+    m.wheel_y = 0;
+    hid::jc2_mouse_feed(m);
+    CHECK(hid::jc2_mouse_active());
+    services::hid_sample_once();
+    CHECK_EQ(attributes(), 0u);
+    m.wheel_y = 1;
+    hid::jc2_mouse_feed(m);
+    services::hid_sample_once();
+    CHECK(attributes() != 0);
+    CHECK_EQ(rd32s(latest_entry(ring, 0x78), 8 + 0x30), 120);
+
+    REQUIRE(h.service.call(3139, args()).ok());          // no transfer memory
+    CHECK(!hid::jc2_mouse_active());
+    kernel::handle_close(th);
 }

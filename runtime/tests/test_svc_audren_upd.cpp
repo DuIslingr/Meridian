@@ -534,3 +534,56 @@ NXTEST(declared_total_mismatch_fails_consumed_check) {
     std::vector<uint8_t> output(0x400, 0);
     CHECK_EQ(RunAll(state, input, output), ResultCode::InvalidUpdateInfo);
 }
+
+// A voice in use needs 1 to 6 channels, or voice states that were never set are used. A voice that is not in use may hold anything.
+NXTEST(voice_channel_count_is_checked_for_used_voices_only) {
+    const size_t voice0 = 0x40 + 0x10 + 0x40 + 0xE0;
+    const size_t voice1 = voice0 + sizeof(VoiceInParameter1);
+
+    auto update = [&](size_t voice, uint32_t channels) {
+        RendererState state;
+        std::vector<uint8_t> input = BuildInput(DefaultHeader(), kRevision);
+        reinterpret_cast<VoiceInParameter1*>(input.data() + voice)->channel_count = channels;
+        std::vector<uint8_t> output(0x400, 0);
+        return RunAll(state, input, output);
+    };
+    CHECK_EQ(update(voice0, 0), ResultCode::InvalidUpdateInfo);
+    CHECK_EQ(update(voice0, 7), ResultCode::InvalidUpdateInfo);
+    CHECK_EQ(update(voice0, 6), ResultCode::Success);
+    CHECK_EQ(update(voice1, 0), ResultCode::Success);
+    CHECK_EQ(update(voice1, 0xFFFFFFFF), ResultCode::Success);
+}
+
+// Two mixes: ids 0 and 1. A used mix cannot send to mix 2; an unused one may hold any value.
+NXTEST(mix_destination_past_the_last_mix_is_rejected) {
+    const size_t mix1 = 0x40 + 0x10 + 0x40 + 0xE0 + 0x2E0 + 0xC0 + sizeof(MixInParameterDirtyOnlyUpdate) + sizeof(MixParameter);
+
+    auto update = [&](int32_t destination, bool used) {
+        RendererState state;
+        std::vector<uint8_t> input = BuildInput(DefaultHeader(), kRevision);
+        MixParameter* mix = reinterpret_cast<MixParameter*>(input.data() + mix1);
+        mix->destination_mix_id = destination;
+        mix->is_used = used;
+        std::vector<uint8_t> output(0x400, 0);
+        return RunAll(state, input, output);
+    };
+    CHECK_EQ(update(0, true), ResultCode::Success);
+    CHECK_EQ(update(2, true), ResultCode::InvalidUpdateInfo);
+    CHECK_EQ(update(2, false), ResultCode::Success);
+    CHECK_EQ(update(Constants::UnusedMixId, true), ResultCode::Success);
+}
+
+// The final mix changes from 2 to 4 buffers and nothing else does: mix 1 has to move behind them.
+NXTEST(mix_buffer_count_change_moves_the_mixes_behind_it) {
+    const size_t mix0 = 0x40 + 0x10 + 0x40 + 0xE0 + 0x2E0 + 0xC0 + sizeof(MixInParameterDirtyOnlyUpdate);
+
+    RendererState state;
+    std::vector<uint8_t> input = BuildInput(DefaultHeader(), kRevision);
+    std::vector<uint8_t> output(0x400, 0);
+    CHECK_EQ(RunAll(state, input, output), ResultCode::Success);
+    CHECK_EQ(state.mixContext.GetState(1).BufferOffset, 2u);
+
+    reinterpret_cast<MixParameter*>(input.data() + mix0)->buffer_count = 4;
+    CHECK_EQ(RunAll(state, input, output), ResultCode::Success);
+    CHECK_EQ(state.mixContext.GetState(1).BufferOffset, 4u);
+}

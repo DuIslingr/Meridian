@@ -482,3 +482,40 @@ NXTEST(voices_are_dropped_only_when_the_host_dsp_is_behind) {
     CHECK(!AudioRenderSystem::MayDropVoices(true, false));    // the console estimate alone must not mute a voice
     CHECK(AudioRenderSystem::MayDropVoices(true, true));      // both: shed voices as the guest intends
 }
+
+// A second renderer that cannot be opened gives back its own session, not the one of the renderer that runs.
+NXTEST(failed_open_leaves_the_running_renderer_alone) {
+    nxrt::audio::set_sink(std::make_shared<nxrt::audio::NullSink>());
+
+    CountingEvent events[4];
+    std::vector<IWritableEvent*> eventPointers = {&events[0], &events[1], &events[2], &events[3]};
+    HostAudioDeviceDriver driver;
+    AudioRendererManager manager;
+    manager.Initialize(eventPointers, &driver);
+
+    AudioRendererConfiguration config{};
+    config.sample_rate = 48000;
+    config.sample_count = 240;
+    config.mix_buffer_count = 4;
+    config.sub_mix_buffer_count = 1;
+    config.voice_count = kVoiceCount;
+    config.sink_count = kSinkCount;
+    config.rendering_device = server::AudioRendererRenderingDevice::Dsp;
+    config.execution_mode = server::AudioRendererExecutionMode::Auto;
+    config.revision = kRevision10;
+    const uint64_t size = AudioRendererManager::GetWorkBufferSize(config);
+
+    std::unique_ptr<AudioRenderSystem> first, failed, third;
+    REQUIRE(manager.OpenAudioRenderer(first, config, 0, GuestBase(), size, 0x1234) == ResultCode::Success);
+
+    CHECK(manager.OpenAudioRenderer(failed, config, 0, GuestBase(), 0x1000, 0x1234) == ResultCode::WorkBufferTooSmall);
+    CHECK(failed == nullptr);
+
+    REQUIRE(manager.OpenAudioRenderer(third, config, 0, GuestBase(), size, 0x1234) == ResultCode::Success);
+    CHECK(third->GetSessionId() != first->GetSessionId());
+
+    third.reset();
+    first.reset();
+    manager.Dispose();
+    nxrt::audio::set_sink(nullptr);
+}

@@ -209,6 +209,51 @@ NXTEST(entry_addresses_point_at_fields) {
     d.SetProcessingTime(1'500'000);     // 1500 us end, minus 500 us start = 1000 us
     CHECK_EQ(I32At(buf, 124), 500);
     CHECK_EQ(I32At(buf, 128), 1000);
+
+    // It counts as a detail (offset 8), not as an entry (offset 4).
+    CHECK_EQ(d.EntryCountOffset, uint32_t{8});
+    d.IncrementEntryCount();
+    CHECK_EQ(I32At(buf, 4), 1);
+    CHECK_EQ(I32At(buf, 8), 1);
+}
+
+// The history hands out every frame it holds: one frame in a history of one, and a history that is exactly full. When more frames come
+// than fit, the oldest ones are lost.
+NXTEST(copy_histories_when_the_history_is_full) {
+    auto cfg = MakeConfig(1, 0, 0, 1);
+    std::vector<uint8_t> out(4096, 0);
+
+    auto tap = [](PerformanceManager& manager) {
+        PerformanceEntryAddresses e;
+        CHECK(manager.GetNextEntry(e, PerformanceEntryType::Voice, 5));
+        e.SetStartTime(1'000'000);
+        e.SetProcessingTime(3'000'000);
+        e.IncrementEntryCount();
+        manager.TapFrame(false, 0, 0);
+    };
+
+    {
+        std::vector<uint8_t> buf(2 * kFrameV2, 0);
+        std::unique_ptr<PerformanceManager> mgr = PerformanceManager::Create(Span<uint8_t>(buf), cfg, FakeBehaviourInfo{2});
+        REQUIRE(mgr != nullptr);
+        CHECK_EQ(mgr->CopyHistories(Span<uint8_t>(out)), uint32_t{0});
+        tap(*mgr);
+        CHECK_EQ(mgr->CopyHistories(Span<uint8_t>(out)), uint32_t{72});  // header 48 + entry 24
+        CHECK_EQ(mgr->CopyHistories(Span<uint8_t>(out)), uint32_t{0});
+    }
+    {
+        std::vector<uint8_t> buf(4 * kFrameV2, 0);
+        std::unique_ptr<PerformanceManager> mgr = PerformanceManager::Create(Span<uint8_t>(buf), cfg, FakeBehaviourInfo{2});
+        REQUIRE(mgr != nullptr);
+        for (int i = 0; i < 3; i++) tap(*mgr);
+        CHECK_EQ(mgr->CopyHistories(Span<uint8_t>(out)), uint32_t{3 * 72});
+        CHECK_EQ(At<PerformanceFrameHeaderVersion2>(out, 0).Index, uint32_t{0});
+
+        for (int i = 0; i < 5; i++) tap(*mgr);  // frames 3 to 7, 3 and 4 are written over
+        CHECK_EQ(mgr->CopyHistories(Span<uint8_t>(out)), uint32_t{3 * 72});
+        CHECK_EQ(At<PerformanceFrameHeaderVersion2>(out, 0).Index, uint32_t{5});
+        CHECK_EQ(At<PerformanceFrameHeaderVersion2>(out, 144).Index, uint32_t{7});
+    }
 }
 
 NXTEST(copy_histories_filters_and_fills_header) {
@@ -227,12 +272,12 @@ NXTEST(copy_histories_filters_and_fills_header) {
     CHECK(mgr->GetNextEntry(e1, PerformanceEntryType::SubMix, 6));
     e1.IncrementEntryCount();
 
-    // Detail 0: start 500 us, processing 1000 us. Ryujinx never increments EntryDetailCount, so the test sets it to 1 directly.
+    // Detail 0: start 500 us, processing 1000 us.
     PerformanceEntryAddresses d0;
     CHECK(mgr->GetNextEntry(d0, PerformanceDetailType::Mix, PerformanceEntryType::SubMix, 7));
     d0.SetStartTime(500'000);
     d0.SetProcessingTime(1'500'000);
-    reinterpret_cast<PerformanceFrameHeaderVersion2*>(buf.data())->SetEntryDetailCount(1);
+    d0.IncrementEntryCount();
 
     mgr->TapFrame(true, 2, 0x1234);
 

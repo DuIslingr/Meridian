@@ -323,7 +323,15 @@ class AudioRendererManager {
         {
             std::lock_guard<std::mutex> guard(_audioProcessorLock);
 
-            if (_isRunning.load() && !HasAnyActiveRendererLocked()) {
+            bool hasAnyActiveRenderer;
+
+            {
+                // Not held for StopLocked, which waits for the worker thread.
+                std::lock_guard<std::mutex> sessionGuard(_sessionLock);
+                hasAnyActiveRenderer = HasAnyActiveRendererLocked();
+            }
+
+            if (_isRunning.load() && !hasAnyActiveRenderer) {
                 StopLocked();
             }
         }

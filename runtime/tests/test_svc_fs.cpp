@@ -5,6 +5,8 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <unistd.h>
+
 #include "nxrt/win_compat.h"
 #endif
 
@@ -442,6 +444,62 @@ NXTEST(save_delete_by_attribute) {
     CHECK(s.call(28, args).ok());
     CHECK_EQ(open_save(s, a).result, kTargetNotFound);
     CHECK_EQ(s.call(28, args).result, kTargetNotFound);
+}
+
+#ifndef _WIN32
+// A save that can't be deleted whole is still there, .meta and all; the same call works once it can.
+NXTEST(save_delete_that_fails_keeps_the_save) {
+    if (geteuid() == 0) return;     // root deletes everything
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 7, 8);
+    CHECK(create_save(s, a, 1 << 20, 1 << 18).ok());
+    const stdfs::path root = f.save / "account" / "07000000000000000800000000000000";
+    stdfs::create_directories(root / "held");
+    Fixture::write(root / "held" / "x", "x");
+    stdfs::permissions(root / "held", stdfs::perms::owner_read | stdfs::perms::owner_exec);
+    Args args;
+    args.u8(1).pad(7).bytes(a.data(), a.size());
+    CHECK(!s.call(28, args).ok());
+    CHECK(stdfs::exists(root.string() + ".meta"));
+    CHECK(open_save(s, a).ok());
+    stdfs::permissions(root / "held", stdfs::perms::owner_all);
+    CHECK(s.call(28, args).ok());
+    CHECK(!stdfs::exists(root));
+    CHECK_EQ(open_save(s, a).result, kTargetNotFound);
+}
+#endif
+
+// ExtendSaveDataFileSystem: kept in the .meta, never smaller, and told by a file system that was open before.
+NXTEST(save_extend_reaches_the_open_save) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 1, 2);
+    CHECK(create_save(s, a, 1 << 20, 1 << 18).ok());
+    Session fsys = s.sub(open_save(s, a));
+    REQUIRE(fsys.valid());
+    CHECK_EQ(fs_call_path(fsys, 12, "/").get<int64_t>(0), 1ll << 20);          // GetTotalSpaceSize
+    CHECK_EQ(nxrt::services::fsapi::extend_account_save(1, 2, 2 << 20, 1 << 10), 0u);
+    CHECK_EQ(fs_call_path(fsys, 12, "/").get<int64_t>(0), 2ll << 20);
+    CHECK_EQ(nxrt::services::fsapi::extend_account_save(1, 2, 1 << 10, 1 << 19), 0u);
+    int64_t size = 0, journal = 0;
+    CHECK_EQ(nxrt::services::fsapi::account_save_size(1, 2, &size, &journal), 0u);
+    CHECK_EQ(size, 2ll << 20);
+    CHECK_EQ(journal, 1ll << 19);
+    CHECK_EQ(nxrt::services::fsapi::extend_account_save(3, 4, 2 << 20, 1 << 10), kTargetNotFound);
+}
+
+NXTEST(save_info_reader_for_cache_storage_only) {
+    Fixture f;
+    Session s = open_fsp();
+    CHECK(create_save(s, attr(1, 0xAA, 0xBB), 4 << 20, 1 << 20).ok());
+    CHECK(create_save(s, attr(5, 0, 0, 2), 1 << 20, 1 << 18).ok());
+    Session rd = s.sub(s.call(62));          // OpenSaveDataInfoReaderOnlyCacheStorage
+    REQUIRE(rd.valid());
+    std::vector<uint8_t> infos(0x60 * 4, 0);
+    Reply r = rd.call(0, Args().buf_b(infos.data(), infos.size()));
+    CHECK_EQ(r.get<int64_t>(0), 1);
+    CHECK_EQ(infos[9], 5u);                   // type: cache
 }
 
 // Temporary storage starts empty in every run, whatever an earlier one left; within a run it stays.

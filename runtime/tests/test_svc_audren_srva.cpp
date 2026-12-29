@@ -219,6 +219,8 @@ NXTEST(memory_pool_info_contains_and_translate) {
     CHECK(p.Contains(0x4FFF, 1));
     CHECK(!p.Contains(0x4F00, 0x200));  // ends at 0x5100 > 0x5000
     CHECK(!p.Contains(0xFFF, 1));
+    CHECK(!p.Contains(0x2000, ~0ull - 0x1000));  // address + size wraps around
+    CHECK(p.Contains(0x5000, 0));
     CHECK_EQ(p.Translate(0x2000, 0x100), 0x2000u);  // 0x1000 + (0x2000 - 0x1000)
     CHECK_EQ(p.Translate(0x6000, 1), 0u);
     p.DspAddress = 0;

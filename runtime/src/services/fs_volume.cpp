@@ -164,6 +164,25 @@ void move_over(const stdfs::path& from, const stdfs::path& to, std::error_code& 
 #endif
 }
 
+// Deletes a file or a folder of the work layer. Not being there is no error. The same wait as in move_over: another program may hold it.
+void remove_staged(const stdfs::path& p, bool tree, std::error_code& ec) {
+    const auto once = [&] {
+        ec.clear();
+        if (tree) stdfs::remove_all(p, ec);
+        else stdfs::remove(p, ec);
+    };
+    once();
+#ifdef _WIN32
+    for (int tries = 0; ec && tries < 40; ++tries) {        // 2 seconds
+        const int e = ec.value();
+        if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION && e != ERROR_USER_MAPPED_FILE) break;
+        Sleep(50);
+        once();
+    }
+#endif
+    if (ec) NXLOG_E("fs", "deleting %s failed: %s", to_u8(p).c_str(), ec.message().c_str());
+}
+
 // Names (new files, renames, deletions) are on disk once their folder is (Linux; NTFS keeps its own order). False only when the disk could
 // not take it: some network and virtual drives have no such call for a folder.
 bool sync_folder(const stdfs::path& dir) {
@@ -513,13 +532,19 @@ struct Volume::Impl {
         if (!committed_visible(path)) return rc::kPathNotFound;
         if (const uint32_t r = ensure_parents(path)) return r;
         stdfs::copy_file(cpath(path), wpath(path), stdfs::copy_options::overwrite_existing, ec);
-        return ec ? rc::kGenericFailure : 0;
+        if (!ec) return 0;
+        // A copy that stopped half way (a full disk) must not stay: it would hide the committed file, and the next commit would put it
+        // over that file.
+        NXLOG_E("fs", "copying %s to change it failed: %s", path.c_str(), ec.message().c_str());
+        std::error_code rm;
+        stdfs::remove(wpath(path), rm);
+        return rc::kGenericFailure;
     }
 
     // Copies the visible committed subtree under `path` into the work layer (before a directory rename).
     uint32_t materialize_tree(const std::string& path) {
         std::vector<DirItem> items;
-        if (const uint32_t r = list(path, &items)) return r;
+        if (const uint32_t r = list_all(path, &items)) return r;
         std::error_code ec;
         stdfs::create_directories(wpath(path), ec);
         for (const DirItem& it : items) {
@@ -533,7 +558,8 @@ struct Volume::Impl {
         return 0;
     }
 
-    uint32_t list(const std::string& path, std::vector<DirItem>* out) {
+    // `partial`: set when a folder could not be read to its end, so `out` may lack entries.
+    uint32_t list(const std::string& path, std::vector<DirItem>* out, bool* partial = nullptr) {
         const Found f = lookup(path);
         if (!f.exists || !f.is_dir) return rc::kPathNotFound;
         std::map<std::string, DirItem> m;
@@ -550,6 +576,11 @@ struct Volume::Impl {
                 if (committed && m.count(d.name)) continue;
                 m[d.name] = d;
             }
+            if (ec) {
+                NXLOG_E("fs", "reading the folder %s failed: %s", to_u8(dir).c_str(), ec.message().c_str());
+                if (partial) *partial = true;
+                ec.clear();
+            }
         };
         if (stdfs::exists(wpath(path), ec)) scan(wpath(path), false);
         if (journal && committed_visible(path)) scan(cpath(path), true);
@@ -557,6 +588,14 @@ struct Volume::Impl {
         for (auto& kv : m) out->push_back(kv.second);
         std::sort(out->begin(), out->end(), [](const DirItem& a, const DirItem& b) { return a.name < b.name; });
         return 0;
+    }
+
+    // The list for a step that deletes or moves what it names: a folder that can't be read to its end is a failure there, since the
+    // entries it did not show would be lost.
+    uint32_t list_all(const std::string& path, std::vector<DirItem>* out) {
+        bool partial = false;
+        if (const uint32_t r = list(path, out, &partial)) return r;
+        return partial ? rc::kGenericFailure : 0;
     }
 
     uint64_t used(const std::string& path) {
@@ -674,7 +713,10 @@ uint32_t Volume::create_file(const std::string& path, int64_t size) {
         if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) r = rc::kGenericFailure;
     }
     CloseHandle(h);
-    p_->tomb.erase(path);   // harmless when absent; a re-created path is served from the work layer
+    // Harmless when absent; a re-created path is served from the work layer. A deleted folder keeps its deletion: the commit can't move a
+    // file over a folder that is still there.
+    std::error_code ec;
+    if (!stdfs::is_directory(p_->cpath(path), ec)) p_->tomb.erase(path);
     return r;
 }
 
@@ -684,7 +726,8 @@ uint32_t Volume::delete_file(const std::string& path) {
     const Impl::Found f = p_->lookup(path);
     if (!f.exists || f.is_dir) return rc::kPathNotFound;
     std::error_code ec;
-    stdfs::remove(p_->wpath(path), ec);
+    remove_staged(p_->wpath(path), false, ec);
+    if (ec) return rc::kGenericFailure;
     if (p_->committed_visible(path)) p_->tomb.insert(path);
     return 0;
 }
@@ -705,10 +748,11 @@ uint32_t Volume::delete_dir(const std::string& path) {
     const Impl::Found f = p_->lookup(path);
     if (path == "/" || !f.exists || !f.is_dir) return rc::kPathNotFound;
     std::vector<DirItem> items;
-    p_->list(path, &items);
+    if (const uint32_t r = p_->list_all(path, &items)) return r;
     if (!items.empty()) return rc::kDirectoryNotEmpty;
     std::error_code ec;
-    stdfs::remove(p_->wpath(path), ec);
+    remove_staged(p_->wpath(path), false, ec);
+    if (ec) return rc::kGenericFailure;
     if (p_->committed_visible(path)) p_->tomb.insert(path);
     return 0;
 }
@@ -719,7 +763,8 @@ uint32_t Volume::delete_dir_recursive(const std::string& path) {
     const Impl::Found f = p_->lookup(path);
     if (path == "/" || !f.exists || !f.is_dir) return rc::kPathNotFound;
     std::error_code ec;
-    stdfs::remove_all(p_->wpath(path), ec);
+    remove_staged(p_->wpath(path), true, ec);
+    if (ec) return rc::kGenericFailure;
     if (p_->committed_visible(path)) p_->tomb.insert(path);
     // work-layer tombstones below a re-created directory no longer apply
     for (auto it = p_->tomb.begin(); it != p_->tomb.end();)
@@ -732,7 +777,7 @@ uint32_t Volume::clean_dir_recursive(const std::string& path) {
     std::vector<DirItem> items;
     {
         std::lock_guard<std::mutex> lk(p_->mu);
-        if (const uint32_t r = p_->list(path, &items)) return r;
+        if (const uint32_t r = p_->list_all(path, &items)) return r;
     }
     for (const DirItem& it : items) {
         const std::string child = (path == "/" ? "" : path) + "/" + it.name;

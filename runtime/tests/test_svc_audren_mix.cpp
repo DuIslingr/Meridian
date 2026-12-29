@@ -574,9 +574,10 @@ NXTEST(mix_context_sort_without_splitters_keeps_index_order) {
     MixContext context;
     context.Initialize(Span<int32_t>(sorted), Span<MixInfo>(mixes), Span<uint8_t>(nodeStatesWork), Span<uint8_t>(edgeWork));
 
-    // Set directly (no Update call): the mix id and the buffer count are what Sort reads.
+    // Set directly (no Update call): the mix id, the used flag and the buffer count are what Sort reads.
     for (int32_t i = 0; i < 3; i++) {
         mixes[static_cast<size_t>(i)].MixId = i;
+        mixes[static_cast<size_t>(i)].IsUsed = true;
     }
     mixes[0].BufferCount = 2;
     mixes[1].BufferCount = 3;
@@ -635,6 +636,113 @@ NXTEST(mix_context_distance_sort_orders_by_distance) {
     CHECK_EQ(context.GetState(1).DistanceFromFinalMix, 0u);
     CHECK_EQ(context.GetState(2).DistanceFromFinalMix, 1u);
     CHECK_EQ(context.GetState(0).DistanceFromFinalMix, MixInfo::InvalidDistanceFromFinalMix);
+}
+
+// A longer chain with the sources out of index order: 2 -> 4 -> 3 -> 1 -> 0 (final). Every mix must come before the one it sends to, or
+// its sound arrives a frame late. Distances: mix 1: 0, mix 2: 3 hops before it reaches mix 1, mix 3: 1, mix 4: 2.
+NXTEST(mix_context_distance_counts_every_hop) {
+    BehaviourInfo behaviour = MakeBehaviour(BehaviourInfo::Revision1);
+    SplitterContext splitters;
+
+    std::vector<std::vector<int32_t>> effectOrders(5, std::vector<int32_t>(2, 0));
+    std::vector<MixInfo> mixes;
+    for (auto& order : effectOrders) {
+        mixes.emplace_back(Span<int32_t>(order), behaviour);
+    }
+    std::vector<int32_t> sorted(5, 0);
+    MixContext context;
+    context.Initialize(Span<int32_t>(sorted), Span<MixInfo>(mixes), Span<uint8_t>(), Span<uint8_t>());
+
+    NoEffects effects;
+    const int32_t destinations[5] = {Constants::UnusedMixId, 0, 4, 1, 3};
+    for (int32_t i = 0; i < 5; i++) {
+        mixes[static_cast<size_t>(i)].Update(context.EdgeMatrix, MakeMix(i, 2, destinations[i], Constants::UnusedSplitterId), effects, splitters, behaviour);
+    }
+
+    context.Sort();
+
+    const int32_t expected[5] = {0, 2, 4, 3, 1};
+    for (int32_t i = 0; i < 5; i++) {
+        CHECK_EQ(context.GetSortedState(i).MixId, expected[i]);
+    }
+    CHECK_EQ(context.GetState(2).DistanceFromFinalMix, 3u);
+}
+
+// A mix that was switched off keeps nothing: the offsets of the used mixes follow each other, as in the check of the total count.
+NXTEST(mix_context_unused_mix_takes_no_buffers) {
+    BehaviourInfo behaviour = MakeBehaviour(BehaviourInfo::Revision5);
+
+    std::vector<std::vector<int32_t>> effectOrders(3, std::vector<int32_t>(2, 0));
+    std::vector<MixInfo> mixes;
+    for (auto& order : effectOrders) {
+        mixes.emplace_back(Span<int32_t>(order), behaviour);
+    }
+    std::vector<int32_t> sorted(3, 0);
+    MixContext context;
+    context.Initialize(Span<int32_t>(sorted), Span<MixInfo>(mixes), Span<uint8_t>(), Span<uint8_t>());
+
+    for (int32_t i = 0; i < 3; i++) {
+        MixInfo& mix = mixes[static_cast<size_t>(i)];
+        mix.MixId = i;
+        mix.IsUsed = true;
+        mix.BufferCount = 2;
+        mix.DestinationMixId = i == 0 ? Constants::UnusedMixId : 0;
+    }
+    context.Sort();
+    CHECK_EQ(context.GetState(2).BufferOffset, 4u);
+
+    mixes[1].IsUsed = false;
+    context.Sort();
+    CHECK_EQ(context.GetState(2).BufferOffset, 2u);
+    CHECK_EQ(context.GetState(1).BufferCount, 0u);  // a voice still sent to it writes nothing
+}
+
+// An effect whose processing order is one past the end of the array is left out. The memory behind the array and the other effects of
+// the mix stay as they are.
+NXTEST(mix_info_effect_order_one_past_the_end) {
+    struct TwoEffects {
+        struct Effect {
+            int32_t MixId = 0;
+            uint32_t ProcessingOrder = 0;
+        };
+        int32_t GetCount() const { return 2; }
+        Effect& GetEffect(int32_t index) { return list[index]; }
+        Effect list[2];
+    } effects;
+    effects.list[0].ProcessingOrder = 2;
+    effects.list[1].ProcessingOrder = 0;
+
+    BehaviourInfo behaviour = MakeBehaviour(BehaviourInfo::Revision1);
+    SplitterContext splitters;
+    std::vector<int32_t> storage(3, 77);
+    MixInfo mix(Span<int32_t>(storage.data(), 2), behaviour);
+    EdgeMatrix edges;
+    mix.Update(edges, MakeMix(0, 2, Constants::UnusedMixId, Constants::UnusedSplitterId), effects, splitters, behaviour);
+
+    CHECK_EQ(storage[0], 1);
+    CHECK_EQ(storage[1], -1);
+    CHECK_EQ(storage[2], 77);
+}
+
+// Splitter 0 has the destinations 0, 1, 2. Then splitter 1 is given destination 1 alone: its list ends there and does not run on into
+// destination 2 through the old link.
+NXTEST(splitter_list_ends_at_its_last_destination) {
+    BehaviourInfo behaviour = MakeBehaviour(BehaviourInfo::Revision5);
+    SplitterContext context;
+    std::vector<uint8_t> workBuffer;
+    std::vector<BiquadFilterState> biquadStates;
+    REQUIRE(InitSplitter(context, behaviour, 2, 3, workBuffer, biquadStates));
+
+    std::vector<uint8_t> first = BuildInput(MakeHeader(1, 0), MakeSplitter(0, 48000, 3), {0, 1, 2}, {});
+    SequenceReader firstReader{Span<const uint8_t>(first)};
+    CHECK(context.Update(firstReader));
+    CHECK_EQ(context.GetState(0).GetData(2).Id(), 2);
+
+    std::vector<uint8_t> second = BuildInput(MakeHeader(1, 0), MakeSplitter(1, 48000, 1), {1}, {});
+    SequenceReader secondReader{Span<const uint8_t>(second)};
+    CHECK(context.Update(secondReader));
+    CHECK_EQ(context.GetState(1).Destination().Id(), 1);
+    CHECK(context.GetState(1).GetData(1).IsNull());
 }
 
 // The render system context is a plain holder. Checked here only that it is constructible with its defaults.

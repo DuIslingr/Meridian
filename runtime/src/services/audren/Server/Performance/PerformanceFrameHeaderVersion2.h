@@ -31,6 +31,7 @@ struct PerformanceFrameHeaderVersion2 {
 
     int32_t GetEntryCount() const { return EntryCount; }
     int32_t GetEntryCountOffset() const { return 4; }
+    int32_t GetEntryDetailCountOffset() const { return 8; }
     int32_t GetEntryDetailCount() const { return EntryDetailCount; }
     void SetDspRunningBehind(bool isRunningBehind) { IsDspRunningBehind = isRunningBehind; }
     void SetEntryCount(int32_t entryCount) { EntryCount = entryCount; }

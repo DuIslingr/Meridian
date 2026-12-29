@@ -186,8 +186,8 @@ class SplitterDestination {
     // Checks if any biquad filter is enabled.
     bool IsBiquadFilterEnabled() const { return _v2 != nullptr && _v2->IsBiquadFilterEnabled(); }
 
-    // Checks if any biquad filter was previously enabled.
-    bool IsBiquadFilterEnabledPrev() const { return _v2 != nullptr && _v2->IsBiquadFilterEnabledPrev(); }
+    // Checks if the biquad filter at index was previously enabled. index: biquad filter index (0 or 1).
+    bool IsBiquadFilterEnabledPrev(int32_t index) const { return _v2 != nullptr && _v2->IsBiquadFilterEnabledPrev(index); }
 
     // Gets the biquad filter parameters. index: biquad filter index (0 or 1). Only valid for version 2 destinations.
     BiquadFilterParameter2& GetBiquadFilterParameter(int32_t index) const {

@@ -69,6 +69,7 @@ void register_all() {
 }
 
 void reset_all() {
+    profile_reload();   // first: acc_reset() and others read it
     fs_reset();
     settings_reset();
     time_reset();
@@ -82,7 +83,6 @@ void reset_all() {
     misc_reset();
     audio_reset();
     vi_nv_reset();
-    profile_reload();
 }
 
 std::vector<std::string> registered_names() {

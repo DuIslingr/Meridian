@@ -319,6 +319,9 @@ class AudioRenderSystem {
     // `workBuffer` is the guest address of the work buffer (the DSP pool's CPU address).
     ResultCode Initialize(AudioRendererConfiguration& parameter, uint32_t processHandle, std::vector<uint8_t> workBufferMemory, CpuAddress workBuffer,
                           uint64_t workBufferSize, int32_t sessionId, uint64_t appletResourceId) {
+        // First: when this fails, the destructor gives this id back (0 may be another renderer).
+        _sessionId = sessionId;
+
         if (!BehaviourInfo::CheckValidRevision(parameter.revision)) {
             return ResultCode::OperationFailed;
         }
@@ -344,7 +347,6 @@ class AudioRenderSystem {
         gauge_set(g_gauge_memory_pools, _gaugePools, static_cast<int64_t>(_memoryPoolCount));
         _renderingDevice = parameter.rendering_device;
         _executionMode = parameter.execution_mode;
-        _sessionId = sessionId;
 
         _workBufferMemory = std::move(workBufferMemory);
 

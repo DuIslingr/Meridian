@@ -6,6 +6,7 @@
 // layouts; MIT License) and from ScarletNX src/nx/hle/services/hid.swipc (the command table; GPL-3.0-or-later).
 // Command semantics: Switchbrew "HID services" (https://switchbrew.org/wiki/HID_services).
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cctype>
@@ -46,6 +47,7 @@ constexpr uint32_t kDefaultStyles = kTagFullKey | kTagHandheld | kTagJoyDual | k
 constexpr uint32_t kDefaultIdMask = 0x1FF;    // shared-memory entries 0..8: players 1..8 and handheld (Ryujinx MaxControllers 9)
 constexpr int32_t kStickButtonThreshold = 32767 / 2;    // Ryujinx Hid.cs: short.MaxValue / 2
 constexpr uint64_t kSampleNs = 5000000;       // 5 ms between samples (200 Hz), in ns (ScarletNX hid_motion.h dt_ns)
+constexpr uint64_t kSampleGapNs = 20000000;   // a longer gap between two samples is a pause, not a late sample
 constexpr uint32_t kResultInvalidNpadId = res(202, 123);       // Ryujinx ResultCode.InvalidNpadIdType
 constexpr uint32_t kResultInvalidDeviceIndex = res(202, 124);  // Ryujinx ResultCode.InvalidDeviceIndex
 constexpr uint32_t kResultNoHandle = kernel::kOutOfHandles;    // the handle table is full
@@ -125,6 +127,21 @@ bool jc2_feed_live() {
     return f.last_ns && now_ns() - f.last_ns < 250000000ull && f.m.focused && !f.m.captured;
 }
 
+// What a game set for one SixAxisSensorHandle. The samples do not use it, it is only given back.
+struct SixAxisSettings {
+    float fusion[2] = {};
+    float accelerometer[2] = {};
+    uint32_t play_mode = 0;
+    uint32_t zero_drift_mode = 0;
+};
+
+// Forgets wheel movement nobody sampled.
+void drop_wheel() {
+    Jc2Feed& f = feed();
+    std::lock_guard<std::mutex> lk(f.mu);
+    f.wheel_x = f.wheel_y = 0;
+}
+
 struct HidState {
     std::mutex mu;
     std::optional<ServiceSharedMemory> shm;
@@ -142,6 +159,9 @@ struct HidState {
     uint32_t last_tag[kNpadCount] = {};     // style tag each entry had at the last sample
     bool connected[kNpadCount] = {};
     std::map<uint32_t, VibValue> vibration; // last value sent per VibrationDeviceHandle
+    std::map<uint32_t, SixAxisSettings> six_settings;
+    uint64_t last_six_ns = 0;               // when the npads were last sampled (0: not yet)
+    MouseState last_mouse{};                // the last mouse sample, for GetMouseState
     // Joy-Con 2 mouse
     uint64_t nm_addr = 0, nm_size = 0;      // Nmouse transfer memory (guest address = host pointer), 0 when not set up
     int32_t nm_w = 1920, nm_h = 1080;       // pointer range from InitializeNmouse
@@ -356,7 +376,7 @@ void apply_style(uint8_t* e, uint32_t tag, const NpadInput& in) {
 }
 
 // The stick values are the source's; the direction bits are added where the source left them clear.
-void sample_npad(HidState& s, uint8_t* host, uint32_t idx, const InputSnapshot& snap, bool docked) {
+void sample_npad(HidState& s, uint8_t* host, uint32_t idx, const InputSnapshot& snap, bool docked, uint64_t delta_ns) {
     uint8_t* e = host + kNpads + idx * kNpadEntrySize;
     const NpadInput& in = snap.npad[slot_of_index(idx)];
     const uint32_t wanted = tag_of_style(in.style);
@@ -409,7 +429,7 @@ void sample_npad(HidState& s, uint8_t* host, uint32_t idx, const InputSnapshot& 
         real.rx = std::clamp<int32_t>(in.right.x, -32767, 32767);
         real.ry = std::clamp<int32_t>(in.right.y, -32767, 32767);
         real.attributes = attributes_of_tag(tag);
-        six.delta_time = kSampleNs;
+        six.delta_time = delta_ns;
         six.attributes = 1;   // connected
         for (int k = 0; k < 3; ++k) {
             six.accel[k] = in.six_axis.accel[k];
@@ -466,7 +486,7 @@ void sample_touch(uint8_t* host, const nxrt::hid::TouchInput& t) {
     ring_push(ring_at<TouchScreenState>(host, kTouchScreen), ts);
 }
 
-void sample_mouse(uint8_t* host, const nxrt::hid::MouseInput& m) {
+MouseState mouse_state(const nxrt::hid::MouseInput& m) {
     MouseState ms{};
     ms.x = m.x;
     ms.y = m.y;
@@ -476,7 +496,7 @@ void sample_mouse(uint8_t* host, const nxrt::hid::MouseInput& m) {
     ms.wheel_dy = m.wheel_dy;
     ms.buttons = m.buttons;
     ms.attributes = m.connected ? 2u : 0u;   // bit 1 connected
-    ring_push(ring_at<MouseState>(host, kMouse), ms);
+    return ms;
 }
 
 void sample_keyboard(uint8_t* host, const nxrt::hid::KeyboardInput& k) {
@@ -516,6 +536,7 @@ void nm_setup(HidState& s) {
     std::memset(b, 0, kNmMinSize);
     for (uint32_t i = 0; i < kNmSlots; ++i) ring_init<NmouseInternal>(b, kNmRings + i * kNmRingSize);
     s.nm_x = s.nm_y = -1;
+    drop_wheel();
     if (nxrt::hid::jc2_mouse_mode() != nxrt::hid::Jc2MouseMode::Off) nm_list_devices(s);
 }
 
@@ -568,7 +589,8 @@ void sample_nmouse(HidState& s, const InputSnapshot& snap) {
         buttons = f.m.buttons;
         wx = f.wheel_x;
         wy = f.wheel_y;
-        if (active) f.wheel_x = f.wheel_y = 0;
+        // Also when the game does not get it: kept, it would count as new mouse use later and switch the game to mouse controls.
+        f.wheel_x = f.wheel_y = 0;
     }
     if (active) {
         const int32_t x = std::min(s.nm_w - 1, static_cast<int32_t>(u * static_cast<float>(s.nm_w)));
@@ -636,6 +658,9 @@ uint32_t nm_initialize(ipc::Request& req, const char* what) {
     HidState& s = st();
     s.nm_w = w > 0 ? w : 1920;
     s.nm_h = h > 0 ? h : 1080;
+    // Without a block (or with the mode off) no device is listed any more; nm_setup lists them again.
+    g_jc2_listed.store(false);
+    g_jc2_active.store(false);
     s.nm_addr = tm_addr(req, size, kNmMinSize, what);
     s.nm_size = s.nm_addr ? size : 0;
     NXLOG_I("hid", "%s(pointer type %u, range %dx%d, size %llx) -> block %llx", what, type, w, h, static_cast<unsigned long long>(size),
@@ -714,6 +739,32 @@ void ignore_cmd(ipc::Service& svc, uint32_t id, const char* name, size_t out_byt
     svc.add_cmd(id, name, [name, out_bytes](ipc::Request&, ipc::Response& rsp) -> uint32_t {
         NXLOG_D("hid", "%s: accepted and ignored", name);
         rsp.out.resize(rsp.out.size() + out_bytes, 0);
+        return 0;
+    });
+}
+
+// Set, get and reset (three ids in a row) of one field of SixAxisSettings.
+template <class T>
+void six_setting_cmds(ipc::Service& svc, uint32_t id, const char* set, const char* get, const char* reset, T SixAxisSettings::*field) {
+    svc.add_cmd(id, set, [field](ipc::Request& req, ipc::Response&) -> uint32_t {
+        std::array<uint32_t, sizeof(T) / 4> v{};
+        for (size_t i = 0; i < v.size(); ++i) v[i] = req.arg<uint32_t>(4 + 4 * i);
+        std::lock_guard<std::mutex> lk(st().mu);
+        std::memcpy(&(st().six_settings[req.arg<uint32_t>(0)].*field), v.data(), sizeof(T));
+        return 0;
+    });
+    svc.add_cmd(id + 1, get, [field](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+        std::array<uint32_t, sizeof(T) / 4> v{};
+        std::lock_guard<std::mutex> lk(st().mu);
+        auto it = st().six_settings.find(req.arg<uint32_t>(0));
+        if (it != st().six_settings.end()) std::memcpy(v.data(), &(it->second.*field), sizeof(T));
+        for (uint32_t w : v) rsp.push<uint32_t>(w);
+        return 0;
+    });
+    svc.add_cmd(id + 2, reset, [field](ipc::Request& req, ipc::Response&) -> uint32_t {
+        std::lock_guard<std::mutex> lk(st().mu);
+        auto it = st().six_settings.find(req.arg<uint32_t>(0));
+        if (it != st().six_settings.end()) std::memset(&(it->second.*field), 0, sizeof(T));
         return 0;
     });
 }
@@ -816,18 +867,14 @@ void setup_hid(ipc::Service& svc) {
         st().sixaxis_fusion = req.arg<uint8_t>(0) != 0;
         return 0;
     });
-    ignore_cmd(svc, 70, "SetSixAxisSensorFusionParameters");
-    ignore_cmd(svc, 71, "GetSixAxisSensorFusionParameters", 8);
-    ignore_cmd(svc, 72, "ResetSixAxisSensorFusionParameters");
-    ignore_cmd(svc, 73, "SetAccelerometerParameters");
-    ignore_cmd(svc, 74, "GetAccelerometerParameters", 8);
-    ignore_cmd(svc, 75, "ResetAccelerometerParameters");
-    ignore_cmd(svc, 76, "SetAccelerometerPlayMode");
-    ignore_cmd(svc, 77, "GetAccelerometerPlayMode", 4);
-    ignore_cmd(svc, 78, "ResetAccelerometerPlayMode");
-    ignore_cmd(svc, 79, "SetGyroscopeZeroDriftMode");
-    ignore_cmd(svc, 80, "GetGyroscopeZeroDriftMode", 4);
-    ignore_cmd(svc, 81, "ResetGyroscopeZeroDriftMode");
+    // Set: handle @0, the values from @4 (sdk 0x6fc580, 0x6fc7e0). Get answers zeros until the game sets something.
+    six_setting_cmds(svc, 70, "SetSixAxisSensorFusionParameters", "GetSixAxisSensorFusionParameters", "ResetSixAxisSensorFusionParameters",
+                     &SixAxisSettings::fusion);
+    six_setting_cmds(svc, 73, "SetAccelerometerParameters", "GetAccelerometerParameters", "ResetAccelerometerParameters",
+                     &SixAxisSettings::accelerometer);
+    six_setting_cmds(svc, 76, "SetAccelerometerPlayMode", "GetAccelerometerPlayMode", "ResetAccelerometerPlayMode", &SixAxisSettings::play_mode);
+    six_setting_cmds(svc, 79, "SetGyroscopeZeroDriftMode", "GetGyroscopeZeroDriftMode", "ResetGyroscopeZeroDriftMode",
+                     &SixAxisSettings::zero_drift_mode);
     svc.add_cmd(82, "IsSixAxisSensorAtRest", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
         // The handle names the pad; the answer is that pad's at_rest in the current input (true when no such pad).
         bool at_rest = true;
@@ -988,11 +1035,13 @@ void setup_hid(ipc::Service& svc) {
         v.freq_low = req.arg<float>(8);
         v.amp_high = req.arg<float>(12);
         v.freq_high = req.arg<float>(16);
+        bool permitted;
         {
             std::lock_guard<std::mutex> lk(st().mu);
             st().vibration[h] = v;
+            permitted = st().vibration_permitted;
         }
-        forward_vibration(h, v);
+        if (permitted) forward_vibration(h, v);
         return 0;
     });
     svc.add_cmd(202, "GetActualVibrationValue", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
@@ -1011,8 +1060,16 @@ void setup_hid(ipc::Service& svc) {
         return 0;
     });
     svc.add_cmd(204, "PermitVibration", [](ipc::Request& req, ipc::Response&) -> uint32_t {
-        std::lock_guard<std::mutex> lk(st().mu);
-        st().vibration_permitted = req.arg<uint8_t>(0) != 0;
+        const bool permit = req.arg<uint8_t>(0) != 0;
+        std::vector<uint32_t> stop;
+        {
+            std::lock_guard<std::mutex> lk(st().mu);
+            if (st().vibration_permitted && !permit)
+                for (const auto& [h, v] : st().vibration) stop.push_back(h);
+            st().vibration_permitted = permit;
+        }
+        // A pad that vibrates right now is stopped: no later value would reach it.
+        for (uint32_t h : stop) forward_vibration(h, VibValue{});
         return 0;
     });
     svc.add_cmd(205, "IsVibrationPermitted", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
@@ -1037,11 +1094,13 @@ void setup_hid(ipc::Service& svc) {
             values[i].amp_high = vals[i * 4 + 2];
             values[i].freq_high = vals[i * 4 + 3];
         }
+        bool permitted;
         {
             std::lock_guard<std::mutex> lk(st().mu);
             for (uint32_t i = 0; i < n; ++i) st().vibration[handles[i]] = values[i];
+            permitted = st().vibration_permitted;
         }
-        for (uint32_t i = 0; i < n; ++i) forward_vibration(handles[i], values[i]);
+        for (uint32_t i = 0; permitted && i < n; ++i) forward_vibration(handles[i], values[i]);
         return 0;
     });
     ignore_cmd(svc, 207, "SendVibrationGcErmCommand");
@@ -1066,15 +1125,17 @@ void setup_hid(ipc::Service& svc) {
             buf_read(hb, handles.data(), n * 4ull);
             buf_read(vb, values.data(), n * 16ull);
         }
+        bool permitted;
         {
             std::lock_guard<std::mutex> lk(st().mu);
             for (uint32_t i = 0; i < n; ++i) st().vibration[handles[i]] = values[i];
+            permitted = st().vibration_permitted;
             if (!st().vib214_logged && n) {
                 st().vib214_logged = true;
                 NXLOG_I("hid", "SendVibrationValues2 (214): %u values, first handle %x, routed to the pad rumble", n, handles[0]);
             }
         }
-        for (uint32_t i = 0; i < n; ++i) forward_vibration(handles[i], values[i]);
+        for (uint32_t i = 0; permitted && i < n; ++i) forward_vibration(handles[i], values[i]);
         return 0;
     });
 
@@ -1097,9 +1158,9 @@ void setup_hid(ipc::Service& svc) {
         return 0;
     });
     svc.add_cmd(1000, "SetNpadCommunicationMode", [](ipc::Request& req, ipc::Response&) -> uint32_t {
-        // The mode comes first, then the aruid (Ryujinx). ScarletNX's table lists the aruid first; see the report.
+        // The aruid comes first, then the mode (sdk 0x6c9340 and the writer 0x177d90, which SetNpadJoyHoldType uses too).
         std::lock_guard<std::mutex> lk(st().mu);
-        st().npad_communication = req.arg<int64_t>(0);
+        st().npad_communication = req.arg<int64_t>(8);
         return 0;
     });
     svc.add_cmd(1001, "GetNpadCommunicationMode", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
@@ -1208,8 +1269,8 @@ void setup_hid(ipc::Service& svc) {
     // hidshm::MouseState inline. The retail nnMain asks for it before the first frame; with no mouse attached the state is
     // all zeros (attributes bit 1 clear = "not connected"), which is what the console answers with no pointer device.
     svc.add_cmd(3150, "GetMouseState", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-        hidshm::MouseState st{};
-        rsp.push(st);
+        std::lock_guard<std::mutex> lk(st().mu);
+        rsp.push((st().last_mouse.attributes & 2u) ? st().last_mouse : MouseState{});
         return 0;
     });
     // EnableNmousePointer (sdk 0x75006572b0): bool @0, aruid @8, NmouseHandle @0x10. Stored in that handle's info byte, which the client
@@ -1252,12 +1313,12 @@ static void npad_hle_states(Ctx* c) {
     uint32_t id = 0;
     if (c->x[3] && is_mapped(c->x[3], 4)) std::memcpy(&id, reinterpret_cast<const void*>(c->x[3]), 4);
     const int idx = index_of_npad_id(id);
-    InputSnapshot snap;
-    if (auto src = nxrt::hid::input_source()) src->poll(snap);
+    const InputSnapshot snap = read_input();
     NpadInput in{};
     if (idx >= 0) in = snap.npad[slot_of_index(static_cast<uint32_t>(idx))];
     static int64_t sampling = 0;
     const int n = want > 0 ? want : 0;
+    int written = 0;
     for (int i = 0; i < n; ++i) {
         const uint64_t e = c->x[1] + static_cast<uint64_t>(i) * sizeof(NpadCommonState);
         if (!is_mapped(e, sizeof(NpadCommonState))) break;
@@ -1270,8 +1331,9 @@ static void npad_hle_states(Ctx* c) {
         s.ry = std::clamp<int32_t>(in.right.y, -32767, 32767);
         s.attributes = in.connected ? (kAttrConnected | kAttrWired) : 0u;
         std::memcpy(reinterpret_cast<void*>(e), &s, sizeof s);
+        ++written;
     }
-    if (c->x[0] && is_mapped(c->x[0], 4)) *reinterpret_cast<int*>(c->x[0]) = n;
+    if (c->x[0] && is_mapped(c->x[0], 4)) *reinterpret_cast<int*>(c->x[0]) = written;
     c->x[0] = 0;   // Result
 }
 
@@ -1309,6 +1371,10 @@ void hid_reset() {
     std::memset(s.last_tag, 0, sizeof s.last_tag);
     std::memset(s.connected, 0, sizeof s.connected);
     s.vibration.clear();
+    s.six_settings.clear();
+    s.last_six_ns = 0;
+    s.last_mouse = MouseState{};
+    drop_wheel();
     s.nm_addr = s.nm_size = s.jcms_addr = s.jcms_size = 0;
     s.nm_w = 1920;
     s.nm_h = 1080;
@@ -1338,11 +1404,18 @@ void hid_sample_once() {
     uint8_t* host = host_of(s);
     if (!host) return;
     if (s.npad_active) {
-        for (uint32_t i = 0; i < kNpadCount; ++i) sample_npad(s, host, i, snap, docked);
+        // The motion values are speeds, which the game multiplies by this time. A sample that comes a little late has the real time. After
+        // a pause it is one sample again, or the motion would jump by the whole pause.
+        const uint64_t now = now_ns();
+        const uint64_t gap = now - s.last_six_ns;
+        const uint64_t delta = s.last_six_ns && gap > kSampleNs && gap <= kSampleGapNs ? gap : kSampleNs;
+        s.last_six_ns = now;
+        for (uint32_t i = 0; i < kNpadCount; ++i) sample_npad(s, host, i, snap, docked, delta);
     }
     if (s.debug_pad_active) ring_push(ring_at<DebugPadState>(host, kDebugPad), DebugPadState{});
     if (s.touch_active) sample_touch(host, snap.touch);
-    if (s.mouse_active) sample_mouse(host, snap.mouse);
+    s.last_mouse = mouse_state(snap.mouse);
+    if (s.mouse_active) ring_push(ring_at<MouseState>(host, kMouse), s.last_mouse);
     if (s.keyboard_active) sample_keyboard(host, snap.keyboard);
     sample_nmouse(s, snap);
 }
