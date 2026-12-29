@@ -40,7 +40,7 @@ struct Counters {
     std::atomic<uint64_t> submits{0}, lists_replayed{0}, draws{0}, draws_skipped{0}, dispatches{0}, clears{0}, copies{0}, presents{0};
     std::atomic<uint64_t> aligned_vertex_copies{0};   // vertex buffers not aligned to their components
     std::atomic<uint64_t> passes{0}, pass_breaks{0}, pipelines_created{0}, pipeline_cache_hits{0}, descriptor_sets{0};
-    std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
+    std::atomic<uint64_t> textures_same{0}, textures_unchanged{0}, textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
 };
 Counters& counters();
@@ -344,6 +344,8 @@ void pool_note_layout(Texture* t, VkImageLayout layout);
 void pool_texture_remade(Texture* t);
 VkImageLayout tex_layout(Texture* t);
 // The texture has been (or is about to be) written by the GPU: no more uploads from memory until the CPU writes it.
+void tex_before_gpu_copy(Texture* t);      // before a copy into it: an image shared by content (tex_same) becomes its own
+uint64_t tex_drop_kept();                  // frees the images kept for textures that move (tex_same); returns their bytes
 void tex_mark_gpu_written(Texture* t);
 // The GPU has been writing it in each of the last few presents. False: what is drawn into it now may never be drawn again.
 bool tex_drawn_steadily(Texture* t);

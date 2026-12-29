@@ -487,6 +487,33 @@ void note_uploaded(Texture* t) {
     if (t) t->prep_flags.fetch_or(kUploaded, std::memory_order_acq_rel);
 }
 
+void discard(Texture* t) {
+    if (!t) return;
+    note_uploaded(t);
+    if (!g_state || !enabled()) return;
+    State& s = S();
+    Ref<Texture> keep;
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.map.find(t);
+    if (it == s.map.end() || it->second.st == Entry::Running) return;     // a running job's result is dropped when it is stale or evicted
+    Entry& e = it->second;
+    if (e.st == Entry::Waiting) leave_waiting_locked(t);
+    e.seq = ++s.seq;                          // a queued job is skipped when a worker pops it
+    drop_result(e);
+    keep = std::move(e.keep);
+    s.map.erase(it);
+}
+
+bool known_hash(Texture* t, uint64_t& h) {
+    if (!t || !g_state || !enabled()) return false;
+    State& s = S();
+    std::lock_guard<std::mutex> lk(s.mu);
+    const auto it = s.map.find(t);
+    if (it == s.map.end() || it->second.st != Entry::Done || it->second.job_gen != t->prep_gen.load(std::memory_order_acquire)) return false;
+    h = it->second.src_hash;
+    return true;
+}
+
 bool peek_entry_format(Texture* t, VkFormat& entry) {
     if (!enabled() || !t) return false;
     State& s = S();

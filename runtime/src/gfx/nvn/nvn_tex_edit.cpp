@@ -141,6 +141,7 @@ void rebuild_once() {
         caps.bc7_transcode = true;
         caps_ok = true;
     }
+    nvn::be::g_tex_content_epoch.fetch_add(1, std::memory_order_acq_rel);
     std::vector<Texture*> dirty;
     std::vector<uint32_t> not_edited;   // edited before, the game's own data from now on
     uint32_t made = 0;

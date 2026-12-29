@@ -912,6 +912,7 @@ bool relieve_memory(int step) {
         next = now + std::chrono::seconds(1);
         wait_serial_blocking(g->flushed);
     }
+    tex_drop_kept();
     reserve_drop();
     retire();
     for (auto& b : g->upload_pool) g->dev->destroy_buffer(b);
@@ -1933,6 +1934,8 @@ void register_counter_gauges() {
         nxrt::hitch_add_counter("staging_ring_kb", []() -> uint64_t { return g_ring_bytes.load(std::memory_order_relaxed) >> 10; });
         nxrt::hitch_add_counter("staging_own_kb", []() -> uint64_t { return g_ring_own_bytes.load(std::memory_order_relaxed) >> 10; });
         nxrt::hitch_add_counter("texture_uploads", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.texture_uploads.load(std::memory_order_relaxed) : 0; });
+        nxrt::hitch_add_counter("textures_same", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.textures_same.load(std::memory_order_relaxed) : 0; });
+        nxrt::hitch_add_counter("textures_unchanged", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.textures_unchanged.load(std::memory_order_relaxed) : 0; });
         nxrt::hitch_add_counter("texture_upload_kb", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.texture_upload_bytes.load(std::memory_order_relaxed) >> 10 : 0; });
         nxrt::hitch_add_counter("bc7_transcodes", []() -> uint64_t { Gpu* gp = g; return gp ? gp->ctr.bc7_transcodes.load(std::memory_order_relaxed) : 0; });
         nxrt::hitch_add_level("pipeline_compiles_in_flight", []() -> int64_t { return compiles_in_flight().load(std::memory_order_relaxed); });

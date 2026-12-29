@@ -50,7 +50,14 @@
 #include "tegra_tiling.h"
 #include "astc2bc7.h"
 
+#include <list>
+#include <tuple>
+
 namespace nxrt::nvn::be {
+
+// What makes two compressed textures the same picture: the bytes of the storage and everything that decides how they are read.
+// (hash, storage size, width, height, depth, levels, layers, format, target, flags, block height, the state of the texture edits)
+using SameKey = std::tuple<uint64_t, uint64_t, int, int, int, uint32_t, uint32_t, int, int, int, uint32_t, uint32_t>;
 
 // The Vulkan side of a texture: Texture::gpu points to it (created by gpu::tex_gpu, freed by gpu::tex_destroy).
 static std::mutex g_live_mu;
@@ -77,6 +84,13 @@ struct TexGpu {
     // Uploaded before any draw used it ([nvn] tex_preupload): the first draw compares the storage with what was uploaded (tex_confirm_early).
     bool early = false, up_hashed = false;              // up_hashed: up_hash is the content hash of the storage the last upload read
     uint64_t up_hash = 0;
+    uint32_t up_epoch = 0;                              // g_tex_content_epoch at that upload
+    uint32_t up_misses = 0;                             // changed content in a row, compared for nothing (tex_unchanged)
+    // Shared by content (tex_adopt_same): findable by `same_key` while `same_listed`; `same_shared` once a texture on other storage took it,
+    // from then on nobody may write the image while it has more than one user; `same_kept`: no user, held for the next one (g_same_kept).
+    SameKey same_key{};
+    bool same_listed = false, same_shared = false, same_kept = false;
+    std::list<TexGpu*>::iterator same_it;
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
     uint32_t drawn_at = 0, drawn_run = 0;               // present of the last GPU write, and how many presents in a row had one (tex_drawn_steadily)
     float scale = 1.0f;                                 // resolution scale: base is the NVN size times this ([gfx] render_scale, render targets only)
@@ -759,6 +773,135 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     return g;
 }
 
+bool tex_ww_async_on();
+void tex_ww_arm(const Texture& t, const TexGpu& g);
+void tex_ww_arm_later(Texture* t, const TexGpu& g, bool have_hash, uint64_t hash);
+
+// ---- one image for the same compressed picture at different addresses ([nvn] tex_same, default on; render thread) ---------------
+// The Xenoblade games stream textures through a pool that they keep tidy: live textures are copied to other offsets and their handles made
+// again, and every move was a new image and an upload of the bytes it already had (weile10000/xc2-ns2-recomp ec8b1ada9 measured 90 to 98 % of
+// the uploads while walking in XC2). Images of compressed textures are listed by what they show; a texture made later over the same bytes takes
+// the image, and the last kKeptBytes of images nobody uses are kept for that. Two things the original does not have: an image that several
+// addresses share is never written in place, by an upload or by a copy on the GPU, however often it changed hands, and a change of the
+// texture edits (g_tex_content_epoch) makes the old pictures unfindable.
+constexpr size_t kKeptMax = 384;
+constexpr uint64_t kKeptBytes = 96ull << 20;
+std::map<SameKey, TexGpu*> g_same;
+std::list<TexGpu*> g_same_kept;
+uint64_t g_same_kept_bytes = 0;
+uint64_t same_bytes(const TexGpu& g) { return std::get<1>(g.same_key); }
+
+bool same_eligible(const Texture& t) {
+    static const bool on = nxrt::config_get_bool("nvn", "tex_same", true);
+    return on && t.fmt && (t.fmt->bc || t.fmt->astc) && !t.cpu_coherent && !t.overflow && !t.vpool && !t.is_display && t.mem &&
+           t.storage_size >= 4096 && t.b.samples <= 1;
+}
+SameKey same_key_of(const Texture& t, uint64_t hash) {
+    return {hash, t.storage_size, t.b.width, t.b.height, t.b.depth, t.levels, t.layers, t.b.format, t.b.target, t.b.flags,
+            t.block_height_gobs | (t.block_linear ? 0x10000u : 0u), g_tex_content_epoch.load(std::memory_order_acquire)};
+}
+void same_unkeep(TexGpu* g) {
+    if (!g->same_kept) return;
+    g_same_kept.erase(g->same_it);
+    g_same_kept_bytes -= same_bytes(*g);
+    g->same_kept = false;
+}
+void same_unlist(TexGpu* g) {
+    same_unkeep(g);
+    if (!g->same_listed) return;
+    if (auto it = g_same.find(g->same_key); it != g_same.end() && it->second == g) g_same.erase(it);
+    g->same_listed = false;
+}
+void same_list(const Texture& t, TexGpu* g, uint64_t hash) {
+    if (g->same_listed || !same_eligible(t)) return;
+    const SameKey key = same_key_of(t, hash);
+    if (!g_same.emplace(key, g).second) return;       // another image shows it already
+    g->same_key = key;
+    g->same_listed = true;
+}
+// The storage's content hash: the one a finished background job took, else computed now.
+bool content_hash_of(Texture* t, uint64_t& h) { return texprep::known_hash(t, h) || texprep::hash_storage(*t, h); }
+
+TexGpu* tex_adopt_same(Texture* t) {
+    if (g_same.empty() || t->destroyed.load() || !same_eligible(*t)) return nullptr;
+    const bool was_dirty = t->cpu_dirty.exchange(false);     // before the bytes are read: a write from now on marks it again
+    uint64_t h = 0;
+    TexGpu* g = nullptr;
+    if (content_hash_of(t, h))
+        if (auto it = g_same.find(same_key_of(*t, h)); it != g_same.end()) g = it->second;
+    if (!g || g->failed || !g->uploaded || g->gpu_written || !g->img) {
+        if (was_dirty) t->cpu_dirty.store(true);
+        return nullptr;
+    }
+    same_unkeep(g);
+    t->gpu = g;
+    t->released = false;
+    ++g->refs;
+    ++g->owners;
+    g->same_shared = true;
+    texprep::discard(t);
+    counters().textures_same.fetch_add(1, std::memory_order_relaxed);
+    static uint64_t n = 0, bytes = 0;
+    bytes += t->storage_size;
+    if ((n++ & 1023) == 0)
+        NXLOG_I(kTag, "textures moved in memory that kept their image: %llu, %llu MB not uploaded again (%zu pictures listed, %llu MB kept unused)",
+                static_cast<unsigned long long>(n), static_cast<unsigned long long>(bytes >> 20), g_same.size(),
+                static_cast<unsigned long long>(g_same_kept_bytes >> 20));
+    return g;
+}
+
+// t is about to get other content: an image that shows the old one for textures elsewhere stays theirs and t gets its own. Returns t's image,
+// null when there is none to write.
+TexGpu* tex_own(Texture* t, TexGpu* g) {
+    if (!g) return nullptr;
+    same_unlist(g);
+    if (!g->same_shared) return g;
+    if (g->refs <= 1) {
+        g->same_shared = false;
+        return g;
+    }
+    if (t->released) return nullptr;       // a finalized texture that borrows the image: its storage is no longer its own
+    --g->refs;
+    --g->owners;
+    t->gpu = nullptr;
+    t->cpu_dirty.store(true);
+    TexGpu* own = create_texture_gpu(t, 1.0f);
+    pool_texture_remade(t);
+    return own->failed ? nullptr : own;
+}
+
+// An upload is due, but the storage holds the bytes the image was made from: a neighbour on the same page was written, or the same bytes again
+// (adriadam10/mkw-recomp 060c0c67e). A texture that did change kGiveUp times in a row is not compared any more.
+bool tex_compares(const Texture& t, const TexGpu& g) {
+    constexpr uint32_t kGiveUp = 4;
+    constexpr uint64_t kMaxBytes = 4ull << 20;
+    static const bool on = nxrt::config_get_bool("nvn", "tex_keep", true);
+    return on && !g.sparse && !g.promoted && g.scale == 1.0f && !t.vpool && t.mem && t.storage_size <= kMaxBytes && g.up_misses < kGiveUp;
+}
+bool tex_unchanged(Texture* t, TexGpu* g) {
+    if (!tex_compares(*t, *g) || !g->uploaded || !g->up_hashed || g->gpu_written || g->up_epoch != g_tex_content_epoch.load(std::memory_order_acquire))
+        return false;
+    t->cpu_dirty.exchange(false);          // before the bytes are read: a write from now on marks it again
+    uint64_t h = 0;
+    if (!content_hash_of(t, h) || h != g->up_hash) {
+        ++g->up_misses;
+        t->cpu_dirty.store(true);
+        return false;
+    }
+    g->up_misses = 0;
+    if (tex_ww_async_on()) tex_ww_arm_later(t, *g, true, h);
+    else {
+        tex_ww_arm(*t, *g);                // armed after the bytes were compared: once more
+        if (!texprep::hash_storage(*t, h) || h != g->up_hash) {
+            t->cpu_dirty.store(true);
+            return false;
+        }
+    }
+    texprep::discard(t);
+    counters().textures_unchanged.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 // The texture's image, created on first use. Null when the texture has no usable image (the failure is counted and logged once).
 TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
     if (!t || !active()) return nullptr;
@@ -786,6 +929,7 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
             return ag;
         }
     }
+    if (TexGpu* same = tex_adopt_same(t)) return same;
     NXFT_MIN("tex.create", 30000);
     TexGpu* g = create_texture_gpu(t, want_scale);
     return g->failed ? nullptr : g;
@@ -2212,6 +2356,9 @@ void tex_ensure_current(Texture* t, Frame& f) {
     const bool dirty = t->cpu_dirty.load();
     ++g->h_ensure;
     if (g->uploaded && !dirty) { ++g->h_skip_uploaded; return; }   // the image already holds the storage's content
+    if (dirty && tex_unchanged(t, g)) { ++g->h_skip_uploaded; return; }
+    g = tex_own(t, g);
+    if (!g) return;
     nxrt::HitchTimer ht_upload(nxrt::kHpRenderUpload);   // the hitch line: an upload (or its GPU untile) on the render thread
     if (dirty && g->uploaded && stream_on && t->cpu_coherent) {   // an upload for a CPU write (not the first one)
         g->cpu_streak = now - g->cpu_upload_at <= kStreamGap ? g->cpu_streak + 1 : 1;
@@ -2251,6 +2398,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
     if (!arm_later) tex_ww_arm(*t, *g);
     uint64_t content_hash = 0;
     bool have_hash = false;
+    const uint32_t epoch = g_tex_content_epoch.load(std::memory_order_acquire);
     g->up_hashed = false;
     if (g->gpu_written) {
         static int logged = 0;
@@ -2263,6 +2411,9 @@ void tex_ensure_current(Texture* t, Frame& f) {
         have_hash = texprep::hash_storage(*t, content_hash);
     if (gpu_untile(t, *g, f)) {
         if (arm_later) tex_ww_arm_later(t, *g, have_hash, content_hash);
+        g->up_hashed = have_hash;
+        g->up_hash = content_hash;
+        g->up_epoch = epoch;
         g->untiled = true;
         ft::mark("tex.untile", t->id);
         be::tx_mark("tx.use", t);
@@ -2300,7 +2451,8 @@ void tex_ensure_current(Texture* t, Frame& f) {
     if (!ok) {
         static const uint16_t zid = ft::zone_id("tex.prepare");
         ft::Scope zs(zid, 30000, t->id);
-        if (arm_later && !have_hash) have_hash = texprep::hash_storage(*t, content_hash);   // before the read the upload uses
+        // before the read the upload uses
+        if ((arm_later || same_eligible(*t) || tex_compares(*t, *g)) && !have_hash) have_hash = texprep::hash_storage(*t, content_hash);
         // ASTC without a cache entry, needed now: a quick stand-in (preset 0) instead of the full transcode; the background job makes the real data
         caps.provisional = texprep::wants_provisional(t);
         ok = prepare_texture(*t, caps, prep);
@@ -2361,8 +2513,10 @@ void tex_ensure_current(Texture* t, Frame& f) {
         g->h_last_regions = static_cast<uint32_t>(regions.size());
     }
     if (arm_later) tex_ww_arm_later(t, *g, have_hash, content_hash);
-    g->up_hashed = have_hash;
+    g->up_hashed = have_hash && !prep.provisional;     // the stand-in is to be replaced, by the same bytes
     g->up_hash = content_hash;
+    g->up_epoch = epoch;
+    if (g->up_hashed) same_list(*t, g, content_hash);
     g->uploaded = true;
     g->gpu_written = false;
     texprep::note_uploaded(t);
@@ -2836,9 +2990,42 @@ void tex_retry_failed() {
     }
 }
 
+namespace {
+bool g_tex_shutting_down = false;
+void same_free_oldest() {
+    TexGpu* g = g_same_kept.front();
+    same_unlist(g);
+    g->refs = 1;
+    tex_destroy(g);
+}
+}  // namespace
+
+// Memory runs short: the images nobody uses go first. Returns the bytes given back.
+uint64_t tex_drop_kept() {
+    const uint64_t n = g_same_kept_bytes;
+    while (!g_same_kept.empty()) same_free_oldest();
+    return n;
+}
+
+// Before a copy on the GPU writes into t's image.
+void tex_before_gpu_copy(Texture* t) {
+    if (TexGpu* g = tex_or_null(t)) tex_own(t, g);
+}
+
 void tex_destroy(TexGpu* g) {
     if (!g) return;
-    if (--g->refs > 0) return;   // another texture object over the same storage still uses the image
+    if (--g->refs > 0) return;   // another texture object still uses the image
+    if (g->same_listed && !g_tex_shutting_down && g->uploaded && !g->gpu_written && g->borrowers.empty()) {   // kept for the texture's next address
+        g->same_shared = false;
+        g->same_kept = true;
+        g->owners = 0;
+        g_same_kept.push_back(g);
+        g->same_it = std::prev(g_same_kept.end());
+        g_same_kept_bytes += same_bytes(*g);
+        while (g_same_kept.size() > kKeptMax || g_same_kept_bytes > kKeptBytes) same_free_oldest();
+        return;
+    }
+    same_unlist(g);
     {
         std::lock_guard<std::mutex> lk(g_live_mu);
         if (!g_live_set.erase(g)) return;   // already destroyed by tex_shutdown
@@ -2884,7 +3071,9 @@ void tex_shutdown() {
     // must not keep a pointer to the image object that is about to be freed: texture_registry_find_alias would hand it to the next texture
     // made over the same memory, and that texture would use freed memory (a barrier on VK_NULL_HANDLE, or a crash).
     texture_registry_detach_gpu();
+    g_tex_shutting_down = true;
     for (TexGpu* g : left) { g->refs = 1; tex_destroy(g); }
+    g_tex_shutting_down = false;
     for (auto& kv : g_sh.samplers)
         for (auto& e : kv.second) { vkDestroySampler(vkdev(), e.second, nullptr); vk_gauge_samplers().sub(1); }
     g_sh.samplers.clear();

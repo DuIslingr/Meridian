@@ -345,6 +345,7 @@ size_t texture_registry_overflow_size() {
 }
 
 void textures_mark_override_candidates_dirty() {
+    g_tex_content_epoch.fetch_add(1, std::memory_order_acq_rel);
     std::vector<Ref<Texture>> hit;
     {
         std::lock_guard<std::mutex> lk(g_mu);

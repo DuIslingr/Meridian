@@ -721,6 +721,117 @@ NXTEST(cpu_dirty_and_gpu_written) {
 }
 
 // ---- 10: download of a render target after a clear, untiled back to the clear colour ---------------------------------------------
+// Reported as written, but nothing changed: the image stays. Four real changes in a row: no longer compared.
+NXTEST(unchanged_storage_is_not_uploaded_again) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    {
+        Tex x;
+        CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 1, NVN_FORMAT_RGB_DXT1)));
+        Texture* t = x.t.get();
+        fill_random(x.lin, 21);
+        tile_into_storage(x);
+        auto use = [&](bool marked) {
+            uint64_t a = 0, b = 0;
+            if (marked) gpu::mark_texture_cpu_dirty(t);
+            gpu::run_on_render_thread([&] { a = gpu::tex_stats().uploads; });
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+            gpu::run_on_render_thread([&] { b = gpu::tex_stats().uploads; });
+            return b - a;
+        };
+        CHECK_EQ(use(false), 1ull);
+        for (int i = 0; i < 6; ++i) CHECK_EQ(use(true), 0ull);      // written with the same bytes
+        std::vector<uint8_t> got;
+        for (uint32_t i = 0; i < 4; ++i) {
+            fill_random(x.lin, 22 + i);
+            tile_into_storage(x);
+            CHECK_EQ(use(true), 1ull);
+            CHECK(read_back(*r.dev, t, x.L, got));
+            CHECK(first_diff(got, x.lin) < 0);
+        }
+        CHECK_EQ(use(true), 1ull);                                 // given up
+    }
+    teardown(r);
+}
+
+// The game moves compressed textures about: the same bytes elsewhere take the image, and nobody's picture changes when one of them does.
+NXTEST(moved_textures_keep_their_image) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    {
+        const TextureBuilderInfo b = info(NVN_TEXTURE_TARGET_2D, 128, 128, 1, 3, NVN_FORMAT_RGBA_DXT5);
+        Tex x[4];
+        for (int i = 0; i < 4; ++i) {
+            CHECK(make_tex(x[i], b));
+            fill_random(x[i].lin, 31);
+            tile_into_storage(x[i]);
+        }
+        auto uploads = [&] {
+            uint64_t n = 0;
+            gpu::run_on_render_thread([&] { n = gpu::tex_stats().uploads; });
+            return n;
+        };
+        auto use = [&](Tex& q) { gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(q.t.get(), f); }); };
+        auto shows = [&](Tex& q) {
+            std::vector<uint8_t> got;
+            return read_back(*r.dev, q.t.get(), q.L, got) && first_diff(got, q.lin) < 0;
+        };
+        const uint64_t u0 = uploads();
+        for (Tex& q : x) use(q);
+        CHECK_EQ(uploads() - u0, 1ull);                  // one picture, four addresses
+        for (Tex& q : x) CHECK(shows(q));
+        CHECK(gpu::tex_image(x[0].t.get()) == gpu::tex_image(x[3].t.get()));
+
+        // Two of them change, one after the other: the others keep theirs (the second change comes when the picture is no longer listed).
+        for (int i = 0; i < 2; ++i) {
+            fill_random(x[i].lin, 32 + static_cast<uint32_t>(i));
+            tile_into_storage(x[i]);
+            gpu::mark_texture_cpu_dirty(x[i].t.get());
+            use(x[i]);
+            for (Tex& q : x) CHECK(shows(q));
+        }
+        // A copy on the GPU into the third.
+        const VkImage before = gpu::tex_image(x[3].t.get());
+        gpu::run_on_render_thread([&] { gpu::tex_before_gpu_copy(x[2].t.get()); });
+        CHECK(gpu::tex_image(x[2].t.get()) != before);
+        CHECK(gpu::tex_image(x[3].t.get()) == before);
+        use(x[2]);
+        for (Tex& q : x) CHECK(shows(q));
+
+        // Gone from one address and made again at the next.
+        Tex y, z;
+        CHECK(make_tex(y, b));
+        fill_random(y.lin, 40);
+        tile_into_storage(y);
+        use(y);
+        const uint64_t u1 = uploads();
+        gpu::run_on_render_thread([&] { gpu::tex_release(y.t.get()); });
+        y.t = Ref<Texture>();
+        gpu::finish();
+        CHECK(make_tex(z, b));
+        z.lin = y.lin;
+        tile_into_storage(z);
+        use(z);
+        CHECK_EQ(uploads() - u1, 0ull);
+        CHECK(shows(z));
+        // The same bytes in another format are another picture.
+        Tex w;
+        CHECK(make_tex(w, info(NVN_TEXTURE_TARGET_2D, 128, 128, 1, 3, NVN_FORMAT_RGBA_DXT3)));
+        w.lin = y.lin;
+        tile_into_storage(w);
+        use(w);
+        CHECK_EQ(uploads() - u1, 1ull);
+        CHECK(shows(w));
+    }
+    teardown(r);
+}
+
 NXTEST(download_render_target_after_clear) {
     Rig r;
     if (!bring_up(r)) {

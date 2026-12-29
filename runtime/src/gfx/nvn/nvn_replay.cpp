@@ -8024,6 +8024,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         if (failed) log_once("depth-copy-failed", "a depth-stencil copy to or from a buffer was left out: no memory for its conversion");
     };
     if (to_texture) {
+        tex_before_gpu_copy(t);
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         tev(t, "copy_buffer_to_texture", p.address, p.has_view ? 1 : 0);
@@ -8078,7 +8079,10 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     scale_region(dr, d, ds.level);
     if (sr.w <= 0 || sr.h <= 0 || dr.w <= 0 || dr.h <= 0) return;
     tex_ensure_current(s, *F);
-    if (s != d) tex_ensure_current(d, *F);
+    if (s != d) {
+        tex_before_gpu_copy(d);
+        tex_ensure_current(d, *F);
+    }
     const bool same = s == d;
     tex_transition(s, *F, same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!same) tex_transition(d, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
