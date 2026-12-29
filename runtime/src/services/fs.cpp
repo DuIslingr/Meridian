@@ -828,10 +828,13 @@ std::shared_ptr<Service> make_event_notifier() {
     });
 }
 
+// [fs] sd_card: a folder that stands for the SD card. Games do without one; test programs and homebrew keep their files there.
+std::string sd_card_dir() { return nxrt::config_get_str("fs", "sd_card", ""); }
+
 std::shared_ptr<Service> make_device_operator() {
     return make_iface("nn::fssrv::sf::IDeviceOperator", [](Service& s) {
         s.add_cmd(0, "IsSdCardInserted", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint8_t>(0);
+            rsp.push<uint8_t>(!sd_card_dir().empty());
             return 0;
         });
         s.add_cmd(200, "IsGameCardInserted", [](Request&, Response& rsp) -> uint32_t {
@@ -994,7 +997,17 @@ std::shared_ptr<Service> make_fsp() {
     s->add_cmd(8, "OpenFileSystemWithId", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(9, "OpenDataFileSystemByProgramId", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
     s->add_cmd(11, "OpenBisFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
-    s->add_cmd(18, "OpenSdCardFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kPortSdCardNoDevice; });
+    s->add_cmd(18, "OpenSdCardFileSystem", [](Request&, Response& rsp) -> uint32_t {
+        const std::string dir = sd_card_dir();
+        if (dir.empty()) return fs::rc::kPortSdCardNoDevice;
+        auto v = std::make_shared<Volume>(dir, false, false, 0);
+        if (!v->ok()) {
+            NXLOG_E("fs", "[fs] sd_card: %s cannot be used as the SD card", dir.c_str());
+            return fs::rc::kPortSdCardNoDevice;
+        }
+        rsp.push_object(make_filesystem(v, "sdmc:"));
+        return 0;
+    });
     s->add_cmd(19, "FormatSdCardFileSystem", [](Request&, Response&) -> uint32_t { return fs::rc::kPortSdCardNoDevice; });
     s->add_cmd(22, "CreateSaveDataFileSystem", [](Request& req, Response&) -> uint32_t {
         if (req.in_size < 0x90) return fs::rc::kInvalidArgument;
@@ -1165,7 +1178,7 @@ std::shared_ptr<Service> make_fsp() {
     s->add_cmd(620, "SetSdCardEncryptionSeed", [](Request&, Response&) -> uint32_t { return 0; });
     s->add_cmd(630, "SetSdCardAccessibility", [](Request&, Response&) -> uint32_t { return 0; });
     s->add_cmd(631, "IsSdCardAccessible", [](Request&, Response& rsp) -> uint32_t {
-        rsp.push<uint8_t>(0);
+        rsp.push<uint8_t>(!sd_card_dir().empty());
         return 0;
     });
     s->add_cmd(800, "GetAndClearFileSystemProxyErrorInfo", [](Request&, Response& rsp) -> uint32_t {

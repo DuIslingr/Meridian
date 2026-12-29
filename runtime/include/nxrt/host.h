@@ -65,6 +65,7 @@ struct Game {
     const ro::Nro* nros = nullptr;                  // the modules it loads while it runs, if any
     int nro_count = 0;
     const char* entry = "rtld";                     // the module the process starts in
+    bool relocates_itself = false;                  // the entry module sorts out its own addresses, as every program made with libnx does
     const char* log_file = nullptr;                 // default: <game id>.log
     const char* exefs = nullptr;                    // where the ExeFS is without --exefs; default: exefs
     const char* env_prefix = nullptr;               // "XC3": XC3_PRESS works like NX_PRESS

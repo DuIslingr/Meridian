@@ -316,7 +316,7 @@ int run(int argc, char** argv, const Game& game) {
 
     // ---- the game's code ----
     config_set("boot", "link", "host");
-    config_set("boot", "guest_relinks", args.entry == "rtld" ? "1" : "0");   // rtld relocates the images again itself
+    config_set("boot", "guest_relinks", args.entry == "rtld" || game.relocates_itself ? "1" : "0");   // it relocates the images again itself
     if (game::info().program_id) {
         char id[32];
         std::snprintf(id, sizeof id, "0x%016llx", static_cast<unsigned long long>(game::info().program_id));
