@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Registry of the lifter's module descriptors (NxModule, recomp/include/nxrecomp/ctx.h, ABI version 3).
 //
-// Every lifted module is registered once, at start-up, before any guest code runs:
+// The modules of the program are registered once, at start-up, before any guest code runs; the ones the game loads while it runs (ro.h) come
+// and go while its threads do. Lookups take no lock and are safe against both:
 //
 //     auto r = nxrt::nxmodule_register(image, &nxmod_main, NXRECOMP_ABI_VERSION);   // or the macro below
 //     if (r.status != nxrt::RegStatus::Ok) ...                                      // refused: nothing was registered
@@ -44,6 +45,10 @@ struct RegResult {
     std::string message;        // why a registration was refused (also logged)
     bool ok() const { return status == RegStatus::Ok; }
 };
+
+// Forgets a module: its functions, its exports and every import that led to it. A thread that still reads the descriptor may do so: it is part of
+// the program. The same module can be registered again. False when it is not registered.
+bool nxmodule_unregister(const NxModule* nx);
 
 // `image` is the mapped ELF (functions outside it are rejected), or null to trust the descriptor's own [base, text_end) range.
 RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_version);

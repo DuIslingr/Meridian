@@ -126,7 +126,7 @@ Table* table_for_write() {
     if (t) {
         for (size_t i = 0; i <= t->mask; i++) {
             uint64_t a = t->slots[i].addr.load(std::memory_order_relaxed);
-            if (!a) continue;
+            if (!a || !t->slots[i].fn.load(std::memory_order_relaxed)) continue;      // free, or a function of an unloaded module
             size_t h = hash_addr(a) & nt->mask;
             while (nt->slots[h].addr.load(std::memory_order_relaxed)) h = (h + 1) & nt->mask;
             nt->slots[h].fn.store(t->slots[i].fn.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -311,8 +311,10 @@ void fn_register(uint64_t guest_addr, GuestFn fn) {
     for (;;) {
         uint64_t a = t->slots[h].addr.load(std::memory_order_relaxed);
         if (a == guest_addr) {
-            t->slots[h].fn.store(fn, std::memory_order_release);
+            const GuestFn old = t->slots[h].fn.exchange(fn, std::memory_order_acq_rel);
             flat_put(guest_addr, fn);
+            if (!old) g_fn_count.fetch_add(1, std::memory_order_relaxed);     // the module is back: no cache holds an answer for this address
+            if (!old || old == fn) return;
             g_fn_epoch.fetch_add(1, std::memory_order_release);      // a replaced function: the per-thread caches may hold the old one
             import_fns_invalidate();                                  // and so may host_import's per-import fast path
             return;
@@ -325,6 +327,26 @@ void fn_register(uint64_t guest_addr, GuestFn fn) {
     flat_put(guest_addr, fn);
     t->used++;
     g_fn_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+void fn_unregister(const ::FnEntry* table, size_t count) {
+    std::lock_guard<std::mutex> lk(g_write);
+    Table* t = g_table.load(std::memory_order_relaxed);
+    if (!t || !count) return;
+    for (size_t i = 0; i < count; i++) {
+        const uint64_t addr = table[i].addr;
+        for (size_t h = hash_addr(addr) & t->mask;; h = (h + 1) & t->mask) {
+            const uint64_t a = t->slots[h].addr.load(std::memory_order_relaxed);
+            if (!a) break;
+            if (a != addr) continue;
+            // The address stays, so that a search for one stored behind it goes on.
+            if (t->slots[h].fn.exchange(nullptr, std::memory_order_acq_rel)) g_fn_count.fetch_sub(1, std::memory_order_relaxed);
+            if (nx_fn_flat) flat_put(addr, nullptr);
+            break;
+        }
+    }
+    g_fn_epoch.fetch_add(1, std::memory_order_release);
+    import_fns_invalidate();
 }
 
 GuestFn fn_lookup(uint64_t guest_addr) {

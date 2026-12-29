@@ -427,3 +427,61 @@ NXTEST(resume_and_eh_pointers_kept) {
     CHECK(got->resume[1].pad == kA + 0x180);
     CHECK(got->eh == nullptr);
 }
+
+// Modules a game loads while it runs: one that goes takes its functions, its exports and the imports that led to it along, and may come back.
+NXTEST(a_module_goes_and_comes_back) {
+    Reset guard;
+    register_shared_pair();
+    const NxModule* b = nxrt::nxmodule_by_name("mod_b");
+    nxrt::hle_register("shared", h_shared);
+    ::Ctx c{};
+    const size_t functions = nxrt::fn_count();
+    for (int round = 0; round < 3; round++) {
+        for (int i = 0; i < 2; i++) {                                     // the second call takes the remembered function
+            c.x[0] = 0;
+            host_import(&c, NX_IMPORT_ID(0, 0));
+            CHECK_EQ(c.x[0], 0xB1u);
+        }
+        call_indirect(&c, kB + 0x100);                                    // into this thread's cache
+        CHECK(nxrt::nxmodule_unregister(b));
+        CHECK(!nxrt::nxmodule_unregister(b));
+        CHECK(nxrt::fn_lookup(kB + 0x100) == nullptr);
+        CHECK_EQ(nxrt::fn_count(), functions - 1);
+        CHECK(nxrt::nxmodule_by_index(1) == nullptr);
+        CHECK(nxrt::nxmodule_by_name("mod_b") == nullptr);
+        CHECK(nxrt::nxmodule_at(kB + 0x100) == nullptr);
+        CHECK_EQ(nxrt::nxmodule_find_export("shared"), 0u);
+        CHECK_EQ(nxrt::nxmodules().size(), 1u);
+        for (int i = 0; i < 2; i++) {
+            c.x[0] = 0;
+            host_import(&c, NX_IMPORT_ID(0, 0));
+            CHECK_EQ(c.x[0], 0x77u);
+        }
+        call_indirect(&c, kA + 0x100);                                    // the one that stays
+        CHECK_EQ(c.x[0], 0xA1u);
+        CHECK(nxrt::nxmodule_register(nullptr, b, nxrt::kAbiVersion).ok());
+        CHECK_EQ(nxrt::fn_count(), functions);
+        CHECK(nxrt::fn_lookup(kB + 0x100) == fb);
+    }
+    CHECK(!nxrt::nxmodule_unregister(nullptr));
+}
+
+// More loads than there are places in the list, with one module that stays behind the ones that go.
+NXTEST(places_of_modules_that_went_are_used_again) {
+    Reset guard;
+    static const FnEntry fns[3] = {{kA + 0x100, fa}, {kB + 0x100, fb}, {kB + 0x1100, fc}};
+    static const NxModule stays = {"stays", 0u, kA, kA + kSpan, &fns[0], 1, nullptr, 0, nullptr, 0, nullptr};
+    static const NxModule one = {"one", 1u, kB, kB + kSpan, &fns[1], 1, nullptr, 0, nullptr, 0, nullptr};
+    static const NxModule two = {"two", 2u, kB + 0x1000, kB + 0x2000, &fns[2], 1, nullptr, 0, nullptr, 0, nullptr};
+    CHECK(nxrt::nxmodule_register(nullptr, &stays, nxrt::kAbiVersion).ok());
+    CHECK(nxrt::nxmodule_register(nullptr, &one, nxrt::kAbiVersion).ok());
+    bool ok = true;
+    for (int i = 0; i < 700 && ok; i++) {                                 // the older of the two goes each time
+        const NxModule* const next = i % 2 ? &one : &two;
+        ok = nxrt::nxmodule_unregister(i % 2 ? &two : &one) && nxrt::nxmodule_register(nullptr, next, nxrt::kAbiVersion).ok();
+        if (i % 3 == 0) ok = ok && nxrt::nxmodule_unregister(&stays) && nxrt::nxmodule_register(nullptr, &stays, nxrt::kAbiVersion).ok();
+    }
+    CHECK(ok);
+    CHECK_EQ(nxrt::nxmodules().size(), 2u);
+    CHECK_EQ(nxrt::fn_count(), 2u);
+}
