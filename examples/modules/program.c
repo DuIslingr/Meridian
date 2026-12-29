@@ -79,7 +79,8 @@ static int relocate(const Module* m, const Rela* r, u64 size) {
 }
 
 static u32 map(const char* file, u64 size, u64* base) {
-    const u64 bss = *(const u32*)(file + 0x38);
+    u64 bss = *(const u32*)(file + 0x38);
+    if (*(const u32*)(file + 0x1C) & 2) bss += *(const u32*)(file + 0x30) + *(const u32*)(file + 0x34) - size;       // a packed file grows
     const u64 args[5] = {0, (u64)file, size, bss ? (u64)g_heap + 0x100000 : 0, bss};
     return ipc_call(g_ro, 0, 1, 0, args, 5, base, 0);
 }

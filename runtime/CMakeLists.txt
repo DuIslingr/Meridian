@@ -84,6 +84,8 @@ elseif(NXRT_FFMPEG_DIR AND EXISTS "${NXRT_FFMPEG_DIR}/include/libavcodec/avcodec
     target_link_libraries(nxrt PUBLIC "${NXRT_FFMPEG_DIR}/lib/avcodec.lib" "${NXRT_FFMPEG_DIR}/lib/avutil.lib")
     message(STATUS "nxrt: hardware movie decoder from FFmpeg at ${NXRT_FFMPEG_DIR}")
 endif()
+include(cmake/deps_dir.cmake)     # zstd
+target_link_libraries(nxrt PRIVATE nxrt_zstd)
 include(cmake/media_deps.cmake)   # libvpx for the Switch 2 video decoders (optional)
 
 if(NXRT_BUILD_TESTS)

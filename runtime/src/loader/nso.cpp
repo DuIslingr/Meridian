@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NSO loader: turns a Nintendo Switch executable (the NSO0 container of a title's ExeFS: main, rtld, sdk, subsdk*) into a mapped
-// Module. The three segments are LZ4-decompressed (block format) into a synthetic ELF64 image (ET_DYN, one PT_LOAD per segment,
+// Module. The three segments are decompressed (LZ4 blocks or ZBIC, unpack.cpp) into a synthetic ELF64 image (ET_DYN, one PT_LOAD per segment,
 // PT_DYNAMIC found through the MOD0 header whose offset sits at text +4) which the ordinary ELF loader (module.cpp) then maps,
 // parses and links. The NSO's own addresses are module relative, as in the ELF, so the lifted code's baked bases and DynSym values
 // agree with the mapping.
-// Format: Switchbrew "NSO" page (header at 0x0, segments at 0x10/0x20/0x30, bss size 0x3C, compressed sizes 0x60). LZ4 block format:
-// lz4_Block_format.md of github.com/lz4/lz4 (reimplemented here).
+// Format: Switchbrew "NSO" page (header at 0x0, segments at 0x10/0x20/0x30, bss size 0x3C, compressed sizes 0x60).
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -15,6 +14,7 @@
 #include "nxrt/cheats.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
+#include "unpack.h"
 
 namespace nxrt {
 namespace {
@@ -35,46 +35,6 @@ bool fail(std::string* err, const char* fmt, ...) {
 
 template <class T>
 T rd(const uint8_t* p) { T v; std::memcpy(&v, p, sizeof v); return v; }
-
-// LZ4 block decompression of exactly dst_size bytes. False on any malformed or truncated stream.
-bool lz4_block_decode(const uint8_t* src, size_t n, uint8_t* dst, size_t dst_size) {
-    size_t ip = 0, op = 0;
-    while (ip < n) {
-        const unsigned token = src[ip++];
-        size_t lit = token >> 4;
-        if (lit == 15) {
-            unsigned b;
-            do {
-                if (ip >= n) return false;
-                b = src[ip++];
-                lit += b;
-            } while (b == 255);
-        }
-        if (lit > n - ip || lit > dst_size - op) return false;
-        std::memcpy(dst + op, src + ip, lit);
-        ip += lit;
-        op += lit;
-        if (ip >= n) break;                                   // the last sequence has literals only
-        if (n - ip < 2) return false;
-        const size_t off = src[ip] | (static_cast<size_t>(src[ip + 1]) << 8);
-        ip += 2;
-        if (off == 0 || off > op) return false;
-        size_t len = token & 15;
-        if (len == 15) {
-            unsigned b;
-            do {
-                if (ip >= n) return false;
-                b = src[ip++];
-                len += b;
-            } while (b == 255);
-        }
-        len += 4;
-        if (len > dst_size - op) return false;
-        for (size_t i = 0; i < len; i++) dst[op + i] = dst[op - off + i];   // overlapping copies are the point of LZ4
-        op += len;
-    }
-    return op == dst_size;
-}
 
 struct Seg { uint32_t file_off, mem_off, dsize, csize; };
 
@@ -158,8 +118,8 @@ Module* module_load_nso_memory(const void* data, size_t size, const LoadOptions&
     const uint32_t bss = rd<uint32_t>(d + 0x3C);
     uint64_t image_end = 0;
     for (int i = 0; i < 3; i++) {
-        const bool lz4 = (flags >> i) & 1;
-        const uint64_t stored = lz4 ? seg[i].csize : seg[i].dsize;
+        const bool packed = (flags >> i) & 1;
+        const uint64_t stored = packed ? seg[i].csize : seg[i].dsize;
         if (seg[i].file_off > size || stored > size - seg[i].file_off) { fail(err, "NSO segment %d is outside the file", i); return nullptr; }
         if (i && seg[i].mem_off < seg[i - 1].mem_off + seg[i - 1].dsize) { fail(err, "NSO segments overlap in memory"); return nullptr; }
         image_end = static_cast<uint64_t>(seg[i].mem_off) + seg[i].dsize;
@@ -170,10 +130,11 @@ Module* module_load_nso_memory(const void* data, size_t size, const LoadOptions&
     std::vector<uint8_t> elf(static_cast<size_t>(kHeaderPad + image_end), 0);
     uint8_t* img = elf.data() + kHeaderPad;
     for (int i = 0; i < 3; i++) {
-        const bool lz4 = (flags >> i) & 1;
-        if (lz4) {
-            if (!lz4_block_decode(d + seg[i].file_off, seg[i].csize, img + seg[i].mem_off, seg[i].dsize)) {
-                fail(err, "NSO segment %d: LZ4 stream is corrupt (compressed 0x%x, expected 0x%x bytes)", i, seg[i].csize, seg[i].dsize);
+        if ((flags >> i) & 1) {
+            const uint8_t* src = d + seg[i].file_off;
+            const bool zbic = (flags & 0x80) || unpack::is_zbic(src, seg[i].csize);
+            if (!(zbic ? unpack::zbic : unpack::lz4_block)(src, seg[i].csize, img + seg[i].mem_off, seg[i].dsize)) {
+                fail(err, "NSO segment %d: %s stream is corrupt (compressed 0x%x, expected 0x%x bytes)", i, zbic ? "ZBIC" : "LZ4", seg[i].csize, seg[i].dsize);
                 return nullptr;
             }
         } else {

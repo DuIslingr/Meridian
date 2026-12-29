@@ -4,7 +4,7 @@
     python build_nso.py <out> [--clang clang] [--lld ld.lld] [-I folder] <source.c|.cpp|.S>...
 
 Compiles freestanding AArch64 code with clang, links it with module.ld and writes an NSO (uncompressed segments, hashes filled in), or, when <out>
-ends in .nro, an NRO: a module that a program loads while it runs. EXPORT (horizon.h) makes a function or a variable visible to other modules; what
+ends in .nro, an NRO: a module that a program loads while it runs (--pack: a packed one, as system version 23 takes them). EXPORT (horizon.h) makes a function or a variable visible to other modules; what
 an NRO uses and does not have is an import."""
 import argparse
 import hashlib
@@ -62,6 +62,45 @@ def nso(elf):
     return bytes(head) + body
 
 
+def lz4_block(d):
+    """A plain LZ4 compressor: the last place where the same four bytes stood is the match."""
+    def length(n):
+        return b'' if n < 15 else b'\xff' * ((n - 15) // 255) + bytes([(n - 15) % 255])
+
+    out, last, i, done = bytearray(), {}, 0, 0
+    while i < len(d) - 12:                            # the format wants the end as literals
+        m = last.get(d[i:i + 4], -1)
+        last[d[i:i + 4]] = i
+        if m < 0 or i - m > 0xffff:
+            i += 1
+            continue
+        n = 4
+        while i + n < len(d) - 5 and d[m + n] == d[i + n]:
+            n += 1
+        lit = d[done:i]
+        out += bytes([min(len(lit), 15) << 4 | min(n - 4, 15)]) + length(len(lit)) + lit + struct.pack('<H', i - m) + length(n - 4)
+        i += n
+        done = i
+    lit = d[done:]
+    return bytes(out + bytes([min(len(lit), 15) << 4]) + length(len(lit)) + lit)
+
+
+def pack(d):
+    """The same NRO with everything behind its first page as an LZ4 frame."""
+    head, body = bytearray(d[:0x1000]), d[0x1000:]
+    block = lz4_block(body)
+    frame = b'\x04\x22\x4d\x18\x60\x70\x73' + struct.pack('<I', len(block)) + block + bytes(4)      # blocks of up to 4 MiB, no checksums
+    size = 0x1000 + len(frame)
+    whole = (size + 0xfff) & ~0xfff
+    if len(body) > 1 << 22 or whole >= len(d):
+        raise SystemExit('this module cannot be packed')
+    struct.pack_into('<II', head, 0x18, whole, 3)
+    struct.pack_into('<I', head, 0x3c, 0x80)
+    struct.pack_into('<4s12x4I', head, 0x80, b'NRA0', size, 0, 0x20, 0xe0)
+    head[0xe0:0x100] = hashlib.sha256(body).digest()
+    return bytes(head) + frame + bytes(whole - size)
+
+
 def nro(elf):
     """The file is the memory image, in whole pages."""
     segs, bss = segments(elf)
@@ -85,6 +124,7 @@ def main():
     ap.add_argument('--clang', default='clang')
     ap.add_argument('--lld', default='ld.lld')
     ap.add_argument('-I', dest='include', action='append', default=[])
+    ap.add_argument('--pack', action='store_true')
     a = ap.parse_args()
     module = a.out.endswith('.nro')
     with tempfile.TemporaryDirectory() as tmp:
@@ -92,13 +132,15 @@ def main():
         for i, src in enumerate([os.path.join(HERE, 'nro0.S' if module else 'crt0.S')] + a.sources):
             obj = os.path.join(tmp, '%d.o' % i)
             subprocess.run([a.clang, '--target=aarch64-none-elf', '-march=armv8-a+crypto+crc', '-O2', '-fPIC', '-ffreestanding', '-nostdlib', '-fno-stack-protector',
-                            '-fno-exceptions', '-funwind-tables', '-fvisibility=hidden', *('-I' + d for d in [HERE] + a.include), '-c', src, '-o', obj], check=True)
+                            *(['-DHEADER_PAGE'] if a.pack else []), '-fno-exceptions', '-funwind-tables', '-fvisibility=hidden', *('-I' + d for d in [HERE] + a.include), '-c', src, '-o', obj], check=True)
             objects.append(obj)
         elf = os.path.join(tmp, 'module.elf')
         subprocess.run([a.lld, '-m', 'aarch64elf', *(['-shared'] if module else ['-pie', '--export-dynamic']), '-Bsymbolic', '--no-dynamic-linker', '--eh-frame-hdr', '--hash-style=both', '-z', 'max-page-size=4096',
                         '-T', os.path.join(HERE, 'module.ld'), '-o', elf] + objects, check=True)
         with open(elf, 'rb') as f:
             out = (nro if module else nso)(f.read())
+        if a.pack:
+            out = pack(out)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'wb') as f:
         f.write(out)

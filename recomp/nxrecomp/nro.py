@@ -8,15 +8,23 @@ puts such a module at a free address when the game loads it. Its translation hol
 runtime (runtime/src/services/ro.cpp) maps the file there when the game loads it.
 
 Layout of the file: https://switchbrew.org/wiki/NRO. The file is the memory image: the word at 4 is the offset of MOD0, as in an NSO's code; the
-header at 0x10 ("NRO0") has the size at 0x18, (offset, size) of code, read-only data and data from 0x20, the size of .bss at 0x38 and the module
-id at 0x40."""
+header at 0x10 ("NRO0") has the size at 0x18, flags at 0x1c, (offset, size) of code, read-only data and data from 0x20, the size of .bss at 0x38
+and the module id at 0x40.
+
+System version 23 brought two flags: 1, the headers have the first page for themselves; 2, everything behind that page is an LZ4 frame. Then a second
+header at 0x80 ("NRA0") has the size of the packed file at 0x90, and at 0xe0 the SHA-256 of the unpacked bytes behind the first page. (Learned from
+Atmosphere's stratosphere/ro, GPL-2.0: facts only.)"""
+import hashlib
 import os
 import re
 import struct
 import sys
 import zlib
 
+from . import nso
+
 SPACE = 0x100000000                               # runtime/include/nxrt/memory.h kNroSize
+PAGE = 0x1000
 ALIGN = 0x10000                                   # where the runtime may start a module (kAllocGranularity)
 
 
@@ -28,11 +36,14 @@ def nro_info(d):
     """Segments, .bss size and identity of an NRO. What follows the module in the file (a homebrew program's icon and RomFS) is left out."""
     if len(d) < 0x80 or not is_nro(d):
         raise ValueError('not an NRO')
-    size, = struct.unpack_from('<I', d, 0x18)
+    size, flags = struct.unpack_from('<II', d, 0x18)
     parts = [struct.unpack_from('<II', d, 0x20 + 8 * i) for i in range(3)]
     bss, = struct.unpack_from('<I', d, 0x38)
     if size > len(d):
         raise ValueError('damaged NRO: its header says 0x%x bytes, the file has 0x%x' % (size, len(d)))
+    if flags & 2:
+        d = unpack(d, sum(parts[2]), flags)
+        size = len(d)
     at = 0
     for off, length in parts:
         if off != at or off & 0xfff or length & 0xfff:
@@ -41,9 +52,20 @@ def nro_info(d):
     if at != size:
         raise ValueError('damaged NRO: its parts are 0x%x bytes, its header says 0x%x' % (at, size))
     return {'segments': [{'vaddr': o, 'size': n, 'data': d[o:o + n]} for o, n in parts], 'bss': bss, 'build_id': d[0x40:0x60].hex(),
-            'image_size': (size + bss + 0xfff) & ~0xfff,
+            'image_size': (size + bss + 0xfff) & ~0xfff, 'header': PAGE if flags & 1 else 0x80,
             # The code and the read-only data, which hold everything the translation was made from. The game may change the rest before it loads.
             'code_crc': zlib.crc32(d[:parts[2][0]])}
+
+
+def unpack(d, size, flags):
+    """The memory image, `size` bytes, of a packed NRO."""
+    if not flags & 1 or struct.unpack_from('<I', d, 0x3c)[0] != 0x80 or d[0x80:0x84] != b'NRA0':
+        raise ValueError('damaged NRO: it is packed, but its second header is missing')
+    packed, = struct.unpack_from('<I', d, 0x90)
+    body = nso.lz4_frame(d[PAGE:packed], size - PAGE)
+    if hashlib.sha256(body).digest() != d[0xe0:0x100]:
+        raise ValueError('damaged NRO: what it unpacks to has another checksum')
+    return d[:PAGE] + body
 
 
 def find(paths):

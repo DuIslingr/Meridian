@@ -35,7 +35,7 @@ the parts under other licences. `runtime/THIRD_PARTY_NOTICES.md` has the full no
 | volk | idem | MIT |
 | VulkanMemoryAllocator | idem | MIT |
 | Dear ImGui | idem | MIT |
-| zstd | idem | BSD-3-Clause |
+| zstd | `runtime/cmake/deps_dir.cmake` | BSD-3-Clause |
 | astc-encoder / bc7enc_rdo | texture transcoder step | Apache-2.0 / MIT |
 
 ## External tools the build expects on the machine

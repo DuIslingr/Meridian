@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Switch NSO reading (LZ4 segments) and NSO->ELF conversion; adapted from smo-recomp tools/extract/nso.py (GPL-3.0-or-later), which in turn is adapted from ssbu-recomp tools/extract (nso2elf.py).
+"""Switch NSO reading (LZ4 and ZBIC segments) and NSO->ELF conversion; adapted from smo-recomp tools/extract/nso.py (GPL-3.0-or-later), which in turn is adapted from ssbu-recomp tools/extract (nso2elf.py).
 """
 import hashlib
 import re
 import struct
+
+from . import zbic
 
 OFF = 0x1000                                      # file offset of the image in the ELF files nso_to_elf writes
 
@@ -11,13 +13,22 @@ OFF = 0x1000                                      # file offset of the image in 
 def lz4_block(src, size):
     """One LZ4 block, `size` bytes decompressed. The lz4 package when it is there; it has no ready-made build for Python 3.15 yet and
     would need a compiler and Python's headers, so without it the block is decoded here (seconds for a game's main)."""
+    out = lz4_part(src, b'', size)
+    if len(out) != size:
+        raise ValueError(f'damaged LZ4 block: {len(out)} bytes instead of {size}')
+    return out
+
+
+def lz4_part(src, before, room):
+    """The same for a block of at most `room` bytes whose matches may reach back into `before`, what was decompressed in front of it."""
     try:
         import lz4.block
     except ImportError:
         pass
     else:
-        return lz4.block.decompress(src, uncompressed_size=size)
-    out = bytearray()
+        return lz4.block.decompress(src, uncompressed_size=room, dict=bytes(before[-0x10000:]))
+    out = bytearray(before[-0x10000:])
+    start = len(out)
     i, end = 0, len(src)
     while i < end:
         token = src[i]
@@ -47,14 +58,40 @@ def lz4_block(src, size):
                 if b != 255:
                     break
         at = len(out) - off
-        if off == 0 or at < 0 or len(out) + n > size:
+        if off == 0 or at < 0 or len(out) - start + n > room:
             raise ValueError('damaged LZ4 block: bad match')
         if off >= n:
             out += out[at:at + n]
         else:                                     # the match overlaps what it writes: the last `off` bytes repeat
             out += (out[at:] * (n // off + 1))[:n]
+    return bytes(out[start:])
+
+
+def lz4_frame(d, size):
+    """An LZ4 frame (lz4_Frame_format.md), `size` bytes decompressed; what follows its end mark is left out."""
+    try:
+        flags = d[4]
+        if d[:4] != b'\x04\x22\x4d\x18' or flags >> 6 != 1:
+            raise ValueError('not an LZ4 frame')
+        at, out = 7 + (8 if flags & 8 else 0) + (4 if flags & 1 else 0), b''
+        parts = []
+        while True:
+            word, = struct.unpack_from('<I', d, at)
+            at += 4
+            if not word:
+                break
+            n = word & 0x7fffffff
+            if n > len(d) - at:
+                raise ValueError('damaged LZ4 frame')
+            parts.append((word >> 31, d[at:at + n]))
+            at += n + (4 if flags & 16 else 0)    # a checksum of the block
+    except (IndexError, struct.error):
+        raise ValueError('damaged LZ4 frame') from None
+    out = bytearray()
+    for plain, part in parts:
+        out += part if plain else lz4_part(part, out, size - len(out))
     if len(out) != size:
-        raise ValueError(f'damaged LZ4 block: {len(out)} bytes instead of {size}')
+        raise ValueError(f'damaged LZ4 frame: {len(out)} bytes instead of {size}')
     return bytes(out)
 
 
@@ -69,7 +106,7 @@ def nso_info(d):
         csz = struct.unpack_from('<I', d, cso)[0]
         raw = d[foff:foff + csz]
         if flags & (1 << i):
-            raw = lz4_block(raw, size)
+            raw = zbic.decompress(raw, size) if flags & 0x80 or raw[:4] == zbic.MAGIC else lz4_block(raw, size)
         assert len(raw) == size
         ok = hashlib.sha256(raw).digest() == d[0xA0 + i * 0x20:0xC0 + i * 0x20]
         segs.append({'vaddr': moff, 'size': size, 'data': raw, 'sha_ok': ok})

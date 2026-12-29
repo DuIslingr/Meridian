@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -192,4 +193,63 @@ NXTEST(a_list_that_cannot_be_used_is_refused) {
     const NxModule elsewhere = {"nro_far", 1u, 0x7600000000ull, 0x7600001000ull, nullptr, 0, nullptr, 0, nullptr, 0, nullptr};
     const ro::Nro far{&elsewhere, &kAbi, g.id[0].c_str(), &g.code[0], &kImage};
     CHECK(!ro::declare(&far, 1, &err) && err.find("nro_far") != std::string::npos);
+}
+
+// The form system version 23 brought: the first page as it is, the rest an LZ4 frame. This one holds its bytes in blocks that are not compressed;
+// test_unpack.cpp has real ones.
+NXTEST(a_packed_module) {
+    constexpr uint64_t kPacked = mem::kNroBase + 0x40000;
+    static const NxModule kNxPacked = {"nro_packed", 3u, kPacked, kPacked + 0x1000, nullptr, 0, nullptr, 0, nullptr, 0, nullptr};
+    Game g;
+    // The image: one page of headers and code, one of read-only data, three of data. In the file: the headers and one block that repeats.
+    uint8_t* f = g.p(0x10000);
+    std::memset(f, 0, 0x10000);
+    const uint32_t head[] = {0x304F524E, 0, 0x2000, 3, 0, 0x1000, 0x1000, 0x1000, 0x2000, 0x3000, 0x2000, 0x80};
+    std::memcpy(f + 0x10, head, sizeof head);
+    std::memset(f + 0x40, 0x22, 32);
+    std::vector<uint8_t> image(f, f + 0x1000);
+    const uint8_t frame[] = {0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82,                       // blocks that are packed on their own, up to 64 KiB
+                             0, 0, 0, 0, 0x1F, 0xAB, 1, 0};                                  // one 0xAB, then a match one byte back
+    std::memcpy(f + 0x1000, frame, sizeof frame);
+    size_t at = 0x1000 + sizeof frame;
+    size_t left = 0x4000 - 1 - 5 - 4 - 15;
+    for (; left >= 255; left -= 255) f[at++] = 255;
+    f[at++] = static_cast<uint8_t>(left);
+    f[at++] = 0x50;
+    for (int i = 0; i < 5; i++) f[at++] = 0xAB;
+    const uint32_t block = static_cast<uint32_t>(at - 0x100B);
+    std::memcpy(f + 0x1007, &block, 4);
+    at += 4;
+    const uint32_t more[] = {0x3041524E, 0, 0, 0, static_cast<uint32_t>(at), 0, 0x20, 0xE0};
+    std::memcpy(f + 0x80, more, sizeof more);
+    std::memcpy(image.data(), f, 0x1000);
+    image.resize(0x5000, 0xAB);
+    g.code[1] = crc(image.data(), 0x2000);
+    const uint64_t size = 0x7000;
+    const ro::Nro list[] = {{&kNxPacked, &kAbi, g.id[1].c_str(), &g.code[1], &size}};
+    CHECK(ro::declare(list, 1));
+
+    CHECK_EQ(g.map(0x10000, 0x2000, 0x20000, 0x2000).result, 0x1616u);                       // .bss alone: 11, a .bss size that is not right
+    const nxsvc::Reply r = g.map(0x10000, 0x2000, 0x20000, 0x5000);                          // .bss and what the file grows by
+    REQUIRE(r.ok());
+    CHECK_EQ(r.get<uint64_t>(0), kPacked);
+    CHECK(std::memcmp(reinterpret_cast<void*>(kPacked), image.data(), 0x5000) == 0);
+    CHECK_EQ(*reinterpret_cast<uint8_t*>(kPacked + 0x6FFF), 0u);
+    CHECK_EQ(mem::vm_query(kPacked + 0x2000).size, 0x5000u);
+    CHECK_EQ(g.unmap(kPacked), 0u);
+
+    const auto refused = [&](uint32_t where, uint8_t bit) {
+        f[where] ^= bit;
+        const uint32_t rc = g.map(0x10000, 0x2000, 0x20000, 0x5000).result;
+        f[where] ^= bit;
+        return rc == kBadNro;
+    };
+    CHECK(refused(0x1C, 1));                                                                 // no page for the headers
+    CHECK(refused(0x80, 1));
+    CHECK(refused(0x91, 0x10));                                                              // the packed size is not that of the file
+    CHECK(refused(0x98, 1));
+    CHECK(refused(0x9C, 1));
+    CHECK(refused(0x1000, 1));
+    CHECK(refused(0x100D, 2));                                                               // a match from before the start
+    CHECK_EQ(ro::loaded(), 0u);
 }

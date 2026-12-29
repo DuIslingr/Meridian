@@ -178,7 +178,7 @@ class Image:
         from . import nro
         info = nro.nro_info(data)
         img = cls._from_segments(info, base, name)
-        img.meta.update(code_crc=info['code_crc'], image_size=info['image_size'])
+        img.meta.update(code_crc=info['code_crc'], image_size=info['image_size'], header=info['header'])
         return img
 
     @classmethod

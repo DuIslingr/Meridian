@@ -1,4 +1,4 @@
-"""The built-in LZ4 block decoder against the lz4 package: python recomp/tests/test_nso_lz4.py [an NSO file ...]"""
+"""How program files are compressed: LZ4 (the built-in decoder against the lz4 package) and ZBIC. python recomp/tests/test_nso_lz4.py [an NSO file ...]"""
 import os
 import random
 import sys
@@ -8,14 +8,58 @@ from unittest import mock
 import lz4.block
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from nxrecomp import nso  # noqa: E402
+from nxrecomp import nso, zbic  # noqa: E402
 
 FILES = []
+
+
+DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'runtime', 'tests', 'data')
+
+
+def sample():
+    """What runtime/tests/data/sample.lz4 (packed by the lz4 package) and sample.zbic (by kinnay's zbic) hold; the same in test_unpack.cpp."""
+    words = [b'mov', b'add x0', b'ldr', b', [sp]', b'\0\0\0', b'\x1f\x20\x03\xd5', b'ret\n', b'b.eq ']
+    out, x = bytearray(), 1
+    while len(out) < 200000:
+        x = (x * 1103515245 + 12345) & 0x7fffffff
+        r = x >> 16
+        out += words[r & 7] if r & 0x18 else bytes([r >> 5 & 0xff & (r >> 9 | 0x81)])
+    return bytes(out[:200000])
+
+
+def packed(name):
+    with open(os.path.join(DATA, name), 'rb') as f:
+        return f.read()
 
 
 def own(src, size):
     with mock.patch.dict(sys.modules, {"lz4": None, "lz4.block": None}):
         return nso.lz4_block(src, size)
+
+
+def read_zstd_table(d):
+    """RFC 8878, 4.1.1, read by its text."""
+    bits, at = int.from_bytes(d, 'little'), 4
+    log = (bits & 15) + 5
+    left, counts = (1 << log) + 1, []
+    while left > 1:
+        width = left.bit_length()
+        few = (1 << width) - 1 - left             # so many values take a bit less
+        v = bits >> at & (1 << width) - 1
+        low = v & (1 << width - 1) - 1
+        if low < few:
+            v, at = low, at + width - 1
+        else:
+            v, at = v - few if v >= 1 << width - 1 else v, at + width
+        counts.append(v - 1)
+        left -= abs(v - 1)
+        while v == 1:
+            more = bits >> at & 3
+            at += 2
+            counts += [0] * more
+            if more < 3:
+                break
+    return counts, log, (at + 7) // 8
 
 
 class Lz4(unittest.TestCase):
@@ -33,6 +77,37 @@ class Lz4(unittest.TestCase):
         for bad, size in ((good, 10), (good, 5000), (good[:-3], 1200), (b"\x14a\x00\x00", 9), (b"\xf0", 40)):
             with self.assertRaises((ValueError, IndexError)):
                 own(bad, size)
+
+    def test_frames(self):
+        d, want = packed('sample.lz4'), sample()
+        self.assertEqual(nso.lz4_frame(d + b'more', len(want)), want)
+        with mock.patch.dict(sys.modules, {"lz4": None, "lz4.block": None}):
+            self.assertEqual(nso.lz4_frame(d, len(want)), want)
+            for bad, size in ((d, len(want) - 1), (d, len(want) + 1), (d[:-9], len(want)), (d[:3], len(want)), (b'x' + d[1:], len(want))):
+                with self.assertRaises(ValueError):
+                    nso.lz4_frame(bad, size)
+
+    def test_zbic(self):
+        d, want = packed('sample.zbic'), sample()
+        try:
+            self.assertEqual(zbic.decompress(d, len(want)), want)
+        except ValueError as e:
+            if 'pip install' not in str(e):
+                raise
+            self.skipTest(str(e))
+        self.assertEqual(zbic.decompress(d + d, 2 * len(want)), want + want)
+        with self.assertRaises(ValueError):
+            zbic.decompress(d, len(want) + 1)
+        for n in (0, 3, 4, 7, 9, 200, len(d) - 5):
+            with self.assertRaises(ValueError):
+                zbic.to_zstd(d[:n] or b'x')
+
+    def test_every_table_comes_out_as_zstd_writes_it(self):
+        # the predefined tables of RFC 8878, 3.1.1.3.2.2, and one with runs of zeros
+        for counts, log in (([4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1], 6),
+                                  ([30, 0, 0, 0, 0, 1, 1], 5)):
+            got = zbic.write_table(counts, log)
+            self.assertEqual(read_zstd_table(got), (counts, log, len(got)))
 
     def test_game_files(self):
         for f in FILES:

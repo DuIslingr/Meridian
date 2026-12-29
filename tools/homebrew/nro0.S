@@ -6,6 +6,9 @@ _start:
     .word 0
     .word __mod0 - _start
     .space 0x78
+#ifdef HEADER_PAGE
+    .space 0xF80
+#endif
 
     .section .mod0, "a"
     .globl __mod0
