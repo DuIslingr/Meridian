@@ -95,6 +95,7 @@ bool setup() {
 hid::InputSnapshot sample() {
     SDL_UpdateJoysticks();
     platform::pump_events();
+    SDL_Delay(12);      // the pads' own thread ([input] pad_thread) reads them every 2 ms
     ::Ctx c{};
     nx_hook_entry(&c, nxrt::game::info().main_base + 0x1000);   // the fixture game's frame update (fixture_play.cpp)
     hid::InputSnapshot s;

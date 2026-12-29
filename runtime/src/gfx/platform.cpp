@@ -9,7 +9,11 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -22,7 +26,7 @@ namespace {
 constexpr const char* kTag = "platform";
 constexpr Uint64 kFullscreenWaitMs = 2000;
 
-// All SDL state lives in this file. Everything runs on the thread that created the window.
+// All SDL state lives in this file. Everything runs on the thread that created the window, except the pads (PadThread).
 bool g_inited = false;
 bool g_quit = false;
 // The mouse as the last pump left it (pump_events, window thread), for the threads that only ask for it.
@@ -34,8 +38,35 @@ char g_title[192] = {};   // the last title set on the window (window_title()); 
 struct OpenPad {
     SDL_JoystickID id;
     SDL_Gamepad* pad;
+    // what the controller thread read last, and the rumble it still has to send
+    GamepadRaw raw{};
+    bool has_motion = false;
+    float accel[3] = {}, gyro[3] = {};
+    bool can_rumble = false, rumble_waiting = false;
+    uint16_t rumble_low = 0, rumble_high = 0;
+    uint32_t rumble_ms = 0;
 };
-std::vector<OpenPad> g_pads;
+std::vector<OpenPad>& g_pads = *new std::vector<OpenPad>;     // never destroyed, as g_pad_thread
+
+// [input] pad_thread: every SDL call about a pad is made by one thread, and everybody else reads what it found. SDL makes these calls under one
+// lock and some take long: a Bluetooth pad that drops off or comes back holds up an update for 50 to 600 ms, which was a frame that long.
+// (After totk-pc-recomp 87a71e3a0d; the times are from metroid-prime-4-recomp a89c7e93.)
+struct PadThread {
+    std::thread th;
+    std::atomic<bool> on{false};
+    std::mutex mu;                       // g_pads and all of the below. Never held across an SDL call.
+    std::condition_variable cv;
+    bool stop = false;
+    struct Plug {
+        SDL_JoystickID id;
+        uint64_t ts;
+        bool added;
+    };
+    std::vector<Plug> plugs;             // what SDL's event queue said, for the thread to open and close
+};
+PadThread& g_pad_thread = *new PadThread;      // never destroyed: a game may leave through exit() while the thread runs
+constexpr auto kPadPeriod = std::chrono::milliseconds(2);
+constexpr uint64_t kPadSlowNs = 20'000'000;
 
 input::Event make_event(input::EventType type, uint64_t ts) {
     input::Event e;
@@ -79,12 +110,16 @@ void copy_utf8(char* dst, size_t cap, const char* src) {
     dst[n] = '\0';
 }
 
-// The open pad with this id, or nullptr.
-SDL_Gamepad* find_pad(uint32_t id) {
-    for (const OpenPad& p : g_pads) {
-        if (p.id == id) return p.pad;
+// The open pad with this id, or nullptr. With the controller thread on, other threads hold its lock.
+OpenPad* open_pad(uint32_t id) {
+    for (OpenPad& p : g_pads) {
+        if (p.id == id) return &p;
     }
     return nullptr;
+}
+SDL_Gamepad* find_pad(uint32_t id) {
+    const OpenPad* p = open_pad(id);
+    return p ? p->pad : nullptr;
 }
 
 // Face positions in GamepadRaw::face_label order: SOUTH, EAST, WEST, NORTH.
@@ -147,17 +182,42 @@ const char* pad_kind_name(input::PadKind k) {
     }
 }
 
+GamepadRaw read_pad(SDL_Gamepad* pad) {
+    static_assert(SDL_GAMEPAD_AXIS_COUNT == 6, "GamepadRaw::axes holds the six SDL axes");
+    GamepadRaw s;
+    for (int n = 0; n < SDL_GAMEPAD_BUTTON_COUNT && n < 32; ++n) {
+        if (SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(n))) s.buttons |= uint32_t{1} << n;
+    }
+    // The unmapped mask as well: some setups report axes but no gamepad buttons at all (HANDOVER 86.11).
+    if (SDL_Joystick* js = SDL_GetGamepadJoystick(pad)) {
+        const int nb = SDL_GetNumJoystickButtons(js);
+        for (int n = 0; n < nb && n < 32; ++n) {
+            if (SDL_GetJoystickButton(js, n)) s.raw_buttons |= uint32_t{1} << n;
+        }
+    }
+    for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; ++i) {
+        s.axes[i] = SDL_GetGamepadAxis(pad, static_cast<SDL_GamepadAxis>(i));
+    }
+    read_face_labels(pad, s.face_label);
+    return s;
+}
+
+bool read_motion(SDL_Gamepad* pad, float accel[3], float gyro[3]) {
+    const bool present = SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) && SDL_GamepadSensorEnabled(pad, SDL_SENSOR_ACCEL) &&
+                         SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadSensorEnabled(pad, SDL_SENSOR_GYRO);
+    if (!present) return false;
+    return SDL_GetGamepadSensorData(pad, SDL_SENSOR_ACCEL, accel, 3) &&
+           SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, gyro, 3);
+}
+
 // Opens a gamepad that SDL reports as added and fills its info entry.
 void gamepad_opened(SDL_JoystickID id, uint64_t ts) {
-    for (const OpenPad& p : g_pads) {
-        if (p.id == id) return;  // duplicate notification for a pad already open
-    }
+    if (find_pad(id)) return;  // duplicate notification for a pad already open
     SDL_Gamepad* pad = SDL_OpenGamepad(id);
     if (!pad) {
         NXLOG_W(kTag, "gamepad %u: open failed: %s", static_cast<unsigned>(id), SDL_GetError());
         return;
     }
-    g_pads.push_back({id, pad});
 
     input::GamepadInfo info;
     info.id = id;
@@ -169,6 +229,12 @@ void gamepad_opened(SDL_JoystickID id, uint64_t ts) {
     info.rumble = props != 0 && SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
     info.gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO);
     info.kind = pad_kind(pad);
+    {
+        OpenPad p{id, pad};
+        p.can_rumble = info.rumble;
+        std::lock_guard<std::mutex> lk(g_pad_thread.mu);
+        g_pads.push_back(p);
+    }
     input::gamepad_set_info(info);
 
     NXLOG_I(kTag, "gamepad %u added: \"%s\" kind=%s rumble=%d gyro=%d", static_cast<unsigned>(id), info.name,
@@ -191,14 +257,87 @@ void gamepad_opened(SDL_JoystickID id, uint64_t ts) {
 void gamepad_closed(SDL_JoystickID id, uint64_t ts) {
     for (auto it = g_pads.begin(); it != g_pads.end(); ++it) {
         if (it->id != id) continue;
-        SDL_CloseGamepad(it->pad);
-        g_pads.erase(it);
+        SDL_Gamepad* pad = it->pad;
+        {
+            std::lock_guard<std::mutex> lk(g_pad_thread.mu);
+            g_pads.erase(it);
+        }
+        SDL_CloseGamepad(pad);
         input::gamepad_remove_info(id);
         NXLOG_I(kTag, "gamepad %u removed", static_cast<unsigned>(id));
         input::Event e = make_event(input::EventType::GamepadRemoved, ts);
         e.u.gamepad.id = id;
         input::queue_push(e);
         return;
+    }
+}
+
+// A pad was plugged in or went away: done here, or by the controller thread when it runs.
+void gamepad_plugged(SDL_JoystickID id, uint64_t ts, bool added) {
+    if (g_pad_thread.on.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_pad_thread.mu);
+        g_pad_thread.plugs.push_back({id, ts, added});
+        return;
+    }
+    if (added) gamepad_opened(id, ts);
+    else gamepad_closed(id, ts);
+}
+
+// One line per slow call, with a pause between lines: a pad that is out of reach makes every update slow.
+void pad_call_took(const char* what, uint64_t from) {
+    static uint64_t said = 0;
+    const uint64_t now = SDL_GetTicksNS();
+    if (now - from < kPadSlowNs || (said && now - said < 5'000'000'000ull)) return;
+    said = now;
+    NXLOG_I(kTag, "controller %s took %llu ms (the game does not wait for it)", what, static_cast<unsigned long long>((now - from) / 1'000'000));
+}
+
+void pad_loop() {
+    log_set_thread_name("pads");
+    PadThread& t = g_pad_thread;
+    std::vector<PadThread::Plug> plugs;
+    std::unique_lock<std::mutex> lk(t.mu);
+    while (!t.stop) {
+        plugs.swap(t.plugs);
+        lk.unlock();
+        uint64_t from = SDL_GetTicksNS();
+        for (const PadThread::Plug& p : plugs) {
+            if (p.added) gamepad_opened(p.id, p.ts);
+            else gamepad_closed(p.id, p.ts);
+        }
+        if (!plugs.empty()) pad_call_took("plugging", from);
+        plugs.clear();
+        from = SDL_GetTicksNS();
+        SDL_UpdateGamepads();
+        pad_call_took("update", from);
+        // Only this thread adds to and takes from g_pads, so it may walk it without the lock; the values are swapped in under it.
+        for (OpenPad& p : g_pads) {
+            const GamepadRaw raw = read_pad(p.pad);
+            float a[3], gy[3];
+            const bool motion = read_motion(p.pad, a, gy);
+            uint16_t low, high;
+            uint32_t ms;
+            bool send;
+            {
+                std::lock_guard<std::mutex> g(t.mu);
+                p.raw = raw;
+                p.has_motion = motion;
+                if (motion) {
+                    std::memcpy(p.accel, a, sizeof a);
+                    std::memcpy(p.gyro, gy, sizeof gy);
+                }
+                low = p.rumble_low, high = p.rumble_high, ms = p.rumble_ms;
+                send = p.rumble_waiting;
+                p.rumble_waiting = false;
+            }
+            if (send) {
+                from = SDL_GetTicksNS();
+                SDL_RumbleGamepad(p.pad, low, high, ms);
+                pad_call_took("rumble", from);
+            }
+        }
+        lk.lock();
+        t.cv.wait_for(lk, kPadPeriod, [&] { return t.stop; });
     }
 }
 
@@ -269,11 +408,11 @@ void translate(const SDL_Event& ev) {
         }
 
         case SDL_EVENT_GAMEPAD_ADDED:
-            gamepad_opened(ev.gdevice.which, ts);
+            gamepad_plugged(ev.gdevice.which, ts, true);
             break;
 
         case SDL_EVENT_GAMEPAD_REMOVED:
-            gamepad_closed(ev.gdevice.which, ts);
+            gamepad_plugged(ev.gdevice.which, ts, false);
             break;
 
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
@@ -346,6 +485,14 @@ bool init(const InitOptions& opt) {
     SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SPEED_SCALE, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
 
+#if defined(_WIN32)
+    constexpr bool kPadThreadDefault = false;    // nobody has run it there yet
+#else
+    constexpr bool kPadThreadDefault = true;
+#endif
+    const bool pad_thread = opt.gamepads && config_get_bool("input", "pad_thread", kPadThreadDefault);
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, pad_thread ? "0" : "1");   // with the thread, pumping events leaves the pads alone
+
     SDL_InitFlags flags = SDL_INIT_VIDEO | SDL_INIT_EVENTS;
     if (opt.gamepads) flags |= SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD;
     if (!SDL_Init(flags)) {
@@ -356,13 +503,28 @@ bool init(const InitOptions& opt) {
     g_quit = false;
     const int v = SDL_GetVersion();
     NXLOG_I(kTag, "SDL %d.%d.%d initialised (gamepads %s)", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
-            SDL_VERSIONNUM_MICRO(v), opt.gamepads ? "on" : "off");
+            SDL_VERSIONNUM_MICRO(v), !opt.gamepads ? "off" : pad_thread ? "on, on a thread of their own" : "on");
+    if (pad_thread) {
+        g_pad_thread.stop = false;
+        g_pad_thread.on.store(true, std::memory_order_release);
+        g_pad_thread.th = std::thread(pad_loop);
+    }
     return true;
 }
 
 void shutdown() {
     if (!g_inited) return;
     destroy_window();
+    if (g_pad_thread.th.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(g_pad_thread.mu);
+            g_pad_thread.stop = true;
+        }
+        g_pad_thread.cv.notify_all();
+        g_pad_thread.th.join();
+        g_pad_thread.on.store(false, std::memory_order_release);
+        g_pad_thread.plugs.clear();
+    }
     for (const OpenPad& p : g_pads) {
         SDL_CloseGamepad(p.pad);
         input::gamepad_remove_info(p.id);
@@ -728,39 +890,44 @@ uint64_t ticks_ns() { return SDL_GetTicksNS(); }
 // ---- gamepad polling, sensors and rumble ------------------------------------------------------------------------------
 
 bool gamepad_poll(uint32_t id, GamepadRaw* out) {
+    if (!out) return false;
+    if (g_pad_thread.on.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_pad_thread.mu);
+        const OpenPad* p = open_pad(id);
+        if (p) *out = p->raw;
+        return p != nullptr;
+    }
     SDL_Gamepad* pad = find_pad(id);
-    if (!pad || !out) return false;
-    static_assert(SDL_GAMEPAD_AXIS_COUNT == 6, "GamepadRaw::axes holds the six SDL axes");
-    GamepadRaw s;
-    for (int n = 0; n < SDL_GAMEPAD_BUTTON_COUNT && n < 32; ++n) {
-        if (SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(n))) s.buttons |= uint32_t{1} << n;
-    }
-    // The unmapped mask as well: some setups report axes but no gamepad buttons at all (HANDOVER 86.11).
-    if (SDL_Joystick* js = SDL_GetGamepadJoystick(pad)) {
-        const int nb = SDL_GetNumJoystickButtons(js);
-        for (int n = 0; n < nb && n < 32; ++n) {
-            if (SDL_GetJoystickButton(js, n)) s.raw_buttons |= uint32_t{1} << n;
-        }
-    }
-    for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; ++i) {
-        s.axes[i] = SDL_GetGamepadAxis(pad, static_cast<SDL_GamepadAxis>(i));
-    }
-    read_face_labels(pad, s.face_label);
-    *out = s;
+    if (!pad) return false;
+    *out = read_pad(pad);
     return true;
 }
 
 bool gamepad_sensors(uint32_t id, float accel[3], float gyro[3]) {
+    if (!accel || !gyro) return false;
+    if (g_pad_thread.on.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_pad_thread.mu);
+        const OpenPad* p = open_pad(id);
+        if (!p || !p->has_motion) return false;
+        std::memcpy(accel, p->accel, sizeof p->accel);
+        std::memcpy(gyro, p->gyro, sizeof p->gyro);
+        return true;
+    }
     SDL_Gamepad* pad = find_pad(id);
-    if (!pad || !accel || !gyro) return false;
-    const bool present = SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) && SDL_GamepadSensorEnabled(pad, SDL_SENSOR_ACCEL) &&
-                         SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadSensorEnabled(pad, SDL_SENSOR_GYRO);
-    if (!present) return false;
-    return SDL_GetGamepadSensorData(pad, SDL_SENSOR_ACCEL, accel, 3) &&
-           SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, gyro, 3);
+    return pad && read_motion(pad, accel, gyro);
 }
 
 bool gamepad_rumble(uint32_t id, uint16_t low, uint16_t high, uint32_t duration_ms) {
+    if (g_pad_thread.on.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_pad_thread.mu);
+        OpenPad* p = open_pad(id);
+        if (!p || !p->can_rumble) return false;
+        p->rumble_low = low;
+        p->rumble_high = high;
+        p->rumble_ms = duration_ms;
+        p->rumble_waiting = true;        // the thread sends the newest on its next round
+        return true;
+    }
     SDL_Gamepad* pad = find_pad(id);
     if (!pad) return false;
     return SDL_RumbleGamepad(pad, low, high, duration_ms);

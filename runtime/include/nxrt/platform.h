@@ -83,6 +83,8 @@ struct GamepadRaw {
 bool gamepad_poll(uint32_t id, GamepadRaw* out);                       // false when no such pad is open
 bool gamepad_sensors(uint32_t id, float accel[3], float gyro[3]);      // latest accelerometer (m/s^2) and gyro (rad/s) in SDL's axes; false without both sensors
 bool gamepad_rumble(uint32_t id, uint16_t low, uint16_t high, uint32_t duration_ms);   // 0..65535 per motor; (0, 0) stops it; false when unsupported
+// With [input] pad_thread (the default on Linux) these three only read and write what a thread of the pads' own keeps up to date every 2 ms,
+// so any thread may call them and none of them waits for a pad.
 
 // Pumps the SDL event queue and translates it into input events and window state. wait: block for up to timeout_ms (-1 =
 // forever) for the first event (used while minimised). Returns the number of SDL events handled.
