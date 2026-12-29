@@ -2068,6 +2068,11 @@ ShaderCache& shader_cache() {
                 return;
             }
         }
+        // None yet: with a converter one that fills itself, as for a configured folder.
+        if (!converter.empty() && ShaderCache::create_empty(candidates.front()) && cache.open(candidates.front())) {
+            cache.set_converter(converter);
+            return;
+        }
         NXLOG_W("nvn", "no shader cache: set [nvn] shader_cache (NXRT_NVN_SHADER_CACHE) to a folder with results.tsv");
     });
     return cache;
