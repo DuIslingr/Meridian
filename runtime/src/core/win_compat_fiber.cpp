@@ -13,6 +13,9 @@
 #include "win_compat_internal.h"
 
 #include <cstdlib>
+#include <mutex>
+#include <utility>
+#include <vector>
 #include <ucontext.h>
 
 #include <sched.h>
@@ -40,15 +43,36 @@ constexpr SIZE_T kGuard = 4096;
 
 // Translated code needs far more stack than the console's fibers did, and running off the end has to be a fault, not a write into somebody
 // else's memory. Only the pages used cost memory.
+// A stack that is done waits for the next fiber (up to kSpareStacks of the default size): mapping takes the address space's lock, which every
+// thread that maps or protects memory waits for; ssbu-recomp's fork hype-bros (84e6c0d4) measured an unmap of 108 ms in a fight.
+constexpr size_t kSpareStacks = 64;
+constexpr SIZE_T kKeepTouched = 256 * 1024;     // at the top of a waiting stack; the rest goes back to the system when it needs memory
+std::mutex g_spare_mu;
+std::vector<void*> g_spare;
+
 void* map_stack(SIZE_T size) {
+    if (size == kDefaultFiberStack) {
+        std::lock_guard<std::mutex> lk(g_spare_mu);
+        if (!g_spare.empty()) {
+            void* m = g_spare.back();
+            g_spare.pop_back();
+            return m;
+        }
+    }
     void* m = mmap(nullptr, kGuard + size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (m == MAP_FAILED) return nullptr;
     mprotect(m, kGuard, PROT_NONE);
     return m;
 }
 void free_stack(FiberObj* f) {
-    if (f->stack) munmap(f->stack, kGuard + f->stack_size);
-    f->stack = nullptr;
+    void* const m = std::exchange(f->stack, nullptr);
+    if (!m) return;
+    if (f->stack_size == kDefaultFiberStack) {
+        madvise(static_cast<char*>(m) + kGuard, f->stack_size - kKeepTouched, MADV_FREE);
+        std::lock_guard<std::mutex> lk(g_spare_mu);
+        if (g_spare.size() < kSpareStacks) { g_spare.push_back(m); return; }
+    }
+    munmap(m, kGuard + f->stack_size);
 }
 
 thread_local FiberObj* t_current = nullptr;   // the fiber running on this host thread (nullptr: not fiber-aware yet)

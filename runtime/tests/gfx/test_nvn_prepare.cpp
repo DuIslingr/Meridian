@@ -197,6 +197,15 @@ bool start(App& app) {
 
 // The shader stub lookups the preparation uses: a real vertex shader loads with its reflection, the same object comes back on a second
 // call, its SPIR-V can be dropped and is read again on the next lookup, and an unknown hash gives nothing.
+NXTEST(prepare_workers_leave_room_in_memory) {
+    using nxrt::nvn::be::gpu::prepare_workers;
+    CHECK_EQ(prepare_workers(32, 65536), 30);
+    CHECK_EQ(prepare_workers(16, 6144), 8);
+    CHECK_EQ(prepare_workers(16, 500), 2);
+    CHECK_EQ(prepare_workers(2, 500), 1);
+    CHECK_EQ(prepare_workers(16, 0), 14);            // not known
+}
+
 NXTEST(load_stub_and_release) {
     if (!real_data_available()) { nxtest::skip("work/shader_cache not found"); return; }
     std::vector<Prog> progs;

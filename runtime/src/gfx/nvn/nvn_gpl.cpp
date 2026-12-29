@@ -22,6 +22,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -41,20 +44,17 @@
 #include <unordered_map>
 #include <vector>
 
-#if defined(_WIN32)
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#ifdef _WIN32
 #include <windows.h>
 #else
 #include "nxrt/win_compat.h"
 #endif
-#endif
-
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
@@ -1161,6 +1161,11 @@ void write_prepare_state(const std::string& path, const std::string& key, const 
       << "failed: " << r.failed << nl << "seconds: " << r.seconds << nl << "complete: " << (r.cancelled ? 0 : 1) << nl;
 }
 
+int prepare_workers(unsigned processors, uint64_t free_mb) {
+    const int by_cpu = processors > 3 ? static_cast<int>(processors) - 2 : 1;
+    return free_mb ? std::min(by_cpu, static_cast<int>(std::clamp<uint64_t>(free_mb / 768, 2, 1024))) : by_cpu;
+}
+
 bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
     PrepareResult local;
     PrepareResult& r = res ? *res : local;
@@ -1183,7 +1188,16 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
         return a.fs != b.fs ? a.fs < b.fs : a.vs != b.vs ? a.vs < b.vs : a.gs < b.gs;
     });
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    const int threads = o.threads > 0 ? o.threads : static_cast<int>(hw > 3 ? hw - 2 : 1);
+    int last_threads = 0;
+    auto batch_threads = [&] {                           // looked at again for every batch: other programs come and go
+        if (o.threads > 0) return o.threads;
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof ms;
+        const uint64_t free_mb = GlobalMemoryStatusEx(&ms) ? ms.ullAvailPhys >> 20 : 0;
+        const int n = prepare_workers(hw, free_mb);
+        if (n != last_threads) NXLOG_I(kTag, "shader preparation: %d compile threads (%u processor threads, %llu MB of memory free)", n, hw, static_cast<unsigned long long>(free_mb));
+        return last_threads = n;
+    };
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_rasters.assign(1, RasterKey{});
@@ -1251,6 +1265,7 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
             std::lock_guard<std::mutex> lk(used_mu);
             used.insert(used.end(), mine.begin(), mine.end());
         };
+        const int threads = batch_threads();
         std::vector<std::thread> pool;
         for (int t = 1; t < threads; ++t) pool.emplace_back(work);
         work();
@@ -1265,6 +1280,9 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
     }
     g_discard.store(false);
     if (g_prepare_cache.load() && !cancel.load()) pipeline_cache_save();
+#ifdef __GLIBC__
+    malloc_trim(0);      // what the driver's compiler used in small pieces stays with the process otherwise (OpenSmash 30674939: 350 MB a time)
+#endif
     if (o.progress) o.progress(done.load(), r.programs);
     r.fast_parts = g_prep_fast.load();
     r.prepared = prepared.load(); r.missing_shaders = missing.load(); r.failed = failed.load(); r.parts = parts.load();

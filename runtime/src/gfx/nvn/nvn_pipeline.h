@@ -312,6 +312,9 @@ void set_compile_thread_priority(bool background = true);                       
 // before the game runs, so the driver has them in its cache and the game's own requests are fast. The parts are thrown away as soon as they exist.
 using PrepareOptions = nxrt::nvn::ShaderPrepareOptions;
 using PrepareResult = nxrt::nvn::ShaderPrepareResult;
+// Its compile threads: all processor threads but two, and no more than the free memory allows (a compile can take hundreds of MB; once the
+// system swaps, every one of them crawls). One for each 768 MB, two at least: ProjectReLink 409ac703 by lokodoshape (GPL-3.0-or-later).
+int prepare_workers(unsigned processors, uint64_t free_mb);
 bool gpl_prepare(const PrepareOptions& o, PrepareResult* r);       // false: nothing could be done (see r->error)
 void module_cache_clear();                                          // destroys every cached shader module and variant (nothing may be creating pipelines)
 

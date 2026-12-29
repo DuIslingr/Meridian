@@ -150,10 +150,7 @@ namespace {
 // counters answer while they are well under the limit: they count a page mapped twice twice and clean file pages too, so never too little.
 uint64_t poll_footprint(uint64_t limit) {
 #ifndef _WIN32
-    const uint64_t bound = nxrt_private_commit_bound();
-    auto fn = g_discount.load();
-    const uint64_t d = fn ? fn() : 0;
-    const uint64_t host = d < bound ? bound - d : 0;
+    const uint64_t bound = nxrt_private_commit_bound(), host = bound;
     if (bound && host < limit / 4 * 3) return host;
     // The counters are near it: the exact figure, asked for again once they rose by an eighth of what was left then, or after ten seconds
     // (two when the exact figure is itself past half the limit).
@@ -226,9 +223,13 @@ void memguard_set_discount(uint64_t (*gpu_bytes)()) { g_discount.store(gpu_bytes
 
 uint64_t memguard_footprint_host() {
     const uint64_t f = memguard_footprint();
+#ifdef _WIN32
     auto fn = g_discount.load();
     const uint64_t d = fn ? fn() : 0;
     return d < f ? f - d : 0;
+#else
+    return f;       // Linux counts no video memory for a process, mapped or not (seen with 256 MB of every memory type of a RADV device)
+#endif
 }
 
 double memguard_limit_gb(const char* env_text) {
@@ -236,12 +237,23 @@ double memguard_limit_gb(const char* env_text) {
     return (gb > 0.0 && std::isfinite(gb)) ? gb : 8.0;
 }
 
+// The game's own memory twice over, about. On Linux 8 more: until 12-2026 the video memory in use was taken off the figure there by mistake,
+// and a game that stayed under the limit that way has to go on doing so.
+static const char* default_limit_gb() {
+    const bool switch2 = game::info().platform == game::Platform::Switch2;
+#ifdef _WIN32
+    return switch2 ? "16" : "8";
+#else
+    return switch2 ? "24" : "16";
+#endif
+}
+
 void memguard_start(const MemGuardOptions& opt) {
     std::lock_guard<std::mutex> ctl(g_ctl);
     if (g_thread.joinable()) return;  // already running: ignored
 
     Settings s{};
-    s.limit = opt.limit_bytes ? opt.limit_bytes : gb_to_bytes(memguard_limit_gb(config_get_str("memory", "limit_gb", game::info().platform == game::Platform::Switch2 ? "16" : "8").c_str()));
+    s.limit = opt.limit_bytes ? opt.limit_bytes : gb_to_bytes(memguard_limit_gb(config_get_str("memory", "limit_gb", default_limit_gb()).c_str()));
     const int64_t poll = config_get_int("memory", "poll_ms", 250);
     s.poll_ms = opt.poll_ms ? opt.poll_ms : (poll > 0 ? static_cast<uint32_t>(poll) : 250u);
     s.on_exceed = opt.on_exceed;

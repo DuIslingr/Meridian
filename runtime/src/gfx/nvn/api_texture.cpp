@@ -137,12 +137,14 @@ Target resolve(const NVNtexture* texture, const NVNtextureView* view) {
     return r;
 }
 
-// The region lies inside the selected level, and a compressed texture's region starts on a block boundary. The z range is
+// The region lies inside the selected level, whole blocks at its edges (a 4x4 region fits a compressed texture's 2x2 level: the block is there,
+// and that is how games fill the smallest levels), and a compressed texture's region starts on a block boundary. The z range is
 // checked for 3D textures only: for arrays and cube maps the view's layer is the slice.
 bool region_ok(const Target& r, const NVNcopyRegion& g) {
     const TextureBuilderInfo& b = r.t->b;
-    const uint64_t lw = std::max<uint32_t>(1u, static_cast<uint32_t>(b.width) >> r.level);
-    const uint64_t lh = std::max<uint32_t>(1u, static_cast<uint32_t>(b.height) >> r.level);
+    const uint64_t bw = r.L.fmt->block_w, bh = r.L.fmt->block_h;
+    const uint64_t lw = div_up(std::max<uint32_t>(1u, static_cast<uint32_t>(b.width) >> r.level), bw) * bw;
+    const uint64_t lh = div_up(std::max<uint32_t>(1u, static_cast<uint32_t>(b.height) >> r.level), bh) * bh;
     if (g.xoffset < 0 || g.yoffset < 0 || g.width <= 0 || g.height <= 0) return false;
     if (static_cast<uint64_t>(g.xoffset) + static_cast<uint64_t>(g.width) > lw) return false;
     if (static_cast<uint64_t>(g.yoffset) + static_cast<uint64_t>(g.height) > lh) return false;

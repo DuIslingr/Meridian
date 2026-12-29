@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <set>
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
@@ -305,3 +307,53 @@ NXTEST(the_sdk_record_names_the_current_fiber) {
     CHECK_EQ(rec.gone, 0);
     k::kernel_reset();
 }
+
+#ifndef _WIN32
+// Fibers that come and go all the time use their host stacks again (win_compat_fiber.cpp), on two threads at once.
+namespace {
+constexpr uint64_t kFiberEntry4 = 0x7100010040ull, kThreadF = 0x7100010050ull;
+std::atomic<uint64_t> g_churned{0};
+std::atomic<uint64_t> g_stacks_seen{0};
+void fiber_body4(::Ctx* c) {
+    volatile char big[200000];
+    for (size_t i = 0; i < sizeof big; i += 4096) big[i] = 1;
+    g_churned += static_cast<uint64_t>(big[0]);
+    static std::mutex mu;
+    static std::set<uintptr_t> tops;
+    std::lock_guard<std::mutex> lk(mu);
+    tops.insert(reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) >> 20);
+    g_stacks_seen = tops.size();
+    (void)c;
+}
+void thread_f(::Ctx* c) {
+    const uint64_t fiber = mem::alloc_kernel(0x1000);
+    for (int i = 0; i < 1500; ++i) {
+        const uint64_t args[] = {fiber, kFiberEntry4, 0, 0x7C00400000ull, 0x10000, 0};
+        for (int r = 0; r < 6; ++r) c->x[r] = args[r];
+        hle(c, "_ZN2nn2os15InitializeFiberEPNS0_9FiberTypeEPFS2_PvES3_S3_mi");
+        switch_to(c, fiber);
+        c->x[0] = fiber;
+        hle(c, "_ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE");
+    }
+}
+}  // namespace
+
+NXTEST(finished_fibers_leave_their_stacks_to_new_ones) {
+    k::kernel_reset();
+    nxrt::fn_clear();
+    nxrt::svc_init();
+    nxrt::modules_unload_all();
+    mem::shutdown();
+    mem::init();
+    nxrt::config_clear();
+    nxrt::install_fiber_hle();
+    nxrt::fiber_record_use(0);
+    nxrt::fn_register(kFiberEntry4, fiber_body4);
+    const uint32_t a = start(kThreadF, thread_f, 0x7C00100000ull), b = start(kThreadF, thread_f, 0x7C00200000ull);
+    REQUIRE(k::thread_join(a, 20000));
+    REQUIRE(k::thread_join(b, 20000));
+    CHECK_EQ(g_churned.load(), 3000u);
+    CHECK(g_stacks_seen.load() <= 12u);
+    k::kernel_reset();
+}
+#endif

@@ -151,15 +151,19 @@ HostFiber* find_fiber(uint64_t guest) {
     return it != g_by_guest.end() ? it->second : nullptr;
 }
 
-// Forgets a fiber and frees it, unless it is running or is a thread's own (freed with the thread). g_lock held.
-void retire_locked(uint64_t guest) {
+// Forgets a fiber, unless it is running or is a thread's own (freed with the thread). g_lock held; the caller frees what comes back after
+// letting go of it (free_fiber): every fiber switch needs the lock.
+HostFiber* retire_locked(uint64_t guest) {
     auto it = g_by_guest.find(guest);
-    if (it == g_by_guest.end()) return;
+    if (it == g_by_guest.end()) return nullptr;
     HostFiber* f = it->second;
     g_by_guest.erase(it);
     for (auto& [g, other] : g_by_guest)
         if (other->caller == f) other->caller = nullptr;
-    if (f->ctx != &f->own || f->running) return;
+    return f->ctx != &f->own || f->running ? nullptr : f;
+}
+void free_fiber(HostFiber* f) {
+    if (!f) return;
     if (f->win) ::DeleteFiber(f->win);
     delete f;
 }
@@ -244,11 +248,13 @@ void hle_initialize_fiber(Ctx* c) {
     f->own.in_import = nullptr;
     f->record = has_record(guest);
     create_host_fiber(f);
+    HostFiber* before = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_lock);
-        retire_locked(guest);          // initialised again without a FinalizeFiber
+        before = retire_locked(guest);          // initialised again without a FinalizeFiber
         g_by_guest[guest] = f;
     }
+    free_fiber(before);
     NXLOG_I("fiber", "InitializeFiber(0x%llx, entry 0x%llx, stack 0x%llx+0x%llx)", (unsigned long long)guest,
             (unsigned long long)fn, (unsigned long long)stack, (unsigned long long)size);
     if (f->record) {
@@ -261,10 +267,12 @@ void hle_initialize_fiber(Ctx* c) {
 
 // nn::os::FinalizeFiber(FiberType* fiber)
 void hle_finalize_fiber(Ctx* c) {
+    HostFiber* done = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_lock);
-        retire_locked(c->x[0]);
+        done = retire_locked(c->x[0]);
     }
+    free_fiber(done);
     if (has_record(c->x[0])) record_state(c->x[0], 0);
     c->x[0] = 0;
 }
