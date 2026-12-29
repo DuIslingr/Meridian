@@ -333,6 +333,12 @@ void test_no_rgb9e5_targets(bool on);
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
 // Must be called with no render pass open on `f.cb`. Leaves the image in SHADER_READ_ONLY_OPTIMAL after an upload.
 void tex_ensure_current(Texture* t, Frame& f);
+// Memory that recorded commands write as plain memory (not storage buffers of draws). `running`: the newest submission that writes there and is not
+// known to have run (0: none). `lately`: one of the last few did, so something may have read the bytes too early.
+void note_storage_write(uint64_t addr, uint64_t size, uint64_t serial);
+struct StorageWrites { uint64_t running = 0; bool lately = false; };
+StorageWrites storage_writes(uint64_t addr, uint64_t size);
+inline StorageWrites storage_writes(const Texture* t) { return t->mem ? storage_writes(reinterpret_cast<uint64_t>(t->mem), t->storage_size) : StorageWrites(); }
 void tex_recording_done(bool dropped);   // render thread: the commands recorded so far were submitted, or thrown away
 // tex_note_early: t was just uploaded although no draw uses it yet. tex_confirm_early, before a draw looks at cpu_dirty: hashes the storage of such
 // a texture once; true (and cpu_dirty set) when the game has written it since.

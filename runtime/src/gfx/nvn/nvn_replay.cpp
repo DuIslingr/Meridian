@@ -529,6 +529,10 @@ bool gw_settled(uint64_t addr, uint64_t size) {
 
 void gpu_wrote(uint64_t addr, uint64_t size, int use) {
     note_gw(addr, size);
+    if (size > 16 && use != kWriteStorage && use != kWriteXfb && F) {      // a report is no texture
+        note_storage_write(addr, size, F->serial);
+        textures_gpu_wrote(addr, size);
+    }
     if (note_gpu_write(addr, size, use)) {
         g_dirty |= kVb | kDesc;
         g_vb_dirty_mask = 0xFFFF;
@@ -2845,7 +2849,7 @@ void prepare_textures(const ProgLayout& pl) {
         }
         if (pro_on) {
             static uint64_t n_pro = 0;
-            auto first_use = [](Texture* t) { return tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED && !t->overflow; };
+            auto first_use = [](Texture* t) { return tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED && !t->overflow && !storage_writes(t).running; };
             if (std::any_of(need.begin(), need.end(), first_use)) {
                 if (VkCommandBuffer pc = F->prologue()) {
                     Frame pf = *F;

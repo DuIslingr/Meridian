@@ -27,6 +27,15 @@ namespace {
 using OverflowKey = std::pair<const MemoryPool*, int64_t>;
 std::mutex g_mu;
 std::multimap<uint64_t, Texture*> g_by_start;   // storage start -> texture
+std::unordered_map<uint64_t, uint32_t> g_blocks;   // 64 KiB block of memory -> textures in g_by_start with storage there
+void count_blocks(const Texture* t, int by) {
+    const uint64_t a = reinterpret_cast<uint64_t>(t->mem), last = (a + std::max<uint64_t>(t->storage_size, 1) - 1) >> 16;
+    for (uint64_t b = a >> 16; b <= last; ++b) {
+        if (by > 0) { ++g_blocks[b]; continue; }
+        const auto it = g_blocks.find(b);
+        if (it != g_blocks.end() && --it->second == 0) g_blocks.erase(it);
+    }
+}
 uint64_t g_max_storage = 0;                     // the largest storage a texture in g_by_start ever had
 std::vector<Texture*> g_virtual;                // sparse textures
 std::multimap<OverflowKey, Texture*> g_overflow;   // host-backed textures: (pool, offset) -> texture
@@ -52,6 +61,7 @@ void texture_registry_add(Texture* t) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_max_storage = std::max<uint64_t>(g_max_storage, t->storage_size);
     g_by_start.emplace(reinterpret_cast<uint64_t>(t->mem), t);
+    count_blocks(t, 1);
 }
 
 void texture_registry_remove(Texture* t) {
@@ -67,7 +77,7 @@ void texture_registry_remove(Texture* t) {
     std::lock_guard<std::mutex> lk(g_mu);
     auto r = g_by_start.equal_range(reinterpret_cast<uint64_t>(t->mem));
     for (auto it = r.first; it != r.second; ++it)
-        if (it->second == t) { g_by_start.erase(it); break; }
+        if (it->second == t) { g_by_start.erase(it); count_blocks(t, -1); break; }
 }
 
 void tx_mark(const char* what, const Texture* t) {
@@ -243,6 +253,29 @@ uint32_t film_texture_log_next() { return g_film_tex_log.fetch_add(1, std::memor
 bool film_texture_is(uint32_t id) {
     std::lock_guard<std::mutex> lk(g_film_mu);
     return g_film_tex.count(id) != 0;
+}
+
+void textures_gpu_wrote(uint64_t a, uint64_t size) {
+    if (!size) return;
+    const uint64_t b = a + size;
+    std::vector<Ref<Texture>> hit;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        bool any = false;
+        for (uint64_t k = a >> 16; k <= (b - 1) >> 16 && !any; ++k) any = g_blocks.count(k) != 0;
+        if (!any) return;
+        for (auto it = g_by_start.lower_bound(b); it != g_by_start.begin();) {
+            --it;
+            Texture* t = it->second;
+            const uint64_t ts = it->first, te = ts + std::max<uint64_t>(t->storage_size, 1);
+            if (te > a) { t->ref(); hit.emplace_back(t); }
+            else if (ts + g_max_storage < a) break;
+        }
+    }
+    for (auto& t : hit) {
+        const uint64_t ts = reinterpret_cast<uint64_t>(t->mem);
+        gpu::texture_storage_written(t.get(), a <= ts && b >= ts + t->storage_size);
+    }
 }
 
 void textures_cpu_wrote(const void* lo, uint64_t size) {

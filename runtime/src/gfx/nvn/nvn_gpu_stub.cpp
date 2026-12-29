@@ -33,6 +33,7 @@ void prefetch_pool(MemoryPool*) {}
 void prewarm_program_shaders(const ShaderInfo* const*) {}
 void program_bound(const ShaderInfo* const*) {}
 void mark_texture_cpu_dirty(Texture*) {}
+void texture_storage_written(Texture*, bool) {}
 void texture_bound(Texture*) {}
 void texture_registered(Texture*) {}
 bool download_texture(Texture*) { return false; }
