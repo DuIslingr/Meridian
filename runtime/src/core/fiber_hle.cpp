@@ -57,6 +57,7 @@ struct HostFiber {
     std::atomic<bool> running{false};   // its registers and stack are in use, until the fiber after it has started
     HostFiber* before = nullptr;   // the fiber this one was switched to from
     std::vector<eh::detail::CatchRec*> catches;   // its try blocks while it does not run (then they are the thread's catch_stack)
+    bool record = false;      // its FiberType is written along (has_record)
     bool started = false;
     bool done = false;
 };
@@ -80,13 +81,22 @@ uint32_t current_at() {
 }
 
 // FiberType: +0x20 state (0 none, 1 ready, 2 running), +0x28 entry, +0x30 argument, +0x38 stack, +0x40 the same as mapped, +0x48 its size
-void record_state(uint64_t fiber, uint8_t state) {
-    if (current_at() == kKnownCurrent && mem::is_mapped(fiber, 0x50)) *reinterpret_cast<uint8_t*>(fiber + 0x20) = state;
-}
+bool has_record(uint64_t fiber) { return current_at() == kKnownCurrent && mem::is_mapped(fiber, 0x50); }
+void record_state(uint64_t fiber, uint8_t state) { *reinterpret_cast<uint8_t*>(fiber + 0x20) = state; }
+// Called at every switch: whether the memory is there is asked once a thread. Out of line, see set_current below.
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#else
+__declspec(noinline)
+#endif
 void record_current(const Ctx* c, uint64_t fiber) {
+    static thread_local uint64_t t_there = 0;
     if (current_at() != kKnownCurrent) return;
     const uint64_t thread = *reinterpret_cast<const uint64_t*>(c->tpidrro + 0x1F8);
-    if (!thread || thread == c->tpidr || !mem::is_mapped(thread, kKnownCurrent + 8)) return;      // no ThreadType there yet (kernel/thread.cpp)
+    if (thread != t_there) {
+        if (!thread || thread == c->tpidr || !mem::is_mapped(thread, kKnownCurrent + 8)) return;      // no ThreadType there yet (kernel/thread.cpp)
+        t_there = thread;
+    }
     *reinterpret_cast<uint64_t*>(thread + kKnownCurrent) = fiber;
 }
 
@@ -127,8 +137,8 @@ void switch_host(HostFiber* from, HostFiber* to) {
         from->catches.swap(catches);
         to->catches.swap(catches);
     }
-    if (from->ctx == &from->own) record_state(from->guest, 1);
-    if (to->ctx == &to->own) record_state(to->guest, 2);
+    if (from->record) record_state(from->guest, 1);
+    if (to->record) record_state(to->guest, 2);
     record_current(to->ctx, to->ctx == &to->own ? to->guest : 0);
     kernel::set_active_ctx(to->ctx);
     ::SwitchToFiber(to->win);
@@ -232,6 +242,7 @@ void hle_initialize_fiber(Ctx* c) {
     f->own.x[31] = f->stack_top;
     f->own.ex_addr = ~0ull;
     f->own.in_import = nullptr;
+    f->record = has_record(guest);
     create_host_fiber(f);
     {
         std::lock_guard<std::mutex> lk(g_lock);
@@ -240,7 +251,7 @@ void hle_initialize_fiber(Ctx* c) {
     }
     NXLOG_I("fiber", "InitializeFiber(0x%llx, entry 0x%llx, stack 0x%llx+0x%llx)", (unsigned long long)guest,
             (unsigned long long)fn, (unsigned long long)stack, (unsigned long long)size);
-    if (current_at() == kKnownCurrent && mem::is_mapped(guest, 0x50)) {
+    if (f->record) {
         record_state(guest, 1);
         const uint64_t record[] = {fn, arg, stack, stack, size};
         std::memcpy(reinterpret_cast<void*>(guest + 0x28), record, sizeof record);
@@ -254,7 +265,7 @@ void hle_finalize_fiber(Ctx* c) {
         std::lock_guard<std::mutex> lk(g_lock);
         retire_locked(c->x[0]);
     }
-    record_state(c->x[0], 0);
+    if (has_record(c->x[0])) record_state(c->x[0], 0);
     c->x[0] = 0;
 }
 
