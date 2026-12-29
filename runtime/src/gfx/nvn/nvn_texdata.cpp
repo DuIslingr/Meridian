@@ -236,7 +236,8 @@ bool cache_read(const std::string& path, uint64_t key, PreparedTexture& out) {
 
 // ---- level geometry --------------------------------------------------------------------------------------------------------
 // One level of the tight linear buffer (the untiled image, or the pitch-linear copy).
-// One BC7 block of a single colour: mode 6, both endpoints the colour (7 bits + a 0 p-bit, so within 1/255), every index 0.
+// One BC7 block of a single colour: mode 6, both endpoints the colour (7 bits + a p-bit, the lowest bit of all four channels: alpha's, so that an
+// opaque texture is opaque and a colour within 1/255), every index 0.
 void bc7_solid_block(const uint8_t* rgba, uint8_t* out) {
     uint64_t lo = 0, hi = 0;
     unsigned pos = 0;
@@ -249,7 +250,9 @@ void bc7_solid_block(const uint8_t* rgba, uint8_t* out) {
         put(rgba[c] >> 1, 7);
         put(rgba[c] >> 1, 7);
     }
-    // p-bits 0, indices 0: the rest of the block stays zero
+    put(rgba[3] & 1, 1);
+    put(rgba[3] & 1, 1);
+    // indices 0: the rest of the block stays zero
     std::memcpy(out, &lo, 8);
     std::memcpy(out + 8, &hi, 8);
 }

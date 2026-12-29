@@ -350,7 +350,10 @@ int run(int argc, char** argv, const Game& game) {
     NXLOG_I("boot", "the game returned %d", code);
     kernel::main_thread_release();
     shutdown();
-    return code;
+    // The process ends here, as in svcExitProcess: the workers of the graphics and sound code still run, and returning would take their threads
+    // and data down under them.
+    std::fflush(nullptr);
+    std::_Exit(code);
 }
 
 }  // namespace nxrt::host
