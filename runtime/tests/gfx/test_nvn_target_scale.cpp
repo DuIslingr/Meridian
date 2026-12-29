@@ -8,6 +8,7 @@
 
 #include "nvn_core.h"
 #include "nvn_gpu_internal.h"
+#include "synth_shader.h"
 NXTEST_GROUP(gfx_nvn_target_scale)
 
 using namespace nvnapp;
@@ -44,6 +45,63 @@ std::vector<uint8_t> pixels(App& app, Tex& t) {
     return px;
 }
 }  // namespace
+
+// The samples-passed counter counts at the game's own size, whatever the size of the image is.
+static void counts_at_scale(const char* scale) {
+    if (!synth("screen.vert")) {
+        nxtest::skip("a shader cache of this machine is configured");
+        return;
+    }
+    nxrt::config_set("gfx", "output_min_width", "100");
+    nxrt::config_set("gfx", "output_scale", scale);
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    REQUIRE(app.init(o));
+    auto prog = app.make_program({synth("screen.vert"), synth("flat_color.frag")});
+    auto big = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH), small = app.make_texture_2d(NVN_FORMAT_RGBA8, 60, 44);
+    REQUIRE(prog && big && small);
+    const App::Buf rep = app.make_buffer(16 * 8), color = app.make_buffer(256);
+    std::memset(rep.ptr, 0xee, rep.size);
+    std::memset(color.ptr, 0, color.size);
+    auto cb = app.make_cmdbuf();
+    NVNcommandBuffer* c = cb->obj.get();
+    auto& api = app.api;
+    api.nvnCommandBufferBeginRecording(c);
+    api.nvnCommandBufferSetTexturePool(c, app.tex_pool.get());
+    api.nvnCommandBufferSetSamplerPool(c, app.smp_pool.get());
+    default_states(app, c);
+    api.nvnCommandBufferBindProgram(c, prog.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    api.nvnCommandBufferBindUniformBuffer(c, NVN_SHADER_STAGE_FRAGMENT, 0, color.address, 256);
+    const auto draw = [&](Tex& t, int w, int h) {
+        NVNtexture* targets[] = {t.obj.get()};
+        api.nvnCommandBufferSetRenderTargets(c, 1, targets, nullptr, nullptr, nullptr);
+        api.nvnCommandBufferSetViewport(c, 0, 0, w, h);
+        api.nvnCommandBufferSetScissor(c, 0, 0, w, h);
+        api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    };
+    const auto report = [&](int i) { api.nvnCommandBufferReportCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep.address + 16ull * static_cast<uint64_t>(i)); };
+    const auto reset = [&] { api.nvnCommandBufferResetCounter(c, NVN_COUNTER_TYPE_SAMPLES_PASSED); };
+    reset(); draw(*big, kW, kH); report(0);
+    reset(); draw(*big, 30, 15); report(1);
+    report(2);
+    reset(); draw(*big, kW, kH); draw(*small, 60, 44); report(3);      // the small one keeps its size: two scales in one count
+    reset(); report(4);
+    app.end_and_submit(*cb);
+    app.finish();
+    const uint64_t want[5] = {kW * kH, 450, 450, kW * kH + 60 * 44, 0};
+    for (int i = 0; i < 5; ++i) {
+        uint64_t v = 0;
+        std::memcpy(&v, rep.ptr + 16 * i, 8);
+        CHECK_EQ(v, want[i]);
+    }
+    std::printf("    output_scale %s: the target is drawn at %.2f, the small one at %.2f\n", scale, gpu::tex_scale(impl(*big)), gpu::tex_scale(impl(*small)));
+    const auto v = app.validation();
+    CHECK_EQ(v.errors, 0ull);
+    if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());
+}
+NXTEST(sample_counts_at_a_smaller_scale) { counts_at_scale("0.6667"); }
 
 NXTEST(a_target_kept_at_full_size_is_drawn_at_full_size) {
     nxrt::config_set("gfx", "output_scale", "0.6667");
@@ -100,3 +158,9 @@ NXTEST(a_target_kept_at_full_size_is_drawn_at_full_size) {
     const auto v = app.validation();
     CHECK_EQ(v.errors, 0ull);
 }
+
+namespace scale_up {     // its own process: the scale is read once
+NXTEST_GROUP(gfx_nvn_target_scale_up)
+
+NXTEST(sample_counts_at_a_larger_scale) { counts_at_scale("2"); }
+}  // namespace scale_up

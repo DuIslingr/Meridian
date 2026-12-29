@@ -450,3 +450,41 @@ NXTEST(clears_reach_every_slice_of_a_volume) {
         }
     check_validation(app);
 }
+
+// Texture to texture with MIRROR_Z: the layers arrive in the opposite order.
+NXTEST(texture_copies_of_layers_mirrored) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    constexpr int L = 4;
+    std::unique_ptr<NVNtexture> tex[2];
+    for (auto& t : tex) {
+        t = std::make_unique<NVNtexture>();
+        std::memset(t.get(), 0, sizeof(NVNtexture));
+        NVNtextureBuilder b;
+        api.nvnTextureBuilderSetDevice(&b, app.device.get());
+        api.nvnTextureBuilderSetDefaults(&b);
+        api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_2D_ARRAY);
+        api.nvnTextureBuilderSetSize3D(&b, kW, kH, L);
+        api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+        const size_t off = app.pool_main->take(api.nvnTextureBuilderGetStorageSize(&b), api.nvnTextureBuilderGetStorageAlignment(&b));
+        api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), static_cast<ptrdiff_t>(off));
+        REQUIRE(api.nvnTextureInitialize(t.get(), &b));
+    }
+    const NVNcopyRegion all{0, 0, 0, kW, kH, L};
+    const float shades[L][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+    for (int layer = 0; layer < L; ++layer) {
+        const auto px = run(app, tex[1].get(), layer, [&](NVNcommandBuffer* c) {
+            for (int z = 0; z < L; ++z) {
+                NVNcopyRegion one = all;
+                one.zoffset = z;
+                one.depth = 1;
+                api.nvnCommandBufferClearTexture(c, tex[0].get(), nullptr, &one, shades[z], NVN_CLEAR_COLOR_MASK_RGBA);
+            }
+            api.nvnCommandBufferCopyTextureToTexture(c, tex[0].get(), nullptr, &all, tex[1].get(), nullptr, &all, NVN_COPY_FLAGS_MIRROR_Z_BIT);
+        });
+        const uint32_t want = 0xffu << (8 * (L - 1 - layer));
+        CHECK_EQ(wrong_texels(px, [want](int, int) { return want; }), size_t(0));
+    }
+    check_validation(app);
+}

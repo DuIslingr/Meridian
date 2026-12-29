@@ -958,6 +958,31 @@ NXTEST(bc1_block_aligned_region) {
     a.finalize(&tex);
 }
 
+// The last levels of a compressed texture are smaller than a block; a copy of the whole block is what games ask for, and it is written.
+NXTEST(bc1_whole_block_of_a_level_smaller_than_one) {
+    setup();
+    Api a;
+    Pool pool(1 << 14);
+    NVNtextureBuilder bld;
+    build(a, bld, pool, NVN_TEXTURE_TARGET_2D, 8, 8, 1, 4, NVN_FORMAT_RGBA_DXT1);
+    NVNtexture tex;
+    std::memset(&tex, 0, sizeof tex);
+    CHECK_EQ(a.init(&tex, &bld), 1);
+    for (int level = 1; level < 4; ++level) {
+        NVNtextureView v;
+        std::memset(&v, 0, sizeof v);
+        a.vdefaults(&v);
+        a.vlevels(&v, level, 1);
+        std::vector<uint8_t> src(8), back(8);
+        fill(src, static_cast<uint32_t>(20 + level));
+        const NVNcopyRegion blk = region(0, 0, 0, 4, 4, 1);
+        a.write(&tex, &v, &blk, src.data());
+        a.read(&tex, &v, &blk, back.data());
+        CHECK(std::memcmp(src.data(), back.data(), src.size()) == 0);
+    }
+    a.finalize(&tex);
+}
+
 NXTEST(pitch_linear_round_trip_and_strides) {
     setup();
     Api a;

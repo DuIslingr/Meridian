@@ -621,6 +621,9 @@ bool g_occ_tried = false;
 uint32_t g_occ_next = 0;
 uint32_t g_occ_reset_block = UINT32_MAX;
 int32_t g_occ_active = -1;
+// The render scale each query counts at ([gfx] render_scale: a game that reads the number gets it for its own size). 0: no pass yet. A pass with
+// another scale starts another query.
+float g_occ_scale[kOccSlots];
 std::vector<uint32_t> g_occ_parts;     // the ended queries since the last reset that are not in the total yet
 bool g_occ_total = false;              // the total holds what was counted before them
 bool g_occ_fresh = false;              // reset, and not reported since
@@ -628,6 +631,7 @@ bool g_occ_runs = false;
 bool g_occ_resume = false;             // counting at the end of the last submission: goes on in the next one
 gfx::Buffer g_rep_scratch;
 
+void occ_pass(float scale);
 bool occ_ready() {
     if (g_occ_pool) return true;
     if (g_occ_tried || !device().features().occlusion_query) return false;
@@ -1605,6 +1609,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
                       have_depth ? static_cast<unsigned>(P.depth_fmt) : 0u);
         device().cmd_checkpoint(F->cb, cp);
     }
+    occ_pass(P.scale);
     vkCmdBeginRendering(F->cb, &ri);
     P.open = true;
     P.targets_clean = true;
@@ -1848,6 +1853,16 @@ void set_viewports_and_scissors() {
             sc[i] = {{sx0, sy0}, {static_cast<uint32_t>(sw), static_cast<uint32_t>(sh)}};
         } else {
             sc[i] = {{0, 0}, P.extent};
+        }
+    }
+    for (uint32_t i = 0; i < nvp; ++i) {      // Vulkan takes no width of 0 or less and no number that is none; a viewport without an area draws nothing
+        VkViewport& v = vp[i];
+        for (float* f : {&v.x, &v.y, &v.width, &v.height})
+            if (!std::isfinite(*f)) *f = 0.0f;
+        if (v.width < 0.0f) v.x += v.width, v.width = -v.width;
+        if (v.width == 0.0f || v.height == 0.0f) {
+            if (v.width == 0.0f) v.width = 1.0f;
+            sc[i].extent = {0, 0};
         }
     }
     if (g_bound_dyn.cb != cb) g_bound_dyn.invalidate(cb);
@@ -7471,6 +7486,15 @@ bool pending_report_overlaps(uint64_t addr, uint64_t size) {
     return false;
 }
 
+bool rep_scratch() {
+    if (!g_rep_scratch && device().create_buffer(static_cast<VkDeviceSize>(kOccSlots) * 8,
+                                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                                 gfx::MemoryUse::GpuOnly, &g_rep_scratch, "nvn report scratch") != VK_SUCCESS)
+        g_rep_scratch = gfx::Buffer();
+    return static_cast<bool>(g_rep_scratch);
+}
+
+void forget_bound_pipeline();
 void flush_pending_reports() {
     if (g_pending_reports.empty() || !F) return;
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
@@ -7484,6 +7508,8 @@ void flush_pending_reports() {
     static std::vector<DstCopyItem> scratch_copies;
     static std::vector<PoolCopyItem> pool_copies;
     static std::vector<VkBufferCopy> regs;
+    static std::vector<CountScale> scales;
+    scales.clear();
 
     auto emit_dst_copies = [&](VkBuffer src_buf, std::vector<DstCopyItem>& items) {
         if (items.empty()) return;
@@ -7564,6 +7590,15 @@ void flush_pending_reports() {
         });
         for (size_t k = 0; k < q_idx.size();) {
             const PendingReport& r0 = g_pending_reports[q_idx[k]];
+            if (r0.qp == g_occ_pool && g_occ_scale[r0.query] != 1.0f && rep_scratch()) {      // through the scratch buffer, where it is scaled
+                if (scales.empty() || scales.back().index != static_cast<uint32_t>(r0.query)) {
+                    vkCmdCopyQueryPoolResults(F->cb, r0.qp, static_cast<uint32_t>(r0.query), 1, g_rep_scratch.buffer, static_cast<VkDeviceSize>(r0.query) * 8, 8, kFlags);
+                    scales.push_back({static_cast<uint32_t>(r0.query), 1.0f / (g_occ_scale[r0.query] * g_occ_scale[r0.query])});
+                }
+                scratch_copies.push_back({r0.copy.buffer, static_cast<VkDeviceSize>(r0.query) * 8, r0.copy.offset, 8});
+                ++k;
+                continue;
+            }
             if (k + 1 < q_idx.size()) {
                 const PendingReport& rn = g_pending_reports[q_idx[k + 1]];
                 if (rn.qp == r0.qp && rn.query == r0.query) {
@@ -7577,6 +7612,7 @@ void flush_pending_reports() {
                 const PendingReport& prev = g_pending_reports[q_idx[run_end - 1]];
                 const PendingReport& next = g_pending_reports[q_idx[run_end]];
                 if (next.qp != prev.qp || next.query != prev.query + 1) break;
+                if (next.qp == g_occ_pool && g_occ_scale[next.query] != 1.0f) break;
                 if (run_end + 1 < q_idx.size()) {
                     const PendingReport& after = g_pending_reports[q_idx[run_end + 1]];
                     if (after.qp == next.qp && after.query == next.query) break;
@@ -7601,13 +7637,7 @@ void flush_pending_reports() {
                 }
             }
             if (r0.qp == g_occ_pool && run_len >= 4) {
-                if (!g_rep_scratch) {
-                    if (device().create_buffer(static_cast<VkDeviceSize>(kOccSlots) * 8,
-                                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                               gfx::MemoryUse::GpuOnly, &g_rep_scratch, "nvn report scratch") != VK_SUCCESS)
-                        g_rep_scratch = gfx::Buffer();
-                }
-                if (g_rep_scratch) {
+                if (rep_scratch()) {
                     const uint32_t first_q = static_cast<uint32_t>(r0.query);
                     vkCmdCopyQueryPoolResults(F->cb, r0.qp, first_q, run_len, g_rep_scratch.buffer, static_cast<VkDeviceSize>(first_q) * 8, 8, kFlags);
                     for (size_t m = k; m < run_end; ++m) {
@@ -7627,6 +7657,11 @@ void flush_pending_reports() {
     }
 
     if (!scratch_copies.empty() || has_stamp_after) {
+        if (!scales.empty()) {
+            memory_barrier(F->cb);
+            if (count_scale(*F, g_rep_scratch.buffer, scales)) forget_bound_pipeline();
+            memory_barrier(F->cb);
+        }
         transfer_post_barrier(F->cb);
         emit_dst_copies(g_rep_scratch.buffer, scratch_copies);
         if (has_stamp_after) {
@@ -7806,12 +7841,13 @@ void occ_begin() {
     }
     vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     g_occ_active = static_cast<int32_t>(slot);
+    g_occ_scale[slot] = 0.0f;
 }
 
 // The queries so far go into the total.
 void occ_fold() {
     if (g_occ_parts.empty()) return;
-    if (count_sum_add(*F, g_occ_pool, g_occ_parts, g_occ_total)) {
+    if (count_sum_add(*F, g_occ_pool, g_occ_parts, g_occ_total, g_occ_scale)) {
         g_occ_total = true;
         forget_bound_pipeline();
     } else {
@@ -7823,8 +7859,21 @@ void occ_fold() {
 void occ_end() {
     if (g_occ_active < 0) return;
     vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
+    if (g_occ_scale[g_occ_active] == 0.0f) g_occ_scale[g_occ_active] = 1.0f;
     g_occ_parts.push_back(static_cast<uint32_t>(g_occ_active));
     g_occ_active = -1;
+}
+
+// A pass is about to begin (outside one still).
+void occ_pass(float scale) {
+    if (g_occ_active < 0) return;
+    float& s = g_occ_scale[g_occ_active];
+    if (s != 0.0f && s != scale) {
+        occ_end();
+        if (g_occ_parts.size() + 1 >= kCountSumMax) occ_fold();
+        occ_begin();
+    }
+    if (g_occ_active >= 0) g_occ_scale[g_occ_active] = scale;
 }
 
 // Is the next thing that this list does with the counter a report?
@@ -7841,7 +7890,8 @@ void occ_report(const RecordReader& r, uint64_t address, uint64_t timestamp) {
     if (!g_occ_fresh) g_occ_runs = true;
     g_occ_fresh = false;
     occ_end();
-    if (address && !g_occ_total && g_occ_parts.size() <= 1) {
+    const bool unscaled = g_occ_parts.empty() || g_occ_scale[g_occ_parts[0]] == 1.0f;
+    if (address && !g_occ_total && g_occ_parts.size() <= 1 && (unscaled || mirror_capture_on())) {      // the pending reports know the scale
         report_from_query(address, timestamp, g_occ_pool, g_occ_parts.empty() ? -1 : static_cast<int>(g_occ_parts[0]), false);
     } else if (address) {
         occ_fold();
@@ -8395,10 +8445,25 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
         b.dstOffsets[1] = {dr.x + dr.w, dr.y + dr.h, dv ? dr.z + std::max(1, dr.d) : 1};
         if (mirror & NVN_COPY_FLAGS_MIRROR_X_BIT) std::swap(b.dstOffsets[0].x, b.dstOffsets[1].x);
         if (mirror & NVN_COPY_FLAGS_MIRROR_Y_BIT) std::swap(b.dstOffsets[0].y, b.dstOffsets[1].y);
-        if (mirror & NVN_COPY_FLAGS_MIRROR_Z_BIT) std::swap(b.dstOffsets[0].z, b.dstOffsets[1].z);
+        if (mirror & NVN_COPY_FLAGS_MIRROR_Z_BIT) {
+            if (dv) std::swap(b.dstOffsets[0].z, b.dstOffsets[1].z);
+            else if (sv) std::swap(b.srcOffsets[0].z, b.srcOffsets[1].z);
+        }
         const bool linear = ((p.flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) || tex_scale(s) != tex_scale(d)) &&
                             !tex_is_depth(s) && !tex_is_depth(d) && !vk_format_is_integer(tex_vk_format(s)) && !vk_format_is_integer(tex_vk_format(d));
-        blit_image(*F, tex_image(s), sl, tex_image(d), dl, tex_vk_format(d), 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        const VkFilter filter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        const uint32_t n = b.srcSubresource.layerCount;
+        if ((mirror & NVN_COPY_FLAGS_MIRROR_Z_BIT) && !sv && !dv && n > 1) {       // layers have no z to swap: one at a time, the last one first
+            std::vector<VkImageBlit> part(n, b);
+            for (uint32_t i = 0; i < n; ++i) {
+                part[i].srcSubresource.layerCount = part[i].dstSubresource.layerCount = 1;
+                part[i].srcSubresource.baseArrayLayer += i;
+                part[i].dstSubresource.baseArrayLayer += n - 1 - i;
+            }
+            blit_image(*F, tex_image(s), sl, tex_image(d), dl, tex_vk_format(d), n, part.data(), filter);
+        } else {
+            blit_image(*F, tex_image(s), sl, tex_image(d), dl, tex_vk_format(d), 1, &b, filter);
+        }
     }
     draw_ring_note_blit(s, d, static_cast<uint32_t>(sr.w), static_cast<uint32_t>(sr.h),
                         static_cast<uint32_t>(dr.w), static_cast<uint32_t>(dr.h), copy_only);

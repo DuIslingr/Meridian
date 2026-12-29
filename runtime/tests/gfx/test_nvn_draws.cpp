@@ -1357,3 +1357,23 @@ NXTEST(logic_operations_by_target) {
     }
     s.check_valid();
 }
+
+// Viewports as games set them that Vulkan does not take: without a width (nothing is drawn), with a negative one, and one below that was never set.
+NXTEST(odd_viewports) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const float rects[3][4] = {{0, 0, 0, kH}, {kW, 0, -kW, kH}, {0, 0, kW, 0}};
+    for (int i = 0; i < 3; ++i) {
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        s.color(1, 1, 1, 1);
+        api.nvnCommandBufferSetViewports(s.c, 0, 1, rects[i]);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        CHECK_EQ(count_other(s.read(t->obj.get()), i == 1 ? 0xffffffffu : 0u), size_t{0});
+    }
+    s.check_valid();
+}
