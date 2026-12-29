@@ -1,4 +1,5 @@
 Portable warp lowering. MOV with a 20-bit constant keeps its sign, as every other instruction with one does (xspe, Eden).
+The number of vertices of a patch in SR_PRIM_TYPE (uam: SV_VERTEX_COUNT).
 --- a/Instructions/InstEmitMove.cs
 +++ b/Instructions/InstEmitMove.cs
 @@ -20,7 +20,7 @@
@@ -10,7 +11,21 @@ Portable warp lowering. MOV with a 20-bit constant keeps its sign, as every othe
          }
  
          public static void MovC(EmitterContext context)
-@@ -177,7 +177,8 @@
+@@ -83,6 +83,13 @@
+                     src = context.Load(StorageKind.Input, IoVariable.InvocationId);
+                     break;
+ 
++                case SReg.PrimType:
++                    // The number of vertices of the patch, in bits 8 to 15.
++                    src = context.TranslatorContext.Definitions.Stage is ShaderStage.TessellationControl or ShaderStage.TessellationEvaluation
++                        ? context.ShiftLeft(context.Load(StorageKind.Input, IoVariable.PatchVertices), Const(8))
++                        : Const(0);
++                    break;
++
+                 case SReg.YDirection:
+                     src = ConstF(1); // TODO: Use value from Y direction GPU register.
+                     break;
+@@ -177,7 +184,8 @@
                  return context.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
              }
  
@@ -20,7 +35,7 @@ Portable warp lowering. MOV with a 20-bit constant keeps its sign, as every othe
          }
  
          private static Operand EmitLoadSubgroupMask(EmitterContext context, IoVariable ioVariable)
-@@ -199,7 +200,7 @@
+@@ -199,7 +207,7 @@
              else
              {
                  Operand laneId = context.Load(StorageKind.Input, IoVariable.SubgroupLaneId);

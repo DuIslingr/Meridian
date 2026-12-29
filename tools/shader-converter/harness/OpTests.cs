@@ -172,6 +172,51 @@ namespace SpirvHarness
             Decodes(0x000000060408723c, 0x0000000000001008, "HMMA.1688.F32");
             if (SassDecoder.Decode(0x00000002040079a8, 0x00000000080e0044, 0).Operands.Any(o => o.Text != null && o.Text.Contains(".U32"))) throw new Exception("ATOMG: a 64-bit address taken for 32 bits");
             if (!SassDecoder.Decode(0x00000002040079a8, 0x00000000080e0004, 0).Operands.Any(o => o.Text != null && o.Text.Contains(".U32"))) throw new Exception("ATOMG: a 32-bit address taken for 64 bits");
+
+            // Switch 1: words of Maxwell instructions (three behind each scheduling word), after a header of 0x50 bytes
+            byte[] MaxwellSpirv(ulong[] words, ShaderStage stage)
+            {
+                const ulong Exit = 0xe30000000007000f;
+                byte[] header = new byte[0x50];
+                BitConverter.GetBytes((stage == ShaderStage.Fragment ? 2u : 1u) | 3u << 5 | (uint)stage << 10).CopyTo(header, 0);
+                BitConverter.GetBytes(3u << 24).CopyTo(header, 2 * 4);     // control points
+                BitConverter.GetBytes(15u).CopyTo(header, 18 * 4);
+                var code = new List<byte>(header);
+                ulong[] all = [.. words, Exit];
+                for (int k = 0; k < all.Length; k++)
+                {
+                    if (k % 3 == 0) code.AddRange(new byte[8]);
+                    code.AddRange(BitConverter.GetBytes(all[k]));
+                }
+                var gpu = new StaticGpuAccessor(code.ToArray(), 0, 0, stage, null);
+                return Translator.CreateContext(0, gpu, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, TranslationFlags.None)).Translate().BinaryCode;
+            }
+            void Maxwell(string name, ulong[] words, params uint[] want)
+            {
+                File.WriteAllBytes(Path.Combine(output, name + ".spv"), MaxwellSpirv(words, ShaderStage.Fragment));
+                expected.Add(name + string.Concat(Enumerable.Range(0, 4).Select(k => " " + (k < want.Length ? want[k] : 0).ToString("x8"))));
+            }
+            ulong MSet(int r, uint v) => 0x010000000007f000ul | (ulong)v << 20 | (uint)r;                                    // MOV32I
+            ulong MMov(int r, int v) => 0x3898000000070000ul | 0xful << 39 | ((ulong)v & 0x7ffff) << 20 | (v < 0 ? 1ul << 56 : 0) | (uint)r;
+            ulong MIadd(int d, int a, int b, bool negB, bool cc, bool x) =>
+                0x5c10000000070000ul | (uint)d | (ulong)a << 8 | (ulong)b << 20 | (negB ? 1ul << 48 : 0) | (cc ? 1ul << 47 : 0) | (x ? 1ul << 43 : 0);
+            ulong MXmad(int d, int a, int b, int c, bool cc, bool x) => 0x5b00000000070000ul | (uint)d | (ulong)a << 8 | (ulong)b << 20 | (ulong)c << 39 | (cc ? 1ul << 47 : 0) | (x ? 1ul << 38 : 0);
+
+            // 0x5_00000000 - 0x1_00000001 and 0x5_00000000 - 0x1_00000000
+            Maxwell("maxwell_iadd_x", [MSet(8, 0), MSet(9, 5), MSet(10, 1), MSet(11, 0), MIadd(0, 8, 10, true, true, false), MIadd(1, 9, 10, true, false, true),
+                                       MIadd(2, 8, 11, true, true, false), MIadd(3, 9, 10, true, false, true)], 0xffffffff, 3, 0, 4);
+            // 0xffff * 0xffff + 0x1ffff has a carry, which goes to 3 * 5 + 7; a constant below 0
+            Maxwell("maxwell_xmad_x", [MSet(8, 0xffff), MSet(9, 0x1ffff), MSet(10, 3), MSet(11, 5), MSet(12, 7), MXmad(0, 8, 8, 9, true, false), MXmad(1, 10, 11, 12, false, true),
+                                       MMov(2, -2), MMov(3, 5)], 0, 23, 0xfffffffe, 5);
+            // PIXLD.COVMASK: one sample, covered
+            Maxwell("maxwell_covmask", [MSet(1, 0), MSet(2, 0), MSet(3, 0), 0xefe8000000070000ul | 7ul << 45 | 1ul << 31 | 255ul << 8], 1);
+            // A control shader whose outer levels are what control point 2 wrote: LANEID, INVOCATION_ID, AST a[0x80], the vertex, ALD.O, AST.P. Not run
+            // here; tests/run.sh checks the module.
+            File.WriteAllBytes(Path.Combine(output, "maxwell_control_outputs.spv"), MaxwellSpirv([
+                0xf0c8000000070000ul, 0xf0c8000000070001ul | 17ul << 20, 0xeff0000000070001ul | 0x80ul << 20 | 255ul << 8 | 255ul << 39,
+                MSet(2, 2), MIadd(2, 2, 0, false, false, false), MIadd(2, 2, 1, true, false, false),
+                0xefd8000000070003ul | 0x80ul << 20 | 1ul << 32 | 255ul << 8 | 2ul << 39,
+                0xeff0000000070003ul | 1ul << 31 | 255ul << 8 | 255ul << 39], ShaderStage.TessellationControl));
             File.WriteAllLines(Path.Combine(output, "expected.txt"), expected);
             Console.WriteLine($"{expected.Count} programs written to {output}");
             return 0;

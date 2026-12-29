@@ -30,6 +30,8 @@
   <ItemGroup>
     <ShaderPatch Include="portable-warp-shuffle.patch" File="Translation/HelperFunctionManager.cs" />
     <ShaderPatch Include="portable-warp-move.patch" File="Instructions/InstEmitMove.cs" />
+    <ShaderPatch Include="maxwell-attributes.patch" File="Instructions/InstEmitAttribute.cs" />
+    <ShaderPatch Include="maxwell-attribute-map.patch" File="Instructions/AttributeMap.cs" />
     <ShaderPatch Include="maxwell-red-offset.patch" File="Instructions/InstEmitMemory.cs" />
     <ShaderPatch Include="maxwell-iadd-extended.patch" File="Instructions/InstEmitIntegerArithmetic.cs" />
     <ShaderPatch Include="portable-warp-vote.patch" File="Instructions/InstEmitWarp.cs" />
@@ -68,7 +70,7 @@
 
   <ItemGroup>
     <Compile Include="$(ShaderSrc)**/*.cs"
-             Exclude="$(ShaderSrc)Instructions/InstEmitMemory.cs;$(ShaderSrc)Instructions/InstEmitIntegerArithmetic.cs;$(ShaderSrc)StructuredIr/AstOptimizer.cs;$(ShaderSrc)Instructions/InstEmitMove.cs;$(ShaderSrc)Translation/HelperFunctionManager.cs;$(ShaderSrc)Instructions/InstEmitWarp.cs;$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;$(ShaderSrc)CodeGen/Spirv/SpirvGenerator.cs;$(ShaderSrc)Instructions/InstEmitFloatArithmetic.cs;$(ShaderSrc)IntermediateRepresentation/IoVariable.cs;$(ShaderSrc)CodeGen/Spirv/IoMap.cs;$(ShaderSrc)CodeGen/Glsl/Instructions/IoMap.cs;$(ShaderSrc)CodeGen/Spirv/Declarations.cs;$(ShaderSrc)Instructions/InstEmit.cs;$(ShaderSrc)Decoders/RegisterConsts.cs;$(ShaderSrc)Translation/Optimizations/GlobalToStorage.cs;$(ShaderSrc)Translation/ResourceManager.cs;$(ShaderSrc)Translation/Optimizations/BindlessElimination.cs;$(ShaderSrc)Translation/Optimizations/Optimizer.cs;$(ShaderSrc)Translation/Transforms/TexturePass.cs;$(ShaderSrc)IntermediateRepresentation/Instruction.cs;$(ShaderSrc)StructuredIr/InstructionInfo.cs;$(ShaderSrc)CodeGen/Spirv/Instructions.cs;$(ShaderSrc)Translation/Optimizations/BranchElimination.cs;$(ShaderSrc)StructuredIr/GotoElimination.cs;$(ShaderSrc)StructuredIr/StructuredProgram.cs;$(ShaderSrc)Translation/TranslatorContext.cs" />
+             Exclude="$(ShaderSrc)Instructions/AttributeMap.cs;$(ShaderSrc)Instructions/InstEmitAttribute.cs;$(ShaderSrc)Instructions/InstEmitMemory.cs;$(ShaderSrc)Instructions/InstEmitIntegerArithmetic.cs;$(ShaderSrc)StructuredIr/AstOptimizer.cs;$(ShaderSrc)Instructions/InstEmitMove.cs;$(ShaderSrc)Translation/HelperFunctionManager.cs;$(ShaderSrc)Instructions/InstEmitWarp.cs;$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;$(ShaderSrc)CodeGen/Spirv/SpirvGenerator.cs;$(ShaderSrc)Instructions/InstEmitFloatArithmetic.cs;$(ShaderSrc)IntermediateRepresentation/IoVariable.cs;$(ShaderSrc)CodeGen/Spirv/IoMap.cs;$(ShaderSrc)CodeGen/Glsl/Instructions/IoMap.cs;$(ShaderSrc)CodeGen/Spirv/Declarations.cs;$(ShaderSrc)Instructions/InstEmit.cs;$(ShaderSrc)Decoders/RegisterConsts.cs;$(ShaderSrc)Translation/Optimizations/GlobalToStorage.cs;$(ShaderSrc)Translation/ResourceManager.cs;$(ShaderSrc)Translation/Optimizations/BindlessElimination.cs;$(ShaderSrc)Translation/Optimizations/Optimizer.cs;$(ShaderSrc)Translation/Transforms/TexturePass.cs;$(ShaderSrc)IntermediateRepresentation/Instruction.cs;$(ShaderSrc)StructuredIr/InstructionInfo.cs;$(ShaderSrc)CodeGen/Spirv/Instructions.cs;$(ShaderSrc)Translation/Optimizations/BranchElimination.cs;$(ShaderSrc)StructuredIr/GotoElimination.cs;$(ShaderSrc)StructuredIr/StructuredProgram.cs;$(ShaderSrc)Translation/TranslatorContext.cs" />
     <Compile Include="$(PatchedDir)Translation/HelperFunctionManager.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitMove.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitWarp.cs" />
@@ -93,6 +95,8 @@
     <Compile Include="$(PatchedDir)StructuredIr/GotoElimination.cs" />
     <Compile Include="$(PatchedDir)StructuredIr/StructuredProgram.cs" />
     <Compile Include="$(PatchedDir)Translation/TranslatorContext.cs" />
+    <Compile Include="$(PatchedDir)Instructions/InstEmitAttribute.cs" />
+    <Compile Include="$(PatchedDir)Instructions/AttributeMap.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitMemory.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitIntegerArithmetic.cs" />
     <!-- Ampere front end: SassInst -> Ryujinx IR (partial InstEmit and translator internals, hence in this assembly). -->

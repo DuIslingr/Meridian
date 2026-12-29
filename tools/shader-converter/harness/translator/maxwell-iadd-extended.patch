@@ -1,5 +1,6 @@
 64-bit subtraction: IADD.CC then IADD.X with a negated operand. The hardware's rule, as Mesa's NAK checked it on a card (test_op_iadd2x) and xspe
 (sm53-int.lisp) has it: .X adds the complement plus the carry, and the carry of a - b is a >= b, also for b = 0.
+XMAD.X adds its third operand as well as the carry (uam: the encoding has all three; xspe computes the same).
 --- a/Instructions/InstEmitIntegerArithmetic.cs
 +++ b/Instructions/InstEmitIntegerArithmetic.cs
 @@ -323,8 +323,19 @@
@@ -37,3 +38,12 @@
              // TODO: SAT.
  
              context.Copy(GetDest(rd), res);
+@@ -643,7 +660,7 @@
+             if (extended)
+             {
+                 // Add with carry.
+-                res = context.IAdd(res, context.BitwiseAnd(GetCF(), Const(1)));
++                res = context.IAdd(context.IAdd(res, srcC), context.BitwiseAnd(GetCF(), Const(1)));
+             }
+             else
+             {

@@ -2,8 +2,8 @@ Ryujinx shader translator: implement the Maxwell PIXLD instruction (instruction 
 PIXLD.MY_INDEX returns the index of the sample the fragment shader invocation runs for; the NVN compiler puts it
 in the epilogue of almost every pixel shader (33,361 of 33,744 pixel blocks of Metroid Prime Remastered). Ryujinx
 logged "Pixld is not implemented" and left the destination register unwritten, which in SPIR-V is an undefined value.
-Lowering: MY_INDEX reads gl_SampleID (BuiltIn SampleId; 0 when the pipeline is not multisampled), the other modes
-(COVMASK, COVERED, OFFSET, CENTROID_OFFSET) write 0 and log. Applied at build time by translator/Ryujinx.Graphics.Shader.csproj to a
+Lowering: MY_INDEX reads gl_SampleID (BuiltIn SampleId; 0 when the pipeline is not multisampled), COVMASK the samples the primitive
+covers (gl_SampleMaskIn, uam), the other modes (COVERED, OFFSET, CENTROID_OFFSET) write 0 and log. Applied at build time by translator/Ryujinx.Graphics.Shader.csproj to a
 copy under the build folder; the checkout in third_party stays untouched. The Ryujinx code in the context lines is MIT.
 --- a/Instructions/InstEmit.cs
 +++ b/Instructions/InstEmit.cs
@@ -15,21 +15,24 @@ copy under the build folder; the checkout in third_party stays untouched. The Ry
  
  namespace Ryujinx.Graphics.Shader.Instructions
  {
-@@ -196,9 +198,26 @@
+@@ -196,9 +198,30 @@
  
          public static void Pixld(EmitterContext context)
          {
 -            context.GetOp<InstPixld>();
--
--            context.TranslatorContext.GpuAccessor.Log("Shader instruction Pixld is not implemented.");
 +            InstPixld op = context.GetOp<InstPixld>();
-+
+ 
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction Pixld is not implemented.");
 +            Operand value;
 +
 +            if (op.PixMode == PixMode.MyIndex && context.TranslatorContext.Definitions.Stage == ShaderStage.Fragment)
 +            {
 +                // The sample this invocation runs for (0 when the target is not multisampled).
 +                value = context.Load(StorageKind.Input, IoVariable.SampleId);
++            }
++            else if (op.PixMode == PixMode.Covmask && context.TranslatorContext.Definitions.Stage == ShaderStage.Fragment)
++            {
++                value = context.Load(StorageKind.Input, IoVariable.SampleMaskIn, null, Const(0));
 +            }
 +            else
 +            {

@@ -1,0 +1,65 @@
+Attributes, from uam (its Mesa part, MIT: nv50_ir_from_tgsi.cpp getOutputBase, fetchSrc; nv50_ir_emit_gm107.cpp emitIPA):
+a control shader that loads the outputs of another control point got its own; an indexed pixel input that is flat or linear was divided by W.
+--- a/Instructions/InstEmitAttribute.cs
++++ b/Instructions/InstEmitAttribute.cs
+@@ -31,6 +31,17 @@
+ 
+             Operand primVertex = hasPrimitiveVertex ? context.Copy(GetSrcReg(context, op.SrcB)) : null;
+ 
++            if (op.O && !op.P && AttributeMap.HasInvocationId(context.TranslatorContext.Definitions.Stage, isOutput: true))
++            {
++                // The outputs of control point N: the register has N + lane - invocation, as the hardware counts vertices by lane. RZ: its own.
++                primVertex = context.Load(StorageKind.Input, IoVariable.InvocationId);
++
++                if (op.SrcB != RegisterConsts.RegisterZeroIndex)
++                {
++                    primVertex = context.IAdd(context.ISubtract(GetSrcReg(context, op.SrcB), EmitLoadSubgroupLaneId(context)), primVertex);
++                }
++            }
++
+             for (int index = 0; index < (int)op.AlSize + 1; index++)
+             {
+                 Register rd = new(op.Dest + index, RegisterType.Gpr);
+@@ -154,7 +165,11 @@
+                 Operand elemIndex = context.BitwiseAnd(context.ShiftRightU32(offset, Const(2)), Const(3));
+ 
+                 res = context.Load(StorageKind.Input, IoVariable.UserDefined, null, vecIndex, elemIndex);
+-                res = context.FPMultiply(res, context.Load(StorageKind.Input, IoVariable.FragmentCoord, null, Const(3)));
++
++                if (IsIndexedInputPerspective(context, op.IpaOp))
++                {
++                    res = context.FPMultiply(res, context.Load(StorageKind.Input, IoVariable.FragmentCoord, null, Const(3)));
++                }
+             }
+             else
+             {
+@@ -213,6 +228,29 @@
+             context.Copy(GetDest(op.Dest), res);
+         }
+ 
++        // An input picked by a register: which one is not known, so its type comes from the instruction. Only perspective inputs are divided by W.
++        private static bool IsIndexedInputPerspective(EmitterContext context, IpaOp ipaOp)
++        {
++            if (ipaOp != IpaOp.Pass)
++            {
++                return ipaOp == IpaOp.Multiply;
++            }
++
++            bool hasLinear = false;
++
++            foreach (ImapPixelType type in context.TranslatorContext.Definitions.ImapTypes)
++            {
++                if (type.GetFirstUsedType() == PixelImap.Perspective)
++                {
++                    return true;
++                }
++
++                hasLinear |= type.GetFirstUsedType() == PixelImap.ScreenLinear;
++            }
++
++            return !hasLinear;
++        }
++
+         public static void Isberd(EmitterContext context)
+         {
+             InstIsberd op = context.GetOp<InstIsberd>();

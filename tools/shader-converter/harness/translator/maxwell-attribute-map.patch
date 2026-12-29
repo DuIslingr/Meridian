@@ -1,0 +1,12 @@
+Goes with maxwell-attributes.patch: the control point whose outputs are loaded may be given.
+--- a/Instructions/AttributeMap.cs
++++ b/Instructions/AttributeMap.cs
+@@ -146,7 +146,7 @@
+                 return Const(0);
+             }
+ 
+-            if (HasInvocationId(context.TranslatorContext.Definitions.Stage, isOutput) && !isPerPatch)
++            if (primVertex == null && HasInvocationId(context.TranslatorContext.Definitions.Stage, isOutput) && !isPerPatch)
+             {
+                 primVertex = context.Load(StorageKind.Input, IoVariable.InvocationId);
+             }
