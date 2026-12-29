@@ -63,13 +63,14 @@ class DeviceSinkCommand : public ICommand {
             const uint32_t bufferCount = std::min(channelCount, InputCount);
             constexpr int32_t SampleCount = Constants::TargetSampleCount;
 
-            // In case of upmixing to 5.1, we allocate the right amount.
-            uint32_t inputCount;
-            if (bufferCount != channelCount && channelCount == static_cast<uint32_t>(Constants::ChannelCountMax)) {
-                inputCount = channelCount;
-            } else {
-                inputCount = bufferCount;
+            if (bufferCount == 0) {
+                return;
             }
+
+            // Always the device's own number of channels: the samples are placed by it. (The C# took the number of inputs, except for 5.1: with one
+            // input on a stereo device it wrote past the end.) One input is heard on both sides, more leave the missing channels silent.
+            const uint32_t inputCount = channelCount;
+            const bool mono = bufferCount == 1 && channelCount > 1;
 
             const size_t outputSize = static_cast<size_t>(inputCount) * SampleCount;
             std::vector<int16_t> outputBuffer(outputSize, int16_t{0});
@@ -90,8 +91,10 @@ class DeviceSinkCommand : public ICommand {
                 Span<float> inputBuffer = GetBuffer(static_cast<int32_t>(InputBufferIndices[i]), SampleCount);
                 for (int32_t j = 0; j < SampleCount; j++) {
                     const size_t index = i + static_cast<size_t>(j) * channelCount;
-                    NXAUDREN_ASSERT(index < outputSize);
                     outputBuffer[index] = PcmHelper::Saturate(scaled ? inputBuffer[j] * limiter.Gain(j, SampleCount) : inputBuffer[j]);
+                    if (mono) {
+                        outputBuffer[index + 1] = outputBuffer[index];
+                    }
                 }
             }
 

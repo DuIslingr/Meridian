@@ -134,6 +134,9 @@ private:
 // Master volume, process wide: [audio] volume (0.0 to 1.0, default 1.0), clamped. XAudio2Sink applies it to its source voice.
 void set_master_volume(float volume);   // clamped to [0, 1]; NaN is ignored
 float master_volume();
+// What the game set for the console's output device (IAudioDevice SetAudioDeviceOutputVolume), 0 to 1: its own sound renderer only.
+void set_device_volume(float volume);
+float device_volume();
 // Mute switch on top of the master volume (play mode sets it while the window has no focus and the player asked for that). Not part of
 // master_volume(): the volume the player chose is kept. effective_volume() is what a sink applies: 0 while muted, else master_volume().
 void set_muted(bool muted);

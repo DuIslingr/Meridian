@@ -78,7 +78,7 @@ class DelayCommand : public ICommand {
 
         if (IsEffectEnabled) {
             if (_parameter.status == UsageState::Invalid) {
-                state = DelayState(_parameter, WorkBuffer);
+                MakeAgain(state, _parameter, WorkBuffer);
             } else if (_parameter.status == UsageState::New) {
                 state.UpdateParameter(_parameter);
             }

@@ -67,7 +67,7 @@ class LimiterCommandVersion1 : public ICommand {
 
         if (IsEffectEnabled) {
             if (_parameter.status == UsageState::Invalid) {
-                state = LimiterState(_parameter, WorkBuffer);
+                MakeAgain(state, _parameter, WorkBuffer);
             } else if (_parameter.status == UsageState::New) {
                 LimiterState::UpdateParameter(_parameter);
             }

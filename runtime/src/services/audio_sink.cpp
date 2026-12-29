@@ -161,6 +161,16 @@ float master_volume() {
 
 void set_muted(bool m) { g_muted.store(m); }
 bool muted() { return g_muted.load(); }
+namespace {
+std::atomic<float> g_device_volume{1.0f};
+}
+
+void set_device_volume(float volume) {
+    if (volume == volume) g_device_volume.store(std::clamp(volume, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+
+float device_volume() { return g_device_volume.load(std::memory_order_relaxed); }
+
 float effective_volume() { return g_muted.load() ? 0.0f : master_volume(); }
 
 std::string format_stats(const char* sink_name, const SinkStats& s) {

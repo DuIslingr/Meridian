@@ -21,6 +21,8 @@ class EffectContext {
   private:
     // Storage for the effects (C# BaseEffect[]).
     std::vector<std::unique_ptr<BaseEffect>> _effects;
+    // Replaced while the sound thread may be in a frame whose commands point into them.
+    std::vector<std::unique_ptr<BaseEffect>> _retired;
 
     // The total effect count.
     uint32_t _effectCount = 0;
@@ -47,6 +49,9 @@ class EffectContext {
 
     // Get the total effect count.
     uint32_t GetCount() const { return _effectCount; }
+
+    void Retire(std::unique_ptr<BaseEffect> effect) { _retired.push_back(std::move(effect)); }
+    void DropRetired() { _retired.clear(); }
 
     // Get a reference to the effect slot at the given index (may be replaced by assignment).
     std::unique_ptr<BaseEffect>& GetEffect(int index) {

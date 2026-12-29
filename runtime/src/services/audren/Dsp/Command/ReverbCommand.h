@@ -102,7 +102,7 @@ class ReverbCommand : public ICommand {
 
         if (IsEffectEnabled) {
             if (_parameter.status == UsageState::Invalid) {
-                state = ReverbState(_parameter, WorkBuffer, IsLongSizePreDelaySupported);
+                MakeAgain(state, _parameter, WorkBuffer, IsLongSizePreDelaySupported);
             } else if (_parameter.status == UsageState::New) {
                 state.UpdateParameter(_parameter);
             }

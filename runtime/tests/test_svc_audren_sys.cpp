@@ -519,3 +519,37 @@ NXTEST(failed_open_leaves_the_running_renderer_alone) {
     manager.Dispose();
     nxrt::audio::set_sink(nullptr);
 }
+
+// The console has two renderers; a third is refused.
+NXTEST(third_renderer_is_refused) {
+    nxrt::audio::set_sink(std::make_shared<nxrt::audio::NullSink>());
+    CountingEvent events[4];
+    std::vector<IWritableEvent*> eventPointers = {&events[0], &events[1], &events[2], &events[3]};
+    HostAudioDeviceDriver driver;
+    AudioRendererManager manager;
+    manager.Initialize(eventPointers, &driver);
+    AudioRendererConfiguration config{};
+    config.sample_rate = 48000;
+    config.sample_count = 240;
+    config.mix_buffer_count = 4;
+    config.sub_mix_buffer_count = 1;
+    config.voice_count = kVoiceCount;
+    config.sink_count = kSinkCount;
+    config.rendering_device = server::AudioRendererRenderingDevice::Dsp;
+    config.execution_mode = server::AudioRendererExecutionMode::Auto;
+    config.revision = kRevision10;
+    const uint64_t size = AudioRendererManager::GetWorkBufferSize(config);
+
+    std::vector<std::unique_ptr<AudioRenderSystem>> open(Constants::AudioRendererSessionCountMax);
+    for (auto& r : open) REQUIRE(manager.OpenAudioRenderer(r, config, 0, GuestBase(), size, 0x1234) == ResultCode::Success);
+    std::unique_ptr<AudioRenderSystem> more;
+    CHECK(manager.OpenAudioRenderer(more, config, 0, GuestBase(), size, 0x1234) == ResultCode::TooManySessions);
+    CHECK(more == nullptr);
+    open[0].reset();
+    CHECK(manager.OpenAudioRenderer(more, config, 0, GuestBase(), size, 0x1234) == ResultCode::Success);
+
+    more.reset();
+    open.clear();
+    manager.Dispose();
+    nxrt::audio::set_sink(nullptr);
+}

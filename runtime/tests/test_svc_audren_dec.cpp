@@ -728,3 +728,22 @@ NXTEST(state_compressor_from_parameter) {
     CHECK(Near(s.MakeupGain, 0.0, 1e-7));
     CHECK(Near(s.OutputGain, 1.0, 1e-6));
 }
+
+// A pitch that is no number, below zero or far above what the console takes: silence, and an end.
+NXTEST(data_source_bad_pitch_is_silence) {
+    const int16_t a[64] = {100, 200, 300};
+    for (float pitch : {std::nanf(""), -1.0f, 1000.0f, std::numeric_limits<float>::infinity()}) {
+        WaveBuffer wb[4] = {};
+        wb[0].buffer = Addr(a);
+        wb[0].buffer_size = sizeof(a);
+        wb[0].end_sample_offset = 64;
+        VoiceState voice{};
+        voice.is_wave_buffer_valid[0] = true;
+        std::vector<float> out(240, 7.0f);
+        auto info = MakeInfo(SampleFormat::PcmInt16, DecodingBehaviour::Default);
+        info.Pitch = pitch;
+        DataSourceHelper::ProcessWaveBuffers(Span<float>(out.data(), out.size()), info, Span<WaveBuffer>(wb, 4), voice, 48000, 240);
+        CHECK_EQ(out[0], 0.0f);
+        CHECK_EQ(out[239], 0.0f);
+    }
+}

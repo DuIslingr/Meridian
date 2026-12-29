@@ -19,6 +19,8 @@ class SinkContext {
   private:
     // Storage for BaseSink (C# BaseSink[]).
     std::vector<std::unique_ptr<BaseSink>> _sinks;
+    // Replaced while the sound thread may be in a frame that uses them (a device sink's upsampler).
+    std::vector<std::unique_ptr<BaseSink>> _retired;
     // The total sink count.
     uint32_t _sinkCount = 0;
 
@@ -42,6 +44,12 @@ class SinkContext {
         NXAUDREN_ASSERT(id >= 0 && static_cast<uint32_t>(id) < _sinkCount);
 
         return *_sinks[static_cast<size_t>(id)];
+    }
+
+    void Retire(std::unique_ptr<BaseSink> sink) { _retired.push_back(std::move(sink)); }
+    void DropRetired() {
+        for (std::unique_ptr<BaseSink>& sink : _retired) sink->CleanUp();
+        _retired.clear();
     }
 
     // Get the slot holding the BaseSink at the given id (C# `ref BaseSink` that can be reassigned).

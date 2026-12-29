@@ -103,6 +103,12 @@ struct DataSourceHelper {
 
             int32_t maxSampleCountPerIteration = std::min(FloatToInt32(std::trunc((static_cast<float>(TempBufferSize) - fraction) / sampleRateRatio)), sampleCount);
 
+            if (maxSampleCountPerIteration <= 0) {   // a pitch that is no number: no round would get anywhere
+                outputBuffer.Slice(0, static_cast<size_t>(sampleCount)).Clear();
+
+                return;
+            }
+
             [[maybe_unused]] bool isStarving = false;  // only read by the C# Debug.Assert
 
             int32_t i = 0;
@@ -156,6 +162,13 @@ struct DataSourceHelper {
                     }
 
                     int32_t targetWaveBufferSampleCount = targetSampleEndOffset - targetSampleStartOffset;
+
+                    if (targetSampleStartOffset < 0 || targetSampleEndOffset < 0 || offset < 0) {        // past 2^31 samples: no buffer is that long
+                        MarkEndOfBufferWaveBufferProcessing(voiceState, waveBuffer, waveBufferIndex, waveBufferConsumed, playedSampleCount);
+                        offset = 0;
+
+                        continue;
+                    }
 
                     switch (info.SampleFormat) {
                         case SampleFormat::Adpcm: {
@@ -274,6 +287,9 @@ struct DataSourceHelper {
             voiceState.played_sample_count = playedSampleCount;
             voiceState.wave_buffer_index = static_cast<uint32_t>(waveBufferIndex);
             voiceState.fraction = fraction;
+        } else {
+            // More than the console's buffer holds, or backwards: silence, not what the last voice left in the buffer.
+            outputBuffer.Slice(0, static_cast<size_t>(sampleCount)).Clear();
         }
     }
 

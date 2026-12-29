@@ -32,7 +32,7 @@ public:
         size_t size = sizeof(T);
 
         if (size > _backingMemory.Length) {
-            NXAUDREN_FATAL("SpanIOHelper.Write: ArgumentOutOfRangeException (backingMemory too small)");
+            throw BadUpdate{"SpanIOHelper.Write: backingMemory too small"};
         }
 
         std::memcpy(static_cast<void*>(_backingMemory.Data), static_cast<const void*>(&data), size);
@@ -50,7 +50,7 @@ public:
         size_t size = sizeof(T);
 
         if (size > _backingMemory.Length) {
-            NXAUDREN_FATAL("SpanIOHelper.GetWriteRef: ArgumentOutOfRangeException (backingMemory too small)");
+            throw BadUpdate{"SpanIOHelper.GetWriteRef: backingMemory too small"};
         }
 
         Span<T> result = _backingMemory.Slice(0, size).template Cast<T>();
@@ -68,7 +68,7 @@ public:
         size_t size = sizeof(T);
 
         if (size > _backingMemory.Length) {
-            NXAUDREN_FATAL("SpanIOHelper.Read: ArgumentOutOfRangeException (not enough data)");
+            throw BadUpdate{"SpanIOHelper.Read: not enough data"};
         }
 
         T result{};
@@ -79,15 +79,15 @@ public:
         return result;
     }
 
-    // Extract a Span<T> at the given index. (count: the max allowed count, checked in debug builds only)
+    // Extract a Span<T> at the given index. (count: the max allowed count)
     template <class T>
     static Span<T> GetMemory(Span<T> memory, int32_t id, uint32_t count) {
-        NXAUDREN_ASSERT(id >= 0 && static_cast<uint32_t>(id) < count);
+        if (id < 0 || static_cast<uint32_t>(id) >= count || static_cast<size_t>(id) >= memory.Length) throw BadUpdate{"an id outside its table"};
 
         return memory.Slice(static_cast<size_t>(id), 1);
     }
 
-    // Extract a ref T at the given index. (count: the max allowed count, checked in debug builds only)
+    // Extract a ref T at the given index. (count: the max allowed count)
     template <class T>
     static T& GetFromMemory(Span<T> memory, int32_t id, uint32_t count) {
         return GetMemory(memory, id, count)[0];

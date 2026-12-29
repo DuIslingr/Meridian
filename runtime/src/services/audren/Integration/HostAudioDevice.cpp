@@ -37,9 +37,7 @@ uint32_t HostAudioDevice::GetSampleRate() { return _sampleRate; }
 uint32_t HostAudioDevice::GetChannelCount() { return _channelCount; }
 
 void HostAudioDevice::AppendBuffer(Span<const int16_t> data, uint32_t channelCount) {
-    NXAUDREN_ASSERT(channelCount > 0);
-
-    const size_t frames = data.Length / channelCount;
+    const size_t frames = channelCount ? data.Length / channelCount : 0;
 
     if (frames == 0) {
         return;
@@ -48,6 +46,7 @@ void HostAudioDevice::AppendBuffer(Span<const int16_t> data, uint32_t channelCou
     // Interleaved, scaled, at this device's channel count.
     std::vector<int16_t> out(frames * _channelCount, 0);
 
+    const float volume = _volume * ::nxrt::audio::device_volume();
     const uint32_t copyChannels = channelCount < _channelCount ? channelCount : _channelCount;
 
     for (size_t frame = 0; frame < frames; frame++) {
@@ -55,7 +54,7 @@ void HostAudioDevice::AppendBuffer(Span<const int16_t> data, uint32_t channelCou
             const int16_t sample = data[frame * channelCount + c];
 
             // C# PcmHelper.Saturate(sample * volume) for the scaled case; the unit volume is a copy.
-            out[frame * _channelCount + c] = _volume == 1.0f ? sample : PcmHelper::Saturate(static_cast<float>(sample) * _volume);
+            out[frame * _channelCount + c] = volume == 1.0f ? sample : PcmHelper::Saturate(static_cast<float>(sample) * volume);
         }
     }
 

@@ -21,6 +21,7 @@
 //   * C# Debug.Assert becomes NXAUDREN_ASSERT; C# throw becomes NXAUDREN_FATAL (audren_common.h).
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -31,6 +32,7 @@
 #include "../audren_common.h"
 #include "../audren_types.h"
 #include "BehaviourInfo.h"
+#include "nxrt/log.h"
 #include "Effect/AuxiliaryBufferEffect.h"
 #include "Effect/BaseEffect.h"
 #include "Effect/BiquadFilterEffect.h"
@@ -200,7 +202,9 @@ class StateUpdater {
                 for (uint32_t channelResourceIndex = 0; channelResourceIndex < parameter.channel_count; channelResourceIndex++) {
                     int32_t channelId = parameter.channel_resource_ids[channelResourceIndex];
 
-                    NXAUDREN_ASSERT(channelId >= 0 && static_cast<uint32_t>(channelId) < context.GetCount());
+                    if (channelId < 0 || static_cast<uint32_t>(channelId) >= context.GetCount()) {
+                        return ResultCode::InvalidUpdateInfo;
+                    }
                     NXAUDREN_ASSERT(channelResourceIndex < VoiceChannelCountMax);
 
                     voiceStates[channelResourceIndex] = context.GetUpdateStateForCpu(channelId);
@@ -280,7 +284,9 @@ class StateUpdater {
                 for (uint32_t channelResourceIndex = 0; channelResourceIndex < parameter.channel_count; channelResourceIndex++) {
                     int32_t channelId = parameter.channel_resource_ids[channelResourceIndex];
 
-                    NXAUDREN_ASSERT(channelId >= 0 && static_cast<uint32_t>(channelId) < context.GetCount());
+                    if (channelId < 0 || static_cast<uint32_t>(channelId) >= context.GetCount()) {
+                        return ResultCode::InvalidUpdateInfo;
+                    }
                     NXAUDREN_ASSERT(channelResourceIndex < VoiceChannelCountMax);
 
                     voiceStates[channelResourceIndex] = context.GetUpdateStateForCpu(channelId);
@@ -348,11 +354,13 @@ class StateUpdater {
             std::unique_ptr<BaseEffect>& effect = context.GetEffect(static_cast<int32_t>(i));
 
             if (!effect->IsTypeValid(parameter)) {
-                ResetEffect(effect, parameter, mapper);
+                ResetEffect(context, effect, parameter, mapper);
             }
 
             BehaviourParameter::ErrorInfo updateErrorInfo{};
-            effect->Update(updateErrorInfo, parameter, mapper);
+            if (effect->IsTypeValid(parameter)) {            // not when the type is one we do not know
+                effect->Update(updateErrorInfo, parameter, mapper);
+            }
 
             if (updateErrorInfo.error_code != ResultCode::Success) {
                 _behaviourInfo->AppendError(updateErrorInfo);
@@ -397,11 +405,13 @@ class StateUpdater {
             std::unique_ptr<BaseEffect>& effect = context.GetEffect(static_cast<int32_t>(i));
 
             if (!effect->IsTypeValid(parameter)) {
-                ResetEffect(effect, parameter, mapper);
+                ResetEffect(context, effect, parameter, mapper);
             }
 
             BehaviourParameter::ErrorInfo updateErrorInfo{};
-            effect->Update(updateErrorInfo, parameter, mapper);
+            if (effect->IsTypeValid(parameter)) {            // not when the type is one we do not know
+                effect->Update(updateErrorInfo, parameter, mapper);
+            }
 
             if (updateErrorInfo.error_code != ResultCode::Success) {
                 _behaviourInfo->AppendError(updateErrorInfo);
@@ -476,6 +486,13 @@ class StateUpdater {
                 mixId = parameter.mix_id;
             }
 
+            // Named by the game since REV7: one that was never opened is left out.
+            if (mixId < 0 || static_cast<uint32_t>(mixId) >= mixContext.GetCount()) {
+                ReportUnknown("a mix is updated that is not there: mix", mixId);
+
+                continue;
+            }
+
             MixInfo& mix = mixContext.GetState(mixId);
 
             if (parameter.is_used != mix.IsUsed) {
@@ -530,11 +547,13 @@ class StateUpdater {
             std::unique_ptr<BaseSink>& sink = context.GetSinkSlot(static_cast<int32_t>(i));
 
             if (!sink->IsTypeValid(parameter)) {
-                ResetSink(sink, parameter);
+                ResetSink(context, sink, parameter);
             }
 
             BehaviourParameter::ErrorInfo updateErrorInfo{};
-            sink->Update(updateErrorInfo, parameter, outStatus, mapper);
+            if (sink->IsTypeValid(parameter)) {
+                sink->Update(updateErrorInfo, parameter, outStatus, mapper);
+            }
 
             if (updateErrorInfo.error_code != ResultCode::Success) {
                 _behaviourInfo->AppendError(updateErrorInfo);
@@ -624,10 +643,19 @@ class StateUpdater {
     UpdateDataHeader& OutputHeader() { return *_outputHeader; }
     const UpdateDataHeader& OutputHeader() const { return *_outputHeader; }
 
+    // A type of a newer SDK: silent, instead of the end of the program.
+    static void ReportUnknown(const char* what, int type) {
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1) < 3) {
+            NXLOG_W("AudioRenderer", "%s type %d is not known: left out", what, type);
+        }
+    }
+
     // C# ResetEffect<T>: unmaps the work buffers of the old effect and replaces it with the effect of the requested type.
     template <class T>
-    void ResetEffect(std::unique_ptr<BaseEffect>& effect, const T& parameter, PoolMapper& mapper) {
+    void ResetEffect(EffectContext& context, std::unique_ptr<BaseEffect>& effect, const T& parameter, PoolMapper& mapper) {
         effect->ForceUnmapBuffers(mapper);
+        context.Retire(std::move(effect));
 
         switch (parameter.type) {
             case EffectType::Invalid:
@@ -665,7 +693,9 @@ class StateUpdater {
                 effect = std::make_unique<CompressorEffect>();
                 break;
             default:
-                NXAUDREN_FATAL("StateUpdater::ResetEffect: EffectType not implemented");
+                ReportUnknown("effect", static_cast<int>(parameter.type));
+                effect = std::make_unique<BaseEffect>();
+                break;
         }
     }
 
@@ -678,9 +708,8 @@ class StateUpdater {
             MixParameter parameter = parameters.GetRefOrRefToCopy<MixParameter>();
 
             if (parameter.is_used) {
-                // C# compares the signed DestinationMixId with the unsigned count; a 64-bit compare keeps the sign.
                 if (parameter.destination_mix_id != Constants::UnusedMixId &&
-                    static_cast<int64_t>(parameter.destination_mix_id) >= static_cast<int64_t>(maxMixStateCount) &&
+                    (parameter.destination_mix_id < 0 || static_cast<uint32_t>(parameter.destination_mix_id) >= maxMixStateCount) &&
                     parameter.mix_id != Constants::FinalMixId) {
                     return true;
                 }
@@ -693,8 +722,8 @@ class StateUpdater {
     }
 
     // C# ResetSink: cleans up the old sink and replaces it with the sink of the requested type.
-    static void ResetSink(std::unique_ptr<BaseSink>& sink, const SinkInParameter& parameter) {
-        sink->CleanUp();
+    static void ResetSink(SinkContext& context, std::unique_ptr<BaseSink>& sink, const SinkInParameter& parameter) {
+        context.Retire(std::move(sink));
 
         switch (parameter.type) {
             case SinkType::Invalid:
@@ -707,7 +736,9 @@ class StateUpdater {
                 sink = std::make_unique<DeviceSink>();
                 break;
             default:
-                NXAUDREN_FATAL("StateUpdater::ResetSink: SinkType not implemented");
+                ReportUnknown("sink", static_cast<int>(parameter.type));
+                sink = std::make_unique<BaseSink>();
+                break;
         }
     }
 

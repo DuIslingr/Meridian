@@ -210,6 +210,10 @@ class AudioRenderSystem {
 
         PoolMapper::ClearUsageState(_memoryPools);
 
+        // The frame that may still have used them is finished (SendCommands).
+        _effectContext.DropRetired();
+        _sinkContext.DropRetired();
+
         uint64_t startTicks = GetSystemTicks();
 
         auto commandList = std::make_unique<CommandList>(_mixBuffer, _sampleCount, _sampleRate, _mixBufferCount, _voiceChannelCountMax);
@@ -733,6 +737,26 @@ class AudioRenderSystem {
     ResultCode Update(Span<uint8_t> output, Span<uint8_t> performanceOutput, Span<const uint8_t> input) {
         std::lock_guard<std::mutex> guard(_lock);
 
+        try {
+            return UpdateLocked(output, performanceOutput, input);
+        } catch (const BadUpdate& bad) {
+            ReportBadUpdate("update refused", bad);
+
+            return ResultCode::InvalidUpdateInfo;
+        }
+    }
+
+  private:
+    void ReportBadUpdate(const char* effect, const BadUpdate& bad) {
+        if (_badUpdates++ < 5) {
+            NXLOG_W("AudioRenderer", "%s: %s", effect, bad.what);
+        }
+    }
+
+    uint32_t _badUpdates = 0;
+
+    ResultCode UpdateLocked(Span<uint8_t> output, Span<uint8_t> performanceOutput, Span<const uint8_t> input) {
+
         uint64_t updateStartTicks = GetSystemTicks();
 
         output.Clear();
@@ -836,6 +860,7 @@ class AudioRenderSystem {
         return result;
     }
 
+  public:
     // C# SendCommands: generates the frame's command list and queues it for the AudioProcessor. Defined in AudioRendererManager.h.
     void SendCommands();
 

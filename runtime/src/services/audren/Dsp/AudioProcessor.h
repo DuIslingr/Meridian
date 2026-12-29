@@ -12,6 +12,7 @@
 //   * C# `IHardwareDeviceDriver.GetRealDeviceDriver()` (compat layer) does not exist here; the driver passed is used directly.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -39,6 +40,10 @@ class AudioProcessor {
     // Queue level the renderer keeps on a device that has a clock (see Wait): eight frames of 5 ms, more for a while after the device ran dry.
     ::nxrt::audio::AudioQueuePacing _pacing;
     ::nxrt::audio::AudioFrameClock _frameClock;
+    // A session's commands were processed since the last Wait.
+    std::atomic<bool> _rendered{false};
+    // Since when the device's queue has been empty at every Wait; -1: it is not.
+    int64_t _emptySince = -1;
 
     enum class MailboxMessage : uint32_t {
         Start,
@@ -117,6 +122,7 @@ class AudioProcessor {
                 for (size_t i = 0; i < _sessionCommandList.size(); i++) {
                     if (_sessionCommandList[i] != nullptr) {
                         // C# CommandList.Dispose() and the slot reset: the session's CommandList is destroyed with its slot.
+                        _rendered.store(true, std::memory_order_relaxed);
                         _sessionCommandList[i]->CommandList->Process(OutputDevices[i].get());
                         _sessionCommandList[i].reset();
                     }
@@ -270,7 +276,25 @@ class AudioProcessor {
 
         int64_t increment = Constants::AudioProcessorMaxUpdateTimeTarget;
 
-        const int64_t queued = DeviceQueuedNanoseconds();
+        int64_t queued = DeviceQueuedNanoseconds();
+
+        // Nobody rendered a frame, or the device takes frames and plays nothing (it was unplugged): its queue is empty for good, and going by
+        // it would let this thread and the sound thread run without a pause.
+        {
+            const int64_t now = ElapsedNanoseconds();
+            const bool rendered = _rendered.exchange(false, std::memory_order_relaxed);
+
+            if (queued != 0) {
+                _emptySince = -1;
+            } else if (_emptySince < 0) {
+                _emptySince = now;
+            }
+
+            if (!rendered || (_emptySince >= 0 && now - _emptySince > 500000000)) {
+                queued = -1;
+                _frameClock.restart(now);
+            }
+        }
 
         if (queued >= 0) {
             int64_t level = queued;

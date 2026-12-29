@@ -131,6 +131,13 @@ class AudioRendererManager {
                                  uint64_t workBufferAddress, uint64_t workBufferSize, uint32_t processHandle) {
         int32_t sessionId = AcquireSessionId();
 
+        if (sessionId < 0) {
+            NXLOG_W("AudioRenderer", "a renderer more than the console has: refused");
+            renderer.reset();
+
+            return ResultCode::TooManySessions;
+        }
+
         auto audioRenderer = std::make_unique<AudioRenderSystem>(*this, _sessionsSystemEvent[static_cast<size_t>(sessionId)]);
 
         // TODO (C#): Eventually, we should try to use the guest supplied work buffer instead of allocating our own.
@@ -185,13 +192,15 @@ class AudioRendererManager {
         }
     }
 
-    // C# AcquireSessionId.
+    // C# AcquireSessionId. -1: every id is taken.
     int32_t AcquireSessionId() {
         std::lock_guard<std::mutex> guard(_sessionLock);
 
         int32_t index = _activeSessionCount;
 
-        NXAUDREN_ASSERT(static_cast<size_t>(index) < _sessionIds.size());
+        if (static_cast<size_t>(index) >= _sessionIds.size()) {
+            return -1;
+        }
 
         int32_t sessionId = _sessionIds[static_cast<size_t>(index)];
 
@@ -350,7 +359,15 @@ inline void AudioRenderSystem::SendCommands() {
 
     if (_isActive) {
         if (!_manager.Processor.HasRemainingCommands(_sessionId)) {
-            std::unique_ptr<CommandList> commands = GenerateCommandList();
+            std::unique_ptr<CommandList> commands;
+
+            try {
+                commands = GenerateCommandList();
+            } catch (const BadUpdate& bad) {
+                ReportBadUpdate("a frame without sound", bad);
+
+                return;
+            }
 
             _manager.Processor.Send(_sessionId, std::move(commands), GetMaxAllocatedTimeForDsp(), _appletResourceId);
 

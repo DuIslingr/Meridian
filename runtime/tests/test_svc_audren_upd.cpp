@@ -587,3 +587,46 @@ NXTEST(mix_buffer_count_change_moves_the_mixes_behind_it) {
     CHECK_EQ(RunAll(state, input, output), ResultCode::Success);
     CHECK_EQ(state.mixContext.GetState(1).BufferOffset, 4u);
 }
+
+// Ids and types the game sends that name nothing of ours. The C# throws there; here it was a write past a table, or the end of the program.
+NXTEST(ids_and_types_outside_the_tables) {
+    const size_t voice0 = 0x40 + 0x10 + 0x40 + 0xE0, effect0 = voice0 + 0x2E0, mix1 = effect0 + 0xC0 + sizeof(MixInParameterDirtyOnlyUpdate) + sizeof(MixParameter);
+    const size_t sink0 = mix1 + sizeof(MixParameter);
+
+    const auto update = [&](auto&& change) {
+        RendererState state;
+        std::vector<uint8_t> input = BuildInput(DefaultHeader(), kRevision);
+        change(input.data());
+        std::vector<uint8_t> output(0x400, 0);
+        return RunAll(state, input, output);
+    };
+    const auto voice = [&](int32_t id) { return update([&](uint8_t* p) { reinterpret_cast<VoiceInParameter1*>(p + voice0)->channel_resource_ids[0] = id; }); };
+    CHECK_EQ(voice(1), ResultCode::Success);
+    CHECK_EQ(voice(2), ResultCode::InvalidUpdateInfo);
+    CHECK_EQ(voice(-1), ResultCode::InvalidUpdateInfo);
+
+    const auto mix = [&](int32_t id) { return update([&](uint8_t* p) { reinterpret_cast<MixParameter*>(p + mix1)->mix_id = id; }); };
+    CHECK_EQ(mix(2), ResultCode::Success);              // left out
+    CHECK_EQ(mix(-5), ResultCode::Success);
+    CHECK_EQ(update([&](uint8_t* p) { reinterpret_cast<MixParameter*>(p + mix1)->destination_mix_id = -7; }), ResultCode::InvalidUpdateInfo);
+
+    CHECK_EQ(update([&](uint8_t* p) { reinterpret_cast<EffectInParameterVersion2*>(p + effect0)->type = static_cast<EffectType>(99); }), ResultCode::Success);
+    CHECK_EQ(update([&](uint8_t* p) { reinterpret_cast<SinkInParameter*>(p + sink0)->type = static_cast<SinkType>(99); }), ResultCode::Success);
+}
+
+// An update cut short anywhere is refused, not read past its end.
+NXTEST(update_cut_short_is_refused) {
+    const std::vector<uint8_t> whole = BuildInput(DefaultHeader(), kRevision);
+    for (size_t size = 0x40; size < whole.size(); size += 0x130) {
+        RendererState state;
+        const std::vector<uint8_t> input(whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(size));
+        std::vector<uint8_t> output(0x400, 0);
+        bool refused = false;
+        try {
+            refused = RunAll(state, input, output) != ResultCode::Success;
+        } catch (const nxrt::audren::BadUpdate&) {      // AudioRenderSystem::Update answers InvalidUpdateInfo
+            refused = true;
+        }
+        CHECK(refused);
+    }
+}

@@ -20,6 +20,7 @@
 #include "audren/Server/AudioRendererManager.h"
 #include "audren/Server/BehaviourInfo.h"
 #include "audren/audren_types.h"
+#include "nxrt/audio_sink.h"
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
@@ -234,6 +235,7 @@ std::shared_ptr<Service> make_audio_device(uint32_t revision) {
             if (d >= 0) {
                 std::lock_guard<std::mutex> lk(st().mu);
                 st().device_volume[d] = req.arg<float>(0);
+                if (kDevices[d].name == std::string_view(active_device().name)) audio::set_device_volume(st().device_volume[d]);
             }
             return 0;
         };
@@ -429,6 +431,7 @@ void audio_reset() {
         for (auto& e : st().events) e.reset();
         for (auto& e : st().device_events) e.reset();
         for (float& v : st().device_volume) v = 1.0f;
+        audio::set_device_volume(1.0f);
     }
     audio_out_reset();
 }

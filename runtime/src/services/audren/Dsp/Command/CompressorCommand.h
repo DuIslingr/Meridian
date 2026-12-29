@@ -72,7 +72,7 @@ class CompressorCommand : public ICommand {
 
         if (IsEffectEnabled) {
             if (_parameter.status == UsageState::Invalid) {
-                state = CompressorState(_parameter);
+                MakeAgain(state, _parameter);
             } else if (_parameter.status == UsageState::New) {
                 state.UpdateParameter(_parameter);
             }

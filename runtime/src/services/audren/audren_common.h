@@ -31,7 +31,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace nxrt::audren {
@@ -43,6 +45,11 @@ using DspAddress = uint64_t;
     std::fprintf(stderr, "audren fatal: %s (%s:%d)\n", msg, file, line);
     std::abort();
 }
+// An update of the game's that names something outside our tables, or is cut short. AudioRenderSystem answers it with InvalidUpdateInfo (update)
+// or leaves the frame out (command generation); checked in release builds too, because the C# original relies on the language doing it.
+struct BadUpdate {
+    const char* what;
+};
 #define NXAUDREN_FATAL(msg) ::nxrt::audren::FatalImpl(__FILE__, __LINE__, msg)
 #ifndef NDEBUG
 #define NXAUDREN_ASSERT(cond) \
@@ -97,6 +104,14 @@ struct Span {
     T* begin() const { return Data; }
     T* end() const { return Data + Length; }
 };
+
+// A new object where an old one is, or zeroed bytes (EffectStateSlot): assigning to those would leave the table of virtual functions unset.
+template <class T, class... Args>
+inline void MakeAgain(T& object, Args&&... args) {
+    T made(std::forward<Args>(args)...);
+    std::destroy_at(&object);
+    std::construct_at(&object, std::move(made));
+}
 
 // Guest memory is host memory: a guest address becomes a pointer.
 template <class T>

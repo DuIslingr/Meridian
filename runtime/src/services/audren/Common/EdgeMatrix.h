@@ -41,24 +41,21 @@ public:
 
     // Connect a given source to a given destination.
     void Connect(int32_t source, int32_t destination) {
-        NXAUDREN_ASSERT(source < _nodeCount);
-        NXAUDREN_ASSERT(destination < _nodeCount);
+        Check(source, destination);
 
         _storage.Set(_nodeCount * source + destination);
     }
 
     // Check if the given source is connected to the given destination.
     bool Connected(int32_t source, int32_t destination) const {
-        NXAUDREN_ASSERT(source < _nodeCount);
-        NXAUDREN_ASSERT(destination < _nodeCount);
+        Check(source, destination);
 
         return _storage.Test(_nodeCount * source + destination);
     }
 
     // Disconnect a given source from a given destination.
     void Disconnect(int32_t source, int32_t destination) {
-        NXAUDREN_ASSERT(source < _nodeCount);
-        NXAUDREN_ASSERT(destination < _nodeCount);
+        Check(source, destination);
 
         _storage.Reset(_nodeCount * source + destination);
     }
@@ -74,6 +71,10 @@ public:
     int32_t GetNodeCount() const { return _nodeCount; }
 
 private:
+    void Check(int32_t source, int32_t destination) const {
+        if (source < 0 || source >= _nodeCount || destination < 0 || destination >= _nodeCount) throw BadUpdate{"a mix that is not there"};
+    }
+
     // Backing BitArray used for node connections.
     BitArray _storage;
 

@@ -30,7 +30,7 @@ class SequenceReader {
         static_assert(std::is_trivially_copyable_v<T>, "unmanaged");
 
         if (Remaining() < static_cast<int64_t>(sizeof(T))) {
-            NXAUDREN_FATAL("SequenceReader: not enough data for the requested value");
+            throw BadUpdate{"SequenceReader: not enough data for the requested value"};
         }
 
         T value{};
@@ -42,7 +42,7 @@ class SequenceReader {
     // C# ReadLittleEndian(out int): reads 4 little-endian bytes and advances by 4.
     void ReadLittleEndian(int32_t& value) {
         if (Remaining() < 4) {
-            NXAUDREN_FATAL("SequenceReader: not enough data for an int");
+            throw BadUpdate{"SequenceReader: not enough data for an int"};
         }
 
         const uint8_t* p = _data.Data + _consumed;
@@ -54,8 +54,8 @@ class SequenceReader {
 
     // C# SequenceReader.Advance.
     void Advance(int64_t count) {
+        if (count < 0 || count > Remaining()) throw BadUpdate{"SequenceReader: past the end"};
         _consumed += count;
-        NXAUDREN_ASSERT(_consumed <= static_cast<int64_t>(_data.Length));
     }
 
     // C# SequenceReader.Rewind.

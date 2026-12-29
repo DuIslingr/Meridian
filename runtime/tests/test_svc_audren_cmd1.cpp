@@ -437,6 +437,34 @@ NXTEST(device_sink_saturates_and_interleaves) {
     CHECK_EQ(dev.Data[8], int16_t{0});
 }
 
+// The device has its own number of channels, whatever the game sends: one input is heard on both sides, none is nothing.
+NXTEST(device_sink_with_other_than_two_inputs) {
+    std::vector<float> mix(3 * 240, 0.0f);
+    CommandList list(Span<float>(mix), 240, 48000, 2, 1);
+    for (int j = 0; j < 240; j++) mix[j] = static_cast<float>(j);
+
+    FakeDeviceSink sink;
+    sink.Parameter.input_count = 1;
+    sink.Parameter.input[0] = 0;
+    DeviceSinkCommand one;
+    one.Initialize(0, sink, 0, list.Buffers, 9);
+    FakeDevice dev;
+    list.OutputDevice = &dev;
+    one.Process(list);
+    CHECK_EQ(dev.LastChannelCount, 2u);
+    REQUIRE(dev.Data.size() == 480u);
+    for (int j : {0, 1, 239}) {
+        CHECK_EQ(dev.Data[2 * j], static_cast<int16_t>(j));
+        CHECK_EQ(dev.Data[2 * j + 1], static_cast<int16_t>(j));
+    }
+
+    sink.Parameter.input_count = 0;
+    DeviceSinkCommand none;
+    none.Initialize(0, sink, 0, list.Buffers, 9);
+    none.Process(list);
+    CHECK_EQ(dev.Appends, 1);
+}
+
 // ---- CircularBufferSink: samples written as int16 into the ring, wrap at CircularBufferSize ----
 
 NXTEST(circular_buffer_sink_writes_and_wraps) {

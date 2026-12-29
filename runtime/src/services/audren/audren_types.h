@@ -39,6 +39,7 @@ enum class ResultCode : int32_t {
     OperationFailed = (2 << ErrorCodeShift) | ModuleId,
     UnsupportedSampleRate = (3 << ErrorCodeShift) | ModuleId,
     WorkBufferTooSmall = (4 << ErrorCodeShift) | ModuleId,
+    TooManySessions = (5 << ErrorCodeShift) | ModuleId,
     BufferRingFull = (8 << ErrorCodeShift) | ModuleId,
     UnsupportedChannelConfiguration = (10 << ErrorCodeShift) | ModuleId,
     InvalidUpdateInfo = (41 << ErrorCodeShift) | ModuleId,

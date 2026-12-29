@@ -96,7 +96,7 @@ class Reverb3dCommand : public ICommand {
 
         if (IsEffectEnabled) {
             if (_parameter.parameter_status == UsageState::Invalid) {
-                state = Reverb3dState(_parameter, WorkBuffer);
+                MakeAgain(state, _parameter, WorkBuffer);
             } else if (_parameter.parameter_status == UsageState::New) {
                 state.UpdateParameter(_parameter);
             }
