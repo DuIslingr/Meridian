@@ -270,6 +270,25 @@ NXTEST(pre_frame_hook_runs_only_in_begin_frame) {
     CHECK_EQ(g_pre_frame_calls, 5);
 }
 
+// A gap of 150 ms and then frames with 3 draws: a loading screen, unless a film plays; and none once frames come steadily for 1.5 s.
+NXTEST(a_film_is_no_loading_screen) {
+    for (const bool film : {false, true}) {
+        nxrt::LoadingRule rule;
+        uint64_t t = 1'000'000'000;
+        int loading = 0, late = 0;
+        for (int i = 0; i < 60; ++i) loading += rule.frame(t += 16'000'000, 200, film);
+        CHECK_EQ(loading, 0);
+        t += 150'000'000;
+        for (int i = 0; i < 200; ++i) {
+            const bool on = rule.frame(t += 16'000'000, 3, film);
+            loading += on;
+            if (i > 95) late += on;
+        }
+        CHECK_EQ(loading > 80, !film);
+        CHECK_EQ(late, 0);
+    }
+}
+
 NXTEST(nohook_still_paces_at_target_rate) {
     ScopedBoost boost;
     FrameLimiter l;

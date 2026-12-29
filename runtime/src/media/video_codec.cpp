@@ -53,6 +53,7 @@
 #include <vector>
 
 #include "nxrt/abi.h"
+#include "nxrt/film_activity.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
@@ -271,8 +272,11 @@ struct Pool {
     // CalculateDecoderImagePoolBuffer's count is how many images the pool holds, and the player acquires more than one at a
     // time (16 acquisitions in 0.5 ms, all index 0, free 0, on 2026-11-21). One vector per image index.
     std::vector<std::vector<uint8_t>> imgs;
+    std::vector<std::pair<uint16_t, uint16_t>> dims;   // the size of the picture in each: a stream can change it while others still hold old ones
+    std::mutex mu;              // imgs and dims: the decoder's thread fills one image while the player reads another
     std::vector<uint8_t>& img(uint32_t i) {
         if (imgs.size() <= i) imgs.resize(i + 1);
+        if (dims.size() < imgs.size()) dims.resize(imgs.size());
         return imgs[i];
     }
     uint32_t count() const { return static_cast<uint32_t>(imgs.size()); }
@@ -329,7 +333,8 @@ struct Decoder {
         bool reg = false;
         uint64_t gen = 1;          // bumped on every release
         bool filled = false;
-        uint64_t filled_gen = 0;   // the generation that was filled
+        uint64_t filled_gen = 0;   // the generation that was filled, or that Stop let go without a picture (then `filled` is false)
+        bool let_go = false;       // given back while stopped, and let go at once
         uint16_t w = 0, h = 0;
         int64_t ts = 0;
         bool eos = false;
@@ -355,6 +360,7 @@ struct Decoder {
     alignas(16) uint8_t submit_event[0x100]{};            // the guest os::SystemEventType handed out as "submission ready"
     bool submit_event_made = false;
     bool want_submit_signal = false;
+    bool stopped = false;                                 // after Stop, until the next Start: no picture comes any more
     bool started = false;                                 // between Start*Decoder and Stop*Decoder: only then is input "ready"
     bool eos_pending = false;                             // end of stream seen, but the pictures before it have not all gone
     bool eos_queued = false;                              // the end-of-stream marker is already queued: the client resubmits it endlessly
@@ -421,7 +427,7 @@ bool fence_done(uint64_t w0, uint64_t seq) {
     if (index >= it->second->slot.size()) return true;
     std::lock_guard<std::mutex> lk2(it->second->mu);
     const Decoder::Slot& s = it->second->slot[index];
-    return s.filled && s.filled_gen >= gen;
+    return s.filled_gen >= gen;   // a sync point only counts up: once reached it stays so, whatever became of the buffer since
 }
 
 #if NXRT_HAVE_LIBVPX
@@ -519,6 +525,7 @@ Picture to_nv12(const vpx_image_t* img, int64_t pts) {
 // kept going made the player skip the picture forward to catch up with it (measured 2026-11-21).
 std::atomic<int64_t> g_film_video_pts{0};
 void place(Pool& pool, uint32_t index, const Picture& p) {
+    std::lock_guard<std::mutex> pool_lk(pool.mu);
     pool.w = p.w;
     pool.h = p.h;
     if (p.pts > g_film_video_pts.load(std::memory_order_relaxed)) {
@@ -527,6 +534,7 @@ void place(Pool& pool, uint32_t index, const Picture& p) {
     }
     const size_t pw = pool.w, ph = pool.h;
     std::vector<uint8_t>& image = pool.img(index);
+    pool.dims[index] = {p.w, p.h};
     image.assign(pw * ph + pw * ph / 2, 0);
     std::memset(image.data(), 16, pw * ph);
     std::memset(image.data() + pw * ph, 128, pw * ph / 2);
@@ -973,6 +981,7 @@ void init_pool(::Ctx* c) {   // InitializeDecoderImagePool(pool, mem, size, pref
         const size_t n = static_cast<size_t>(p->w) * p->h;
         for (uint32_t i = 0; i < count; ++i) {
             std::vector<uint8_t>& im = p->img(i);
+            p->dims[i] = {p->w, p->h};
             im.assign(n + n / 2, 128);
             std::memset(im.data(), 16, n);
         }
@@ -1049,6 +1058,8 @@ void read_nv12(::Ctx* c) {
         }
     }
     const uint32_t image_index = static_cast<uint32_t>(A(1) & 0xffff);
+    std::unique_lock<std::mutex> pool_lk;
+    if (p) pool_lk = std::unique_lock<std::mutex>(p->mu);
     if (!p || p->imgs.empty() || image_index >= p->count() || p->imgs[image_index].empty() || !ydst) { RET(0); return; }
 
     const std::vector<uint8_t>& nv12 = p->imgs[image_index];
@@ -1056,7 +1067,7 @@ void read_nv12(::Ctx* c) {
     // NXRT_FILM_HASH=1: a numeric fingerprint of every read, sampled over the luma plane. Numbers in the log answer "does the
     // picture the player reads change" without comparing images: same hash twice means the same picture came out (2026-11-21).
     static const bool read_hash = std::getenv("NXRT_FILM_HASH") != nullptr;
-    const size_t pw = p->w, ph = p->h;
+    const size_t pw = p->dims[image_index].first, ph = p->dims[image_index].second;
     const size_t cw = x0 < pw ? std::min<size_t>(w, pw - x0) : 0;
     for (size_t y = 0; y < h && y0 + y < ph; y++) {
         if ((y + 1) * ystride > ysize && y * ystride + cw > ysize) break;
@@ -1080,7 +1091,7 @@ void read_nv12(::Ctx* c) {
     if (g_log) {
         static std::atomic<uint32_t> stat_n{0};
         if (stat_n.fetch_add(1, std::memory_order_relaxed) < 4 && p && !p->imgs.empty() && !nv12.empty()) {
-            const size_t pn = static_cast<size_t>(p->w) * p->h;
+            const size_t pn = pw * ph;
             uint64_t ysum = 0, uvsum = 0;
             size_t yn = 0, uvn = 0;
             for (size_t k = 0; k < pn; k += 4096) { ysum += nv12[k]; yn++; }
@@ -1104,9 +1115,11 @@ void read_rgba(::Ctx* c) {   // BT.709 limited range
     const size_t stride = A(7), size = rd64(c->x[31]);
     s_read++;
     const uint32_t rgba_index = static_cast<uint32_t>(A(1) & 0xffff);
+    std::unique_lock<std::mutex> pool_lk;
+    if (p) pool_lk = std::unique_lock<std::mutex>(p->mu);
     if (!p || p->imgs.empty() || rgba_index >= p->count() || p->imgs[rgba_index].empty() || !dst) { RET(0); return; }
     const std::vector<uint8_t>& nv12 = p->imgs[rgba_index];
-    const size_t pw = p->w, ph = p->h;
+    const size_t pw = p->dims[rgba_index].first, ph = p->dims[rgba_index].second;
     for (size_t y = 0; y < h && y0 + y < ph; y++) {
         if ((y + 1) * stride > size) break;
         uint8_t* o = dst + y * stride;
@@ -1150,6 +1163,7 @@ void calc_work(::Ctx* c) {   // Calculate*DecoderWorkBuffer(size*, align*, ...)
 }
 void create_decoder(::Ctx* c, int codec, uint32_t w, uint32_t h) {
     const uint64_t g = A(0);
+    film_note();
     g_film_active.store(true, std::memory_order_relaxed);
     player_trace_new_film();   // each film gets its own budget of stall dumps (movie_trace.cpp)
     nxrt::nvn::be::film_texture_begin_film();   // and its own set of 4K textures to watch (nvn_texture_registry.cpp)
@@ -1282,6 +1296,10 @@ void start_decoder(::Ctx* c) {
         {
             std::lock_guard<std::mutex> lk(d->mu);
             d->started = true;
+            if (d->stopped)                  // generations let go without a picture wait for one again
+                for (Decoder::Slot& s : d->slot)
+                    if (s.reg && !s.filled && s.filled_gen >= s.gen) s.gen++;
+            d->stopped = false;
             d->want_submit_signal = true;
         }
         NXLOG_I("vcodec", "decoder %u started", d->id);
@@ -1289,10 +1307,20 @@ void start_decoder(::Ctx* c) {
     }
     RET(0);
 }
+// Nothing fills a buffer after this, and a player may wait for the fences of those it holds before it calls Finalize: they are reached, without a
+// picture (the properties say so). Flush is different: there a reached fence is a picture to fetch. (After Lichii 84a8aea2, GPL-3.0-or-later.)
 void stop_decoder(::Ctx* c) {
     if (auto d = dec_of(A(0))) {
-        std::lock_guard<std::mutex> lk(d->mu);
-        d->started = false;
+        {
+            std::lock_guard<std::mutex> lk(d->mu);
+            d->started = false;
+            d->stopped = true;
+            for (Decoder::Slot& s : d->slot) {
+                s.let_go = false;
+                if (s.reg) s.filled_gen = std::max(s.filled_gen, s.gen);
+            }
+        }
+        after_change(c, *d, true);
     }
     RET(0);
 }
@@ -1619,6 +1647,7 @@ void acquire_output(::Ctx* c) {   // (u32* index, NativeSyncHandle* fence, dec)
             fences = assign(*d);
         }
     }
+    film_note();
     g_last_acquire_ns.store(now_ns(), std::memory_order_relaxed);
     if (A(0)) wr32(A(0), index);
     if (A(1)) {
@@ -1641,6 +1670,13 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
     if (auto d = dec_of(A(0))) {
         size_t n_pend = 0, n_fifo = 0;
         uint64_t gen = 0;
+        bool let_go = false, again = false;
+        {
+            std::lock_guard<std::mutex> lk(d->mu);
+            const uint32_t i = static_cast<uint32_t>(A(1));
+            again = d->stopped && i < d->slot.size() && d->slot[i].let_go;
+        }
+        if (again) std::this_thread::sleep_for(std::chrono::milliseconds(4));   // a player that gives the same one back in a loop would never pause
         {
             std::lock_guard<std::mutex> lk(d->mu);
             const uint32_t i = static_cast<uint32_t>(A(1));
@@ -1648,6 +1684,7 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
                 Decoder::Slot& s = d->slot[i];
                 s.gen++;                 // the next picture written here signals this generation
                 s.filled = false;
+                if (d->stopped) { s.filled_gen = s.gen; s.let_go = let_go = true; }
                 if (d->pend.size() < 32) d->pend.push_back(i);
                 if (d->fifo.size() < 8) d->fifo.push_back(i);
                 gen = s.gen;
@@ -1664,6 +1701,7 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
                 NXLOG_I("vcodec", "release #%u: decoder %u index %u gen %llu -> pend %zu fifo %zu", k, d->id,
                         static_cast<uint32_t>(A(1)), static_cast<unsigned long long>(gen), n_pend, n_fifo);
         }
+        if (let_go) after_change(c, *d, true);
     }
     RET(0);
 }

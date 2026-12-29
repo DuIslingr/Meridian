@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "nxrt/abi.h"
+#include "nxrt/film_activity.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
@@ -1032,6 +1033,7 @@ struct Dec {
     std::mutex m;
     int type = 0, fmt = 0, mode = 0;
     bool is_video = false;
+    int64_t end_ts = 0;                // video: the time of the last picture
     int w = 0, h = 0, rate = 0, ch = 0, colorspace = 2;
     int nin = 8, nout = 16;
     bool started = false;
@@ -1100,6 +1102,7 @@ void dec_release_all(Dec* d) {
     }
     d->dec_q.clear();
     d->in_n = d->out_n = 0;
+    d->end_ts = 0;
 }
 
 // The codec's own progress: what waits in the decode queue moves to a free output buffer and its input buffer is offered again.
@@ -1112,6 +1115,8 @@ void dec_pump(Dec* d) {
         OutBuf& ob = d->out[o];
         ob.s = it.s;
         ob.ts = it.ts;
+        if (d->is_video && it.s) d->end_ts = it.ts;
+        else if (d->is_video && (it.flags & FLAG_EOS)) ob.ts = d->end_ts;   // the end without a picture has the last picture's time
         ob.flags = it.flags;
         bool done = true;
         if (!d->is_video && it.s) {
@@ -1329,6 +1334,7 @@ void dec_acquire_output(::Ctx* c) {          // AcquireOutputBufferIndex(int* in
     int r = ST_NO_OUTPUT, idx = -1, more = 0;
     int64_t ts = 0;
     uint32_t flags = 0;
+    if (d->is_video) nxrt::media::film_note();
     if (d->out_n > 0) {
         idx = d->out_list[0];
         std::memmove(d->out_list, d->out_list + 1, static_cast<size_t>(d->out_n - 1) * sizeof(int));

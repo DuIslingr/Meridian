@@ -478,6 +478,35 @@ NXTEST(flush_rebuilds_queues_and_resets_the_end_of_stream) {
     CHECK_EQ(a1, static_cast<uint64_t>(0));
     CHECK(a2 != static_cast<uint64_t>(0));   // 3604: only two buffers exist
 
+    // A flushed fence stays open, or the player would fetch a picture that is not there. Stop lets every fence go, and one given back afterwards
+    // too; the properties say there is no picture. After the next Start they wait again.
+    const auto take = [&](uint32_t* idx, uint64_t* fence) {
+        return call_hle("_ZN2nn5codec29AcquireAv1DecoderOutputBufferEPjPNS_2gs16NativeSyncHandleEPNS0_14Av1DecoderTypeE",
+                        {reinterpret_cast<uint64_t>(idx), reinterpret_cast<uint64_t>(fence), reinterpret_cast<uint64_t>(vdec_obj)});
+    };
+    const auto reached = [](const uint64_t* fence) { return call_hle("_ZN2nn2gs17TryWaitNativeSyncERKNS0_16NativeSyncHandleE", {reinterpret_cast<uint64_t>(fence)}) & 1; };
+    const auto give = [&](uint32_t idx) {
+        call_hle("_ZN2nn5codec29ReleaseAv1DecoderOutputBufferEPNS0_14Av1DecoderTypeEjNS_2gs16NativeSyncHandleE", {reinterpret_cast<uint64_t>(vdec_obj), idx, 0, 0});
+    };
+    flush();
+    uint32_t held = 0;
+    uint64_t f0[2]{}, f1[2]{}, f2[2]{};
+    CHECK_EQ(take(&held, f0), static_cast<uint64_t>(0));
+    CHECK(!reached(f0));
+    flush();
+    CHECK(!reached(f0));
+    CHECK_EQ(take(&held, f1), static_cast<uint64_t>(0));
+    call_hle("_ZN2nn5codec14StopAv1DecoderEPNS0_14Av1DecoderTypeE", {reinterpret_cast<uint64_t>(vdec_obj)});
+    CHECK(reached(f1));
+    give(held);
+    CHECK(reached(f1));
+    CHECK_EQ(take(&held, f2), static_cast<uint64_t>(0));
+    CHECK(reached(f2));
+    call_hle("_ZN2nn5codec15StartAv1DecoderEPNS0_14Av1DecoderTypeE", {reinterpret_cast<uint64_t>(vdec_obj)});
+    flush();
+    CHECK_EQ(take(&held, f2), static_cast<uint64_t>(0));
+    CHECK(!reached(f2));
+
     // 2) An end of stream after a Flush still reaches a buffer.
     flush();
     CHECK_EQ(submit_eos(), static_cast<uint64_t>(0));

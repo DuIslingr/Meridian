@@ -21,6 +21,7 @@
 #endif
 
 #include "nxrt/abi.h"
+#include "nxrt/film_activity.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
@@ -159,6 +160,7 @@ void dec_register_events(::Ctx* c) {
 }
 
 void dec_start(::Ctx* c) {
+    film_note();
     HostDecoder* d = dec_of(A(0));
     if (!d) { RET(kBadArg); return; }
     std::lock_guard<std::mutex> lk(d->mu);
@@ -281,6 +283,7 @@ void dec_acquire_output(::Ctx* c) {
     for (size_t i = 0; i < kOutSlots; ++i)
         if (!d->held[i]) { slot = static_cast<int>(i); break; }
     if (slot < 0) { RET(kNoOutput); }
+    film_note();
     d->held[static_cast<size_t>(slot)] = std::move(d->out.front());
     d->out.pop_front();
     const int64_t time = d->held[static_cast<size_t>(slot)]->time;

@@ -41,6 +41,7 @@
 #endif
 
 #include "nxrt/abi.h"
+#include "nxrt/film_activity.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
@@ -178,6 +179,7 @@ struct Decoder {
     // yet; the next picture written into them showed 3 of 4 pictures early or torn (the choppy cutscenes).
     std::deque<std::pair<uint64_t, uint64_t>> pending_free;
     uint64_t packets = 0, pictures = 0;
+    int64_t end_time = 0;                    // the last picture's time: the output that ends the stream carries it, as the library's does
     // the movie's clock (skip_late): picture timestamps against the host clock; unit = seconds per timestamp tick, learned from the spacing
     bool clk_on = false;
     int64_t clk_ts0 = 0, clk_last = 0, last_time = 0;
@@ -429,7 +431,9 @@ void worker_main(Decoder* d) {
         lk.lock();
         if (gen == d->generation) {
             for (Picture& p : out) {
+                if (p.eos) p.time = d->end_time;      // a player that sorts its outputs by time searched for ever for the place of a 0
                 if (!p.eos) {
+                    d->end_time = p.time;
                     ++d->pictures;
                     s_pictures++;
                 }
@@ -683,6 +687,7 @@ void vd_decode_async(::Ctx* c) {   // (self, const nn::movie::Buffer*)
 }
 
 uint32_t acquire(Decoder* d, uint64_t* out, int* idx) {
+    film_note();
     d->last_call = static_cast<int64_t>(GetTickCount64());
     std::unique_lock<std::mutex> lk(d->mu);
     // The library's Acquire waits for a picture: the player calls it when it needs one, and a "nothing ready" answer here sends it
@@ -799,6 +804,7 @@ void vd_flush(::Ctx* c) {   // (self)
         ++d->generation;
         d->clk_on = false;
         d->last_time = 0;
+        d->end_time = 0;
         d->queue.clear();
         d->decoded.clear();
         d->ready.clear();

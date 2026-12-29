@@ -81,6 +81,24 @@ private:
 // Busters formula, at least 3 under), never below 1. 60 -> 57, 120 -> 116, 144 -> 138.24, 240 -> 224.
 double suggest_vrr_cap(double refresh_hz);
 
+// Whether a presented frame belongs to a loading screen: three frames in a row with fewer than 16 draws, and a gap of over 100 ms between two
+// presents in the last 1.5 s. The start of a film looks just like it, and a game that counts a fixed step per frame then ran its clock 40 s
+// ahead and left the film (ObeliskChamber 45d99e14, GPL-3.0-or-later): no loading while one plays.
+class LoadingRule {
+public:
+    bool frame(uint64_t now_ns, uint64_t draws, bool film) {
+        if (!last_ || now_ns - last_ > 100'000'000ull) stall_ = now_ns;
+        last_ = now_ns;
+        low_ = draws < 16 ? low_ + 1 : 0;
+        if (film) stall_ = 0;                // what stalls during a film is the film
+        return low_ >= 3 && stall_ && now_ns - stall_ < 1'500'000'000ull;
+    }
+
+private:
+    uint64_t last_ = 0, stall_ = 0;
+    int low_ = 0;
+};
+
 // While the game loads (a black boot screen, a loading screen: a presented frame with almost no draws) no limiter waits: the loading code
 // advances once per frame, so pacing it at 60 Hz stretches boot and loads. The NVN replay sets it ([display] unpaced_loading, default on).
 void frame_limiter_set_unpaced(bool on);

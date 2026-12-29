@@ -30,6 +30,7 @@
 #include <intrin.h>
 #endif
 
+#include "nxrt/film_activity.h"
 #include "nxrt/config.h"
 #include "nxrt/game.h"
 #include "nxrt/diag.h"
@@ -9436,25 +9437,20 @@ void run_list(const CmdList& list, int depth) {
 // [display] unpaced_loading (default on): the limiter stops waiting while the game loads, since its loading code advances once per
 // presented frame. Loading = presented frames with fewer than 16 draws (boot's black screen draws 3: exposure, bloom, tone map; the
 // loading screen a few more) AND the game still stalling: a present gap over 100 ms in the last 1.5 s. A light screen that presents
-// steadily (the title screen, a menu) is paced again within 1.5 s, so it does not run at 1000 fps; so is any frame with 16+ draws.
+// steadily (the title screen, a menu) is paced again within 1.5 s, so it does not run at 1000 fps; so is any frame with 16+ draws. Never while a
+// film plays (LoadingRule).
 void note_frame_for_pacing() {
     static const bool on = nxrt::config_get_bool("display", "unpaced_loading", true);
     if (!on) return;
-    using clk = std::chrono::steady_clock;
     static uint64_t last_p = 0, last_d = 0;
-    static int low = 0;
-    static clk::time_point last_present{}, last_stall{};
+    static nxrt::LoadingRule rule;
     const uint64_t p = counters().presents.load(std::memory_order_relaxed);
     if (p == last_p) return;
-    const auto now = clk::now();
     const uint64_t d = counters().draws.load(std::memory_order_relaxed) + counters().draws_skipped.load(std::memory_order_relaxed);
     const uint64_t per = (d - last_d) / (p - last_p);
     last_p = p;
     last_d = d;
-    if (last_present == clk::time_point{} || now - last_present > std::chrono::milliseconds(100)) last_stall = now;
-    last_present = now;
-    low = per < 16 ? low + 1 : 0;
-    const bool want = low >= 3 && now - last_stall < std::chrono::milliseconds(1500);
+    const bool want = rule.frame(static_cast<uint64_t>(media::film_clock_ns()), per, media::film_playing());
     if (want != nxrt::frame_limiter_unpaced()) {
         nxrt::frame_limiter_set_unpaced(want);
         ft::mark(want ? "pace.loading" : "pace.playing", static_cast<uint32_t>(per));
