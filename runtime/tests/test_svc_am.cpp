@@ -863,3 +863,41 @@ NXTEST(am_follows_the_window_focus_when_asked) {
     CHECK(amctl::in_focus());
     nxrt::config_set("am", "follow_focus", "0");
 }
+
+// The game hears that it has the focus again once an applet has ended and its answer was taken; not after one without a screen, and not when it
+// asked not to be told.
+NXTEST(am_focus_comes_back_after_an_applet) {
+    nxsvc::Env env;
+    nxsvc::Session proxy = open_proxy();
+    REQUIRE(proxy.valid());
+    nxsvc::Session common = proxy.sub(proxy.call(0)), self = proxy.sub(proxy.call(1)), creator = proxy.sub(proxy.call(11));
+    REQUIRE(common.valid() && self.valid() && creator.valid());
+    while (common.call(1).ok()) {}
+    const auto start = [&](uint32_t id, uint32_t mode) {
+        nxsvc::Session a = creator.sub(creator.call(0, nxsvc::Args().u32(id).u32(mode)));
+        a.call(10);
+        return a;
+    };
+    {
+        nxsvc::Session a = start(0x1000014, 0);                 // the shop: nothing to take
+        CHECK_EQ(common.call(1).get<uint32_t>(0), 15u);
+        CHECK(!common.call(1).ok());
+    }
+    {
+        nxsvc::Session a = start(0x1000032, 4);                 // Switch 2's browser, hidden at first
+        CHECK(!common.call(1).ok());
+        nxsvc::Session out = a.sub(a.call(101));
+        REQUIRE(out.valid());
+        nxsvc::Session acc = out.sub(out.call(0));
+        CHECK_EQ(acc.call(0).get<int64_t>(0), int64_t{0x1010});
+        CHECK_EQ(common.call(1).get<uint32_t>(0), 15u);
+        CHECK(!a.call(101).ok());
+        CHECK(!common.call(1).ok());                           // once
+    }
+    start(0x1000014, 2);
+    CHECK(!common.call(1).ok());
+    CHECK(self.call(13, nxsvc::Args().u8(0).u8(0).u8(1)).ok());
+    start(0x1000014, 0);
+    CHECK(!common.call(1).ok());
+    CHECK(common.call(600).ok() && common.call(600).out.size() >= 12);
+}

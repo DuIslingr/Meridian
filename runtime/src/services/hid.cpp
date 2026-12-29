@@ -291,6 +291,19 @@ uint32_t tag_of_style(NpadStyle s) {
         default: return 0;
     }
 }
+// The style a pad of style `wanted` is shown as to a game that takes `supported`: its own, else the nearest one the game knows. Without this a
+// game that takes only Joy-Con has no pad at all with a Pro Controller plugged in (the console tells the player to use another one).
+uint32_t shown_style(uint32_t wanted, uint32_t supported) {
+    if (supported & wanted) return wanted;
+    if (wanted == kTagJoyLeft) return supported & kTagJoyLeft2;
+    if (wanted != kTagFullKey && wanted != kTagJoyDual) return 0;
+    for (uint32_t t : {kTagJoyDual, kTagFullKey, kTagJoyDual2, kTagJoyLeft, kTagJoyLeft2})
+        if (supported & t) return t;
+    return 0;
+}
+// The style whose buffers and header a style uses.
+uint32_t plain_style(uint32_t tag) { return tag == kTagJoyDual2 ? kTagJoyDual : tag == kTagJoyLeft2 ? kTagJoyLeft : tag; }
+
 uint64_t common_lifo_of_tag(uint32_t tag) {
     switch (tag) {
         case kTagFullKey: return kFullKeyLifo;
@@ -347,6 +360,7 @@ void apply_style(uint8_t* e, uint32_t tag, const NpadInput& in) {
         w64(e, kSystemProperties, 0);
         return;
     }
+    tag = plain_style(tag);
     w32(e, kJoyAssignmentMode, (tag == kTagJoyLeft || tag == kTagJoyRight) ? 1 : 0);   // Single for the half pads, else Dual
     w32(e, kFullKeyColor + 0, 0);
     w32(e, kFullKeyColor + 4, in.color_body);
@@ -379,14 +393,19 @@ void apply_style(uint8_t* e, uint32_t tag, const NpadInput& in) {
 void sample_npad(HidState& s, uint8_t* host, uint32_t idx, const InputSnapshot& snap, bool docked, uint64_t delta_ns) {
     uint8_t* e = host + kNpads + idx * kNpadEntrySize;
     const NpadInput& in = snap.npad[slot_of_index(idx)];
-    const uint32_t wanted = tag_of_style(in.style);
+    const uint32_t own = tag_of_style(in.style), wanted = shown_style(own, s.supported_styles);
+    if (in.connected && own && !wanted && s.supported_styles && idx < 8) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            NXLOG_W("hid", "pad %u (style 0x%x) stays disconnected: the game takes only styles 0x%x", idx, own, s.supported_styles);
+    }
     // The handheld entry is only live in handheld mode (Ryujinx Remap); a style must be in the supported set and the id supported.
-    const bool on = in.connected && wanted != 0 && (s.supported_styles & wanted) && ((s.supported_index_mask >> idx) & 1) &&
+    const bool on = in.connected && wanted != 0 && ((s.supported_index_mask >> idx) & 1) &&
                     !(idx == 8 && docked);
-    const uint32_t tag = on ? wanted : 0;
-    if (tag != s.last_tag[idx]) {
-        apply_style(e, tag, in);
-        s.last_tag[idx] = tag;
+    const uint32_t shown = on ? wanted : 0, tag = plain_style(shown);
+    if (shown != s.last_tag[idx]) {
+        apply_style(e, shown, in);
+        s.last_tag[idx] = shown;
         s.style_event[idx].signal();
     }
     s.connected[idx] = on;

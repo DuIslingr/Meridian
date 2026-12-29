@@ -289,23 +289,41 @@ uint32_t opus_packet_samples(const uint8_t* p, size_t n, uint32_t rate) {
     return frames * q * rate / 400;
 }
 
-std::shared_ptr<Service> make_hwopus_decoder(uint32_t rate, uint32_t channels,
-                                             uint32_t total_streams = 0, uint32_t stereo_streams = 0,
-                                             const uint8_t* mapping = nullptr) {
-    if (rate == 0) rate = 48000;
-    if (channels == 0 || channels > 8) channels = 2;
+// The console's sound processor decodes 24 streams at once and refuses more. A game that opens one per sound counts on the refusal
+// (Eden 00a1c392, GPL-3.0-or-later, has the codes too).
+constexpr int kOpusDecoders = 24;
+constexpr uint32_t kOpusTooMany = res(111, 385), kOpusBadRate = res(111, 1001), kOpusBadChannels = res(111, 1002);
+std::atomic<int> g_opus_open{0};
+
+// 0 and the decoder in *made, or the result the game is refused with.
+uint32_t make_hwopus_decoder(std::shared_ptr<Service>* made, uint32_t rate, uint32_t channels, uint32_t total_streams = 0, uint32_t stereo_streams = 0,
+                             const uint8_t* mapping = nullptr) {
+    if (rate != 8000 && rate != 12000 && rate != 16000 && rate != 24000 && rate != 48000) return kOpusBadRate;
+    if (mapping ? !channels || channels > 255 || !total_streams || stereo_streams > total_streams || total_streams + stereo_streams > 255
+                : channels != 1 && channels != 2)
+        return kOpusBadChannels;
     struct OpusState {
         std::mutex mu;
+        const bool fits = g_opus_open.fetch_add(1) < kOpusDecoders;
+        ~OpusState() { g_opus_open.fetch_sub(1); }
+        OpusState() = default;
+        OpusState(const OpusState&) = delete;
+    };
+    struct OpusDecoders : OpusState {
 #if NXRT_HAVE_LIBOPUS
         OpusDecoder* dec = nullptr;
         OpusMSDecoder* ms_dec = nullptr;
-        ~OpusState() {
+        ~OpusDecoders() {
             if (dec) opus_decoder_destroy(dec);
             if (ms_dec) opus_multistream_decoder_destroy(ms_dec);
         }
 #endif
     };
-    auto st = std::make_shared<OpusState>();
+    auto st = std::make_shared<OpusDecoders>();
+    if (!st->fits) {
+        NXLOG_W("hwopus", "the game has %d Opus decoders open: another one is refused, as on the console", kOpusDecoders);
+        return kOpusTooMany;
+    }
 #if NXRT_HAVE_LIBOPUS
     int err = OPUS_OK;
     if (total_streams > 0 && mapping) {
@@ -316,17 +334,17 @@ std::shared_ptr<Service> make_hwopus_decoder(uint32_t rate, uint32_t channels,
         if (err != OPUS_OK || !st->ms_dec) {
             NXLOG_W("hwopus", "opus_multistream_decoder_create(%u Hz, %u ch, %u/%u streams) failed: %d",
                     rate, channels, total_streams, stereo_streams, err);
-            st->ms_dec = nullptr;
+            return kOpusBadChannels;
         }
     } else {
         st->dec = opus_decoder_create(static_cast<opus_int32>(rate), static_cast<int>(channels), &err);
         if (err != OPUS_OK || !st->dec) {
             NXLOG_W("hwopus", "opus_decoder_create(%u Hz, %u ch) failed: %d", rate, channels, err);
-            st->dec = nullptr;
+            return kOpusBadChannels;
         }
     }
 #endif
-    return make_iface("IHardwareOpusDecoder", [rate, channels, st](Service& s) {
+    *made = make_iface("IHardwareOpusDecoder", [rate, channels, st](Service& s) {
         // Decode*: consumed bytes, samples per channel [, performance time]; s16 interleaved PCM.
         auto decode = [rate, channels, st](bool perf, bool has_reset) -> Handler {
             return [rate, channels, st, perf, has_reset](Request& req, Response& rsp) -> uint32_t {
@@ -384,6 +402,7 @@ std::shared_ptr<Service> make_hwopus_decoder(uint32_t rate, uint32_t channels,
         s.add_cmd(8, "DecodeInterleaved", decode(true, true));
         s.add_cmd(9, "DecodeInterleavedForMultiStream", decode(true, true));
     });
+    return 0;
 }
 
 std::shared_ptr<Service> make_hwopus() {
@@ -405,8 +424,10 @@ std::shared_ptr<Service> make_hwopus() {
                 if (logs.fetch_add(1) < 8)
                     NXLOG_I("hwopus", "Opus decoder opened (cmd %u, %u Hz, %u channels)%s",
                             req.cmd, rate, ch, NXRT_HAVE_LIBOPUS ? " [libopus]" : " [silence]");
-                rsp.push_object(make_hwopus_decoder(rate, ch));
-                return 0;
+                std::shared_ptr<Service> made;
+                const uint32_t rc = make_hwopus_decoder(&made, rate, ch);
+                if (!rc) rsp.push_object(made);
+                return rc;
             };
         };
         auto open_ms = [](bool ex) -> Handler {
@@ -426,8 +447,10 @@ std::shared_ptr<Service> make_hwopus() {
                 }
                 NXLOG_I("hwopus", "Opus multistream decoder opened (cmd %u, %u Hz, %u ch, %u/%u streams)%s",
                         req.cmd, rate, ch, streams, coupled, NXRT_HAVE_LIBOPUS ? " [libopus]" : " [silence]");
-                rsp.push_object(make_hwopus_decoder(rate, ch, streams, coupled, mapping));
-                return 0;
+                std::shared_ptr<Service> made;
+                const uint32_t rc = make_hwopus_decoder(&made, rate, ch, streams, coupled, mapping);
+                if (!rc) rsp.push_object(made);
+                return rc;
             };
         };
         s.add_cmd(0, "OpenHardwareOpusDecoder", open(false));

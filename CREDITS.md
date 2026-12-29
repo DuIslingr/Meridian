@@ -154,6 +154,14 @@ Authors: leitoga
 | [scarletnx/uam](https://github.com/scarletnx/uam) (deko3d's shader compiler by fincs, with Mesa's Maxwell code generator) | zlib; the Mesa part MIT | what XMAD.X, ALD.O in control shaders, PIXLD.COVMASK, indexed IPA and SR_PRIM_TYPE mean (shader converter, written anew) |
 | [scarletnx/deko3d](https://github.com/scarletnx/deko3d) (deko3d by fincs) | zlib | what belongs to a queue, gl_BaseVertex without indices, draws without instances (facts) |
 | [scarletnx/ucas](https://github.com/scarletnx/ucas) | GPL-3.0-or-later | `tests/f16.ucas`: an integer becomes a half with one rounding; the low bits of BC7 mode 6 (facts) |
+| [cobesz/Xenoblade3-Switch2-Port](https://github.com/cobesz/Xenoblade3-Switch2-Port) | GPL-3.0 | 74f70452: vertex formats of three small components in two parts |
+| [LittleHeadchii/Xenoblade3-Switch2-Port](https://github.com/LittleHeadchii/Xenoblade3-Switch2-Port) | GPL-3.0 | 1c63b2b2, 834026ac: no pipeline libraries on AMD's own Windows driver |
+| [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | cdb03b2a, 41b4a2cb: a dropped submission leaves no texture half uploaded; 45d99e14: the start of a film is no loading screen |
+| nxnative (fork of hatsunemiku3901831) | MIT | 9e49dfeb2: the output that ends a film has the last picture's time |
+| [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 84a8aea2b2, 45e4cfb18d: Stop lets a film's fences go; 0b2fdacaa2: the built-in fonts as a set, Switch 2's web page applet; the frame history Unreal waits for; a console without a camera; the size of the DLSS object per driver |
+| [Eden](https://git.eden-emu.dev/eden-emu/eden) | GPL-3.0-or-later | 00a1c392e: 24 Opus decoders and the results for one more; 3b81d2e33: a picture is read in its own size; 07f40d5ca: the focus comes back after an applet; the layout of SaveDataCreationInfo2 |
+| [Ryubing](https://github.com/Ryubing) | MIT | a16a0721: the commands for play reports by firmware |
+| [scarletnx/xspe](https://github.com/scarletnx/xspe) | GPL-3.0 | the styles of Joy-Con 2, saves made and read the newer ways, a network scan that ends, small floats flushed to zero by the driver |
 | swsh-recomp and Solistia (forks) | MIT | c209740e91, bd45c062f6: DT_INIT, DT_FINI and IFUNC resolvers are functions of a module (idea) |
 | [scarletnx/amberlith](https://github.com/scarletnx/amberlith) | GPL-3.0 | `source/tests/t_nvn.c`, `ounce/t_nvn2.c`: what NVN's builders, getters, states and copies answer and do on a console (facts; its test program runs on Meridian) |
 | [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | GPL-3.0 (added later): idea only | fd585626b: integers become floats in the instruction's rounding (shader converter) |

@@ -32,6 +32,8 @@ constexpr uint32_t kWriteNotPermitted = 0x307602, kReadOnlyFileSystem = 0x313802
 constexpr uint32_t kNotEnoughSpace = 0x3C02;     // 2002-0030: the one failure of a write games have an answer for
 }  // namespace rc
 
+constexpr const char* kDeletedTail = ".deleted.";     // <save folder>.deleted.<n>: a save on its way out, removed at the latest by the next recover()
+
 enum OpenMode : uint32_t { kModeRead = 1, kModeWrite = 2, kModeAppend = 4 };
 
 // An open file. Positioned I/O, safe to call from several threads.

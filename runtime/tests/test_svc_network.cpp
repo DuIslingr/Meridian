@@ -237,3 +237,43 @@ NXTEST(sfdnsres_lookups_fail) {
     CHECK_EQ(r.get<int32_t>(4), -2);                           // EAI_NONAME
     CHECK_EQ(dns.call(8, nxsvc::Args().with_pid()).get<uint32_t>(0), 1u);   // GetCancelHandleRequest: first handle
 }
+
+NXTEST(ssl_connection_keeps_its_settings) {
+    nxsvc::Env env;
+    nxsvc::Session ssl = nxsvc::connect("ssl");
+    nxsvc::Session ctx = ssl.sub(ssl.call(0, nxsvc::Args().with_pid().u32(5).pad(4).u64(0)));
+    nxsvc::Session conn = ctx.sub(ctx.call(2));
+    REQUIRE(conn.valid());
+    CHECK_EQ(conn.call(6).get<uint32_t>(0), 3u);
+    const char name[] = "example.org";
+    char back[0x40] = {};
+    CHECK(conn.call(1, nxsvc::Args().buf_a(name, sizeof name)).ok() && conn.call(2, nxsvc::Args().u32(0)).ok() && conn.call(3, nxsvc::Args().u32(2)).ok());
+    CHECK_EQ(conn.call(5, nxsvc::Args().buf_b(back, sizeof back)).get<uint32_t>(0), uint32_t(sizeof name - 1));
+    CHECK(std::string(back) == name);
+    CHECK_EQ(conn.call(6).get<uint32_t>(0), 0u);
+    CHECK_EQ(conn.call(7).get<uint32_t>(0), 2u);
+    CHECK(conn.call(22, nxsvc::Args().u8(1).pad(3).u32(1)).ok());
+    CHECK_EQ(conn.call(23, nxsvc::Args().u32(1)).get<uint8_t>(0), 1);
+    CHECK_EQ(conn.call(23, nxsvc::Args().u32(0)).get<uint8_t>(0), 0);
+}
+
+NXTEST(nifm_scan_is_over_when_submitted) {
+    nxsvc::Env env;
+    nxsvc::Session nifm = nxsvc::connect("nifm:u");
+    nxsvc::Session gen = nifm.sub(nifm.call(5, nxsvc::Args().with_pid().u64(0)));
+    nxsvc::Session scan = gen.sub(gen.call(2));                 // CreateScanRequest
+    REQUIRE(scan.valid());
+    nxsvc::Reply ev = scan.call(3);
+    REQUIRE(ev.copy.size() == 1);
+    CHECK(!signalled(ev.copy[0]));
+    CHECK(scan.call(0).ok());
+    CHECK(signalled(ev.copy[0]));
+    kernel::handle_close(ev.copy[0]);
+}
+
+NXTEST(prepo_takes_every_kind_of_report) {
+    nxsvc::Env env;
+    nxsvc::Session prepo = nxsvc::connect("prepo:u");
+    for (uint32_t id : {10100u, 10101u, 10102u, 10103u, 10104u, 10105u, 10106u, 10107u, 20100u, 20101u, 20102u, 20103u}) CHECK(prepo.call(id).ok());
+    CHECK_EQ(prepo.call(10300).get<uint32_t>(0), 0u);
+}

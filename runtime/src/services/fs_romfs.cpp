@@ -894,7 +894,31 @@ struct RomfsImage::Impl {
             }
         }
         // Opened outside the lock: with a virus scanner that takes a while, and the other threads' files are open already.
+        // A file that is there but does not open: too many are open in this process, or another program holds it for a moment. The game would take
+        // the failure for a broken file, so half the cache is closed and it is tried twice more.
         auto box = HostFile::open(l.files[idx].host);
+        for (int wait_ms : {10, 100}) {
+            const DWORD err = box ? 0 : GetLastError();
+            if (box || err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
+            std::vector<std::shared_ptr<const HostFile>> closing;      // closed after the lock is gone
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                std::vector<uint64_t> used;
+                for (const auto& [i, s] : cache) used.push_back(s.used);
+                if (!used.empty()) {
+                    const auto mid = used.begin() + static_cast<std::ptrdiff_t>(used.size() / 2);
+                    std::nth_element(used.begin(), mid, used.end());
+                    for (auto it = cache.begin(); it != cache.end();) {
+                        if (it->second.used <= *mid) { closing.push_back(std::move(it->second.box)); it = cache.erase(it); }
+                        else ++it;
+                    }
+                }
+            }
+            NXLOG_W("fs", "romfs: %s does not open (error %lu): closed %zu others, trying again", l.files[idx].path.c_str(), static_cast<unsigned long>(err), closing.size());
+            closing.clear();
+            Sleep(static_cast<DWORD>(wait_ms));
+            box = HostFile::open(l.files[idx].host);
+        }
         if (!box) return nullptr;
         std::shared_ptr<const HostFile> old;                // closed after the lock is gone
         std::lock_guard<std::mutex> lk(mu);

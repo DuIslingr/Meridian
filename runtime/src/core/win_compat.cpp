@@ -712,6 +712,17 @@ void LeaveCriticalSection(CRITICAL_SECTION* cs) {
     setrlimit(RLIMIT_STACK, &rl);
 }
 
+// A process may have 1024 files open unless it asks for more, and the game's files, saves, sockets and the driver's own share them. Capped: some
+// libraries walk through every possible number.
+[[gnu::constructor]] static void raise_open_files() {
+    rlimit rl {};
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    const rlim_t want = rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 65536 ? 65536 : rl.rlim_max;
+    if (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= want) return;
+    rl.rlim_cur = want;
+    setrlimit(RLIMIT_NOFILE, &rl);
+}
+
 // SRWLOCK and CONDITION_VARIABLE straight on the futex, in the object's own pointer of storage (zeroed storage is a valid unlocked lock /
 // empty condition variable, as on Windows). The version before made a pthread mutex at the first use without synchronisation: two threads
 // that used a lock for the first time at once could each get their own mutex. It also ran shared holders one at a time.

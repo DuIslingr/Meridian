@@ -530,3 +530,36 @@ NXTEST(hid_nmouse_wheel_and_second_setup) {
     CHECK(!hid::jc2_mouse_active());
     kernel::handle_close(th);
 }
+
+// A game that does not take the pad's own style gets it as the nearest one it knows. The two styles of Joy-Con 2 use the buffers of the first
+// Joy-Con; only the style field tells them apart.
+NXTEST(hid_pad_shown_as_a_style_the_game_takes) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    SourceGuard guard;
+    auto src = std::make_shared<hid::ManualInputSource>();
+    hid::set_input_source(src);
+    Hid h;
+    REQUIRE(open_hid(h));
+    src->connect(0, hid::NpadStyle::FullKey);
+    src->press(0, hid::btn(hid::kBtnA));
+    const uint8_t* player1 = h.shm + kNpads;
+    const struct { uint32_t takes, style; uint64_t lifo; } cases[] = {
+        {kTagFullKey | kTagJoyDual, kTagFullKey, kFullKeyLifo}, {kTagHandheld | kTagJoyDual, kTagJoyDual, services::hidshm::kJoyDualLifo}, {0x3000, 0x1000, services::hidshm::kJoyDualLifo},
+        {0x2000, 0x2000, services::hidshm::kJoyLeftLifo}};
+    for (const auto& c : cases) {
+        REQUIRE(activate_npad(h, c.takes));
+        services::hid_sample_once();
+        CHECK_EQ(rd32(player1, kStyleSet), c.style);
+        const uint8_t* last = latest_entry(player1 + c.lifo, kCommonStorage);
+        CHECK((rd64(last, kEntryButtons) & kButtonA) != 0);
+        CHECK((rd32(last, kEntryAttributes) & kAttrConnected) != 0);
+    }
+    REQUIRE(activate_npad(h, kTagHandheld));                    // nothing that a pad in the hand could be
+    services::hid_sample_once();
+    CHECK_EQ(rd32(player1, kStyleSet), 0u);
+    src->connect(0, hid::NpadStyle::JoyDual);
+    REQUIRE(activate_npad(h, kTagFullKey));
+    services::hid_sample_once();
+    CHECK_EQ(rd32(player1, kStyleSet), kTagFullKey);
+}

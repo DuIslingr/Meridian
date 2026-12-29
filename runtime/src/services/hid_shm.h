@@ -76,6 +76,9 @@ constexpr uint32_t kTagHandheld = 1u << 1;
 constexpr uint32_t kTagJoyDual = 1u << 2;
 constexpr uint32_t kTagJoyLeft = 1u << 3;
 constexpr uint32_t kTagJoyRight = 1u << 4;
+// Switch 2: a pair of Joy-Con 2 and the left one alone. Told apart only in the style field; the samples lie where those of the first Joy-Con do.
+constexpr uint32_t kTagJoyDual2 = 1u << 12;
+constexpr uint32_t kTagJoyLeft2 = 1u << 13;
 
 // Structs as they sit in memory (all fields naturally aligned; the static_asserts below pin the sizes).
 struct NpadCommonState {

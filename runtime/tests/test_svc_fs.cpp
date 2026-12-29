@@ -479,7 +479,8 @@ NXTEST(save_delete_by_attribute) {
 }
 
 #ifndef _WIN32
-// A save that can't be deleted whole is still there, .meta and all; the same call works once it can.
+// A save goes as a whole: when its folder can't be moved away it is still there, .meta and all, and the same call works once it can. A file in it
+// that can't be deleted does not keep the save; what is left of it goes with the next mount.
 NXTEST(save_delete_that_fails_keeps_the_save) {
     if (geteuid() == 0) return;     // root deletes everything
     Fixture f;
@@ -489,20 +490,36 @@ NXTEST(save_delete_that_fails_keeps_the_save) {
     const stdfs::path root = f.save / "account" / "07000000000000000800000000000000";
     stdfs::create_directories(root / "held");
     Fixture::write(root / "held" / "x", "x");
-    stdfs::permissions(root / "held", stdfs::perms::owner_read | stdfs::perms::owner_exec);
+    stdfs::permissions(root.parent_path(), stdfs::perms::owner_read | stdfs::perms::owner_exec);
     Args args;
     args.u8(1).pad(7).bytes(a.data(), a.size());
-    CHECK(!s.call(28, args).ok());
-    CHECK(stdfs::exists(root.string() + ".meta"));
+    CHECK_EQ(s.call(28, args).result, 0xE02u);
+    CHECK(stdfs::exists(root.string() + ".meta") && stdfs::exists(root / "held" / "x"));
+    stdfs::permissions(root.parent_path(), stdfs::perms::owner_all);
     {
         Reply r = open_save(s, a);
         CHECK(r.ok());
         Session fsys = s.sub(r);      // closed again: a mounted save is not deleted
     }
-    stdfs::permissions(root / "held", stdfs::perms::owner_all);
+    const auto left = [&] {
+        std::vector<stdfs::path> v;
+        for (const auto& e : stdfs::directory_iterator(root.parent_path())) v.push_back(e.path());
+        return v;
+    };
+    stdfs::permissions(root / "held", stdfs::perms::owner_read | stdfs::perms::owner_exec);
     CHECK(s.call(28, args).ok());
     CHECK(!stdfs::exists(root));
     CHECK_EQ(open_save(s, a).result, kTargetNotFound);
+    REQUIRE(left().size() == 1);      // the part that could not go, under another name
+    stdfs::permissions(left()[0] / "held", stdfs::perms::owner_all);
+    CHECK(create_save(s, a, 1 << 20, 1 << 18).ok());
+    {
+        Reply r = open_save(s, a);
+        CHECK(r.ok());
+        Session fsys = s.sub(r);
+        CHECK(!stdfs::exists(root / "held"));
+        for (const auto& p : left()) CHECK(p.string().find(".deleted.") == std::string::npos);
+    }
 }
 #endif
 
@@ -668,4 +685,35 @@ NXTEST(saves_of_a_user_with_a_number_are_kept_apart) {
     Session old = s.sub(open_save(s, second));
     REQUIRE(old.valid());
     CHECK_EQ(fs_call_path(old, 2, "/two").result, kPathExists);
+}
+
+// 37 makes a save from a buffer (a version word first), 35 as 22 does; 71 reads the numbers back through a mask.
+NXTEST(save_made_and_read_the_newer_ways) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(3, 0, 0), b = attr(5, 0, 0, 1);
+    std::vector<uint8_t> info(0x200, 0);
+    const int64_t size = 3 << 20, journal = 1 << 19;
+    const uint64_t owner = 0x1122334455667788ull;
+    info[0] = 1;
+    std::memcpy(&info[8], a.data(), a.size());
+    std::memcpy(&info[0x48], &size, 8);
+    std::memcpy(&info[0x50], &journal, 8);
+    std::memcpy(&info[0x60], &owner, 8);
+    CHECK(s.call(37, Args().buf_a(info.data(), info.size())).ok());
+    CHECK(stdfs::is_directory(f.save / "device"));
+    CHECK_EQ(s.call(37, Args().buf_a(info.data(), info.size())).result, kPathExists);
+    Args with_salt;
+    with_salt.bytes(b.data(), b.size()).i64(size).i64(journal).u64(0).u64(owner).pad(0x20);
+    CHECK(s.call(35, with_salt).ok());
+    CHECK(open_save(s, b).ok());
+    std::vector<uint8_t> mask(0x200, 0), extra(0x200, 0xEE);
+    std::memset(&mask[0x58], 0xFF, 8);
+    const Reply r = s.call(71, Args().u8(1).pad(7).bytes(a.data(), a.size()).buf_a(mask.data(), mask.size()).buf_b(extra.data(), extra.size()));
+    CHECK(r.ok());
+    int64_t got = 0;
+    std::memcpy(&got, &extra[0x58], 8);
+    CHECK_EQ(got, size);
+    CHECK(extra[0x40] == 0 && extra[0x60] == 0);      // the owner and the journal size are masked out
+    CHECK_EQ(s.call(83).move.size(), size_t{1});
 }

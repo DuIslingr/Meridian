@@ -869,6 +869,11 @@ void Volume::recover(const std::string& root_s) {
         const std::string name = it->path().filename().string();
         if (name.compare(0, stem.size(), stem) != 0) continue;
         const std::string tail = name.substr(stem.size());
+        if (tail.rfind(kDeletedTail, 0) == 0) {
+            std::error_code e2;
+            stdfs::remove_all(it->path(), e2);
+            continue;
+        }
         const bool is_work = tail.rfind(".work.", 0) == 0, is_journal = tail.rfind(".journal.", 0) == 0;
         if (!is_work && !is_journal) continue;
         const DWORD pid = static_cast<DWORD>(std::strtoul(tail.c_str() + (is_work ? 6 : 9), nullptr, 10));

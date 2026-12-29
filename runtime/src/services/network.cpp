@@ -11,6 +11,7 @@
 //
 // Each command that is answered logs once at Info with tag "net" (the first use per command). Process-wide state (client ids, the ldn
 // state, the ssl context count, the pki ids) lives in st(); network_reset() puts it back to the start-up value.
+#include <map>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -185,11 +186,14 @@ std::shared_ptr<ipc::Service> make_scan_request() {
     auto ev = std::make_shared<ServiceEvent>();
     return make_iface("nn::nifm::detail::IScanRequest", [ev](ipc::Service& s) {
         rows(s, "nifm", {
-            {0, "Submit", K::Ok},
             {1, "IsProcessing", K::U8, 0},
             {2, "GetResult", K::Ok},            // a scan that is over at once and found nothing
             {4, "SetChannels", K::Ok},
             {5, "Cancel", K::Ok},
+        });
+        cmd(s, "nifm", 0, "Submit", [ev](ipc::Request&, ipc::Response&) -> uint32_t {
+            ev->signal();                       // over already: who waits for the end of the scan goes on (xspe)
+            return 0;
         });
         cmd(s, "nifm", 3, "GetSystemEventReadableHandle", [ev](ipc::Request&, ipc::Response& rsp) -> uint32_t {
             rsp.out_copy.push_back(ev->new_handle());
@@ -454,13 +458,7 @@ std::shared_ptr<ipc::Service> make_ssl_connection(const std::shared_ptr<int>& co
         [](ipc::Service& svc) {
             rows(svc, "ssl", {
                 {0, "SetSocketDescriptor", K::Fail, kSslInvalidSocket},
-                {1, "SetHostName", K::Ok},
-                {2, "SetVerifyOption", K::Ok},
-                {3, "SetIoMode", K::Ok},
                 {4, "GetSocketDescriptor", K::S32, 0xFFFFFFFFu},   // -1: none was set
-                {5, "GetHostName", K::U32, 0},
-                {6, "GetVerifyOption", K::U32, 0},
-                {7, "GetIoMode", K::U32, 0},
                 {8, "DoHandshake", K::Fail, kSslInvalidSocket},
                 {9, "DoHandshakeGetServerCert", K::Fail, kSslInvalidSocket},
                 {10, "Read", K::Fail, kSslInvalidSocket},
@@ -475,8 +473,6 @@ std::shared_ptr<ipc::Service> make_ssl_connection(const std::shared_ptr<int>& co
                 {19, "FlushSessionCache", K::Ok},
                 {20, "SetRenegotiationMode", K::Ok},
                 {21, "GetRenegotiationMode", K::U32, 0},
-                {22, "SetOption", K::Ok},
-                {23, "GetOption", K::U8, 0},
                 {24, "GetVerifyCertErrors", K::Ok},
                 {25, "GetCipherInfo", K::Fail, kSslInvalidSocket},
                 {26, "SetNextAlpnProto", K::Ok},
@@ -491,6 +487,37 @@ std::shared_ptr<ipc::Service> make_ssl_connection(const std::shared_ptr<int>& co
                 {35, "GetIoTimeout", K::U64, 0},
                 {36, "GetSessionTicket", K::U32, 0},
                 {37, "SetSessionTicket", K::Ok},
+            });
+            // What a game sets it can read back, though nothing is ever sent.
+            struct Kept {
+                std::string host;
+                uint32_t verify = 3, io_mode = 1;            // PeerCa | HostName; Blocking
+                std::map<uint32_t, uint8_t> options;
+            };
+            auto k = std::make_shared<Kept>();
+            cmd(svc, "ssl", 1, "SetHostName", [k](ipc::Request& req, ipc::Response&) -> uint32_t {
+                char t[0x100] = {};
+                buf_read(req.in_buf(0), t, sizeof t - 1);
+                k->host = t;
+                return 0;
+            });
+            cmd(svc, "ssl", 2, "SetVerifyOption", [k](ipc::Request& req, ipc::Response&) -> uint32_t { k->verify = req.arg<uint32_t>(0); return 0; });
+            cmd(svc, "ssl", 3, "SetIoMode", [k](ipc::Request& req, ipc::Response&) -> uint32_t { k->io_mode = req.arg<uint32_t>(0); return 0; });
+            cmd(svc, "ssl", 5, "GetHostName", [k](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+                buf_write(req.out_buf(0), k->host.c_str(), k->host.size() + 1);
+                rsp.push(static_cast<uint32_t>(k->host.size()));
+                return 0;
+            });
+            cmd(svc, "ssl", 6, "GetVerifyOption", [k](ipc::Request&, ipc::Response& rsp) -> uint32_t { rsp.push(k->verify); return 0; });
+            cmd(svc, "ssl", 7, "GetIoMode", [k](ipc::Request&, ipc::Response& rsp) -> uint32_t { rsp.push(k->io_mode); return 0; });
+            cmd(svc, "ssl", 22, "SetOption", [k](ipc::Request& req, ipc::Response&) -> uint32_t {      // bool value, u32 option
+                k->options[req.arg<uint32_t>(4)] = req.arg<uint8_t>(0) != 0;
+                return 0;
+            });
+            cmd(svc, "ssl", 23, "GetOption", [k](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+                const auto it = k->options.find(req.arg<uint32_t>(0));
+                rsp.push(static_cast<uint8_t>(it != k->options.end() ? it->second : 0));
+                return 0;
             });
         });
 }
@@ -733,7 +760,20 @@ std::shared_ptr<ipc::Service> make_friend_creator() {
 std::shared_ptr<ipc::Service> make_prepo() {
     return make_iface("nn::prepo::detail::ipc::IPrepoService", [](ipc::Service& s) {
         rows(s, "prepo", {
+            // in pairs, without and with a user: firmware 1-5, 6-9, 10-20, 21 on; then the system's own
+            {10100, "SaveReportOld", K::Ok},
+            {10101, "SaveReportWithUserOld", K::Ok},
+            {10102, "SaveReportOld2", K::Ok},
+            {10103, "SaveReportWithUserOld2", K::Ok},
+            {10104, "SaveReport", K::Ok},
             {10105, "SaveReportWithUser", K::Ok},
+            {10106, "SaveReport21", K::Ok},
+            {10107, "SaveReportWithUser21", K::Ok},
+            {10300, "GetTransmissionStatus", K::U32, 0},
+            {20100, "SaveSystemReport", K::Ok},
+            {20101, "SaveSystemReportWithUser", K::Ok},
+            {20102, "SaveSystemReport2", K::Ok},
+            {20103, "SaveSystemReportWithUser2", K::Ok},
             {10200, "RequestImmediateTransmission", K::Ok},
             {10400, "GetSystemSessionId", K::U64, 0},
         });

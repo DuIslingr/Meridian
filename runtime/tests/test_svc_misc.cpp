@@ -102,6 +102,7 @@ NXTEST(misc_hwopus_size_and_refusal) {
     REQUIRE(h != 0);
     nxsvc::Reply open = s.call(0, nxsvc::Args().u64(packed).u32(size).hcopy(h));
     CHECK_EQ(open.result, 0u);                      // a decoder that decodes silence (misc.cpp make_hwopus), not a refusal
+    s.sub(open);                                    // and closed
     kernel::handle_close(h);
 }
 
@@ -537,4 +538,26 @@ NXTEST(misc_htc_tma_refuses) {
     REQUIRE(hs.valid());
     // RegisterProcessId (cmd 100): as above.
     CHECK_EQ(hs.call(100, nxsvc::Args().u64(0)).result, kNotSupported);
+}
+
+// 24 Opus decoders at once, as on the console; a closed one makes room. A rate or a number of channels that Opus does not have is refused.
+NXTEST(misc_hwopus_24_decoders) {
+    nxsvc::Env env;
+    nxsvc::Session s = nxsvc::connect("hwopus");
+    REQUIRE(s.valid());
+    const auto open = [&](uint32_t rate, uint32_t channels) { return s.call(0, nxsvc::Args().u32(rate).u32(channels).u32(0)); };
+    CHECK_EQ(open(44100, 2).result, 111u | 1001u << 9);
+    CHECK_EQ(open(48000, 3).result, 111u | 1002u << 9);
+    std::vector<nxsvc::Session> decoders;
+    for (int i = 0; i < 24; ++i) {
+        nxsvc::Reply r = open(48000, 2);
+        CHECK_EQ(r.result, 0u);
+        REQUIRE(r.ok());
+        decoders.push_back(s.sub(r));
+    }
+    CHECK_EQ(open(48000, 2).result, 111u | 385u << 9);
+    decoders.back().close();
+    nxsvc::Reply last = open(24000, 1);
+    CHECK(last.ok());
+    s.sub(last);
 }

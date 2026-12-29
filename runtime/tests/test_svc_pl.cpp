@@ -300,6 +300,15 @@ NXTEST(pl_builtin_font_commands) {
         CHECK_EQ(r.get<uint32_t>(8), expected_offset(t, ttf.size()));
         CHECK_EQ(r.get<uint32_t>(12), uint32_t(ttf.size()));
     }
+    // the same as a set: only what is there comes back
+    const uint8_t types[4] = {0, 5, 9, 4};
+    uint32_t set[4][3] = {};
+    r = s.call(2020, nxsvc::Args().buf_a(types, sizeof types).buf_b(set, sizeof set));
+    CHECK_EQ(r.result, 0u);
+    CHECK_EQ(r.get<uint32_t>(0), 1u);
+    CHECK_EQ(r.get<uint32_t>(4), 3u);
+    CHECK(set[0][1] == expected_offset(0, ttf.size()) && set[1][1] == expected_offset(5, ttf.size()) && set[2][1] == expected_offset(4, ttf.size()));
+    CHECK(set[2][2] == uint32_t(ttf.size()) && set[3][2] == 0u);
     // not a font type: not available, a zero descriptor
     r = s.call(2010, nxsvc::Args().u8(6).u8(0));
     CHECK_EQ(r.result, 0u);

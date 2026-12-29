@@ -8,6 +8,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <sys/resource.h>
+#include <unistd.h>
+
 #include "nxrt/win_compat.h"
 #endif
 #ifdef _WIN32
@@ -945,3 +948,31 @@ NXTEST(romfs_mods_m4_option_layers_and_pending_rebuild) {
     REQUIRE(build_from(rom, img));
     CHECK_EQ(read_txt("/c.txt"), "code-c");
 }
+
+#ifndef _WIN32
+// Out of files: the image closes some of its own and goes on, the game sees no error.
+NXTEST(romfs_reads_on_when_too_many_files_are_open) {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("nxrt_romfs_many_" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::create_directories(dir);
+    constexpr int kFiles = 60;
+    for (int i = 0; i < kFiles; ++i) std::ofstream(dir / (std::to_string(100 + i) + ".bin"), std::ios::binary) << std::string(64, static_cast<char>('A' + i % 26));
+    RomfsImage img;
+    std::string err;
+    REQUIRE(img.build(utf8(dir), &err));
+    std::vector<uint8_t> whole(static_cast<size_t>(img.size()));
+    rlimit old{}, low{};
+    getrlimit(RLIMIT_NOFILE, &old);
+    const int next = dup(0);                 // the lowest free number
+    close(next);
+    low = old;
+    low.rlim_cur = static_cast<rlim_t>(next) + 24;
+    setrlimit(RLIMIT_NOFILE, &low);
+    const bool ok = img.read(0, whole.data(), whole.size());
+    setrlimit(RLIMIT_NOFILE, &old);
+    CHECK(ok);
+    size_t found = 0;
+    for (int i = 0; i < 26; ++i) found += std::search_n(whole.begin(), whole.end(), 64, static_cast<uint8_t>('A' + i)) != whole.end();
+    CHECK_EQ(found, size_t{26});
+    std::filesystem::remove_all(dir);
+}
+#endif

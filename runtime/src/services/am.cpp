@@ -81,6 +81,7 @@ struct AmState {
     uint8_t focus = kFocusInFocus;
     bool operation_notify = false;                     // SetOperationModeChangedNotification
     bool performance_notify = false;                   // SetPerformanceModeChangedNotification
+    bool focus_notify = true;                          // SetFocusHandlingMode, its first flag: told when the focus changes
     bool vr_mode = false;
     bool vr_mode_3d = false;
     bool auto_sleep_disabled = false;
@@ -351,6 +352,11 @@ ServicePtr make_common_state_getter() {
             return 0;
         });
         s.add_cmd(8, "GetBootMode", ignored("GetBootMode", 1));
+        // Newer questions with "nothing" for an answer, in the sizes the SDK reads (after xspe, GPL-3.0)
+        s.add_cmd(90, "Cmd90", ignored("ICommonStateGetter Cmd90", 1));
+        s.add_cmd(600, "Cmd600 (S2)", ignored("ICommonStateGetter Cmd600", 12));
+        s.add_cmd(610, "Cmd610 (S2)", ignored("ICommonStateGetter Cmd610", 8));
+        s.add_cmd(611, "Cmd611 (S2)", ignored("ICommonStateGetter Cmd611", 1));
         s.add_cmd(9, "GetCurrentFocusState", [](Request&, Response& rsp) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
             rsp.push<uint8_t>(st().focus);
@@ -501,7 +507,11 @@ ServicePtr make_self_controller() {
             st().performance_notify = req.arg<uint8_t>(0) != 0;
             return 0;
         });
-        s.add_cmd(13, "SetFocusHandlingMode", ignored("SetFocusHandlingMode"));
+        s.add_cmd(13, "SetFocusHandlingMode", [](Request& req, Response&) -> uint32_t {      // u8 notify, u8 background, u8 suspend (names from Eden)
+            std::lock_guard<std::mutex> lk(mu());
+            st().focus_notify = req.arg<uint8_t>(0) != 0;
+            return 0;
+        });
         s.add_cmd(19, "SetAlbumImageOrientation", ignored("SetAlbumImageOrientation"));
         s.add_cmd(14, "SetRestartMessageEnabled", ignored("SetRestartMessageEnabled"));
         s.add_cmd(16, "SetOutOfFocusSuspendingEnabled", ignored("SetOutOfFocusSuspendingEnabled"));
@@ -733,6 +743,7 @@ struct AppletState {
     uint32_t mode = 0;
     bool started = false;
     bool completed = false;
+    bool focus_told = false;                               // the game was told that it has the focus again
     std::deque<std::shared_ptr<Bytes>> in_data;            // PushInData, oldest first
     std::deque<std::shared_ptr<Bytes>> interactive_in;     // PushInteractiveInData
     std::deque<std::shared_ptr<Bytes>> out_data;           // PopOutData
@@ -747,10 +758,20 @@ struct AppletState {
     swkbdui::Request req;                                  // software keyboard: what the prompt shows
 };
 
+// The game has the focus again once the applet has ended and its answer was taken: one FocusStateChanged. Some games go on, or turn their sound
+// on again, only then (Ryubing 07f40d5c, Eden). An applet without a screen (mode 2) never took it. The caller holds mu().
+void applet_gives_focus_back(AppletState& a) {
+    constexpr uint32_t kModeNoUi = 2;
+    if (a.focus_told || !a.completed || !a.out_data.empty()) return;
+    a.focus_told = true;
+    if (a.mode != kModeNoUi && st().focus_notify) queue_message(kMsgFocusStateChanged);
+}
+
 // Ends the applet: it has exited and its state-changed event fires. The caller holds mu().
 void applet_finish(AppletState& a) {
     a.completed = true;
     a.state_event.signal();
+    applet_gives_focus_back(a);
 }
 
 void push_out(AppletState& a, std::shared_ptr<Bytes> d) {
@@ -981,6 +1002,7 @@ void error_applet_start(AppletState& a) {
 
 // The browser applets: online pages, offline pages (the game's own), the share page and the Wi-Fi sign-in. No page is shown: the player has
 // closed it (exit reason 0). In data 0 is CommonArguments, 1 the arguments: WebArgHeader {u16 entries, u16 0, u32 ShimKind}, then entries.
+constexpr uint32_t kAppletIdWebS2 = 0x1000032;                // Switch 2: counted whole, 0x32 is another one (Lichii 0b2fdaca)
 constexpr uint32_t kAppletIdWeb = 0x13, kAppletIdOfflineWeb = 0x17, kAppletIdLoginShare = 0x18, kAppletIdWifiWebAuth = 0x19;
 constexpr size_t kWebReturnValueSize = 0x1010;                // WebCommonReturnValue: u32 exit reason, u32 0, last URL [0x1000], u64 its size
 constexpr size_t kWebTlvSize = 0x2000;                        // the newer answer: a WebArgHeader and {u16 type, u16 size, u32 0, data} entries
@@ -995,7 +1017,7 @@ void web_applet_start(AppletState& a) {
     const uint32_t version = a.in_data.empty() ? 0 : read_at<uint32_t>(*a.in_data[0], kCommonArgsLibraryVersion, 0);
     const uint32_t shim = a.in_data.size() > 1 ? read_at<uint32_t>(*a.in_data[1], 4, 0) : 0;
     // The SDK reads entries for a web page from 8.0.0 on and for the share page from 3.0.0 on, and aborts on any other size.
-    const bool tlv = (shim == kWebShimWeb && version >= 0x80000) || (shim == kWebShimShare && version >= 0x30000);
+    const bool tlv = a.full_id != kAppletIdWebS2 && ((shim == kWebShimWeb && version >= 0x80000) || (shim == kWebShimShare && version >= 0x30000));
     auto out = std::make_shared<Bytes>(tlv ? kWebTlvSize : kWebReturnValueSize, uint8_t{0});
     if (tlv) {
         const uint16_t entries = 1, type = kWebOutExitReason, size = 4;
@@ -1060,7 +1082,7 @@ ServicePtr make_library_applet_accessor(uint32_t full_id, uint32_t mode) {
                 error_applet_start(*a);
             } else if (a->id == kAppletIdController) {
                 controller_applet_start(*a);
-            } else if (is_web_applet(a->id)) {
+            } else if (is_web_applet(a->id) || a->full_id == kAppletIdWebS2) {
                 web_applet_start(*a);
             } else if (const char* why = cancelled_applet(a->id)) {
                 NXLOG_I("am", "library applet 0x%x started (%s): it ends as cancelled by the player", a->full_id, why);
@@ -1100,7 +1122,10 @@ ServicePtr make_library_applet_accessor(uint32_t full_id, uint32_t mode) {
             return 0;
         });
         s.add_cmd(101, "PopOutData", [a](Request&, Response& rsp) -> uint32_t {
-            return pop_storage(a->out_data, a->out_event, rsp);
+            const uint32_t rc = pop_storage(a->out_data, a->out_event, rsp);
+            std::lock_guard<std::mutex> lk(mu());
+            applet_gives_focus_back(*a);
+            return rc;
         });
         s.add_cmd(102, "PushExtraStorage", [](Request& req, Response&) -> uint32_t {
             return storage_bytes(req) ? 0 : kInvalidStorage;
@@ -1327,6 +1352,10 @@ ServicePtr make_application_functions() {
         // zeros (false) is what boot ran on, and nothing reads them as an object.
         s.add_cmd(320, "Cmd320", ignored("IApplicationFunctions Cmd320", 2));
         s.add_cmd(321, "Cmd321", ignored("IApplicationFunctions Cmd321", 1));
+        s.add_cmd(330, "Cmd330", ignored("IApplicationFunctions Cmd330", 1));
+        s.add_cmd(36, "Cmd36", ignored("IApplicationFunctions Cmd36", 1));
+        s.add_cmd(131, "Cmd131", ignored("IApplicationFunctions Cmd131"));
+        s.add_cmd(200, "Cmd200", ignored("IApplicationFunctions Cmd200", 4));
         s.add_cmd(23, "GetDisplayVersion", [](Request&, Response& rsp) -> uint32_t {
             const std::string& v = profile().display_version;
             push_bytes(rsp, v.data(), v.size() < 15 ? v.size() : 15, 16);   // NUL-terminated 16-byte string
@@ -1601,7 +1630,7 @@ void set_docked(bool docked) {
 void set_focus(bool in_focus) {
     std::lock_guard<std::mutex> lk(mu());
     st().focus = in_focus ? kFocusInFocus : kFocusOutOfFocus;
-    queue_message(kMsgFocusStateChanged);
+    if (st().focus_notify) queue_message(kMsgFocusStateChanged);
 }
 
 void follow_window_focus(bool focused, uint64_t now_ms) {

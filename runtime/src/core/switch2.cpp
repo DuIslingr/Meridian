@@ -8,14 +8,18 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/extras.h"
+#include "nxrt/frame_history.h"
 #include "nxrt/game.h"
+#include "nxrt/ipc.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
+#include "nxrt/services.h"
 #include "nxrt/services_api.h"
 #include "nxrt/movie_vdec.h"
 #include "nxrt/video_codec.h"
@@ -157,6 +161,38 @@ void vi_get_display_vsync_event(::Ctx* c) {
     c->x[0] = 0;
 }
 
+void vi_list_frame_history(::Ctx* c) {       // int (FrameInfo* out, int count, const Layer*)
+    c->x[0] = static_cast<uint32_t>(frame_history().list(reinterpret_cast<FrameInfo*>(c->x[0]), static_cast<int32_t>(c->x[1])));
+}
+void vi_latest_frame_number(::Ctx* c) {      // (uint64_t* out, const Layer*)
+    if (c->x[0]) *reinterpret_cast<uint64_t*>(c->x[0]) = frame_history().latest();
+    c->x[0] = 0;
+}
+
+// nn::camera asks the graphics supervisor of the skipped GPU boot for a session and aborts without one; games prepare it at the start, for
+// GameChat, whether a camera is plugged in or not. This one belongs to a console without a camera (after Lichii, GPL-3.0-or-later).
+class NoCamera final : public ipc::Service {
+public:
+    NoCamera() : ipc::Service("camera session") {}
+    uint32_t handle(ipc::Request& req, ipc::Response& rsp) override {
+        switch (req.cmd) {
+            case 3: rsp.push<uint64_t>(0); return 0;
+            case 4: return 0;
+            case 21: rsp.out_copy.push_back(plugged_in_.new_handle()); return 0;       // never
+            default: return 0x7C4;                                                   // no camera
+        }
+    }
+
+private:
+    services::ServiceEvent plugged_in_{false};
+};
+void camera_create_context(::Ctx* c) {
+    const uint32_t h = ipc::create_session_handle(std::make_shared<NoCamera>());
+    if (c->x[0]) *reinterpret_cast<uint32_t*>(c->x[0]) = h;
+    NXLOG_I("switch2", "nn::camera::CreateCameraContext -> a console without a camera");
+    c->x[0] = 0;
+}
+
 void streamplay_native_window(::Ctx* c) { c->x[0] = reinterpret_cast<uint64_t>(g_native_window); }
 
 // nn::vi::QueryDisplayBufferMaxResolution(BufferMaxResolution*, const Display*): the largest buffer the display takes, 0 720p, 1 1080p, 2 1440p,
@@ -211,6 +247,12 @@ void install_switch2_hle() {
         // creating them succeeds without doing anything and a guest's window handle is the host one.
         {"_ZN2nn10streamplay24CreateIndividualDisplaysEi", vi_ok},
         {"_ZN2nn10streamplay21GetNativeWindowHandleENS0_7GuestIdE", streamplay_native_window},
+        {"_ZN2nn6camera3sdk19CreateCameraContextEPNS_5gsdrv18UniqueNativeHandleE", camera_create_context},
+        {"_ZN2nn6camera3sdk20DestroyCameraContextEv", vi_ok},
+        {"_ZN2nn6applet24BeginUsingCameraResourceEv", vi_ok},
+        {"_ZN2nn6applet22EndUsingCameraResourceEv", vi_ok},
+        {"_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", vi_list_frame_history},
+        {"_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE", vi_latest_frame_number},
         {"_ZN2nn2vi10InitializeEv", vi_ok},
         {"_ZN2nn2vi8FinalizeEv", vi_ok},
         {"_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE", vi_open_default_display},

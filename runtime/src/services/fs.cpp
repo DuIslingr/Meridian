@@ -242,8 +242,7 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
     return 0;
 }
 
-// Deletes a save. When a file of it can't go, its .meta stays and the caller is told: without the .meta the rest would come back as part
-// of the next save made there.
+// Deletes a save. When its folder can't go, it stays whole, .meta and all, and the caller is told.
 uint32_t delete_save(const std::string& key) {
     {   // Still mounted for writing: that file system could commit into the next save made there. The console refuses it the same way.
         std::lock_guard<std::mutex> lk(st().mu);
@@ -253,17 +252,26 @@ uint32_t delete_save(const std::string& key) {
             return fs::rc::kTargetLocked;
         }
     }
+    // The folder goes as a whole, by its name: removed file by file, a crash or a file that is held leaves half a save. A commit that was decided
+    // is finished first, else it would be carried out in the next save made here.
+    static std::atomic<uint32_t> count{0};
+    const std::string root = root_of(key).string();
+    const stdfs::path gone(root + fs::kDeletedTail + std::to_string(GetCurrentProcessId()) + "." + std::to_string(count++));
+    fs::Volume::recover(root);
     std::error_code ec;
-    stdfs::remove_all(root_of(key), ec);
+    if (stdfs::exists(root_of(key), ec)) stdfs::rename(root_of(key), gone, ec);
     if (ec) {
         NXLOG_E("fs", "save data %s: deleting it failed: %s", key.c_str(), ec.message().c_str());
-        return fs::rc::kGenericFailure;
+        return fs::rc::kTargetLocked;
     }
     {
         std::lock_guard<std::mutex> lk(st().mu);
         st().saves.erase(key);
     }
     stdfs::remove(meta_of(key), ec);
+    stdfs::remove(root + ".commit", ec);
+    stdfs::remove_all(gone, ec);
+    if (ec) NXLOG_W("fs", "save data %s: deleted; its files go at the next start (%s)", key.c_str(), ec.message().c_str());
     return 0;
 }
 
@@ -950,7 +958,7 @@ uint32_t open_save(uint8_t space, const SaveAttr& a, bool read_only, std::shared
     // Likewise the account save data of the user the title starts with (the console's launch path ensures it for the preselected
     // user; Ryujinx EnsureApplicationSaveData with the current profile): some titles mount it without EnsureSaveData first
     // (Mario Kart World: nn::fs::MountSaveData(name, uid) right at boot, and a failure aborts).
-    if (a.type == 1 && p.account_save_size > 0 && !save_exists(key)) {
+    if (a.type == 1 && !save_exists(key)) {
         uint64_t hi = 0, lo = 0;
         std::memcpy(&hi, a.uid, 8);
         std::memcpy(&lo, a.uid + 8, 8);
@@ -962,7 +970,10 @@ uint32_t open_save(uint8_t space, const SaveAttr& a, bool read_only, std::shared
             std::memcpy(c.raw, &c.application_id, 8);
             std::memcpy(c.raw + 8, c.uid, 16);
             c.raw[32] = 1;
-            create_save(c, static_cast<int64_t>(p.account_save_size), static_cast<int64_t>(p.account_save_journal), p.save_data_owner_id);
+            // without the sizes of control.nacp: room for any save (a size of 0 reads as a full disk)
+            const bool known = p.account_save_size > 0;
+            create_save(c, known ? static_cast<int64_t>(p.account_save_size) : 64ll << 20, known ? static_cast<int64_t>(p.account_save_journal) : 16ll << 20,
+                        p.save_data_owner_id);
         }
     }
     // The console makes both when the title starts, and cache storage can be taken away at any time: a title expects to find it empty.
@@ -1020,6 +1031,25 @@ std::shared_ptr<Service> make_fsp() {
         if (req.in_size < 0x80) return fs::rc::kInvalidArgument;
         const SaveAttr a = parse_attr(req.in);
         return create_save(a, req.arg<int64_t>(0x40), req.arg<int64_t>(0x48), req.arg<uint64_t>(0x58));
+    });
+    s->add_cmd(35, "CreateSaveDataFileSystemWithHashSalt", [](Request& req, Response&) -> uint32_t {     // as 22, the salt behind it
+        if (req.in_size < 0x80) return fs::rc::kInvalidArgument;
+        return create_save(parse_attr(req.in), req.arg<int64_t>(0x40), req.arg<int64_t>(0x48), req.arg<uint64_t>(0x58));
+    });
+    // SaveDataCreationInfo2 in a buffer: a version, then the attribute at 8 and the numbers of 22 (layout: Eden fs_save_data_types.h).
+    s->add_cmd(37, "CreateSaveDataFileSystemWithCreationInfo2", [](Request& req, Response&) -> uint32_t {
+        uint8_t d[0x200] = {};
+        if (buf_read(req.in_buf(0), d, sizeof d) < 0x70) return fs::rc::kInvalidArgument;
+        int64_t size = 0, journal = 0;
+        uint64_t owner = 0;
+        std::memcpy(&size, d + 0x48, 8);
+        std::memcpy(&journal, d + 0x50, 8);
+        std::memcpy(&owner, d + 0x60, 8);
+        return create_save(parse_attr(d + 8), size, journal, owner);
+    });
+    s->add_cmd(83, "OpenSaveDataTransferProhibiter", [](Request&, Response& rsp) -> uint32_t {
+        rsp.push_object(make_iface("nn::fssrv::sf::ISaveDataTransferProhibiter", [](Service&) {}));
+        return 0;
     });
     s->add_cmd(25, "DeleteSaveDataFileSystemBySaveDataSpaceId", [](Request& req, Response&) -> uint32_t {
         std::string key;
@@ -1087,7 +1117,22 @@ std::shared_ptr<Service> make_fsp() {
         rsp.push_object(fsys);
         return 0;
     });
-    auto extra = [](Request& req, Response&, uint64_t id) -> uint32_t {   // SaveDataExtraData (0x200 bytes) into the output buffer
+    auto extra_of = [](Request& req, const std::string& key, bool masked) -> uint32_t {   // SaveDataExtraData (0x200 bytes) into the output buffer
+        const SaveMeta m = read_meta(key);
+        uint8_t e[0x200] = {};
+        for (size_t i = 0; i < 0x40 && i * 2 + 1 < m.attr_hex.size(); ++i) e[i] = static_cast<uint8_t>(std::strtoul(m.attr_hex.substr(i * 2, 2).c_str(), nullptr, 16));
+        std::memcpy(e + 0x40, &m.owner, 8);
+        std::memcpy(e + 0x58, &m.size, 8);       // available size
+        std::memcpy(e + 0x60, &m.journal, 8);    // journal size
+        if (masked) {
+            uint8_t mask[0x200] = {};
+            buf_read(req.in_buf(0), mask, sizeof mask);
+            for (size_t i = 0; i < sizeof e; ++i) e[i] &= mask[i];
+        }
+        buf_write(req.out_buf(0), e, sizeof e);
+        return 0;
+    };
+    auto extra = [extra_of](Request& req, Response&, uint64_t id) -> uint32_t {
         std::string key;
         {
             std::lock_guard<std::mutex> lk(st().mu);
@@ -1095,15 +1140,13 @@ std::shared_ptr<Service> make_fsp() {
             if (it == st().ids.end()) return fs::rc::kTargetNotFound;
             key = it->second;
         }
-        const SaveMeta m = read_meta(key);
-        uint8_t e[0x200] = {};
-        for (size_t i = 0; i < 0x40 && i * 2 + 1 < m.attr_hex.size(); ++i) e[i] = static_cast<uint8_t>(std::strtoul(m.attr_hex.substr(i * 2, 2).c_str(), nullptr, 16));
-        std::memcpy(e + 0x40, &m.owner, 8);
-        std::memcpy(e + 0x58, &m.size, 8);       // available size
-        std::memcpy(e + 0x60, &m.journal, 8);    // journal size
-        buf_write(req.out_buf(0), e, sizeof e);
-        return 0;
+        return extra_of(req, key, false);
     };
+    s->add_cmd(71, "ReadSaveDataFileSystemExtraDataWithMaskBySaveDataAttribute", [extra_of](Request& req, Response&) -> uint32_t {
+        if (req.in_size < 0x48) return fs::rc::kInvalidArgument;
+        const std::string key = save_key(parse_attr(req.in + 8));
+        return save_exists(key) ? extra_of(req, key, true) : fs::rc::kTargetNotFound;
+    });
     s->add_cmd(57, "ReadSaveDataFileSystemExtraDataBySaveDataSpaceId", [extra](Request& req, Response& rsp) -> uint32_t { return extra(req, rsp, req.arg<uint64_t>(8)); });
     s->add_cmd(58, "ReadSaveDataFileSystemExtraData", [extra](Request& req, Response& rsp) -> uint32_t { return extra(req, rsp, req.arg<uint64_t>(0)); });
     s->add_cmd(59, "WriteSaveDataFileSystemExtraData", [](Request&, Response&) -> uint32_t { return 0; });
