@@ -249,6 +249,7 @@ NXTEST(game_vibration_reaches_the_pad) {
     CHECK(std::abs(static_cast<int>(g_rumble.high) - 16384) < 200);
     v = hid::VibrationValue{};
     nxrt::services::vibration_dispatch(0, 0, v);          // the game stops the vibration
+    SDL_Delay(60);                                        // a pulse is held for 40 ms
     for (int i = 0; i < 5; ++i) sample();
     CHECK(g_rumble.low == 0 && g_rumble.high == 0);
 }

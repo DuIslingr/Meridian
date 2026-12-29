@@ -42,4 +42,21 @@ void map_sensors(const float accel_sdl[3], const float gyro_sdl[3], const PadSet
 // again, times 65535 and rounded. cfg.rumble = false gives (0, 0).
 void map_rumble(float amp_low, float amp_high, const PadSettings& cfg, uint16_t* low, uint16_t* high);
 
+// An amplitude sent with the Switch 2 command, for an ordinary pad's motor. The console's controllers amplify what games send (half of it is
+// near 0.012), and a motor does not even start at that. Curve measured by RenHDrum (src/nx2.rs, MIT): below 0.004 nothing, then through
+// (0.004, 0.03), (0.1, 0.24), (0.5, 0.57) and (1, 0.975).
+float switch2_amplitude(float amp);
+
+// What the pads' motors do over time. A pulse is held for kHoldNs (a motor needs that long to be felt), and a game that has sent nothing for
+// kSilenceNs is taken to have stopped: some end a rumble that way, without a last zero (RenHDrum's watchdog).
+struct RumbleState {
+    static constexpr uint64_t kHoldNs = 40'000'000, kSilenceNs = 250'000'000, kRefreshNs = 100'000'000;
+    uint16_t low = 0, high = 0;                 // what the pads were last told
+    // The amplitudes now and when the game last sent any. True: tell the pads low and high (they changed, or the last order runs out).
+    bool step(float amp_low, float amp_high, uint64_t sent_ns, uint64_t now_ns, const PadSettings& cfg);
+
+private:
+    uint64_t hold_until_[2] = {}, told_ns_ = 0;
+};
+
 }  // namespace nxrt::play

@@ -288,8 +288,8 @@ struct G {
     uint64_t settings_epoch = 1;
 
     // pads
-    uint64_t last_rumble_ns = 0;
-    uint16_t rumble_lo = 0, rumble_hi = 0;
+    RumbleState rumble;
+    uint32_t rumble_pad = 0;      // the pad in the player's hands (0: not known yet, all of them rumble)
 
     // present mode requested by the page, applied on the presenting thread
     std::atomic<int> want_present{-1};
@@ -297,6 +297,7 @@ struct G {
     // vibration from the game (hid thread) -> pads (main thread)
     std::atomic<float> vib[2][2] = {};   // [hand][low, high] amplitude
     std::atomic<float> vib_peak[2] = {};  // [low, high] the strongest since the pads were last looked at
+    std::atomic<uint64_t> vib_ns{0};      // when the game last sent one
 
     // external input source bridge (the host's LiveInput): lock-free pad config & pad state -> F1 menu/monitor
     std::atomic<bool> pad_cfg_label_abxy{false};
@@ -391,7 +392,7 @@ void publish_live_pad_config(const PadSettings& p) {
     st.pad_cfg_look_sens.store(static_cast<float>(std::clamp(p.look_sens, 0.25, 3.0)), std::memory_order_relaxed);
     st.pad_cfg_invert_y.store(p.invert_y, std::memory_order_relaxed);
     st.pad_cfg_rumble.store(p.rumble, std::memory_order_relaxed);
-    st.pad_cfg_rumble_scale.store(static_cast<float>(std::clamp(p.rumble_scale, 0.0, 1.0)), std::memory_order_relaxed);
+    st.pad_cfg_rumble_scale.store(static_cast<float>(std::clamp(p.rumble_scale, 0.0, 2.0)), std::memory_order_relaxed);
     st.pad_cfg_ls_cx.store(std::clamp(p.ls_center_x, -32767, 32767), std::memory_order_relaxed);
     st.pad_cfg_ls_cy.store(std::clamp(p.ls_center_y, -32767, 32767), std::memory_order_relaxed);
     st.pad_cfg_rs_cx.store(std::clamp(p.rs_center_x, -32767, 32767), std::memory_order_relaxed);
@@ -778,11 +779,13 @@ bool screenshot_provider(const char* path, void*) {
 void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
     if (slot != 0 || hand < 0 || hand > 1) return;
     G& st = g();
-    st.vib[hand][0].store(v.amp_low);
-    st.vib[hand][1].store(v.amp_high);
+    const float low = v.switch2 ? switch2_amplitude(v.amp_low) : v.amp_low, high = v.switch2 ? switch2_amplitude(v.amp_high) : v.amp_high;
+    st.vib[hand][0].store(low);
+    st.vib[hand][1].store(high);
+    st.vib_ns.store(now_ns());
     // A pulse that is on and off again between two looks at the pads must still be felt (after ScarletNX 1657fde82).
-    if (v.amp_low > st.vib_peak[0].load()) st.vib_peak[0].store(v.amp_low);
-    if (v.amp_high > st.vib_peak[1].load()) st.vib_peak[1].store(v.amp_high);
+    if (low > st.vib_peak[0].load()) st.vib_peak[0].store(low);
+    if (high > st.vib_peak[1].load()) st.vib_peak[1].store(high);
 }
 
 // What the pads should do now: the strongest of both hands, or a pulse that came and went since the last look.
@@ -1067,6 +1070,38 @@ void handle_event(const input::Event& e, uint64_t now) {
     }
 }
 
+// Sends the game's rumble to the pad that is being used. With Steam Input one pad shows up twice, and a second pad on the table has no reason
+// to buzz: the pad stays the same until another one is touched while it is not.
+void rumble_pads(uint64_t now) {
+    G& st = g();
+    input::GamepadInfo infos[8];
+    const size_t n = input::gamepad_list(infos, 8);
+    uint32_t touched = 0;
+    bool present = false, current = false;
+    for (size_t i = 0; i < n; ++i) {
+        present |= infos[i].id == st.rumble_pad;
+        platform::GamepadRaw raw;
+        if (!platform::gamepad_poll(infos[i].id, &raw)) continue;
+        bool in_use = raw.buttons != 0 || raw.raw_buttons != 0;
+        for (const int16_t a : raw.axes) in_use |= a > 12000 || a < -12000;
+        if (!in_use) continue;
+        if (!touched) touched = infos[i].id;
+        current |= infos[i].id == st.rumble_pad;
+    }
+    if (!present) st.rumble_pad = 0;
+    float l, h;
+    take_vibration(&l, &h);
+    const bool tell = st.rumble.step(l, h, st.vib_ns.load(), now, st.settings.pad);
+    const bool moved = touched && !current && touched != st.rumble_pad;
+    if (moved) st.rumble_pad = touched;
+    if (!tell && !moved) return;
+    for (size_t i = 0; i < n; ++i) {
+        const bool mine = !st.rumble_pad || infos[i].id == st.rumble_pad;
+        if (mine) platform::gamepad_rumble(infos[i].id, st.rumble.low, st.rumble.high, 250);
+        else if (moved) platform::gamepad_rumble(infos[i].id, 0, 0, 0);
+    }
+}
+
 // Reads every open pad, merges them (buttons OR, the stick with the larger deflection wins) and publishes the result to the source.
 void poll_pads(uint64_t now) {
     G& st = g();
@@ -1074,16 +1109,9 @@ void poll_pads(uint64_t now) {
     input::GamepadInfo infos[8];
     const size_t n = input::gamepad_list(infos, 8);
     bool have_six = false;
-    uint16_t lo = 0, hi = 0;
-    {
-        float l, h;
-        take_vibration(&l, &h);
-        map_rumble(l, h, st.settings.pad, &lo, &hi);
-    }
+    rumble_pads(now);
     const Ctx cx = st.engine ? st.engine->context() : Ctx::Menu;
     const bool look_ctx = cx == Ctx::Play || cx == Ctx::Alt || cx == Ctx::Inspect;      // the right stick is a look only in play
-    const bool rumble_changed = lo != st.rumble_lo || hi != st.rumble_hi;
-    const bool rumble_refresh = (lo || hi) && now - st.last_rumble_ns > 100 * kMs;
     for (size_t i = 0; i < n; ++i) {
         platform::GamepadRaw raw;
         if (!platform::gamepad_poll(infos[i].id, &raw)) continue;
@@ -1111,12 +1139,6 @@ void poll_pads(uint64_t now) {
                 have_six = true;
             }
         }
-        if (rumble_changed || rumble_refresh) platform::gamepad_rumble(infos[i].id, lo, hi, 250);
-    }
-    if (rumble_changed || rumble_refresh) {
-        st.rumble_lo = lo;
-        st.rumble_hi = hi;
-        st.last_rumble_ns = now;
     }
     // The on-screen keyboard reads the merged pad before it is held back; what it returns stays away from the game (everything while it is
     // open, then the button that closed it until it is released).
@@ -1458,22 +1480,7 @@ void keyboard_service_at(uint64_t t) {
             const uint64_t mask = st.overlay->set_menu_pad(eb, elx, ely, st.ext_pad_ry.load(std::memory_order_relaxed));
             st.ext_menu_mask.store(mask, std::memory_order_relaxed);
         }
-        uint16_t lo = 0, hi = 0;
-        {
-            float l, h;
-            take_vibration(&l, &h);
-            map_rumble(l, h, st.settings.pad, &lo, &hi);
-        }
-        const bool rumble_changed = lo != st.rumble_lo || hi != st.rumble_hi;
-        const bool rumble_refresh = (lo || hi) && now - st.last_rumble_ns > 100 * kMs;
-        if (rumble_changed || rumble_refresh) {
-            input::GamepadInfo infos[8];
-            const size_t n = input::gamepad_list(infos, 8);
-            for (size_t i = 0; i < n; ++i) platform::gamepad_rumble(infos[i].id, lo, hi, 250);
-            st.rumble_lo = lo;
-            st.rumble_hi = hi;
-            st.last_rumble_ns = now;
-        }
+        rumble_pads(now);
     }
 }
 

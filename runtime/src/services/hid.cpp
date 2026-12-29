@@ -721,7 +721,7 @@ int slot_of_handle(uint32_t h) {
 
 // Forwards a stored value to the vibration sink: the handle's npad slot and its position (0 left or the only device, 1 right). Handles
 // whose npad is invalid or whose position is past 1 are not forwarded. Called without st().mu held.
-void forward_vibration(uint32_t h, const VibValue& v) {
+void forward_vibration(uint32_t h, const VibValue& v, bool switch2 = false) {
     const int slot = slot_of_handle(h);
     const uint32_t hand = decode_handle(h).position;
     if (slot < 0 || hand > 1) return;
@@ -730,6 +730,7 @@ void forward_vibration(uint32_t h, const VibValue& v) {
     out.freq_low = v.freq_low;
     out.amp_high = v.amp_high;
     out.freq_high = v.freq_high;
+    out.switch2 = switch2;
     vibration_dispatch(static_cast<uint32_t>(slot), static_cast<int>(hand), out);
 }
 
@@ -1135,7 +1136,31 @@ void setup_hid(ipc::Service& svc) {
                 NXLOG_I("hid", "SendVibrationValues2 (214): %u values, first handle %x, routed to the pad rumble", n, handles[0]);
             }
         }
-        for (uint32_t i = 0; permitted && i < n; ++i) forward_vibration(handles[i], values[i]);
+        for (uint32_t i = 0; permitted && i < n; ++i) forward_vibration(handles[i], values[i], true);
+        return 0;
+    });
+
+    // 213 SendVibrationValueInMode: handle, the mode (u64; 0 = as on the Switch 1), the value. 220 IsOunceVibrationDeviceMounted. Both after
+    // RenHDrum (docs/research/11-switch2-hd-rumble.md); no game here has been seen to call them.
+    svc.add_cmd(213, "SendVibrationValueInMode", [](ipc::Request& req, ipc::Response&) -> uint32_t {
+        const uint32_t h = req.arg<uint32_t>(0);
+        const uint64_t mode = req.arg<uint64_t>(8);
+        VibValue v;
+        v.amp_low = req.arg<float>(16);
+        v.freq_low = req.arg<float>(20);
+        v.amp_high = req.arg<float>(24);
+        v.freq_high = req.arg<float>(28);
+        bool permitted;
+        {
+            std::lock_guard<std::mutex> lk(st().mu);
+            st().vibration[h] = v;
+            permitted = st().vibration_permitted;
+        }
+        if (permitted) forward_vibration(h, v, mode != 0);
+        return 0;
+    });
+    svc.add_cmd(220, "IsOunceVibrationDeviceMounted", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+        rsp.push<uint8_t>(1);
         return 0;
     });
 

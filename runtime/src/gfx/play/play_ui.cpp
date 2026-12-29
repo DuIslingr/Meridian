@@ -1912,8 +1912,8 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
         mark(p);
     }
     if (card_slider_f("rumble_s", "震动强度", "Rumble strength",
-                      "调整手柄震动的强弱（0.00x 静音 ~ 1.00x 标准强度，实时生效）。",
-                      "Scales gamepad vibration intensity (0.00x - 1.00x).", &pad.rumble_scale, 0.0, 1.0, 0.10, "%.2fx", false, true)) {
+                      "调整手柄震动的强弱（0.00x 静音，1.00x 标准，2.00x 加倍，实时生效）。",
+                      "Scales gamepad vibration intensity (0.00x off, 1.00x normal, 2.00x double).", &pad.rumble_scale, 0.0, 2.0, 0.10, "%.2fx", false, true)) {
         mark(p);
     }
 

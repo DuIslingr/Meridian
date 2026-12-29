@@ -317,6 +317,31 @@ NXTEST(hid_send_vibration_value_reaches_sink) {
     CHECK_EQ(seen.calls, 1);
 }
 
+// The sink is told which amplitudes were made for a Switch 2 controller: command 214, and 213 with a mode other than 0.
+NXTEST(hid_vibration_says_which_console_it_was_made_for) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    VibrationSinkGuard guard;
+    VibrationSeen seen;
+    hid::set_vibration_sink(&record_vibration, &seen);
+    Hid h;
+    REQUIRE(open_hid(h));
+    const uint32_t handle = 0x3;
+    const float value[4] = {0.5f, 160.0f, 0.25f, 320.0f};
+    REQUIRE(h.service.call(206, nxsvc::Args().u64(kAruid).u64(0).buf_a(&handle, sizeof handle).buf_a(value, sizeof value)).ok());
+    CHECK(!seen.v.switch2);
+    REQUIRE(h.service.call(214, nxsvc::Args().u64(kAruid).u64(2).buf_a(&handle, sizeof handle).buf_a(value, sizeof value)).ok());
+    CHECK(seen.v.switch2);
+    for (uint64_t mode : {0ull, 2ull}) {
+        REQUIRE(h.service.call(213, nxsvc::Args().with_pid().u32(handle).align(8).u64(mode).bytes(value, sizeof value).u64(kAruid)).ok());
+        CHECK_EQ(seen.v.switch2, mode != 0);
+        CHECK_EQ(seen.v.amp_low, 0.5f);
+        CHECK_EQ(seen.v.freq_high, 320.0f);
+    }
+    CHECK_EQ(seen.calls, 4);
+    CHECK_EQ(h.service.call(220, nxsvc::Args().u32(handle)).get<uint8_t>(0), uint8_t{1});
+}
+
 // SetNpadCaptureButtonAssignment (135) and ClearNpadCaptureButtonAssignment (136): accepted, no output.
 NXTEST(hid_capture_button_assignment) {
     nxsvc::Env env;

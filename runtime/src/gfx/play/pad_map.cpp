@@ -159,4 +159,29 @@ void map_rumble(float amp_low, float amp_high, const PadSettings& cfg, uint16_t*
     *high = motor(amp_high, cfg.rumble_scale);
 }
 
+float switch2_amplitude(float amp) {
+    if (!(amp > 0.004f)) return 0.0f;           // NaN too
+    if (amp >= 1.0f) return 0.975f;
+    if (amp < 0.1f) return 0.03f + (amp - 0.004f) * (0.24f - 0.03f) / (0.1f - 0.004f);
+    if (amp < 0.5f) return 0.24f + (amp - 0.1f) * (0.57f - 0.24f) / 0.4f;
+    return 0.57f + (amp - 0.5f) * (0.975f - 0.57f) / 0.5f;
+}
+
+bool RumbleState::step(float amp_low, float amp_high, uint64_t sent_ns, uint64_t now_ns, const PadSettings& cfg) {
+    const bool silent = now_ns > sent_ns && now_ns - sent_ns > kSilenceNs;
+    uint16_t want[2];
+    map_rumble(silent ? 0.0f : amp_low, silent ? 0.0f : amp_high, cfg, &want[0], &want[1]);
+    uint16_t* const have[2] = {&low, &high};
+    bool tell = false;
+    for (int i = 0; i < 2; ++i) {
+        if (want[i] > *have[i]) hold_until_[i] = now_ns + kHoldNs;
+        else if (now_ns < hold_until_[i] && cfg.rumble) continue;     // a stronger pulse has not been felt yet
+        tell |= want[i] != *have[i];
+        *have[i] = want[i];
+    }
+    tell |= (low || high) && now_ns - told_ns_ > kRefreshNs;
+    if (tell) told_ns_ = now_ns;
+    return tell;
+}
+
 }  // namespace nxrt::play

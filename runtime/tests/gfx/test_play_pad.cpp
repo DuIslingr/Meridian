@@ -321,6 +321,40 @@ NXTEST(rumble_off_gives_zero) {
     CHECK_EQ(hi, 0);
 }
 
+// The points RenHDrum measured, and values that are no numbers at all.
+NXTEST(switch2_amplitudes_are_lifted_to_what_a_motor_can_show) {
+    const struct { float in, out; } points[] = {{0.0f, 0.0f}, {0.004f, 0.0f}, {0.01f, 0.043f}, {0.05f, 0.131f}, {0.1f, 0.24f}, {0.3f, 0.405f},
+                                                {0.5f, 0.57f}, {1.0f, 0.975f}, {2.0f, 0.975f}, {-1.0f, 0.0f}, {std::nanf(""), 0.0f}};
+    for (const auto& p : points) CHECK_MSG(std::fabs(play::switch2_amplitude(p.in) - p.out) < 0.001f, std::to_string(p.in));
+}
+
+NXTEST(a_rumble_pulse_is_held_and_ends_when_the_game_goes_quiet) {
+    constexpr uint64_t ms = 1'000'000, t0 = 5000 * ms;
+    const play::PadSettings cfg;
+    play::RumbleState r;
+    CHECK(!r.step(0, 0, t0, t0, cfg));                                  // nothing to say
+    CHECK(r.step(0.5f, 0, t0, t0, cfg));                                // on
+    CHECK_EQ(r.low, 32768);
+    CHECK(!r.step(0, 0, t0 + 5 * ms, t0 + 5 * ms, cfg));                // off after 5 ms: still held
+    CHECK_EQ(r.low, 32768);
+    CHECK(r.step(0, 0, t0 + 5 * ms, t0 + 41 * ms, cfg));
+    CHECK_EQ(r.low, 0);
+    const uint64_t t1 = t0 + 1000 * ms;
+    CHECK(r.step(0.5f, 0.25f, t1, t1, cfg));                            // on, and the game never sends anything again
+    CHECK(!r.step(0.5f, 0.25f, t1, t1 + 50 * ms, cfg));
+    CHECK(r.step(0.5f, 0.25f, t1, t1 + 101 * ms, cfg));                 // said again before the pad's own time runs out
+    CHECK(r.step(0.5f, 0.25f, t1, t1 + 251 * ms, cfg));
+    CHECK_EQ(r.low, 0);
+    CHECK_EQ(r.high, 0);
+    CHECK(!r.step(0.5f, 0.25f, t1, t1 + 600 * ms, cfg));
+    const uint64_t t2 = t1 + 2000 * ms;                                 // switched off in the menu: at once
+    CHECK(r.step(0.5f, 0.5f, t2, t2, cfg));
+    play::PadSettings off;
+    off.rumble = false;
+    CHECK(r.step(0.5f, 0.5f, t2, t2 + ms, off));
+    CHECK_EQ(r.low, 0);
+}
+
 // ---- pad button remapping ----------------------------------------------------------------------------------------------------------
 NXTEST(default_remap_adds_built_in_buttons_together) {
     // Four presses at once, label mode and the default labels: each adds its built-in buttons.
