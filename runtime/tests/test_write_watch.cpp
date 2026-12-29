@@ -17,6 +17,9 @@
 
 #include "nxrt/config.h"
 #include "nxrt/memory.h"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include "nxrt/write_watch.h"
 #include "test_framework.h"
 
@@ -322,3 +325,76 @@ NXTEST(writers_race_for_the_same_armed_pages) {
     CHECK(ww::faults() > faults0);
     teardown(r);
 }
+
+// Without a section the pages are imported by the GPU where they are: no page may lose its protection to the tracker, and a GPU import's
+// pages stay writable for the driver whatever the program does with them.
+NXTEST(private_heap_is_tracked_without_protection) {
+#ifndef _WIN32
+    if (!nxrt_ww_fast()) return;            // Linux before 6.7: no tracking there (region_create gives none)
+#endif
+    mem::shutdown();
+    nxrt::config_set("memory", "heap_section", "0");
+    const bool ok = mem::init() && mem::heap_create(kHeap) && mem::heap_commit(0, kPages * kPg);
+    nxrt::config_set("memory", "heap_section", "auto");
+    REQUIRE(ok);
+    CHECK(!mem::heap_has_section() && mem::heap_write_watched());
+    ww::Region* r = ww::region_create(mem::kHeapBase, kPages * kPg);
+    REQUIRE(r != nullptr);
+    std::memset(reinterpret_cast<void*>(mem::kHeapBase), 1, kPages * kPg);
+    ww::set_capture_owns_vamm(true);        // the submit-time capture reads the alias window's record only
+    CHECK(ww::arm(r, 2, 4));
+    CHECK_EQ(prot_of(mem::kHeapBase + 3 * kPg), static_cast<DWORD>(PAGE_READWRITE));
+    std::vector<uint64_t> w;
+    ww::take_written(r, w);
+    CHECK(w.empty());
+    const uint64_t before = ww::faults();
+    *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + 3 * kPg + 8) = 0x1234;
+    *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + 9 * kPg) = 1;    // not armed
+    CHECK_EQ(ww::faults(), before);
+    ww::take_written(r, w);
+    CHECK(w.size() == 1 && w[0] == 3);
+    CHECK(!ww::page_valid(r, 3) && ww::page_valid(r, 2));
+    w.clear();
+    CHECK(ww::arm(r, 2, 4));
+    ww::Region* other = ww::region_create(mem::kHeapBase, kPages * kPg);
+    REQUIRE(other != nullptr);
+    CHECK(!ww::arm(other, 5, 2));           // one record, one reader
+    ww::region_destroy(other);
+    // the program changes a protection and back: the record goes on
+    CHECK(mem::protect(mem::kHeapBase + 4 * kPg, kPg, mem::Prot::R));
+    CHECK(mem::protect(mem::kHeapBase + 4 * kPg, kPg, mem::Prot::RW));
+    ww::take_written(r, w);
+    w.clear();
+    CHECK(ww::arm(r, 2, 4));
+    *reinterpret_cast<volatile uint32_t*>(mem::kHeapBase + 4 * kPg) = 7;
+    ww::take_written(r, w);
+    CHECK(w.size() == 1 && w[0] == 4);
+    ww::set_capture_owns_vamm(false);
+    teardown(r);
+}
+
+#ifndef _WIN32
+NXTEST(imported_pages_stay_writable_for_the_driver) {
+    auto* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, 8 * kPg, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    REQUIRE(p != nullptr);
+    const auto kernel_writes = [&](int page) {      // as the driver's: refused without a signal when the page is not writable
+        int fd[2];
+        if (pipe(fd) != 0) return false;
+        const char c = 'x';
+        bool ok = write(fd[1], &c, 1) == 1 && read(fd[0], p + page * kPg, 1) == 1;
+        close(fd[0]);
+        close(fd[1]);
+        return ok;
+    };
+    DWORD old = 0;
+    CHECK(VirtualProtect(p + 3 * kPg, kPg, PAGE_READONLY, &old));
+    nxrt_gpu_hold(p + 2 * kPg, 3 * kPg);                          // pages 2 to 4
+    CHECK(kernel_writes(3));                                      // read-only before the import
+    CHECK(VirtualProtect(p, 8 * kPg, PAGE_NOACCESS, &old));
+    CHECK(!kernel_writes(1) && kernel_writes(2) && kernel_writes(4) && !kernel_writes(5));
+    CHECK_EQ(prot_of(reinterpret_cast<uint64_t>(p) + 2 * kPg), static_cast<DWORD>(PAGE_NOACCESS));   // what the program sees
+    nxrt_gpu_drop(p + 2 * kPg, 3 * kPg);
+    CHECK(!kernel_writes(2) && !kernel_writes(4));
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+}
+#endif

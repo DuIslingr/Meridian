@@ -216,6 +216,8 @@ struct HeapWriteLock {
 };
 HANDLE g_section = nullptr;
 uint64_t g_heap_size = 0;                 // 0 = no heap; otherwise the section size = size of the primary view
+bool g_heap_watched = false;                        // private heap: reserved with MEM_WRITE_WATCH
+std::atomic<bool> g_gpu_takes_sections{true};       // set_gpu_takes_sections
 std::atomic<uint64_t> g_heap_size_pub{0}; // lock-free mirror of g_heap_size for fast non-heap short-circuit in is_mapped
 std::vector<uint64_t> g_commit_bits;      // one bit per 4 KiB page of the section, set by heap_commit
 uint64_t g_committed = 0;                 // bytes of pages whose bit is set
@@ -385,7 +387,8 @@ LONG CALLBACK heap_fault(EXCEPTION_POINTERS* ep) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<const void*>(a), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return EXCEPTION_CONTINUE_SEARCH;
         const ULONG_PTR kind = rec->ExceptionInformation[0];    // 0 read, 1 write
-        const bool allowed = (mbi.Protect == PAGE_READWRITE && kind <= 1) || (mbi.Protect == PAGE_READONLY && kind == 0);
+        const DWORD now = mbi.Protect & 0xff;                   // without the write-watch flag
+        const bool allowed = (now == PAGE_READWRITE && kind <= 1) || (now == PAGE_READONLY && kind == 0);
         return allowed ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
     }
     // Commit the 64 KiB chunk that holds the page, but ONLY the pages of it that are still reserved: MEM_COMMIT with
@@ -827,17 +830,28 @@ bool heap_create(uint64_t reserve_bytes) {
                 static_cast<unsigned long long>(size), static_cast<unsigned long long>(kHeapMax));
         return false;
     }
-    // [memory] heap_section: auto (default) = a section unless running under Wine (memory.h), 1 = always, 0 = never
+    // [memory] heap_section: auto (default) = a section when it can be shared with the GPU (memory.h), 1 = always, 0 = never
     const std::string mode = nxrt::config_get_str("memory", "heap_section", "auto");
+#ifdef _WIN32
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    const bool wine = ntdll && GetProcAddress(ntdll, "wine_get_version");
+    const char* const no_section = ntdll && GetProcAddress(ntdll, "wine_get_version") ? "Wine" : nullptr;
+#else
+    const char* const no_section = g_gpu_takes_sections.load() ? nullptr : "the GPU's driver does not share sections";
+#endif
     // A big heap used to take the private path unconditionally, because a 10.4 GiB MapViewOfFileEx at kHeapBase once failed with
     // ERROR_INVALID_ADDRESS (HANDOVER 80). The section view works again as of 2026-11-14 (measured: "section of 12288 MiB, primary
     // view at 7800000000"), and the private path costs the alias views every NVN pool needs. So the section is now tried for every
     // size and the private path is a REACTIVE fallback: only when the section or its view actually fails. [memory] heap_section = 1
     // still forbids the fallback (a failure is then an error), 0 still forbids the section.
     auto make_private = [&](const char* why) -> bool {
-        void* p = VirtualAlloc(reinterpret_cast<void*>(kHeapBase), static_cast<SIZE_T>(size), MEM_RESERVE, PAGE_NOACCESS);
+        // Pools import these pages where they are. A page that is read-only when a submission needs it costs the device (amdgpu refuses the
+        // submission), so the write tracker must not protect them: it reads the system's write-watch record instead (ww::region_create).
+#ifdef _WIN32
+        const bool watch = true;
+#else
+        const bool watch = nxrt_ww_fast();
+#endif
+        void* p = VirtualAlloc(reinterpret_cast<void*>(kHeapBase), static_cast<SIZE_T>(size), MEM_RESERVE | (watch ? MEM_WRITE_WATCH : 0u), PAGE_NOACCESS);
         if (reinterpret_cast<uint64_t>(p) != kHeapBase) {
             NXLOG_E(kTag, "heap_create: VirtualAlloc(MEM_RESERVE %llu MiB) at %llx failed, error %lu", static_cast<unsigned long long>(size >> 20),
                     static_cast<unsigned long long>(kHeapBase), static_cast<unsigned long>(GetLastError()));
@@ -845,12 +859,13 @@ bool heap_create(uint64_t reserve_bytes) {
             return false;
         }
         init_heap_tables(size);
+        g_heap_watched = watch;
         NXLOG_I(kTag, "heap: private memory of %llu MiB at %llx, no section (%s): no alias views, pools import at their own address",
                 static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(kHeapBase), why);
         return true;
     };
     if (mode == "0") return make_private("[memory] heap_section = 0");
-    if (mode != "1" && wine) return make_private("Wine");
+    if (mode != "1" && no_section) return make_private(no_section);
     HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
                                     static_cast<DWORD>(size >> 32), static_cast<DWORD>(size & 0xFFFFFFFFu), nullptr);
     if (!sec) {
@@ -900,6 +915,13 @@ bool heap_has_section() {
     HeapReadLock lk(g_heap_mu);
     return g_section != nullptr;
 }
+
+bool heap_write_watched() {
+    HeapReadLock lk(g_heap_mu);
+    return g_heap_size != 0 && g_section == nullptr && g_heap_watched;
+}
+
+void set_gpu_takes_sections(bool yes) { g_gpu_takes_sections.store(yes); }
 
 uint64_t heap_reserved() {
     HeapReadLock lk(g_heap_mu);

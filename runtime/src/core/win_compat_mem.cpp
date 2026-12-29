@@ -419,6 +419,22 @@ void* map_exact_locked(uintptr_t want, size_t size, int prot, int flags, int fd,
     return (void*)want;
 }
 
+// mprotect for [lo, hi), except that pages an import holds stay readable and writable; nxrt_gpu_drop gives them their protection.
+bool protect_unheld_locked(uintptr_t lo, uintptr_t hi, int prot) {
+    const GpuHeld& h = gpu_held();
+    constexpr int kRw = PROT_READ | PROT_WRITE;
+    if ((prot & kRw) == kRw || !h.holds(lo, hi)) return lo >= hi || mprotect((void*)lo, hi - lo, prot) == 0;
+    uintptr_t at = lo;
+    for (auto it = h.held.lower_bound(lo > h.longest ? lo - h.longest : 0); it != h.held.end() && it->first < hi && at < hi; ++it) {
+        const uintptr_t a = std::max(at, it->first), b = std::min(hi, it->second);
+        if (b <= at) continue;
+        if (a > at && mprotect((void*)at, a - at, prot) != 0) return false;
+        if (mprotect((void*)a, b - a, prot | kRw) != 0) return false;
+        at = b;
+    }
+    return at >= hi || mprotect((void*)at, hi - at, prot) == 0;
+}
+
 }  // namespace
 
 void nxrt_gpu_hold(const void* base, SIZE_T size) {
@@ -428,6 +444,18 @@ void nxrt_gpu_hold(const void* base, SIZE_T size) {
     GpuHeld& h = gpu_held();
     h.held.emplace(lo, hi);
     h.longest = std::max<size_t>(h.longest, hi - lo);
+    // Pages the program had made read-only before. (Rows armed by protection are released by the first write, as ever.)
+    RegionTable& t = table();
+    size_t i = t.lower_bound(lo);
+    if (i > 0 && t.rows[i - 1].base + t.rows[i - 1].size > lo) --i;
+    for (; i < t.rows.size() && t.rows[i].base < hi; ++i) {
+        const Region& r = t.rows[i];
+        const WWRecord* wr = r.ww ? ww_record_for(r.alloc_base) : nullptr;
+        if (!(r.state & MEM_COMMIT) || r.sec || (r.ww && !(wr && wr->uffd))) continue;
+        const int prot = (r.protect & PAGE_GUARD) ? PROT_NONE : prot_to_mmap(r.protect);
+        constexpr int kRw = PROT_READ | PROT_WRITE;
+        if ((prot & kRw) != kRw) mprotect((void*)std::max(lo, r.base), std::min(hi, r.base + r.size) - std::max(lo, r.base), prot | kRw);
+    }
 }
 
 void nxrt_gpu_drop(const void* base, SIZE_T size) {
@@ -449,12 +477,15 @@ void nxrt_gpu_drop(const void* base, SIZE_T size) {
             else h.ghosts[p] = p + kPageSize;
         }
     }
-    // Pages that were decommitted meanwhile lose their access now.
+    // Pages that were decommitted or protected meanwhile lose their access now.
     size_t i = t.lower_bound(lo);
     if (i > 0 && t.rows[i - 1].base + t.rows[i - 1].size > lo) --i;
     for (; i < t.rows.size() && t.rows[i].base < hi; ++i) {
         const Region& r = t.rows[i];
-        if (!(r.state & MEM_COMMIT) && !h.holds(r.base, r.base + r.size)) mprotect((void*)r.base, r.size, PROT_NONE);
+        const WWRecord* wr = r.ww ? ww_record_for(r.alloc_base) : nullptr;
+        const int prot = !(r.state & MEM_COMMIT) || (r.protect & PAGE_GUARD) ? PROT_NONE : prot_to_mmap(r.protect);
+        if (r.ww && !(wr && wr->uffd) && prot != PROT_NONE) continue;    // armed by protection: what the page has is right
+        if ((prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE)) protect_unheld_locked(std::max(lo, r.base), std::min(hi, r.base + r.size), prot);
     }
 }
 
@@ -591,7 +622,7 @@ BOOL VirtualFree(void* addr, SIZE_T size, DWORD free_type) {
                 } else {
                     madvise((void*)rr.base, rr.size, MADV_DONTNEED);
                 }
-                if (!gpu_held().holds(rr.base, rr.base + rr.size)) mprotect((void*)rr.base, rr.size, PROT_NONE);   // else nxrt_gpu_drop does it
+                protect_unheld_locked(rr.base, rr.base + rr.size, PROT_NONE);
                 // No contents, no writes to report; the row stays armed for the next commit.
                 if (rr.ww) {
                     if (WWRecord* rec = ww_record_for(rr.alloc_base)) ww_dirty_range(*rec, rr.base, rr.base + rr.size, false);
@@ -647,16 +678,18 @@ BOOL VirtualProtect(void* addr, SIZE_T size, DWORD new_prot, DWORD* old_prot) {
         if (rr.state & MEM_COMMIT) {
             const int had = (rr.protect & PAGE_GUARD) ? PROT_NONE : prot_to_mmap(rr.protect);
             if (had & ~mmap_prot) note_access_lost();
-            if (mprotect((void*)rr.base, rr.size, mmap_prot) != 0) { set_errno_win(ERROR_INVALID_ADDRESS); return FALSE; }
+            // Pages of a section can be protected to track writes (mem/write_watch.cpp): those get exactly what was asked for.
+            const bool ok = rr.sec ? mprotect((void*)rr.base, rr.size, mmap_prot) == 0 : protect_unheld_locked(rr.base, rr.base + rr.size, mmap_prot);
+            if (!ok) { set_errno_win(ERROR_INVALID_ADDRESS); return FALSE; }
         }
-        // A protection change is the caller taking the pages over: write-watch no longer arms them, and Windows
-        // stops reporting pages it did not fault on. Deviation: the requested protection is applied exactly, so
-        // an arm through VirtualProtect (mem/write_watch.cpp) is not re-armed by us.
-        if (rr.ww) {
+        // The kernel's record goes on whatever the protection is, as on Windows. Without it the protection is what arms a page, and a
+        // change is the caller taking the pages over: write-watch no longer arms them (the requested protection is applied exactly).
+        WWRecord* rec = rr.ww ? ww_record_for(rr.alloc_base) : nullptr;
+        if (rr.ww && !(rec && rec->uffd)) {
             rr.ww = false;
-            if (WWRecord* rec = ww_record_for(rr.alloc_base)) ww_dirty_range(*rec, rr.base, rr.base + rr.size, false);
+            if (rec) ww_dirty_range(*rec, rr.base, rr.base + rr.size, false);
         }
-        rr.protect = new_prot;
+        rr.protect = new_prot | (rr.ww ? PAGE_WRITE_WATCH : 0);
         merge_at_locked(t, i);
         ++i;
     }
@@ -1075,7 +1108,7 @@ bool ww_on_fault(uintptr_t addr, bool is_write) {
     Region* r = find_row_locked(t, addr);
     if (!r || !r->ww || !(r->state & MEM_COMMIT)) return false;
     WWRecord* rec = ww_record_for(r->alloc_base);
-    if (!rec) return false;
+    if (!rec || rec->uffd) return false;     // the kernel's record never makes a page read-only: somebody else did
     const size_t page = (addr - rec->base) / kPageSize;
     if (page * kPageSize >= rec->size) return false;
     // Already marked written: a second thread faulted on the same page before the first one released it (or the protection

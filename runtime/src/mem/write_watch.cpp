@@ -56,7 +56,8 @@ struct Region {
     uint64_t armed_lo = UINT64_MAX;   // conservative word range [armed_lo, armed_hi] containing all armed bits (protected by ExclusiveLock)
     uint64_t armed_hi = 0;
     std::atomic<bool> has_written{false};  // fast-skip flag for take_written() on clean regions
-    bool vamm = false;
+    bool vamm = false;                // tracked by the system's write-watch record (alias window, private heap), never by protection
+    bool in_heap = false;
     std::atomic<uint64_t> losses{0};      // valid_losses(): raised after valid bits went, never before
     void lost() { losses.fetch_add(1, std::memory_order_acq_rel); }
 };
@@ -537,10 +538,21 @@ bool in_alias_window(uint64_t start, uint64_t end) {
 Region* region_create(uint64_t addr, uint64_t size) {
     if (!size) return nullptr;
     const uint64_t start = addr & ~(kPage - 1), end = (addr + size + kPage - 1) & ~(kPage - 1);
-    const bool vamm = vamm_watch_on() && in_alias_window(start, end);
-    if (!vamm && (!heap_exists() || start < kHeapBase || end > kHeapBase + heap_reserved())) return nullptr;
+    const bool in_heap = !in_alias_window(start, end);
+    const bool vamm = in_heap ? heap_write_watched() : vamm_watch_on();
+    if (!vamm && (!in_heap || !heap_exists() || start < kHeapBase || end > kHeapBase + heap_reserved())) return nullptr;
+    if (in_heap && vamm && end > kHeapBase + heap_reserved()) return nullptr;
+#ifndef _WIN32
+    // Private heap pages are imported where they are, and the driver refuses a submission while one of them is read-only: better no tracking.
+    if (in_heap && !vamm && !heap_has_section()) {
+        static std::once_flag once;
+        std::call_once(once, [] { NXLOG_W(kTag, "writes to the heap are not tracked: this kernel cannot record them (Linux 6.7 can)"); });
+        return nullptr;
+    }
+#endif
     auto r = std::make_unique<Region>();
     r->vamm = vamm;
+    r->in_heap = in_heap;
     r->base = start;
     r->npages = (end - start) / kPage;
     r->nwords = (r->npages + 63) / 64;
@@ -623,7 +635,7 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
     // releases pages under the shared lock, so either this sees it, or its release waits for this arm and undoes it.
     if (os_write_overlaps(a, a + n)) return false;
     if (table == 1 && heap_epoch() == epoch) {
-        if (!r->vamm) {
+        if (!r->vamm || r->in_heap) {
             // what the walk below checks besides the table: no page read-guarded here, or read-only because another region armed it
             if (any_set(r->guard.get(), first, count)) return false;
             bool other = false;
@@ -888,7 +900,7 @@ void release_written(Region* r, uint64_t pg) {
 
 void take_written(Region* r, std::vector<uint64_t>& out) {
     if (!r) return;
-    if (r->vamm && !g_capture_owns_vamm.load(std::memory_order_relaxed)) poll_write_watch(r);
+    if (r->vamm && (r->in_heap || !g_capture_owns_vamm.load(std::memory_order_relaxed))) poll_write_watch(r);   // the capture has no heap regions
     if (!r->has_written.load(std::memory_order_acquire)) return;
     r->has_written.store(false, std::memory_order_seq_cst);
     for (uint64_t w = 0; w < r->nwords; ++w) {

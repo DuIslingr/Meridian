@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
 #include "nxrt/memguard.h"
+#include "nxrt/memory.h"
 #include "nxrt/gfx.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
@@ -36,6 +38,10 @@
 #include "extras/temporal.h"
 
 #include <vk_mem_alloc.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace nxrt {
 
@@ -514,6 +520,41 @@ int vk_guard_discount_heap(const VkPhysicalDeviceMemoryProperties& mp, VkPhysica
 
 uint64_t vk_guard_gpu_bytes() { return gpu_bytes_for_guard(); }
 
+namespace {
+// Whether the driver imports pages of a shared mapping (the guest heap as a section, mem::heap_create): tried with one, because the
+// extension does not say. Mesa's drivers import anonymous memory only and answer VK_ERROR_INVALID_EXTERNAL_HANDLE.
+bool imports_shared_pages([[maybe_unused]] const Device& d) {
+#ifdef _WIN32
+    return true;
+#else
+    if (!d.features().external_memory_host) return true;    // no pool is imported at all
+    const size_t size = static_cast<size_t>(std::max<uint64_t>(d.limits_ext().min_imported_host_alignment, 65536));
+    const int fd = memfd_create("nxrt-import-test", MFD_CLOEXEC);
+    if (fd < 0) return true;
+    bool ok = false;
+    void* p = ftruncate(fd, static_cast<off_t>(size)) == 0 ? mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (p != MAP_FAILED) {
+        VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+        constexpr auto kType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+        if (vkGetMemoryHostPointerPropertiesEXT(d.device(), kType, p, &hp) == VK_SUCCESS && hp.memoryTypeBits) {
+            VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+            imp.handleType = kType;
+            imp.pHostPointer = p;
+            VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
+            ai.allocationSize = size;
+            ai.memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(hp.memoryTypeBits));
+            VkDeviceMemory m = VK_NULL_HANDLE;
+            ok = vkAllocateMemory(d.device(), &ai, nullptr, &m) == VK_SUCCESS;
+            if (ok) vkFreeMemory(d.device(), m, nullptr);
+        }
+        munmap(p, size);
+    }
+    close(fd);
+    return ok;
+#endif
+}
+}  // namespace
+
 // ---- creation ---------------------------------------------------------------------------------------------------------
 std::unique_ptr<Device> Device::create(const DeviceDesc& desc, std::string* error) {
     std::unique_ptr<Device> d(new Device());
@@ -524,6 +565,7 @@ std::unique_ptr<Device> Device::create(const DeviceDesc& desc, std::string* erro
         if (error) *error = err;
         return nullptr;
     }
+    mem::set_gpu_takes_sections(imports_shared_pages(*d));
     return d;
 }
 
