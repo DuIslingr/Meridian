@@ -258,6 +258,8 @@ class FpOps:
             v = f"{s(n.bits) if signed else u(n.bits)}({n.r()})"
         else:  # scvtf s0, s1 (integer in simd register)
             v = f"c->v[{n.n}].{'s' if signed else 'u'}{n.bits}[0]"
+        if d.kind == "h" and n.bits != 16:       # one rounding, to the half
+            return self.h_bits(d, f"nx::h_fromfixed({v}, {float(2 ** ops[2].imm) if len(ops) > 2 else 1.0!r})")
         v = f"{ty}({v})"
         if len(ops) > 2:
             v = f"{v} / {ty}({float(2 ** ops[2].imm)!r})"

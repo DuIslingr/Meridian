@@ -98,7 +98,7 @@ inline uint16_t h_recpx(uint16_t a) {
 template <char Mode>
 inline float whole(float v) {
     if constexpr (Mode == 'n') return round_even(v);
-    else if constexpr (Mode == 'a') return std::round(v);
+    else if constexpr (Mode == 'a') return round_away(v);
     else if constexpr (Mode == 'p') return std::ceil(v);
     else if constexpr (Mode == 'm') return std::floor(v);
     else if constexpr (Mode == 'z') return std::trunc(v);
@@ -117,6 +117,17 @@ inline I h_toint(uint16_t a) {
 }
 template <typename I, int Frac>
 inline uint16_t h_fromint(uint16_t a) { return f32_to_half(float(I(a)) / float(1u << Frac)); }
+// A 32 or 64-bit integer divided by `scale` (a power of two), rounded once. What a double cannot hold of 64 bits leaves its last bit odd.
+template <typename I>
+inline uint16_t h_fromfixed(I a, double scale) {
+    if constexpr (sizeof(I) == 8) {
+        const bool neg = a < 0;
+        uint64_t m = neg ? 0 - uint64_t(a) : uint64_t(a);
+        if (m >> 53) m = (m & ~uint64_t(0xfff)) | (m & 0xfff ? 0x1000 : 0);
+        return f64_to_half((neg ? -double(m) : double(m)) / scale);
+    }
+    return f64_to_half(double(a) / scale);
+}
 
 // Four, eight or one (the rest of the register is cleared) lanes.
 template <int N, typename F>

@@ -395,6 +395,17 @@ static inline double fp_s2d(float x) {
     return (double)x;
 }
 
+/* To the nearest integer, ties away from zero, whatever the rounding mode is. Not round() / roundf(): clang makes an addition of them (SSE4.1 and
+ * up) that follows the mode of the moment. The difference below is exact: a number with a fraction and its whole part are that close. */
+static inline float fp_round_away32(float x) {
+    float t = truncf(x);
+    return fabsf(x - t) >= 0.5f ? t + copysignf(1.0f, x) : t;
+}
+static inline double fp_round_away64(double x) {
+    double t = trunc(x);
+    return fabs(x - t) >= 0.5 ? t + copysign(1.0, x) : t;
+}
+
 /* FRINTx: mode 0 as FPCR says (FRINTX, FRINTI; nx_set_fpcr), 5 nearest-even (FRINTN), 1 nearest ties away (FRINTA),
  * 2 floor (FRINTM), 3 ceiling (FRINTP), 4 towards zero (FRINTZ). A quiet NaN stays; a signalling NaN is quietened
  * (payload and sign kept); the sign of a zero result is that of the operand. */
@@ -402,7 +413,7 @@ static inline float fp_frint32(float x, int mode) {
     uint32_t b = fp_bits32(x);
     if (fp_nan32b(b)) return fp_from_bits32(b | FP_QBIT32);
     switch (mode) {
-    case 1: return roundf(x);
+    case 1: return fp_round_away32(x);
     case 2: return floorf(x);
     case 3: return ceilf(x);
     case 4: return truncf(x);
@@ -414,7 +425,7 @@ static inline double fp_frint64(double x, int mode) {
     uint64_t b = fp_bits64(x);
     if (fp_nan64b(b)) return fp_from_bits64(b | FP_QBIT64);
     switch (mode) {
-    case 1: return round(x);
+    case 1: return fp_round_away64(x);
     case 2: return floor(x);
     case 3: return ceil(x);
     case 4: return trunc(x);

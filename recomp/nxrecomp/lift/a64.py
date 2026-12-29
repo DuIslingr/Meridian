@@ -629,7 +629,7 @@ class Fn:
                 if rmode == 0 and opcode == 7:
                     return 'vlow%d(&c->v[%d], %s);' % (64 if sf else 32, rd, R(rn, sf))
                 rnd = {(3, 0): 'trunc', (3, 1): 'trunc', (0, 0): '__builtin_roundeven', (0, 1): '__builtin_roundeven', (1, 0): 'ceil', (1, 1): 'ceil',
-                       (2, 0): 'floor', (2, 1): 'floor', (0, 4): 'round', (0, 5): 'round'}.get((rmode, opcode))
+                       (2, 0): 'floor', (2, 1): 'floor', (0, 4): 'fp_round_away64', (0, 5): 'fp_round_away64'}.get((rmode, opcode))
                 if rnd is None:
                     raise Unimpl('fcvt')
                 unsigned = opcode & 1

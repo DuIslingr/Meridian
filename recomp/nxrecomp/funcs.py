@@ -61,9 +61,15 @@ def analyse(img):
             t = ts + 4 * i + sext(w & 0x3ffffff, 26) * 4
             if ts <= t < te:
                 bl.add(t)
-    for off, info, addend in img.relocs():
-        if (info & 0xffffffff) == 0x403 and ts <= addend < te and addend % 4 == 0:
+    # 0x403 R_AARCH64_RELATIVE; 0x408 IRELATIVE: the resolver the loader calls
+    for off, info, addend in img.relocs() + [r for r in img.jmprel() if r[1] & 0xffffffff == 0x408]:
+        if (info & 0xffffffff) in (0x403, 0x408) and ts <= addend < te and addend % 4 == 0:
             rel.add(addend)
+    # DT_INIT and DT_FINI: called by the loader alone, so nothing in the module has to refer to them
+    for tag in (12, 13):
+        a = img.dt.get(tag, 0)
+        if a and ts <= a < te and a % 4 == 0:
+            rel.add(a)
 
     # exact functions first; disagreements between E and S are reported, E wins (it is what the unwinder uses)
     starts = sorted(exact)

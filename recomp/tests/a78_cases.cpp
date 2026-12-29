@@ -18,7 +18,7 @@ struct Row {
     uint64_t v0[2], v1[2], v2[2], want[2];               // low half first; the result is in v0, or in x0 (the forms with W or X for a result)
     uint32_t fpcr = 0;
 };
-constexpr uint32_t kUp = 1u << 22, kFz = 1u << 24;       // FPCR: round up; flush to zero
+constexpr uint32_t kUp = 1u << 22, kDown = 2u << 22, kFz = 1u << 24;       // FPCR: round up, round down; flush to zero
 #ifdef NX_X86_F16C
 constexpr uint64_t kUlp = 1;
 #else
@@ -80,6 +80,22 @@ static const Row kRows[] = {
     {0x1ee22820, "fadd h0, h1, h2", {0x0ull, 0x0ull}, {0x3c00ull, 0x0ull}, {0x1000ull, 0x0ull}, {0x3c00ull + kUlp, 0x0ull}, kUp},
     {0x0e421420, "fadd v0.4h, v1.4h, v2.4h", {0x0ull, 0x0ull}, {0x3c00ull, 0x0ull}, {0x1000ull, 0x0ull}, {0x3c00ull + kUlp, 0x0ull}, kUp},
     {0x1e23c020, "fcvt h0, s1", {0x0ull, 0x0ull}, {0x3f801000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x3c00ull + kUlp, 0x0ull}, kUp},
+    // ties away from zero in every rounding mode
+    {0x1e264020, "frinta s0, s1", {0x0ull, 0x0ull}, {0x3f000000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x3f800000ull, 0x0ull}, kDown},
+    {0x1e264020, "frinta s0, s1", {0x0ull, 0x0ull}, {0xc0200000ull, 0x0ull}, {0x0ull, 0x0ull}, {0xc0400000ull, 0x0ull}, kUp},
+    {0x1e264020, "frinta s0, s1", {0x0ull, 0x0ull}, {0x4b000000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x4b000000ull, 0x0ull}, kUp},
+    {0x1e264020, "frinta s0, s1", {0x0ull, 0x0ull}, {0x3effffffull, 0x0ull}, {0x0ull, 0x0ull}, {0x0ull, 0x0ull}, kUp},
+    {0x1e264020, "frinta s0, s1", {0x0ull, 0x0ull}, {0xbe800000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x80000000ull, 0x0ull}},
+    {0x1e664020, "frinta d0, d1", {0x0ull, 0x0ull}, {0x4004000000000000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x4008000000000000ull, 0x0ull}, kDown},
+    {0x6e218820, "frinta v0.4s, v1.4s", {0x0ull, 0x0ull}, {0xbf0000003f000000ull, 0x4020000040200000ull}, {0x0ull, 0x0ull}, {0xbf8000003f800000ull, 0x4040000040400000ull}, kDown},
+    {0x2e798820, "frinta v0.4h, v1.4h", {0x0ull, 0x0ull}, {0xb8004100be003800ull, 0x0ull}, {0x0ull, 0x0ull}, {0xbc004200c0003c00ull, 0x0ull}, kDown},
+    {0x1e240020, "fcvtas w0, s1", {0x0ull, 0x0ull}, {0x40200000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x3ull, 0x0ull}, kDown},
+    {0x9e650020, "fcvtau x0, d1", {0x0ull, 0x0ull}, {0x4004000000000000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x3ull, 0x0ull}, kDown},
+    // an integer to a half is rounded once: 2049.0000153 is 2050, and 2^53 + 2^42 + 1 over 2^42 the same
+    {0x1ec2c020, "scvtf h0, w1, #16", {0x0ull, 0x0ull}, {0x08010001ull, 0x0ull}, {0x0ull, 0x0ull}, {0x6801ull, 0x0ull}},
+    {0x1ec2c020, "scvtf h0, w1, #16", {0x0ull, 0x0ull}, {0xf7feffffull, 0x0ull}, {0x0ull, 0x0ull}, {0xe801ull, 0x0ull}},
+    {0x9ec25820, "scvtf h0, x1, #42", {0x0ull, 0x0ull}, {0x0020040000000001ull, 0x0ull}, {0x0ull, 0x0ull}, {0x6801ull, 0x0ull}},
+    {0x9ee30020, "ucvtf h0, x1", {0x0ull, 0x0ull}, {2049ull, 0x0ull}, {0x0ull, 0x0ull}, {0x6800ull, 0x0ull}},
     // flush to zero: a subnormal operand is a zero of its sign
     {0x5ea1d820, "frecpe s0, s1", {0x0ull, 0x0ull}, {0x80400000ull, 0x0ull}, {0x0ull, 0x0ull}, {0xff800000ull, 0x0ull}, kFz},
     {0x5ea1d820, "frecpe s0, s1", {0x0ull, 0x0ull}, {0xfec00000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x80000000ull, 0x0ull}, kFz},
@@ -118,12 +134,13 @@ int main() {
         memcpy(&c.v[0], r.v0, 16);
         memcpy(&c.v[1], r.v1, 16);
         memcpy(&c.v[2], r.v2, 16);
+        c.x[1] = r.v1[0];                                // for the forms that read W1 or X1
         V128 want;
         memcpy(&want, r.want, 16);
         nx_set_fpcr(&c, r.fpcr);
         g_steps[i++](&c);
         nx_set_fpcr(&c, 0);
-        if ((r.word & 0x7f20fc00) == 0x1e200000) c.v[0].d[0] = c.x[0];
+        if ((r.word & 0x7f20fc00) == 0x1e200000 && (r.word >> 16 & 6) != 2) c.v[0].d[0] = c.x[0];
         same(r.text, c.v[0], want);
     }
     const char* names[] = {"half add", "half subtract", "half multiply", "half divide", "half multiply-add", "half multiply-subtract", "half FRECPS", "half FRSQRTS"};

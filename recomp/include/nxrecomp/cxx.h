@@ -258,7 +258,10 @@ inline I fcvt_sat(F v) {
 }
 
 template <typename F>
-inline F round_away(F v) { return std::round(v); }
+inline F round_away(F v) {                    // the same
+    if constexpr (sizeof(F) == 4) return fp_round_away32(v);
+    else return fp_round_away64(v);
+}
 template <typename F>
 inline F round_even(F v) {                    // whatever the rounding mode is
     if constexpr (sizeof(F) == 4) return __builtin_roundevenf(v);

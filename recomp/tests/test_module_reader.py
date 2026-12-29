@@ -210,6 +210,22 @@ class LoadedModules(unittest.TestCase):
         self.assertNotIn(8, starts)
         self.assertIn(0x28, starts)
 
+    def test_functions_only_the_loader_calls_start_functions(self):
+        # 0x30: a function that is a branch's target, with DT_INIT, DT_FINI and the resolver of an IFUNC directly behind it: no gap to find them in
+        text = bytearray(struct.pack('<8I', 0, 8, 0, 0, 0, 0, 0, 0)).ljust(0x30, b'\0') + struct.pack('<8I', *[0xd503201f] * 7, 0xd65f03c0) + struct.pack('<I', 0x97fffff8)
+        ro = bytearray(0x100)
+        struct.pack_into('<4s6i', ro, 0, b'MOD0', 0x1000, 0x1100, 0x1100, 0x40, 0x40, 0)
+        struct.pack_into('<4BiI', ro, 0x40, 1, 0x1b, 0x03, 0x3b, 0x20, 0)
+        data = bytearray(0x100)
+        tags = 5, 0x1080, 6, 0x1080, 7, 0x2090, 8, 24, 12, 0x38, 13, 0x40, 0, 0
+        struct.pack_into('<%dQ' % len(tags), data, 0, *tags)
+        struct.pack_into('<QQq', data, 0x90, 0x20c0, 0x408, 0x44)
+        text[4:8] = struct.pack('<I', 0x1000)
+        img = Image.from_nso(segments(bytes(text).ljust(0x1000, b'\0'), bytes(ro).ljust(0x1000, b'\0'), bytes(data)), 0x7100000000, 'main')
+        starts = [r['start'] for r in funcs.analyse(img)[0]]
+        for a in (0x30, 0x38, 0x40, 0x44):
+            self.assertIn(a, starts)
+
     def test_damaged_ones_are_refused(self):
         for at, value in ((0x18, 0x4000), (0x18, 0x2000), (0x28, 0x1800), (0x2c, 0x1001), (0x10, 0)):
             d = bytearray(nro_file())
