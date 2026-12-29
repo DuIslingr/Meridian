@@ -380,11 +380,13 @@ void exec_program(const CheatProgram& prog, const RuntimeConfig& cfg, uint64_t h
     size_t pc = 0;
     size_t steps = 0;
     uint32_t skip_depth = 0;
+    size_t skipped = 0;   // instructions looked at while skipping: a false block inside a long loop must not hold the game up
 
     auto skip_to_matching_end = [&](size_t start_pc) -> size_t {
         size_t p = start_pc;
         uint32_t depth = 1;
         while (p < n) {
+            if (++skipped > 1000000) return n;
             const uint32_t w0 = words[p];
             const uint32_t op = (w0 >> 28) & 0xF;
             const size_t adv = instr_words(words, p);
@@ -392,10 +394,11 @@ void exec_program(const CheatProgram& prog, const RuntimeConfig& cfg, uint64_t h
                 ++depth;
             } else if (op == 2) {
                 const uint32_t sub = (w0 >> 24) & 0xF;
-                if (sub == 1 && depth == 1) {
-                    return p + adv; // Else branch matches outer skipped block
+                if (sub == 1) {
+                    if (depth == 1) return p + adv; // Else branch matches outer skipped block
+                } else if (--depth == 0) {          // an inner block's Else does not close it
+                    return p + adv;
                 }
-                if (--depth == 0) return p + adv;
             }
             p += adv;
         }

@@ -102,6 +102,7 @@ struct Event : Object {
     CONDITION_VARIABLE cv;
     bool signaled = false;
     bool auto_clear = false;
+    uint64_t gen = 0;            // signals of a manual-clear event: a waiter is released even if it is cleared before the waiter runs
 };
 
 struct Sem : Object {
@@ -313,7 +314,8 @@ bool event_wait_impl(uint64_t addr, const Deadline& d) {
     const auto t0 = std::chrono::steady_clock::now();
     AcquireSRWLockExclusive(&e->lk);
     bool ok = true;
-    while (!e->signaled) {
+    const uint64_t gen = e->gen;
+    while (!e->signaled && (e->auto_clear || e->gen == gen)) {
         if (!wait_step(&e->cv, &e->lk, d)) {
             ok = false;
             break;
@@ -486,6 +488,7 @@ void event_init(uint64_t addr, bool signaled, bool auto_clear) {
     AcquireSRWLockExclusive(&e->lk);
     e->signaled = signaled;
     e->auto_clear = auto_clear;
+    if (signaled && !auto_clear) ++e->gen;
     WakeAllConditionVariable(&e->cv);
     ReleaseSRWLockExclusive(&e->lk);
 }
@@ -500,6 +503,7 @@ void event_signal(uint64_t addr) {
     }
     AcquireSRWLockExclusive(&e->lk);
     e->signaled = true;
+    if (!e->auto_clear) ++e->gen;
     if (e->auto_clear)
         WakeConditionVariable(&e->cv);
     else

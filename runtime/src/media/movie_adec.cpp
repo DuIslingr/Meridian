@@ -192,6 +192,15 @@ void adec_finalize(::Ctx* c) {
             d->eos_pending = false;
             d->in_paused = false;
             d->gated = false;
+#if NXRT_HAVE_VORBIS
+            if (d->vorbis_open) {   // the object itself stays: the player may still hold its events
+                d->vorbis_open = false;
+                vorbis_block_clear(&d->vb);
+                vorbis_dsp_clear(&d->vd);
+                vorbis_comment_clear(&d->vc);
+                vorbis_info_clear(&d->vi);
+            }
+#endif
         }
         if (wake_in) d->in_ready.signal();
         if (wake_out) signal_output_ready(*d);
@@ -328,6 +337,10 @@ bool open_vorbis(AudioDecoder& d) {
         // bytes starting 01 "vorbis"). Split them the way the format defines them rather than guessing a lacing.
         const size_t id_len = 30;   // packet type, "vorbis", version, channels, rate, bitrates, block sizes, framing
         size_t p = id_len;
+        if (d.config.size() <= p) {
+            NXLOG_W(kTag, "AudioDecoder: the codec configuration ends inside the identification header (%zu bytes)", d.config.size());
+            return false;
+        }
         if (d.config.size() > p + 7 && d.config[p] == 5) {
             // No comment header: this container keeps only the identification and setup headers (measured 2026-11-18: byte 30 is
             // 05, the setup header's type). Vorbis needs a comment header to reach the setup one, so an empty one is made here.
@@ -376,6 +389,7 @@ bool open_vorbis(AudioDecoder& d) {
             sizes[k] = v;
         }
         size_t off = i;
+        if (static_cast<size_t>(sizes[0]) + static_cast<size_t>(sizes[1]) > d.config.size() - off) return false;
         parts.push_back({d.config.data() + off, static_cast<size_t>(sizes[0])});
         off += static_cast<size_t>(sizes[0]);
         parts.push_back({d.config.data() + off, static_cast<size_t>(sizes[1])});
@@ -582,6 +596,10 @@ void adec_decode_async(::Ctx* c) {
                 d->eos_sent = true;
                 need_out_signal = true;
                 NXLOG_I(kTag, "AudioDecoder: end of stream marked on queued audio frame");
+            } else if (d->sound.empty() && d->ready.empty() && !d->eos_sent && deliver_eos_frame(*d)) {
+                // the player has taken every frame already: nothing else would tell it
+                need_out_signal = true;
+                NXLOG_I(kTag, "AudioDecoder: end of stream handed out on an empty audio frame");
             }
         }
         d->in_ready.signal();
@@ -636,7 +654,7 @@ void adec_decode_async(::Ctx* c) {
         op.granulepos = -1;
         op.packetno = static_cast<ogg_int64_t>(d->packets);
         std::lock_guard<std::mutex> lk(d->mu);
-        if (vorbis_synthesis(&d->vb, &op) == 0) {
+        if (d->vorbis_open && vorbis_synthesis(&d->vb, &op) == 0) {   // Finalize may have closed it meanwhile
             vorbis_synthesis_blockin(&d->vd, &d->vb);
             float** pcm = nullptr;
             int got = 0;

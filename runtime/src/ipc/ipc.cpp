@@ -392,21 +392,37 @@ void registry_reset() {
 // ---- sessions -----------------------------------------------------------------------------------------------------------
 
 KSession::~KSession() {
+    // What dies with this session is destroyed after the lock is let go. A reference that others share is given up under the lock, so that of
+    // two sessions closing at once the second one sees that it is the last.
+    std::shared_ptr<DomainState> dying_dom;
+    std::shared_ptr<Service> dying_svc;
     std::lock_guard<std::recursive_mutex> lk(mu());
     // The domain dies with this session when nothing else holds it; its objects then die too unless another holder keeps them.
     const bool dom_dies = dom && dom.use_count() == 1;
     if (dom_dies) {
         g_domain_objects.sub(static_cast<int64_t>(dom->objects.size()));
-        for (const auto& kv : dom->objects)
-            if (kv.second != svc && kv.second.use_count() == 1) kv.second->on_close();
+        for (auto& kv : dom->objects) {
+            if (!kv.second || kv.second == svc) continue;
+            if (kv.second.use_count() == 1) kv.second->on_close();
+            else kv.second.reset();
+        }
     }
     if (svc) {
         long own = 1;   // this session's reference
         if (dom_dies)
             for (const auto& kv : dom->objects)
                 if (kv.second == svc) own++;   // the domain's reference to this service, which dies with it
-        if (svc.use_count() == own) svc->on_close();
+        if (svc.use_count() == own) {
+            svc->on_close();
+            dying_svc = svc;
+        } else if (dom_dies) {
+            for (auto& kv : dom->objects)
+                if (kv.second == svc) kv.second.reset();
+        }
+        svc.reset();
     }
+    if (dom_dies) dying_dom = std::move(dom);
+    else dom.reset();
 }
 
 uint32_t create_session_handle(std::shared_ptr<Service> svc) {
@@ -508,23 +524,25 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
         const size_t in_raw = rd16(m.raw, 2);
         const uint32_t target = rd32(m.raw, 4);
         if (kind == 2) {   // close the object: erased from the domain
-            std::shared_ptr<Service> dying;
+            std::shared_ptr<Service> dying;   // set when the domain held the last reference
             {
                 std::lock_guard<std::recursive_mutex> lk(mu());
                 auto it = dom->objects.find(target);
                 if (it != dom->objects.end()) {
-                    dying = it->second;
+                    if (it->second.use_count() == 1) dying = std::move(it->second);
                     dom->objects.erase(it);
                     g_domain_objects.sub(1);
                 }
             }
-            if (dying && dying.use_count() == 1) dying->on_close();
+            if (dying) dying->on_close();
+            consume_moved_handles(m);
             Response rsp;
             write_reply(words, cap, Wire::Domain, 0, &rsp, dom);
             return 0;
         }
         if (kind != 1) {
             NXLOG_E("ipc", "domain request kind %u not supported", kind);
+            consume_moved_handles(m);
             write_reply(words, cap, Wire::Domain, kCmifInvalidObject, nullptr, dom);
             return 0;
         }
@@ -543,6 +561,7 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
         }
         if (rd32(m.raw, kHeaderBytes) != kSfci) {
             NXLOG_E("ipc", "domain request to object %u: bad SFCI magic 0x%08x", target, rd32(m.raw, kHeaderBytes));
+            consume_moved_handles(m);
             write_reply(words, cap, Wire::Domain, kCmifInvalidObject, nullptr, dom);
             return 0;
         }
@@ -554,6 +573,7 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
         }
         if (!obj) {
             NXLOG_W("ipc", "service '%s': domain object %u not found", s->svc ? s->svc->name().c_str() : "?", target);
+            consume_moved_handles(m);
             write_reply(words, cap, Wire::Domain, kCmifInvalidObject, nullptr, dom);
             return 0;
         }
@@ -570,6 +590,7 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
     // Plain CMIF request on a session.
     if (rd32(m.raw, 0) != kSfci) {
         NXLOG_E("ipc", "service '%s': bad SFCI magic 0x%08x", s->svc ? s->svc->name().c_str() : "?", rd32(m.raw, 0));
+        consume_moved_handles(m);
         write_reply(words, cap, Wire::Cmif, kCmifInvalidObject, nullptr, nullptr);
         return 0;
     }

@@ -79,6 +79,7 @@ extern "C" {
 #include "nxrt/config.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
+#include "nv12_convert.h"
 
 namespace nxrt::media {
 namespace {
@@ -395,27 +396,21 @@ bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::
         }
         if (f->format == AV_PIX_FMT_YUV420P && f->data[0] && f->data[1] && f->data[2]) {
             FfDecPicture p;
-            p.w = f->width;
-            p.h = f->height;
+            p.w = (f->width + 1) & ~1;    // even, as the CPU decoders' pictures are
+            p.h = (f->height + 1) & ~1;
             p.pts = f->pts != AV_NOPTS_VALUE ? f->pts : pts;
             p.nv12.assign(static_cast<size_t>(p.w) * p.h * 3 / 2, 0);
-            for (int y = 0; y < p.h; ++y) std::memcpy(p.nv12.data() + static_cast<size_t>(y) * p.w, f->data[0] + static_cast<size_t>(y) * f->linesize[0], p.w);
-            uint8_t* uv = p.nv12.data() + static_cast<size_t>(p.w) * p.h;
-            for (int y = 0; y < p.h / 2; ++y) {
-                const uint8_t* u = f->data[1] + static_cast<size_t>(y) * f->linesize[1];
-                const uint8_t* v = f->data[2] + static_cast<size_t>(y) * f->linesize[2];
-                uint8_t* o = uv + static_cast<size_t>(y) * p.w;
-                for (int x = 0; x < p.w / 2; ++x) { o[2 * x] = u[x]; o[2 * x + 1] = v[x]; }
-            }
+            i420_to_nv12(p.nv12.data(), static_cast<uint32_t>(p.w), static_cast<uint32_t>(p.h), static_cast<uint32_t>(f->width),
+                         static_cast<uint32_t>(f->height), f->data[0], f->linesize[0], f->data[1], f->linesize[1], f->data[2], f->linesize[2]);
             out->push_back(std::move(p));
             ++s_pics;
         } else if (f->format == AV_PIX_FMT_NV12 && f->data[0] && f->data[1]) {
             FfDecPicture p;
-            p.w = f->width;
-            p.h = f->height;
+            p.w = (f->width + 1) & ~1;
+            p.h = (f->height + 1) & ~1;
             p.pts = f->pts != AV_NOPTS_VALUE ? f->pts : pts;
             p.nv12.resize(static_cast<size_t>(p.w) * p.h * 3 / 2);
-            for (int y = 0; y < p.h; ++y) std::memcpy(p.nv12.data() + static_cast<size_t>(y) * p.w, f->data[0] + static_cast<size_t>(y) * f->linesize[0], p.w);
+            for (int y = 0; y < f->height; ++y) std::memcpy(p.nv12.data() + static_cast<size_t>(y) * p.w, f->data[0] + static_cast<size_t>(y) * f->linesize[0], f->width);
             uint8_t* uv = p.nv12.data() + static_cast<size_t>(p.w) * p.h;
             for (int y = 0; y < p.h / 2; ++y) std::memcpy(uv + static_cast<size_t>(y) * p.w, f->data[1] + static_cast<size_t>(y) * f->linesize[1], p.w);
             out->push_back(std::move(p));

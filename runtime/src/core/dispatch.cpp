@@ -144,6 +144,7 @@ Table* table_for_write() {
 struct ByHost {
     std::vector<std::pair<uint64_t, uint64_t>> v;   // (host fn address, guest address) sorted by host address
     size_t built_for = ~size_t(0);
+    uint64_t built_epoch = 0;                        // g_fn_epoch then: a replaced function keeps the count
 };
 std::mutex g_byhost_lock;
 ByHost g_byhost;
@@ -187,6 +188,7 @@ struct HleFast {
 constexpr size_t kMaxThunks = mem::kHleSize / 16;
 HleFast g_hle_fast[kMaxThunks];
 std::atomic<HleFn> g_named_hle_fn{nullptr};
+std::atomic<HleFn> g_fiber_switch_fn{nullptr};
 std::atomic<bool> g_hle_trace_checked{false};
 std::atomic<bool> g_hle_trace_on{false};
 
@@ -299,6 +301,7 @@ void hle_profile_report(double frames) {
 }
 
 void hle_mark_needs_name(HleFn fn) { g_named_hle_fn.store(fn, std::memory_order_release); }
+void hle_mark_fiber_switch(HleFn fn) { g_fiber_switch_fn.store(fn, std::memory_order_release); }
 
 void fn_register(uint64_t guest_addr, GuestFn fn) {
     if (!guest_addr || !fn) return;
@@ -353,7 +356,8 @@ void fn_clear() {
 uint64_t guest_function_of(uint64_t host_rip) {
     std::lock_guard<std::mutex> lk(g_byhost_lock);
     size_t n = g_fn_count.load(std::memory_order_relaxed);
-    if (g_byhost.built_for != n) {
+    const uint64_t epoch = g_fn_epoch.load(std::memory_order_acquire);
+    if (g_byhost.built_for != n || g_byhost.built_epoch != epoch) {
         g_byhost.v.clear();
         Table* t = g_table.load(std::memory_order_acquire);
         if (t)
@@ -364,6 +368,7 @@ uint64_t guest_function_of(uint64_t host_rip) {
             }
         std::sort(g_byhost.v.begin(), g_byhost.v.end());
         g_byhost.built_for = n;
+        g_byhost.built_epoch = epoch;
     }
     auto& v = g_byhost.v;
     auto it = std::upper_bound(v.begin(), v.end(), std::make_pair(host_rip, ~uint64_t(0)));
@@ -491,7 +496,8 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
             !g_hle_trace_on.load(std::memory_order_relaxed) && !ft::on()) {
             const HleFast& hf = g_hle_fast[idx];
             if (HleFn fn = hf.fn.load(std::memory_order_acquire)) {
-                const bool prof = g_prof_on.load(std::memory_order_relaxed);
+                // a fiber switch may come back on another thread, so its time belongs to none
+                const bool prof = g_prof_on.load(std::memory_order_relaxed) && fn != g_fiber_switch_fn.load(std::memory_order_relaxed);
                 if (fn != g_named_hle_fn.load(std::memory_order_relaxed)) {
                     if (prof) prof_call(fn, c, idx); else fn(c);
                     return;

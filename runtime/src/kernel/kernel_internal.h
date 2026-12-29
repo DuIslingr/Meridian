@@ -40,6 +40,7 @@ void occ_name(KThread& t, const char* game_name);   // nn::os::SetThreadName: th
 bool occupancy_wanted();
 void install_occupancy();
 void occ_tag_main(KThread& t);                    // main_thread_adopt
+void occ_exit(KThread& t);                        // the thread ended: its pool is one smaller
 void occ_main_woken();                            // g_k held: the calling thread wakes main (who main waits for)
 void occ_lock_contended();                        // g_k was busy: takes it, counting the wait
 }

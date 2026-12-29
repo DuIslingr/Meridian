@@ -17,22 +17,16 @@
 #include "win_compat_internal.h"
 
 #include <cstring>
-#include <deque>
+#include <list>
 #include <mutex>
 #include <vector>
 
 #include <signal.h>
 #include <pthread.h>
-#include <sys/prctl.h>
+#include <asm/prctl.h>
+#include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
-
-// glibc headers do not always carry the x86 arch prctl codes.
-#ifndef PR_GET_FS
-#define PR_GET_FS 0x10
-#define PR_SET_FS 0x11
-#define PR_GET_GS 0x12
-#endif
 
 namespace wc {
 
@@ -44,9 +38,9 @@ namespace {
 struct VehNode { PVECTORED_EXCEPTION_HANDLER fn; };
 
 std::mutex g_veh_mtx;                       // guards g_veh, g_filter and g_installed
-// std::deque keeps node addresses stable across push_front/push_back/erase, which is what makes the returned
+// std::list keeps node addresses stable across push_front/push_back/erase, which is what makes the returned
 // AddVectoredExceptionHandler token (the node address) valid for RemoveVectoredExceptionHandler.
-std::deque<VehNode> g_veh;                  // dispatch order: front runs first
+std::list<VehNode> g_veh;                   // dispatch order: front runs first
 LPTOP_LEVEL_EXCEPTION_FILTER g_filter = nullptr;
 
 // ---- per-thread altstack -----------------------------------------------------------------------------------------------
@@ -145,8 +139,8 @@ void fill_ctx(NX_CONTEXT64* c, const ucontext_t* uc) {
     c->Rip = g[REG_RIP]; c->EFlags = (uint64_t)g[REG_EFL];
     c->SegCs = 0x33; c->SegSs = 0x2B; c->SegDs = c->SegEs = c->SegFs = c->SegGs = 0;   // Windows-shaped selector values
     c->fs_base = c->gs_base = 0;
-    prctl(PR_GET_FS, &c->fs_base);
-    prctl(PR_GET_GS, &c->gs_base);
+    syscall(SYS_arch_prctl, ARCH_GET_FS, &c->fs_base);
+    syscall(SYS_arch_prctl, ARCH_GET_GS, &c->gs_base);
     c->ContextFlags = CONTEXT_FULL;
 }
 
@@ -592,7 +586,7 @@ PVOID AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER fn) {
     std::lock_guard<std::mutex> lk(g_veh_mtx);
     if (first) g_veh.push_front(VehNode { fn });
     else g_veh.push_back(VehNode { fn });
-    // the token IS the deque node's address; std::deque never moves nodes on push/erase
+    // the token IS the list node's address; std::list never moves nodes on push/erase
     auto it = first ? g_veh.begin() : std::prev(g_veh.end());
     return reinterpret_cast<PVOID>(&*it);
 }

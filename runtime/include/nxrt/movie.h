@@ -18,7 +18,8 @@
 
 namespace nxrt::media {
 
-// Registers the host handlers for the movie:: imports and forces the imports to them. False when Media Foundation is unavailable.
+// Registers the host handlers for the movie:: imports and forces the imports to them. False on a Switch 2 title, with
+// [media] movie = off and where there is no Media Foundation (not Windows); whether it works is seen only when the first movie is opened.
 // Safe to call more than once.
 bool install_movie_hle();
 

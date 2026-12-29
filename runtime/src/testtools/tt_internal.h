@@ -42,6 +42,8 @@ uint64_t main_frame_count();
 // Scripted key steps: calls the registered key sink (tt::set_key_sink) and tracks which names are down, so the run's end can release them.
 // false when there is no sink or the sink refused the name.
 bool key_event(const std::string& name, bool down);
+void release_keys();                                    // releases every key key_event left down (inside the frame boundary)
+bool deadline_passed();                                 // the wall-clock deadline is over: end_run waits for the frame boundary to return
 
 // ---- tt_runner.cpp ----
 class Runner {

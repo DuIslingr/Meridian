@@ -295,6 +295,12 @@ Control& control() {
     return *c;
 }
 
+// Waits that long, or until watchdog_stop: true then.
+bool stopped_within(Control* c, double seconds) {
+    std::unique_lock<std::mutex> lk(c->m);
+    return c->cv.wait_for(lk, std::chrono::milliseconds(static_cast<int64_t>(seconds * 1000)), [c] { return c->stop; });
+}
+
 void run_loop(Control* c) {
     log_set_thread_name("watchdog");
     Clock::time_point last_change = Clock::now();  // idle time counts from the start, then from the last tick
@@ -334,8 +340,7 @@ void run_loop(Control* c) {
             appendf(header, "THREAD DUMP REQUESTED (frame count %llu)", static_cast<unsigned long long>(frames));
             emit_dump(c->report_path, header);
             const double resample = config_get_double("diag", "freeze_resample_s", 0.0);   // a second sample: what changed in the meantime
-            if (resample > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(resample * 1000)));
+            if (resample > 0 && !stopped_within(c, resample)) {
                 std::string h2;
                 appendf(h2, "THREAD DUMP SECOND SAMPLE %.1f s later (frame count %llu)", resample, static_cast<unsigned long long>(g_frames.load(std::memory_order_relaxed)));
                 emit_dump(c->report_path, h2);
@@ -353,8 +358,7 @@ void run_loop(Control* c) {
             // [diag] freeze_resample_s: a second dump after that many seconds, so a stalled thread (same place) can be told from a busy one
             const double resample = config_get_double("diag", "freeze_resample_s", 0.0);
             if (resample > 0 && g_frames.load(std::memory_order_relaxed) == frames) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(resample * 1000)));
-                if (g_frames.load(std::memory_order_relaxed) == frames) {
+                if (!stopped_within(c, resample) && g_frames.load(std::memory_order_relaxed) == frames) {
                     std::string h2;
                     appendf(h2, "FREEZE SECOND SAMPLE: still no frame tick %.1f s later (frame count %llu)", resample, static_cast<unsigned long long>(frames));
                     text += emit_dump(c->report_path, h2);

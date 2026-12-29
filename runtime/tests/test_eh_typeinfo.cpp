@@ -264,6 +264,26 @@ NXTEST(pointer_derived_to_base) {
     CHECK(!nxrt::eh::can_catch(ad(&pM), ad(&pQ), &adj));     // a base pointer does not convert to the derived pointer
 }
 
+// nullptr caught as a pointer to member: a data member's null is -1 (0 is the first member), a member function's is {0, 0}.
+NXTEST(member_pointer_null) {
+    use_vtables();
+    TiPlain nul{vptr_of(vt_fundamental), "Dn"};
+    TiPlain i{vptr_of(vt_fundamental), "i"};
+    TiPlain fn{vptr_of(vt_function), "FvvE"};
+    TiPlain cls{vptr_of(vt_klass), "1C"};
+    struct TiPtm { TiPtr head; const void* context; };
+    TiPtm data{{vptr_of(vt_ptm), "M1Ci", 0, 0, &i}, &cls};
+    TiPtm func{{vptr_of(vt_ptm), "M1CFvvE", 0, 0, &fn}, &cls};
+    uint64_t cell = 0;
+    uint64_t adj = ad(&cell);
+    REQUIRE(nxrt::eh::can_catch(ad(&data), ad(&nul), &adj));
+    CHECK_EQ(*reinterpret_cast<const uint64_t*>(adj), ~0ull);
+    adj = ad(&cell);
+    REQUIRE(nxrt::eh::can_catch(ad(&func), ad(&nul), &adj));
+    CHECK_EQ(reinterpret_cast<const uint64_t*>(adj)[0], 0ull);
+    CHECK_EQ(reinterpret_cast<const uint64_t*>(adj)[1], 0ull);
+}
+
 NXTEST(pointer_null) {
     use_vtables();
     TiPlain P{vptr_of(vt_klass), "1P"};

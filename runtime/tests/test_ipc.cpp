@@ -760,3 +760,57 @@ NXTEST(stress_four_threads_four_sessions) {
     for (auto& th : threads) th.join();
     CHECK_EQ(bad.load(), 0);
 }
+
+// A handle moved in with a request the runtime answers itself (a closed object, a bad magic) belongs to the server as well.
+NXTEST(moved_handles_are_consumed_without_a_handler) {
+    fresh();
+    const uint32_t sm = connect("sm:");
+    const uint32_t h = get_service(sm, "test:svc");
+    REQUIRE(h != 0);
+    const uint32_t o1 = get_service(sm, "test:obj"), o2 = get_service(sm, "test:obj"), o3 = get_service(sm, "test:obj");
+    Message bad = cmif(5);
+    bad.raw[0] = 'X';
+    bad.move.push_back(o1);
+    Buf b;
+    CHECK_EQ(send_msg(b, h, bad), 0u);
+    REQUIRE(convert(h) == 1);
+    Message missing = domain_msg(77, 1, 1, {});
+    missing.move.push_back(o2);
+    Buf b2;
+    CHECK_EQ(send_msg(b2, h, missing), 0u);
+    Message close = domain_msg(77, 2, 0, {});
+    close.move.push_back(o3);
+    Buf b3;
+    CHECK_EQ(send_msg(b3, h, close), 0u);
+    for (uint32_t o : {o1, o2, o3}) {
+        Buf t;
+        CHECK_EQ(send_msg(t, o, cmif(1)), nxrt::kernel::kInvalidHandle);
+    }
+}
+
+// Two sessions of one service closed at the same moment: one of them is the last, so the service hears of it exactly once.
+NXTEST(on_close_runs_once_when_two_sessions_close_together) {
+    fresh();
+    struct Closing : Service {
+        std::atomic<int>& n;
+        explicit Closing(std::atomic<int>& c) : Service("test:closing"), n(c) {}
+        void on_close() override { n++; }
+    };
+    int wrong = 0;
+    for (int i = 0; i < 3000; ++i) {
+        std::atomic<int> closed{0}, go{0};
+        auto svc = std::make_shared<Closing>(closed);
+        const uint32_t h[2] = {nxrt::ipc::create_session_handle(svc), nxrt::ipc::create_session_handle(svc)};
+        svc.reset();
+        auto close = [&](uint32_t x) {
+            go++;
+            while (go.load() < 2) {}
+            nxrt::kernel::handle_close(x);
+        };
+        std::thread t(close, h[0]);
+        close(h[1]);
+        t.join();
+        wrong += closed.load() != 1;
+    }
+    CHECK_EQ(wrong, 0);
+}

@@ -506,7 +506,7 @@ void* VirtualAlloc(void* addr, SIZE_T size, DWORD alloc_type, DWORD protect) {
     } else {
         if (!want) { set_errno_win(ERROR_INVALID_ADDRESS); return nullptr; }
         Region* r = find_row_locked(t, want);
-        if (!r || r->base + r->size < want + size) { set_errno_win(ERROR_INVALID_ADDRESS); return nullptr; }
+        if (!r || !span_locked(t, want, size, r->alloc_base)) { set_errno_win(ERROR_INVALID_ADDRESS); return nullptr; }
         base = want;
     }
     want = base;   // MEM_RESERVE | MEM_COMMIT with a NULL hint: the reservation picked the address, commit it there
@@ -1126,6 +1126,10 @@ HANDLE create_file_mapping(HANDLE file, DWORD protect, DWORD max_high, DWORD max
         if (fstat(src, &st) != 0) { set_errno_win(ERROR_INVALID_PARAMETER); return nullptr; }
         if (want == 0) s->size = (size_t)st.st_size;
         else s->size = (size_t)want;
+        if (want > (uint64_t)st.st_size) {   // Windows makes the file as long as the section, unless the section is read-only
+            if (page_prot != PAGE_READWRITE && page_prot != PAGE_EXECUTE_READWRITE) { set_errno_win(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+            if (ftruncate(src, (off_t)want) != 0) { set_errno_win(ERROR_ACCESS_DENIED); return nullptr; }
+        }
         const int fd = dup(src);       // the section keeps its own descriptor: closing the file handle must not close it
         if (fd < 0) { set_errno_win(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         s->fd = fd;
@@ -1209,17 +1213,22 @@ void propagate_section_commit_locked(RegionTable& t, SectionObj* s, uint64_t off
         if (r_hi <= off_lo || r_lo >= off_hi) continue;
         const uint64_t lo = std::max(r_lo, off_lo), hi = std::min(r_hi, off_hi);
         if ((lo > r_lo || hi < r_hi) && r.state == (MEM_RESERVE | MEM_COMMIT) && r.protect == rw) continue;  // already open
-        split_rows_locked(t, r.base + (lo - r_lo), (size_t)(hi - lo));
-        // Re-fetch: split_rows_locked moved rows around. Find the row holding lo again.
-        size_t j = t.lower_bound(r.base + (lo - r_lo));
-        if (j > 0 && t.rows[j - 1].base + t.rows[j - 1].size > r.base + (lo - r_lo)) --j;
+        const uintptr_t at = r.base + (lo - r_lo);
+        split_rows_locked(t, at, (size_t)(hi - lo));     // may move the rows: r is no longer valid
+        // Re-fetch: find the row holding lo again.
+        size_t j = t.lower_bound(at);
+        if (j > 0 && t.rows[j - 1].base + t.rows[j - 1].size > at) --j;
         Region& m = t.rows[j];
         if (mprotect((void*)m.base, m.size, prot_to_mmap(rw)) == 0) {
             m.state |= MEM_COMMIT;
             m.protect = rw;
         }
         merge_at_locked(t, j);
-        if (j > 0) merge_at_locked(t, j - 1);
+        if (j > 0) {
+            const size_t before = t.rows.size();
+            merge_at_locked(t, j - 1);
+            if (t.rows.size() < before) --j;   // it went into the row before it
+        }
         i = j;   // continue scanning after the merged row
     }
 }
@@ -1290,6 +1299,7 @@ namespace wc {
 bool close_section_obj(void* h) {
     SectionObj* s = Untag<SectionObj>(h, kHdSection);
     if (!s) return false;
+    std::lock_guard<std::mutex> lk(table().m);   // against the last UnmapViewOfFile
     // Views stay mapped after CloseHandle, like Windows, so the object has to outlive the handle while any remain:
     // the last UnmapViewOfFile does the delete.
     s->closed = true;

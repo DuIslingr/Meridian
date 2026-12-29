@@ -416,3 +416,23 @@ NXTEST(capture_while_thread_is_paused_inside_virtualalloc) {
     CHECK(loops.load() > 100);
 }
 #endif
+
+// The wait for the second sample ends with the watchdog.
+NXTEST(stop_is_prompt_while_a_second_sample_is_due) {
+    nxrt::config_set("diag", "freeze_resample_s", "5");
+    const std::string report = temp_file("resample");
+    std::remove(report.c_str());
+    nxrt::WatchdogOptions opt;
+    opt.seconds = 0.2;
+    opt.poll_ms = 20;
+    opt.report_path = report.c_str();
+    nxrt::watchdog_start(opt);
+    CHECK(wait_for([&] { return has(read_file(report), "FREEZE"); }, 10000));
+    std::this_thread::sleep_for(milliseconds(200));
+    const auto t0 = steady_clock::now();
+    nxrt::watchdog_stop();
+    const auto ms = duration_cast<milliseconds>(steady_clock::now() - t0).count();
+    CHECK_MSG(ms < 2000, "watchdog_stop waited for the second sample");
+    nxrt::config_set("diag", "freeze_resample_s", "0");
+    std::remove(report.c_str());
+}

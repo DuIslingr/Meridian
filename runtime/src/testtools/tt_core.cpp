@@ -49,7 +49,9 @@ struct Region { uint64_t addr = 0, size = 0; std::string module; };
 
 struct State {
     std::recursive_mutex mu;                 // the boundary may be entered from a hook while a test calls in; also end_run from other threads
-    bool inited = false, on = false, det = false, script_mode = false, finished = false;
+    bool inited = false, on = false, det = false, script_mode = false;
+    std::atomic<bool> finished{false};       // read by the wall, crash and tick callers without mu
+    std::atomic<bool> deadline_passed{false}; // the wall-clock deadline: the live wait lets go of mu so that the run can end
     int exit_code = -1;
     std::string out, script, regions_file, trace_path, record_path, replay_path;
     uint64_t seed = 0x5EED5EEDull;
@@ -65,10 +67,10 @@ struct State {
 
     std::atomic<uint64_t> frames{0};
     bool started = false;
-    std::atomic<uint64_t> vticks{0};         // virtual clock (19.2 MHz ticks)
+    std::atomic<uint64_t> vticks{0};         // virtual clock (kernel::tick_hz ticks)
     std::atomic<DWORD> frame_tid{0};         // the host thread that runs the frame boundary (the one whose sleeps move the clock)
     std::atomic<uint64_t> rng_ctr{0};
-    uint64_t vbase = 19200000ull * 100;      // the virtual clock starts at "100 seconds"
+    uint64_t vbase = 19200000ull * 100;      // the virtual clock starts at "100 seconds" (at 19.2 MHz)
     uint64_t chain = 0xcbf29ce484222325ull;
     uint64_t last_hash = 0;
     GameState gs;
@@ -176,7 +178,7 @@ std::string parent_dir(const std::string& p) {
 std::string join(const std::string& a, const std::string& b) {
     if (a.empty()) return b;
     const char l = a.back();
-    return (l == '\\' || l == '/') ? a + b : a + "\\" + b;
+    return (l == '\\' || l == '/') ? a + b : a + "/" + b;
 }
 
 
@@ -362,7 +364,9 @@ void wall_loop(State* s, double secs) {
         if (s->stop_wall.load()) return;
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    if (!s->finished) end_run(124, "timeout", "wall-clock timeout of " + std::to_string(static_cast<int64_t>(secs)) + " s reached after " + std::to_string(s->frames.load()) + " frames");
+    if (s->stop_wall.load() || s->finished) return;
+    s->deadline_passed = true;
+    end_run(124, "timeout", "wall-clock timeout of " + std::to_string(static_cast<int64_t>(secs)) + " s reached after " + std::to_string(s->frames.load()) + " frames");
 }
 
 }  // namespace
@@ -465,10 +469,9 @@ bool init() {
 
 void shutdown() {
     State& s = S();
-    std::lock_guard<std::recursive_mutex> lk(s.mu);
+    std::unique_lock<std::recursive_mutex> lk(s.mu);
     if (!s.on) return;
     s.stop_wall = true;
-    if (s.wall_thread.joinable()) s.wall_thread.join();
     detail::svc_every.store(0);
     release_held_keys(s);
     if (!s.finished) {
@@ -481,10 +484,14 @@ void shutdown() {
     // A watchdog this module started keeps its thread after it fires. Left running it makes the NEXT watchdog_start
     // (any later test, or a second run in the same process) a no-op, because a start while one is running is ignored -
     // which is exactly how watchdog.fires_once_on_freeze failed once the whole suite ran in order.
-    if (s.watchdog_started) {
-        watchdog_stop();
-        s.watchdog_started = false;
-    }
+    const bool stop_watchdog = s.watchdog_started;
+    s.watchdog_started = false;
+    std::thread wall = std::move(s.wall_thread);
+    // Both threads may be in end_run, waiting for mu (it does nothing any more: the run is finished): joined without it.
+    lk.unlock();
+    if (wall.joinable()) wall.join();
+    if (stop_watchdog) watchdog_stop();
+    lk.lock();
     flush_files(s);
     if (s.trace) { std::fclose(s.trace); s.trace = nullptr; }
     s.on = false;
@@ -540,7 +547,7 @@ void set_clock_rate(double hz) {
 bool virtual_tick(uint64_t* ticks) {
     State& s = S();
     if (!s.on || !s.det) return false;
-    *ticks = s.vticks.fetch_add(1, std::memory_order_relaxed) + 1;     // every read moves time forward by one tick (52 ns)
+    *ticks = s.vticks.fetch_add(1, std::memory_order_relaxed) + 1;     // every read moves time forward by one tick (52 ns at 19.2 MHz)
     return true;
 }
 
@@ -552,7 +559,8 @@ bool virtual_tick(uint64_t* ticks) {
 bool virtual_sleep(int64_t ns) {
     State& s = S();
     if (!s.on || !s.det) return false;
-    const uint64_t add = ns > 0 ? static_cast<uint64_t>(ns) * 192 / 10000 : 0;
+    const uint64_t hz = kernel::tick_hz(), u = ns > 0 ? static_cast<uint64_t>(ns) : 0;
+    const uint64_t add = u / 1000000000 * hz + u % 1000000000 * hz / 1000000000;
     const DWORD ft = s.frame_tid.load(std::memory_order_relaxed);
     if (add == 0 || ft == 0 || ft == GetCurrentThreadId()) {
         if (add) s.vticks.fetch_add(add, std::memory_order_relaxed);
@@ -604,7 +612,10 @@ void rng_fill(void* p, size_t n) {
 
 uint64_t wall_filetime() {
     State& s = S();
-    if (s.on && s.det) return 133000000000000000ull + (s.vticks.load() - s.vbase) * 10000ull / 192ull;     // 100 ns units, fixed epoch
+    if (s.on && s.det) {     // 100 ns units, fixed epoch
+        const uint64_t d = s.vticks.load() - s.vbase, hz = kernel::tick_hz();
+        return 133000000000000000ull + d / hz * 10000000 + d % hz * 10000000 / hz;
+    }
     FILETIME ft;
     GetSystemTimePreciseAsFileTime(&ft);
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
@@ -643,6 +654,9 @@ bool key_event(const std::string& name, bool down) {
     }
     return true;
 }
+
+void release_keys() { release_held_keys(S()); }
+bool deadline_passed() { return S().deadline_passed.load(); }
 
 bool take_shot(const std::string& name, std::string* why_not) {
     State& s = S();

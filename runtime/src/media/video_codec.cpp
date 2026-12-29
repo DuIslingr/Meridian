@@ -644,6 +644,12 @@ void after_change(::Ctx* c, Decoder& d, bool fences) {
 // anonymous namespace so the NVN copy path can ask (api_cmd_work.cpp).
 bool media_film_active() { return g_film_active.load(std::memory_order_relaxed); }
 int64_t media_film_video_pts() { return g_film_video_pts.load(std::memory_order_relaxed); }
+void media_film_set_video_pts(int64_t pts) {   // the CPU-frame decoder (movie_vdec.cpp): its pictures do not come through place()
+    if (pts <= g_film_video_pts.load(std::memory_order_relaxed)) return;
+    g_film_video_pts.store(pts, std::memory_order_relaxed);
+    movie_adec_video_advanced();
+}
+void media_film_reset_video_pts() { g_film_video_pts.store(0, std::memory_order_relaxed); }
 
 bool media_decoder_has_backlog() {
     std::vector<std::shared_ptr<Decoder>> decs;
@@ -2088,6 +2094,8 @@ std::atomic<bool> g_enabled{false};
 // fixed answers (no film is ever active), which is what the kernel/fs callers expect.
 bool media_film_active() { return false; }
 int64_t media_film_video_pts() { return -1; }
+void media_film_set_video_pts(int64_t) {}
+void media_film_reset_video_pts() {}
 void media_drain_signals(::Ctx*) {}
 void film_picture_taken() {}
 

@@ -315,6 +315,7 @@ struct Ext {
     bool seek_pending = false;
     bool reading = false;            // set by the first request for data: the game has selected its tracks by then (a stream selected after reading began would start late)
     int64_t seek_us = 0;
+    HRESULT seek_hr = S_OK;          // how the last seek went
     // Loop look-ahead (S21): when every selected track has reached its end the worker positions the reader at the start and decodes the first
     // samples into `nx`, so a SeekTo(0) that follows (a looping movie) swaps them in at once instead of waiting for the decoder to start again.
     struct Ahead {
@@ -547,6 +548,7 @@ void worker_main(Ext* e) {
             e->ahead = 0;
             e->ahead_tried = false;
             e->cur_valid = false;
+            e->seek_hr = hr;
             e->seek_pending = false;
             NXLOG_I("movie", "SeekTo(%.3f s) 0x%08lx", us / 1e6, static_cast<unsigned long>(hr));
             e->cv_data.notify_all();
@@ -931,7 +933,7 @@ void ext_seek(::Ctx* c) {                    // SeekTo(int64 timeUs)
     while (e->seek_pending) {
         if (e->cv_data.wait_until(lk, deadline) == std::cv_status::timeout) { RET(ST_FAILED); return; }
     }
-    RET(ST_OK);
+    RET(SUCCEEDED(e->seek_hr) ? ST_OK : ST_FAILED);
 }
 
 void ext_track_for_data(::Ctx* c) {          // GetTrackIndexForAvailableData(size_t* track)

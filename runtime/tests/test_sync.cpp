@@ -410,6 +410,26 @@ NXTEST(event_manual_clear_releases_all) {
     CHECK(!ns::event_try_wait(e));
 }
 
+// Signalled and cleared at once: the waiters of that moment are released all the same.
+NXTEST(event_manual_clear_signal_then_clear_releases_the_waiters) {
+    const uint64_t e = A(15);
+    ns::event_init(e, false, false);
+    std::atomic<int> in{0}, released{0};
+    Threads ts;
+    for (int k = 0; k < 4; k++)
+        ts.emplace_back([&] {
+            in++;
+            if (ns::event_timed_wait(e, 3000000000ll)) released++;
+        });
+    while (in.load() != 4) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ns::event_signal(e);
+    ns::event_clear(e);
+    join_watched("event_manual_clear_signal_then_clear_releases_the_waiters", ts);
+    CHECK_EQ(released.load(), 4);
+    CHECK(!ns::event_try_wait(e));                    // later callers wait again
+}
+
 NXTEST(event_timed_wait_paths) {
     const uint64_t e = A(16);
     ns::event_init(e, false, true);

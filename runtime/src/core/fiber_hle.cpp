@@ -16,6 +16,7 @@
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
 #include "fp_mode.h"
+#include "../eh/eh_internal.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -27,8 +28,10 @@
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace nxrt {
+void hle_mark_fiber_switch(HleFn fn);   // dispatch.cpp
 namespace {
 
 using FiberStart = void* (*)(void*);
@@ -44,6 +47,7 @@ struct HostFiber {
     HostFiber* caller = nullptr;   // fiber that switched here (returned to when the entry ends)
     std::atomic<bool> running{false};   // its registers and stack are in use, until the fiber after it has started
     HostFiber* before = nullptr;   // the fiber this one was switched to from
+    std::vector<eh::detail::CatchRec*> catches;   // its try blocks while it does not run (then they are the thread's catch_stack)
     bool started = false;
     bool done = false;
 };
@@ -80,6 +84,11 @@ void switch_host(HostFiber* from, HostFiber* to) {
     to->running = true;
     to->before = from;
     set_current(to);
+    {   // an exception must only find the catch frames that lie on the stack of its own fiber
+        std::vector<eh::detail::CatchRec*>& catches = eh::detail::catch_stack();
+        from->catches.swap(catches);
+        to->catches.swap(catches);
+    }
     kernel::set_active_ctx(to->ctx);
     ::SwitchToFiber(to->win);
     arrived(from);
@@ -264,6 +273,7 @@ void install_fiber_hle() {
         hle_register(it.name, it.fn);
         module_override_symbol(it.name);
     }
+    hle_mark_fiber_switch(hle_switch_to_fiber);
     NXLOG_I("fiber", "nn::os fibers answered on the host (%zu entry points)", sizeof items / sizeof items[0]);
 }
 

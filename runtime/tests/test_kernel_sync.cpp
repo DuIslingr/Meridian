@@ -661,6 +661,7 @@ NXTEST(words_in_the_null_pages_are_refused) {
     alignas(4) uint32_t w = 0;
     CHECK_EQ(ks::wait_process_wide_key(0x10, addr_of(&w), 1, 0), ks::kInvalidCurrentMemory);
     CHECK_EQ(ks::wait_process_wide_key(addr_of(&w), 0x10, 1, 0), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::signal_process_wide_key(0x10, 1), ks::kInvalidCurrentMemory);
     end();
 }
 

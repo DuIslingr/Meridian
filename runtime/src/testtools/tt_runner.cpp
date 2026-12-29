@@ -126,18 +126,17 @@ bool Runner::eval_assert(const Step& st, const GameState& s, bool valid, std::st
 bool Runner::write_live_status(uint64_t k, const GameState& s, bool valid, const char* note_in) {
     std::string note_s(note_in);
     for (char& ch : note_s) if (ch == 92 || ch == 34 || static_cast<unsigned char>(ch) < 32) ch = 32;       // keep the JSON line valid (paths have backslashes)
-    const char* note = note_s.c_str();
     char b[1024];
     std::snprintf(b, sizeof b,
                   "{\"lines\":%d,\"frame\":%llu,\"valid\":%d,\"world\":\"%s\",\"area\":\"%s\",\"igt\":%.3f,\"hp\":%.1f,\"pos\":[%.3f,%.3f,%.3f],\"vel\":[%.3f,%.3f,%.3f],"
-                  "\"yaw\":%.4f,\"pitch\":%.4f,\"state\":%u,\"cam\":%d,\"morph\":%d,\"orbit\":%d,\"beam\":%d,\"visor\":%d,\"missiles\":%d,\"note\":\"%s\"}\n",
+                  "\"yaw\":%.4f,\"pitch\":%.4f,\"state\":%u,\"cam\":%d,\"morph\":%d,\"orbit\":%d,\"beam\":%d,\"visor\":%d,\"missiles\":%d,\"note\":\"",
                   live_lines_, static_cast<unsigned long long>(k), valid ? 1 : 0, tt_guid_text_safe(s.world, s.have_world).c_str(), tt_guid_text_safe(s.area, s.have_world).c_str(),
                   s.igt, s.hp, s.pos[0], s.pos[1], s.pos[2], s.vel[0], s.vel[1], s.vel[2], s.yaw, s.pitch, s.move_state, s.cam_state, s.morph_state, s.orbit_state,
-                  s.beam, s.visor, s.missiles, note);
+                  s.beam, s.visor, s.missiles);
     const std::string tmp = live_path_ + ".status.tmp", fin = live_path_ + ".status";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        f << b;
+        f << b << note_s << "\"}\n";       // a note of any length: the line stays valid JSON
     }
     return MoveFileExA(tmp.c_str(), fin.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;       // fails while a reader has the old file open: the caller retries
 }
@@ -183,6 +182,7 @@ bool Runner::poll_live(uint64_t k, const GameState& s, bool valid) {
             continue;
         }
         if (!wrote) wrote = write_live_status(k, s, valid, "idle");
+        if (deadline_passed()) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
@@ -202,6 +202,7 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
             held_ = pressing_ = 0;
             std::memset(stick_, 0, sizeof stick_);
             stick_override_ = false;
+            release_keys();
             warped_ = false;
         }
         const std::string req = live_path_ + ".shot";
@@ -218,7 +219,7 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
         if (done_) return;
         if (idx_ >= script_.steps.size() && !live_path_.empty()) {
             if (poll_live(k, s, valid)) continue;
-            if (done_) return;
+            if (done_ || deadline_passed()) return;       // the end of the live wait is not the end of the script
         }
         if (idx_ >= script_.steps.size()) {
             done_ = true;
@@ -256,7 +257,7 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
                 const int16_t x = to_stick(st.x), y = to_stick(st.y);
                 if (st.count <= 0) { stick_[st.which][0] = x; stick_[st.which][1] = y; advance(); continue; }
                 if (first) { remaining_ = st.count; stick_override_ = true; stick_tmp_which_ = st.which; stick_tmp_[0] = x; stick_tmp_[1] = y; }
-                if (remaining_ <= 0) { stick_override_ = false; advance(); continue; }
+                if (remaining_ <= 0) { stick_override_ = false; stick_[st.which][0] = stick_[st.which][1] = 0; advance(); continue; }
                 remaining_--;
                 return;
             }
@@ -472,7 +473,7 @@ void Runner::frame(uint64_t k, const GameState& s, bool valid, ::Ctx* c) {
             }
             case StepKind::PressUntil: {
                 std::string d;
-                if (valid && eval_assert(st, s, valid, &d)) { pressing_ = 0; advance(); continue; }
+                if (eval_assert(st, s, valid, &d)) { pressing_ = 0; advance(); continue; }
                 const int64_t to = timeout_of();
                 if (to > 0 && static_cast<int64_t>(k - start_frame_) >= to) {
                     pressing_ = 0;

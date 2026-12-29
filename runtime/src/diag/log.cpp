@@ -179,7 +179,7 @@ void log_flush() {
 
 bool log_holds_stderr() {
     std::lock_guard<std::recursive_mutex> g(g_mu);
-    return g_stderr_is_log;
+    return g_stderr_is_log && g_file;
 }
 
 void log_set_level(LogLevel l) { g_level.store(static_cast<int>(l), std::memory_order_relaxed); }
@@ -285,7 +285,7 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
             g_last_flush = at;
         }
     }
-    if (g_to_stderr && !g_stderr_is_log && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
+    if (g_to_stderr && !(g_stderr_is_log && g_file) && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
         std::fprintf(stderr, "%s\n", line.c_str());
     }
     if (g_sink) g_sink(l, line.c_str(), g_sink_user);

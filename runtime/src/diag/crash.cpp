@@ -71,6 +71,7 @@ std::atomic<uint32_t> g_reports{0};
 EXCEPTION_RECORD g_ov_rec{};
 CONTEXT g_ov_ctx{};
 DWORD g_ov_tid = 0;
+std::atomic<bool> g_ov_taken{false};             // the three above belong to one overflowing thread at a time
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((format(printf, 2, 3)))
@@ -374,15 +375,24 @@ LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
     if (g_in_handler) second_exception();
     g_in_handler = true;
+    for (DWORD waited = 0; g_ov_taken.exchange(true); waited += 10) {
+        if (waited >= kOverflowWaitMs) {
+            g_in_handler = false;
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        Sleep(10);
+    }
     g_ov_rec = *ep->ExceptionRecord;
     g_ov_ctx = *ep->ContextRecord;
     g_ov_tid = GetCurrentThreadId();
     HANDLE th = CreateThread(nullptr, 0, overflow_thread, nullptr, 0, nullptr);
+    bool finished = true;
     if (th) {
-        WaitForSingleObject(th, kOverflowWaitMs);
+        finished = WaitForSingleObject(th, kOverflowWaitMs) == WAIT_OBJECT_0;
         CloseHandle(th);
         g_overflow_reported = true;
     }
+    if (finished) g_ov_taken = false;            // else the report thread still reads them
     g_in_handler = false;
     return EXCEPTION_CONTINUE_SEARCH;
 }

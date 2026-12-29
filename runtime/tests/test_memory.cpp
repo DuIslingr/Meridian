@@ -11,11 +11,13 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -750,3 +752,57 @@ NXTEST(pages_held_by_an_import_outlive_their_release) {
     CHECK(!writable(0));
 }
 #endif
+
+// [memory] heap_commit_mb: pages the guest was granted but never touched have no host page yet.
+namespace {
+bool lazy_heap() {
+    mem::shutdown();
+    if (!mem::init()) return false;
+    nxrt::config_set("memory", "heap_commit_mb", "1");
+    const bool ok = section_heap(kHeapSmall);
+    nxrt::config_set("memory", "heap_commit_mb", "0");
+    return ok;
+}
+}  // namespace
+
+NXTEST(lazy_heap_gives_back_pages_that_were_never_touched) {
+    REQUIRE(lazy_heap());
+    const uint64_t mb = 1ull << 20;
+    REQUIRE(mem::heap_commit(0, 64 * mb));
+    REQUIRE(mem::heap_real_committed() < 64 * mb);
+    CHECK(touch(mem::kHeapBase + 10 * mb, true));             // real pages in the middle of the range
+    CHECK(mem::heap_decommit(8 * mb, 56 * mb));
+    CHECK_EQ(mem::heap_committed(), 8 * mb);
+    CHECK_EQ(mem::heap_granted(), 8 * mb);
+    CHECK(!touch(mem::kHeapBase + 10 * mb, false));
+    CHECK(!touch(mem::kHeapBase + 20 * mb, false));
+    CHECK(!mem::is_mapped(mem::kHeapBase + 20 * mb, kPg));
+    CHECK(mem::heap_commit(8 * mb, 56 * mb));
+    CHECK(touch(mem::kHeapBase + 10 * mb, true));
+    CHECK(touch(mem::kHeapBase + 20 * mb, true));
+    mem::shutdown();
+}
+
+NXTEST(lazy_heap_threads_touch_the_same_new_page) {
+    REQUIRE(lazy_heap());
+    const uint64_t mb = 1ull << 20;
+    REQUIRE(mem::heap_commit(0, 128 * mb));
+    constexpr int kThreads = 6, kRounds = 1500;
+    std::atomic<int> round{-1}, done{0}, failed{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < kThreads; ++t)
+        ts.emplace_back([&, t] {
+            for (int i = 0; i < kRounds; ++i) {
+                while (round.load(std::memory_order_acquire) < i) {}
+                if (!touch(mem::kHeapBase + 2 * mb + static_cast<uint64_t>(i) * 0x10000 + static_cast<uint64_t>(t) * 8, (t & 1) != 0)) failed++;
+                done++;
+            }
+        });
+    for (int i = 0; i < kRounds; ++i) {
+        round.store(i, std::memory_order_release);
+        while (done.load() < (i + 1) * kThreads) {}
+    }
+    for (std::thread& t : ts) t.join();
+    CHECK_EQ(failed.load(), 0);
+    mem::shutdown();
+}

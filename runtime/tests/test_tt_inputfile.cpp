@@ -197,6 +197,9 @@ NXTEST(from_text_error_line_numbers) {
         {"# nxin 1\n0 0x0 0 0 0 0 0\n", 2},                   // 7 fields
         {"# nxin 1\n# c\n0 0x0 0 0 0 0 0 0 0\n", 3},          // 9 fields
         {"# nxin 1\n0 0x0 0 0 0 0 0 zz\n", 2},                // non-numeric mouse
+        {"# nxin 1\n0 0x0 0 0 0 0 nan 0\n", 2},              // no mouse movement: not a number
+        {"# nxin 1\n0 0x0 0 0 0 0 0 inf\n", 2},              // and endless
+        {"# nxin 1\n0 0x0 0 0 0 0 1e30 0\n", 2},             // more than an int holds
         {"# nxin 1\nx 0x0 0 0 0 0 0 0\n", 2},                 // non-numeric frame
         {"# nxin 1\n-1 0x0 0 0 0 0 0 0\n", 2},                // negative frame
         {"# nxin 1\n0 0 0 0 0 0 0 0\n", 2},                   // buttons without 0x

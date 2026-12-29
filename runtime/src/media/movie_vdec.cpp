@@ -62,6 +62,9 @@ bool serial_done(uint64_t serial);
 
 namespace nxrt::media {
 
+void media_film_set_video_pts(int64_t pts);   // video_codec.cpp: the sound may run up to a second ahead of this
+void media_film_reset_video_pts();
+
 namespace {
 std::atomic<bool> g_enabled{false};
 }
@@ -381,8 +384,8 @@ Dav1dContext* open_av1(Decoder& d, const std::vector<uint8_t>& config) {
 
 void worker_main(Decoder* d) {
     Dav1dContext* av1 = nullptr;
-    uint64_t gen = d->generation;
     std::unique_lock<std::mutex> lk(d->mu);
+    uint64_t gen = d->generation;
     for (;;) {
         const auto can_work = [&] { return d->stop || (!d->queue.empty() && d->decoded.size() < kAhead); };
         while (!can_work()) {
@@ -471,7 +474,7 @@ void write_props(::Ctx* c, const Decoder& d, uint64_t prop) {
     const Fns& f = fns();
     gcall(c, f.set_int32, prop, reinterpret_cast<uint64_t>("width"), static_cast<uint64_t>(d.w));
     gcall(c, f.set_int32, prop, reinterpret_cast<uint64_t>("height"), static_cast<uint64_t>(d.h));
-    gcall(c, f.set_size, prop, reinterpret_cast<uint64_t>("output-buf-size"), static_cast<uint64_t>(d.w) * d.h * 3 / 2);
+    gcall(c, f.set_size, prop, reinterpret_cast<uint64_t>("output-buf-size"), nv12_size(static_cast<uint32_t>(d.w), static_cast<uint32_t>(d.h)));
     gcall(c, f.set_size, prop, reinterpret_cast<uint64_t>("input-buf-size"), 0x400000);
     gcall(c, f.set_int32, prop, reinterpret_cast<uint64_t>("color-standard"), static_cast<uint64_t>(d.color[0]));
     gcall(c, f.set_int32, prop, reinterpret_cast<uint64_t>("color-range"), static_cast<uint64_t>(d.color[1]));
@@ -489,6 +492,11 @@ void vd_ctor(::Ctx* c) {   // (self)
 void retire(uint64_t self, Decoder* d) {
     if (d) {
         stop_worker(*d);
+        {
+            std::lock_guard<std::mutex> lk(g_reg_mu);
+            g_reg.erase(std::remove(g_reg.begin(), g_reg.end(), d), g_reg.end());
+            if (g_reg.empty()) media_film_reset_video_pts();   // the next film starts at 0
+        }
         std::lock_guard<std::mutex> lk(d->mu);
         d->queue.clear();
         d->decoded.clear();
@@ -716,6 +724,7 @@ void vd_acquire(::Ctx* c) {   // (self, VideoFrame** out)
     if (A(1)) wr64(A(1), f);
     if (f) {
         s_acquired++;
+        media_film_set_video_pts(static_cast<int64_t>(rd64(f + kVfTime)));
         if (g_log) NXLOG_I(kTag, "AcquireVideoFrame: %llx at %lld (luma %llu, chroma %llu bytes%s)", static_cast<unsigned long long>(f),
                            static_cast<long long>(rd64(f + kVfTime)), static_cast<unsigned long long>(rd64(f + kVfFilled)),
                            static_cast<unsigned long long>(rd64(f + kVfFilled + 8)), (rd32(f + kVfEos) & 0xff) ? ", end of stream" : "");
@@ -731,7 +740,10 @@ void vd_acquire_index(::Ctx* c) {   // (self, VideoFrame** out, int* index)
     const uint32_t r = d ? acquire(d, &f, &idx) : kResultNoFrame;
     if (A(1)) wr64(A(1), f);
     if (A(2)) std::memcpy(reinterpret_cast<void*>(A(2)), &idx, 4);
-    if (f) s_acquired++;
+    if (f) {
+        s_acquired++;
+        media_film_set_video_pts(static_cast<int64_t>(rd64(f + kVfTime)));
+    }
     RET(r);
 }
 
@@ -794,6 +806,7 @@ void vd_flush(::Ctx* c) {   // (self)
         d->free_.clear();
         for (auto it = d->frames.rbegin(); it != d->frames.rend(); ++it) d->free_.push_back(*it);
     }
+    media_film_reset_video_pts();   // a loop or a new stream starts again
     d->cv.notify_all();
     if (g_log) NXLOG_I(kTag, "VideoDecoder flushed");
     d->in_ready.signal();
@@ -975,11 +988,18 @@ void movie_tick() {
     const int64_t now = static_cast<int64_t>(GetTickCount64());
     for (Decoder* d : live) {
         if (!d) continue;
+        size_t n_frames, n_free, n_ready, n_decoded, n_pending, n_queue;   // as they were under the lock: the worker changes them
         {
             std::lock_guard<std::mutex> lk(d->mu);
             if (d->frames.empty()) continue;
             deliver(*d);
             if (!d->ready.empty()) handed = true;
+            n_frames = d->frames.size();
+            n_free = d->free_.size();
+            n_ready = d->ready.size();
+            n_decoded = d->decoded.size();
+            n_pending = d->pending_free.size();
+            n_queue = d->queue.size();
         }
         flush_signal(*d);   // outside the lock (see deliver)
         if (g_log) {
@@ -987,17 +1007,15 @@ void movie_tick() {
             const uint64_t t = ticks.fetch_add(1);
             if (t < 200 && (t % 20) == 0)
                 NXLOG_I(kTag, "tick %llu: frames %zu free %zu ready %zu decoded %zu pending %zu queue %zu, last call %lld ms ago",
-                        static_cast<unsigned long long>(t), d->frames.size(), d->free_.size(), d->ready.size(), d->decoded.size(),
-                        d->pending_free.size(), d->queue.size(),
+                        static_cast<unsigned long long>(t), n_frames, n_free, n_ready, n_decoded, n_pending, n_queue,
                         static_cast<long long>(d->last_call.load() ? GetTickCount64() - static_cast<uint64_t>(d->last_call.load()) : -1));
         }
-        const bool work = !d->queue.empty() || !d->decoded.empty();
+        const bool work = n_queue || n_decoded;
         if (work && d->last_call.load() && now - d->last_call.load() > 2000) {
             if (now - d->last_stall.load() > 5000) {
                 d->last_stall = now;
                 NXLOG_W(kTag, "no decoder call for %lld ms: queued %zu, decoded %zu, ready %zu, free %zu, held %zu",
-                        static_cast<long long>(now - d->last_call.load()), d->queue.size(), d->decoded.size(), d->ready.size(), d->free_.size(),
-                        d->pending_free.size());
+                        static_cast<long long>(now - d->last_call.load()), n_queue, n_decoded, n_ready, n_free, n_pending);
             }
         }
     }

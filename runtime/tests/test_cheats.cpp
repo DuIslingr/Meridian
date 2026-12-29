@@ -184,3 +184,36 @@ NXTEST(cheats_load_filters_code_patches_and_pending_rebuild) {
     CHECK_EQ(heap_mem.read<uint32_t>(0x20), 0x777u);
     nxrt::cheats::clear();
 }
+
+// The Else of a block inside a block that is skipped does not end the skipping.
+NXTEST(cheats_a_false_block_skips_the_else_of_an_inner_block) {
+    MemArena main_mem(0x4000);
+    MemArena heap_mem(0x4000);
+    REQUIRE(main_mem.base != nullptr);
+    REQUIRE(heap_mem.base != nullptr);
+    nxrt::cheats::RuntimeConfig cfg;
+    cfg.main_base = main_mem.addr();
+    cfg.heap_base = heap_mem.addr();
+    cfg.alias_base = heap_mem.addr();
+    cfg.main_text_end = 0x50;
+
+    nxrt::cheats::CheatProgram nested{
+        "M", "Nested",
+        {
+            0x14150000, 0x00000040, 0x00000001,             // If u32 [Heap+0x40] == 1 (it is 0)
+            0x14150000, 0x00000044, 0x00000001,             //   If u32 [Heap+0x44] == 1
+            0x04100000, 0x00000014, 0x000000AA,             //     Heap+0x14 = 0xAA
+            0x21000000,                                     //   Else
+            0x04100000, 0x00000018, 0x000000BB,             //     Heap+0x18 = 0xBB
+            0x20000000,                                     //   EndIf
+            0x04100000, 0x0000001C, 0x000000CC,             //   Heap+0x1C = 0xCC
+            0x21000000,                                     // Else
+            0x04100000, 0x00000020, 0x000000DD,             //   Heap+0x20 = 0xDD
+            0x20000000,                                     // EndIf
+        }};
+    nxrt::cheats::exec_program(nested, cfg, 0);
+    CHECK_EQ(heap_mem.read<uint32_t>(0x14), 0u);
+    CHECK_EQ(heap_mem.read<uint32_t>(0x18), 0u);
+    CHECK_EQ(heap_mem.read<uint32_t>(0x1C), 0u);
+    CHECK_EQ(heap_mem.read<uint32_t>(0x20), 0xDDu);
+}

@@ -52,14 +52,26 @@ int CUDAAPI on_sequence(void* ud, CUVIDEOFORMAT* fmt) {
     d->w = static_cast<int>(fmt->coded_width);
     d->h = static_cast<int>(fmt->coded_height);
     if (d->w <= 0 || d->h <= 0) { d->failed = true; return 0; }
+    const int coded_w = d->w, coded_h = d->h;
+    const auto& area = fmt->display_area;             // the coded size has padding rows (1080 lines are coded as 1088)
+    if (area.right > area.left && area.bottom > area.top) {
+        d->w = (area.right - area.left + 1) & ~1;
+        d->h = (area.bottom - area.top + 1) & ~1;
+    }
     if (d->dec) {
         d->cv->cuvidDestroyDecoder(d->dec);
         d->dec = nullptr;
     }
     const unsigned int num_surfaces = std::max<unsigned int>(fmt->min_num_decode_surfaces + 4u, 16u);
     CUVIDDECODECREATEINFO ci = {};
-    ci.ulWidth = ci.ulMaxWidth = ci.ulTargetWidth = d->w;
-    ci.ulHeight = ci.ulMaxHeight = ci.ulTargetHeight = d->h;
+    ci.ulWidth = ci.ulMaxWidth = coded_w;
+    ci.ulHeight = ci.ulMaxHeight = coded_h;
+    ci.ulTargetWidth = d->w;
+    ci.ulTargetHeight = d->h;
+    ci.display_area.left = static_cast<short>(area.left);
+    ci.display_area.top = static_cast<short>(area.top);
+    ci.display_area.right = static_cast<short>(area.right);
+    ci.display_area.bottom = static_cast<short>(area.bottom);
     ci.ulNumDecodeSurfaces = num_surfaces;
     ci.ulNumOutputSurfaces = 2;
     ci.CodecType = to_cuvid(d->codec);
@@ -90,7 +102,7 @@ int CUDAAPI on_display(void* ud, CUVIDPARSERDISPINFO* info) {
     pp.top_field_first = 1;
     unsigned int pitch = 0;
     CUdeviceptr dev = 0;
-    if (d->cv->cuvidMapVideoFrame(d->dec, info->picture_index, &dev, &pitch, &pp) != CUDA_SUCCESS) return 1;
+    if (d->cv->cuvidMapVideoFrame(d->dec, info->picture_index, &dev, &pitch, &pp) != CUDA_SUCCESS) { d->failed = true; return 0; }   // the CPU decoder takes over
     NvDecPicture pic;
     pic.w = d->w;
     pic.h = d->h;
@@ -114,7 +126,8 @@ int CUDAAPI on_display(void* ud, CUVIDPARSERDISPINFO* info) {
     CUcontext popped = nullptr;
     if (pushed) d->cu->cuCtxPopCurrent(&popped);
     d->cv->cuvidUnmapVideoFrame(d->dec, dev);
-    if (ok) d->out->push_back(std::move(pic));
+    if (!ok) { d->failed = true; return 0; }
+    d->out->push_back(std::move(pic));
     return 1;
 }
 

@@ -249,6 +249,12 @@ std::string ini_value(const std::string& value) {
     return quote ? "\"" + value + "\"" : value;
 }
 
+// Whether parse_line reads the value back as it is: there is no way to write a line break, or a quote inside quotes.
+bool ini_can_hold(const std::string& value) {
+    if (value.find_first_of("\r\n") != std::string::npos) return false;
+    return ini_value(value) == value || value.find('"') == std::string::npos;
+}
+
 // The ini as it is now, the base a write merges into. A file that is not there yet reads as empty; one that is there but cannot be read
 // (held by another program: antivirus, a sync tool, an editor) fails the write, or the rename below would replace every setting in it
 // with the one key written (outside review, Dec 2026).
@@ -283,6 +289,11 @@ bool config_write_keys(const char* section, const std::vector<std::pair<std::str
         if (err) *err = "no ini file in use";
         return false;
     }
+    for (const auto& [key, value] : kv)
+        if (!ini_can_hold(value)) {
+            if (err) *err = "an ini file cannot hold this value of " + key;
+            return false;
+        }
     static std::mutex file_mu;                       // two writes at once: the second must see what the first wrote
     std::lock_guard<std::mutex> file_lock(file_mu);
     std::string base;

@@ -561,7 +561,8 @@ size_t symbols_load_map(const char* map_path) {
         found = false;
     }
     if (!found && !explicit_path) {
-        // The exe's own ELF symbol tables have the names.
+        // The exe's own ELF symbol tables have the names. The guest names rename its lifted functions: load them first.
+        if (symbols_guest_count() == 0) symbols_load_guest_names(nullptr);
         char exe[4096];
         ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
         if (n > 0) {

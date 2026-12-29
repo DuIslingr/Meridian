@@ -244,6 +244,37 @@ NXTEST(adec_resignals_so_the_end_frame_is_not_stranded) {
     game::set_current(saved_info);
 }
 
+// The end marker of a sound track whose frames were all taken already: the empty end frame is announced, or the player waits for ever.
+NXTEST(adec_end_marker_with_empty_queues_signals_the_end_frame) {
+    const game::Info* saved_info = &game::info();
+    game::Info sw2 = *saved_info;
+    sw2.platform = game::Platform::Switch2;
+    sw2.movie_video_decoder = true;
+    game::set_current(&sw2);
+
+    if (!media::install_video_codec_hle()) { game::set_current(saved_info); nxtest::skip("built without a VP9 decoder"); return; }
+    CHECK(media::install_audio_decoder_hle());
+
+    alignas(16) uint8_t adec_obj[64]{}, af[0x40]{}, abuf[0x40]{}, packet[0x40]{};
+    const uint64_t self = reinterpret_cast<uint64_t>(adec_obj), frame = reinterpret_cast<uint64_t>(af), buf = reinterpret_cast<uint64_t>(abuf);
+    std::memcpy(af, &buf, 8);
+    const uint64_t frame_list[1] = {frame};
+    call_hle("_ZN5movie12AudioDecoder10InitializeEPvmN2nn5movie13MediaMimeTypeENS_24AudioDecoderOutputFormatENS_14AudioCodecModeE",
+             {self, 0, 0, 66, 2, 1});
+    call_hle("_ZN5movie12AudioDecoder18RegisterAudioFrameEPPNS_10AudioFrameEi", {self, reinterpret_cast<uint64_t>(frame_list), 1});
+    CHECK(!media::adec_test_take_output_signal(self));
+    call_hle("_ZN5movie12AudioDecoder11DecodeAsyncEPKN2nn5movie6BufferE", {self, reinterpret_cast<uint64_t>(packet)});
+    CHECK(media::adec_test_take_output_signal(self));
+    uint64_t got = 0;
+    int32_t rc_flag = -1;
+    call_hle("_ZN5movie12AudioDecoder17AcquireAudioFrameEPPNS_10AudioFrameEPi",
+             {self, reinterpret_cast<uint64_t>(&got), reinterpret_cast<uint64_t>(&rc_flag)});
+    CHECK_EQ(got, frame);
+    CHECK_EQ(af[0x10], 1);
+    call_hle("_ZN5movie12AudioDecoder8FinalizeEv", {self});
+    game::set_current(saved_info);
+}
+
 NXTEST(av1_delayed_frames_drain_on_eos) {
     const char* path = std::getenv("NXRT_TEST_AV1_PKTS");
     if (!path || !*path) {

@@ -159,6 +159,8 @@ std::string ini_merge(const std::string& base, const std::string& updates, const
             v.done = true;
         }
     };
+    // keys outside any section: at the top when the file has none yet, or they would end up in its last section
+    if (auto it = up.find(""); it != up.end() && !last_line.count("") && !replace.count("")) flush_missing(it->second);
     std::string sec;
     bool in_replace = false;
     for (size_t i = 0; i < lines.size(); ++i) {

@@ -77,10 +77,9 @@ bool init(const InitOptions& opt) {
         }
     }
     if (opt.crash_handler) crash_install();
-    bool ok = true;
     if (opt.memory_init && !mem::init()) {
         NXLOG_E("runtime", "address-space layout could not be reserved");
-        ok = false;
+        return false;             // nothing runs without it, and shutdown() would not stop the threads started below
     }
 #ifndef _WIN32
     NXLOG_I("runtime", "memory writes are found through %s", nxrt_write_watch_method());
@@ -128,8 +127,8 @@ bool init(const InitOptions& opt) {
     ft::start_from_config();    // frame trace ([prof] trace); a no-op when unset
     tt::init();                 // test tooling (deterministic mode, scripted runs, traces); a no-op unless a [test] key asks for it
     timestep::init();           // real-time frame step for the game ([time] section; the hooks do nothing until the lifted game calls them)
-    g_up = ok;
-    return ok;
+    g_up = true;
+    return true;
 }
 
 std::string summary() {
@@ -165,6 +164,7 @@ void shutdown() {
     NXLOG_I("runtime", "end-of-run summary:\n%s", summary().c_str());
     timestep::shutdown();
     tt::shutdown();
+    ft::stop();                 // the trace's last second, and its threads
     prof_sampler_stop();
     soak_stop();
     hitch_stop();

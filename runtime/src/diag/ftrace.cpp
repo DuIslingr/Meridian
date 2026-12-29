@@ -38,6 +38,7 @@ struct Ev {
     uint16_t zone;
     uint16_t thread;
     uint32_t arg;
+    uint32_t ready;    // set last: a claimed event is not filled yet
 };
 
 constexpr uint32_t kMaxThreads = 1024;
@@ -51,7 +52,6 @@ std::vector<std::string> g_zone_names;
 std::atomic<uint16_t> g_next_thread{0};
 std::string g_thread_names[kMaxThreads];
 uint32_t g_thread_tids[kMaxThreads];
-std::atomic<bool> g_thread_named[kMaxThreads];
 std::atomic<bool> g_stop{false};
 std::thread g_writer;
 FILE* g_file = nullptr;
@@ -68,15 +68,20 @@ uint64_t qpc_freq() {
 
 int thread_index() {
     if (t_index >= 0) return t_index;
-    const uint16_t i = g_next_thread.fetch_add(1);
+    const char* name = log_thread_name();
+    std::lock_guard<std::mutex> lk(g_mu);              // flush() reads the tid and the name as soon as the index is out
+    const uint16_t i = g_next_thread.load();
     if (i >= kMaxThreads) { t_index = static_cast<int>(kMaxThreads - 1); return t_index; }
     g_thread_tids[i] = GetCurrentThreadId();
+    g_thread_names[i] = name ? name : "";
+    g_next_thread.store(static_cast<uint16_t>(i + 1));
     t_index = i;
     return t_index;
 }
 
 // g_mu only while the names are copied: a second's events take tens of ms to write, and the render thread waits for g_mu in zone_id().
-void flush() {
+// Stops at an event that is still being filled (the next call goes on there); the last call leaves such events out.
+void flush(bool last = false) {
     std::lock_guard<std::mutex> file(g_file_mu);
     if (!g_file) return;
     size_t n = 0;
@@ -93,7 +98,11 @@ void flush() {
     }
     std::fwrite(names.data(), 1, names.size(), g_file);   // before the events, so the reader knows every id it meets
     for (; g_written < n; ++g_written) {
-        const Ev& e = g_ev[g_written];
+        Ev& e = g_ev[g_written];
+        if (!std::atomic_ref<uint32_t>(e.ready).load(std::memory_order_acquire)) {
+            if (last) continue;
+            break;
+        }
         std::fprintf(g_file, "%llu %u %u %u %u\n", static_cast<unsigned long long>(e.t0), e.dur, e.thread, e.zone, e.arg);
     }
     std::fflush(g_file);
@@ -125,16 +134,17 @@ uint16_t zone_id(const char* name) {
 
 void event(uint16_t zone, uint64_t t0, uint64_t t1, uint32_t arg) {
     if (!g_on.load(std::memory_order_relaxed)) return;
+    const int ti = thread_index();                      // before the claim: the flush writes a thread's name before its events
     const size_t i = g_n.fetch_add(1, std::memory_order_relaxed);
     if (i >= g_cap) return;
-    const int ti = thread_index();
-    if (!g_thread_named[ti].load(std::memory_order_relaxed)) {
-        const char* n = log_thread_name();
-        g_thread_names[ti] = n ? n : "";
-        g_thread_named[ti].store(true, std::memory_order_relaxed);
-    }
     const uint64_t d = t1 > t0 ? t1 - t0 : 0;
-    g_ev[i] = {t0, d > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(d), zone, static_cast<uint16_t>(ti), arg};
+    Ev& e = g_ev[i];
+    e.t0 = t0;
+    e.dur = d > 0xffffffffull ? 0xffffffffu : static_cast<uint32_t>(d);
+    e.zone = zone;
+    e.thread = static_cast<uint16_t>(ti);
+    e.arg = arg;
+    std::atomic_ref<uint32_t>(e.ready).store(1, std::memory_order_release);
 }
 
 void mark(const char* name, uint32_t arg) {
@@ -260,7 +270,7 @@ void stop() {
     g_stop.store(true);
     if (g_writer.joinable()) g_writer.join();
     if (g_sampler.joinable()) g_sampler.join();
-    flush();
+    flush(true);
     std::lock_guard<std::mutex> file(g_file_mu);
     if (g_file) { std::fclose(g_file); g_file = nullptr; }
 }

@@ -664,8 +664,8 @@ BOOL SetEnvironmentVariableW(const wchar_t* name, const wchar_t* value) {
     std::string key;
     for (const wchar_t* p = name; *p; ++p) key.push_back((char)*p);
     if (!value || !*value) return SetEnvironmentVariableA(key.c_str(), nullptr);
-    std::string v;
-    for (const wchar_t* p = value; *p; ++p) v.push_back((char)*p);
+    std::string v((size_t)WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr), '\0');   // with the end zero
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, v.data(), (int)v.size(), nullptr, nullptr);
     return SetEnvironmentVariableA(key.c_str(), v.c_str());
 }
 

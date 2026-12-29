@@ -751,6 +751,13 @@ NXTEST(probe_parses_in_and_out_files) {
     CHECK_EQ(sc.steps[0].text, std::string("a.txt b.txt"));
 }
 
+NXTEST(two_file_steps_split_on_any_blanks) {
+    Script sc;
+    REQUIRE(parse_ok("@probe a.txt   b.txt\n@peek a.txt\tb.txt\n@rays  a.txt \t b.txt  \n", sc));
+    REQUIRE(sc.steps.size() == 3);
+    for (const Step& s : sc.steps) CHECK_EQ(s.text, std::string("a.txt b.txt"));
+}
+
 NXTEST(poke_parses_one_file_and_probe_needs_two) {
     Script sc;
     REQUIRE(parse_ok("@poke a.txt\n", sc));

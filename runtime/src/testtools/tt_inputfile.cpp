@@ -2,6 +2,7 @@
 // Input trace file: text serialisation and recording logic. The format is documented in include/nxrt/tt_inputfile.h.
 #include "nxrt/tt_inputfile.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -87,6 +88,7 @@ bool parse_float(const std::string& s, float& out) {
     char* end = nullptr;
     float v = std::strtof(s.c_str(), &end);
     if (end != s.c_str() + s.size()) return false;
+    if (!std::isfinite(v) || std::fabs(v) > 1.0e9f) return false;   // it is cast to an int later
     out = v;
     return true;
 }

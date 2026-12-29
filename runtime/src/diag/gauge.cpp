@@ -355,7 +355,7 @@ void run(double interval_s, double t0) {
         const double now = (double)qpc() / qpc_freq();
         const uint64_t n = g_ring_n.load(std::memory_order_acquire);
         std::vector<double> dt;
-        const uint64_t first = (n > last_n + kRing) ? n - kRing : last_n;
+        const uint64_t first = (n > last_n + kRing - 1) ? n - (kRing - 1) : last_n;   // the frame before `first` is read too
         uint64_t prev = first > 0 ? g_ring[(first - 1) % kRing].load(std::memory_order_relaxed) : 0;
         for (uint64_t i = first; i < n; i++) {
             const uint64_t t = g_ring[i % kRing].load(std::memory_order_relaxed);

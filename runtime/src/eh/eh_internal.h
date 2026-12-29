@@ -19,6 +19,13 @@ struct CatchRec {
     volatile bool landed = false;  // set by the unwinder right before the longjmp
 };
 
-std::vector<CatchRec*>& catch_stack();   // thread_local; the top is the innermost activation
+// thread_local; the top is the innermost activation. A fiber takes its own along (core/fiber_hle.cpp), perhaps to another thread, so the
+// address must be looked up at every call.
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#else
+__declspec(noinline)
+#endif
+std::vector<CatchRec*>& catch_stack();
 
 }  // namespace nxrt::eh::detail

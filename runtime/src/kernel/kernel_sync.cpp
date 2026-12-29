@@ -309,6 +309,7 @@ void wake_thread(KThread& t, uint32_t result) {
 void thread_mark_exited(KThread& t) {
     Guard g;
     t.exited = true;
+    if (g_occ_on) occ_exit(t);
     for (KThread* w : g_sync_waiters) WakeConditionVariable(thread_cv(*w));
 }
 
@@ -348,8 +349,12 @@ std::string sync_wait_report() {
                     const uint64_t base = a - 0x20 + static_cast<uint64_t>(row) * 16;
                     char hex[3 * 16 + 1] = {};
                     char asc[17] = {};
+                    uint8_t bytes[16];
+                    SIZE_T got = 0;
+                    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(static_cast<uintptr_t>(base)), bytes, 16, &got) || got != 16)
+                        continue;       // the page before the key need not be there
                     for (int i = 0; i < 16; ++i) {
-                        const uint8_t byte = *reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(base + static_cast<uint64_t>(i)));
+                        const uint8_t byte = bytes[i];
                         std::snprintf(hex + i * 3, 4, "%02x ", byte);
                         asc[i] = byte >= 32 && byte < 127 ? static_cast<char>(byte) : '.';
                     }
@@ -494,6 +499,7 @@ void signal_system_event(uint64_t ev) {
 
 uint32_t signal_process_wide_key(uint64_t key, int32_t count) {
     if (key & 3) return kInvalidAddress;
+    if (no_word(key)) return kInvalidCurrentMemory;
     Guard g;
     int n = 0;
     while (count <= 0 || n < count) {

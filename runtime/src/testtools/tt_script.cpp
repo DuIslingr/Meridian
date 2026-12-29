@@ -508,7 +508,7 @@ bool parse_stmt(const std::string& body, const std::vector<std::string>& t, cons
     if (kw == "@probe") {
         if (n != 3) return usage(msg, "@probe <in-file> <out-file>");
         Step s = make(StepKind::Probe);
-        s.text = rest_after_first_word(body);
+        s.text = t[1] + " " + t[2];
         out.push_back(s);
         return true;
     }
@@ -524,7 +524,7 @@ bool parse_stmt(const std::string& body, const std::vector<std::string>& t, cons
     if (kw == "@peek") {
         if (n != 3) return usage(msg, "@peek <in-file> <out-file>");
         Step s = make(StepKind::Peek);
-        s.text = rest_after_first_word(body);
+        s.text = t[1] + " " + t[2];
         out.push_back(s);
         return true;
     }
@@ -532,7 +532,7 @@ bool parse_stmt(const std::string& body, const std::vector<std::string>& t, cons
     if (kw == "@rays") {
         if (n != 3) return usage(msg, "@rays <in-file> <out-file>");
         Step s = make(StepKind::Rays);
-        s.text = rest_after_first_word(body);
+        s.text = t[1] + " " + t[2];
         out.push_back(s);
         return true;
     }

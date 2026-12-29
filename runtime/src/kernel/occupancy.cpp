@@ -197,6 +197,12 @@ void install_occupancy() {
     NXLOG_I("kernel", "[kernel] occupancy: pool occupancy while main is blocked, logged every %lld s", static_cast<long long>(g_period_s));
 }
 
+void occ_exit(KThread& t) {
+    if (t.occ_group <= 0) return;
+    g_members[t.occ_group].fetch_sub(1, std::memory_order_relaxed);
+    t.occ_group = 0;
+}
+
 void occ_tag_main(KThread& t) {
     if (!g_occ_on || t.occ_group) return;
     t.occ_group = 1;

@@ -5,6 +5,7 @@
 // variables and the test thread checks them after join().
 #include "test_framework.h"
 
+#include "nxrt/dispatch.h"
 #include "nxrt/hooks.h"
 
 #include <atomic>
@@ -371,4 +372,24 @@ NXTEST(hook_can_remove_itself) {
     CHECK_EQ(nx_hook_entry(&c, kAddr), 0);
     CHECK_EQ(s.calls, 1);
     nxrt::hooks_clear();
+}
+
+namespace {
+int g_ran = 0;
+void guest_old(::Ctx*) { g_ran = 1; }
+void guest_new(::Ctx*) { g_ran = 2; }
+}  // namespace
+
+// A function registered in the place of another is found by its host address at once (names in crash reports and thread dumps).
+NXTEST(guest_function_of_follows_a_replacement) {
+    nxrt::fn_clear();
+    nxrt::fn_register(kAddrA, guest_old);
+    CHECK_EQ(nxrt::guest_function_of(reinterpret_cast<uint64_t>(&guest_old)), kAddrA);
+    nxrt::fn_register(kAddrB, guest_new);
+    CHECK_EQ(nxrt::guest_function_of(reinterpret_cast<uint64_t>(&guest_new)), kAddrB);
+    nxrt::fn_register(kAddrA, guest_new);
+    nxrt::fn_register(kAddrB, guest_old);
+    CHECK_EQ(nxrt::guest_function_of(reinterpret_cast<uint64_t>(&guest_old)), kAddrB);
+    CHECK_EQ(nxrt::guest_function_of(reinterpret_cast<uint64_t>(&guest_new)), kAddrA);
+    nxrt::fn_clear();
 }

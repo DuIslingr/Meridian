@@ -187,7 +187,9 @@ bool pointer_can_catch(uint64_t catch_ti, uint64_t thrown_ti, uint64_t* adjusted
 bool member_pointer_can_catch(uint64_t catch_ti, uint64_t thrown_ti, uint64_t* adjusted) {
     static const uint64_t null_rep[2] = {0, 0};
     if (ti_kind(thrown_ti) == TiKind::Fundamental && is_named(thrown_ti, "Dn")) {
-        *adjusted = reinterpret_cast<uint64_t>(&null_rep[0]);
+        static const uint64_t null_data = ~0ull;            // a null pointer to a data member is -1: 0 is the first member
+        const bool function = ti_kind(rd64(catch_ti + kOffPbasePointee)) == TiKind::Function;
+        *adjusted = reinterpret_cast<uint64_t>(function ? &null_rep[0] : &null_data);
         return true;
     }
     if (ti_equal(catch_ti, thrown_ti)) return true;

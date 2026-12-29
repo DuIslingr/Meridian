@@ -299,11 +299,13 @@ LONG CALLBACK on_fault(EXCEPTION_POINTERS* ep) {
         const DWORD pr = page_protect(addr) & 0xff;
         if (pr == PAGE_READONLY || pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READ || pr == PAGE_EXECUTE_READWRITE) {
             bool in_region = false;
+            g_busy.fetch_add(1, std::memory_order_seq_cst);     // region_destroy waits for this before it frees one
             const int hi0 = g_hi.load(std::memory_order_seq_cst);
             for (int i = 0; i < hi0 && !in_region; ++i) {
                 Region* r = g_slots[i].load(std::memory_order_seq_cst);
                 in_region = r && addr >= r->base && addr < r->base + r->npages * kPage;
             }
+            g_busy.fetch_sub(1, std::memory_order_seq_cst);
             if (in_region) return EXCEPTION_CONTINUE_EXECUTION;
         }
         if (pr == PAGE_NOACCESS && guarded_at(addr)) {    // dropped and guarded again since the check above

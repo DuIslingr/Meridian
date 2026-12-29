@@ -379,7 +379,15 @@ LONG CALLBACK heap_fault(EXCEPTION_POINTERS* ep) {
     const uint64_t hi = g_guest_hi.load(std::memory_order_acquire);
     if (!hi || a < kHeapBase || a >= kHeapBase + hi) return EXCEPTION_CONTINUE_SEARCH;
     const uint64_t page = (a - kHeapBase) / kPage;
-    if (real_test(page)) return EXCEPTION_CONTINUE_SEARCH;   // committed already: this is a genuine fault
+    if (real_test(page)) {
+        if (!g_eager_bytes) return EXCEPTION_CONTINUE_SEARCH;   // committed already: this is a genuine fault
+        // Unless another thread committed the page since the access: then the protection allows it now.
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(a), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return EXCEPTION_CONTINUE_SEARCH;
+        const ULONG_PTR kind = rec->ExceptionInformation[0];    // 0 read, 1 write
+        const bool allowed = (mbi.Protect == PAGE_READWRITE && kind <= 1) || (mbi.Protect == PAGE_READONLY && kind == 0);
+        return allowed ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    }
     // Commit the 64 KiB chunk that holds the page, but ONLY the pages of it that are still reserved: MEM_COMMIT with
     // PAGE_READWRITE also resets the protection of pages that are already committed, which would silently widen a page the guest
     // made read-only or no-access (Monolith's allocator uses exactly that). commit_pages_locked skips committed pages.
@@ -913,8 +921,6 @@ bool heap_commit(uint64_t offset, uint64_t size) {
     }
     const uint64_t start = offset & ~(kPage - 1);
     const uint64_t end = align_up(offset + size, kPage);
-    // The guest's grant is recorded first: from here on a first touch commits the page (heap_fault), and the paths that need real
-    // pages commit them themselves (heap_touch_locked). The guest view (g_heap_cls = 3, bit set) is the granted range either way.
     // A page that was decommitted keeps its host pages charged - a section view cannot give them back - so it is still
     // real_test() and commit_pages_locked() skips it. That left it PAGE_NOACCESS for ever: the guest re-granted the
     // range, heap_committed()/is_mapped() said it was fine, and the first write faulted. Restore the protection first,
@@ -939,14 +945,6 @@ bool heap_commit(uint64_t offset, uint64_t size) {
             p = q;
         }
     }
-    for (uint64_t p = start / kPage; p < end / kPage; p++) {
-        if (!bit_test(p)) {
-            bit_set(p);
-            g_committed += kPage;
-        }
-        g_heap_cls[p] = 3;
-    }
-    if (end > g_guest_hi.load(std::memory_order_relaxed)) g_guest_hi.store(end, std::memory_order_release);
     // Eager part: [memory] heap_commit_mb, so start-up and the first pools never take a fault. 0 = commit everything.
     uint64_t eager_end = end;
     if (g_eager_bytes) eager_end = std::min(end, std::max<uint64_t>(g_eager_bytes, kAllocGranularity));
@@ -962,6 +960,17 @@ bool heap_commit(uint64_t offset, uint64_t size) {
             return false;
         }
     }
+    // The guest's grant is recorded when the host has given its part, so a refusal leaves the heap as it was. From here on a first touch
+    // commits the page (heap_fault), and the paths that need real pages commit them themselves (heap_touch_locked). The guest view
+    // (g_heap_cls = 3, bit set) is the granted range either way.
+    for (uint64_t p = start / kPage; p < end / kPage; p++) {
+        if (!bit_test(p)) {
+            bit_set(p);
+            g_committed += kPage;
+        }
+        g_heap_cls[p] = 3;
+    }
+    if (end > g_guest_hi.load(std::memory_order_relaxed)) g_guest_hi.store(end, std::memory_order_release);
     g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
     return true;
 }
@@ -980,15 +989,24 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
     // (as in smo-recomp's SetMemoryHeapSize), and the alias views still show the section's contents.
     const uint64_t start = offset & ~(kPage - 1);
     const uint64_t end = align_up(offset + size, kPage);
-    if (end >= g_guest_hi.load(std::memory_order_relaxed)) g_guest_hi.store(start, std::memory_order_release);   // the grant shrinks with the heap
+    const uint64_t hi_was = g_guest_hi.load(std::memory_order_relaxed);
+    if (end >= hi_was) g_guest_hi.store(start, std::memory_order_release);   // the grant shrinks with the heap (first: no page is committed on touch any more)
     const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + start), end - start);
     for (uint64_t p = start / kPage; p < end / kPage;) {
-        if (!bit_test(p) || !real_test(p)) {   // never granted, or granted but never committed: already inaccessible
+        if (!bit_test(p)) {   // never granted
+            p++;
+            continue;
+        }
+        if (!real_test(p)) {  // granted but never touched: there is nothing to protect, only the grant goes
+            bit_clear(p);
+            g_committed -= kPage;
+            g_heap_cls[p] = 0;
+            g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
             p++;
             continue;
         }
         uint64_t run = p;
-        while (run < end / kPage && bit_test(run)) run++;
+        while (run < end / kPage && bit_test(run) && real_test(run)) run++;
         DWORD old = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(kHeapBase + p * kPage), static_cast<SIZE_T>((run - p) * kPage),
                             PAGE_NOACCESS, &old)) {
@@ -996,6 +1014,7 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
             NXLOG_E(kTag, "heap_decommit [%llx, +%llx): VirtualProtect failed, error %lu",
                     static_cast<unsigned long long>(p * kPage), static_cast<unsigned long long>((run - p) * kPage),
                     static_cast<unsigned long>(e));
+            g_guest_hi.store(hi_was, std::memory_order_release);
             return false;
         }
         for (uint64_t q = p; q < run; q++) {

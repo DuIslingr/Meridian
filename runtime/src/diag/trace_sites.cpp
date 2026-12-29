@@ -4,6 +4,13 @@
 // then on every power-of-two hit (with the hit number), so a site that keeps running stays visible. [diag] trace_peek (NXRT_DIAG_TRACE_PEEK)
 // = "x1+0x30,x0+0x18,sp+0x10" adds the 64-bit words at those register-relative addresses to every line. The lifter emits a site only where main.sites asks for
 // one (`midhook <addr>`), so list the same addresses there and re-lift. Answers "which branch did the game take" without a debugger.
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include "nxrt/win_compat.h"
+#endif
+
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -43,22 +50,24 @@ std::vector<std::pair<int, int64_t>>& peeks() {
 }
 
 int trace_site(::Ctx* c, uint64_t addr, void* user) {
-    auto* n = static_cast<unsigned*>(user);
+    auto* n = static_cast<std::atomic<unsigned>*>(user);
     static const unsigned limit = static_cast<unsigned>(config_get_int("diag", "trace_limit", 50));
-    const unsigned hit = ++*n;
+    const unsigned hit = n->fetch_add(1, std::memory_order_relaxed) + 1;
+    if (hit > limit && (hit & (hit - 1)) != 0) return 0;
     // [x0], the first word x0 points at (a vtable when x0 is an object), when x0 looks like a guest address
-    const uint64_t x0 = c->x[0];
-    const uint64_t m0 = (x0 >= 0x7000000000ull && x0 < 0x8000000000ull && (x0 & 7) == 0) ? *reinterpret_cast<const uint64_t*>(x0) : 0;
     auto peek = [](uint64_t a) -> uint64_t {
-        return (a >= 0x7000000000ull && a < 0x8000000000ull && (a & 7) == 0) ? *reinterpret_cast<const uint64_t*>(a) : 0;
+        uint64_t v = 0;
+        SIZE_T got = 0;
+        if (a < 0x7000000000ull || a >= 0x8000000000ull || (a & 7) != 0) return 0;
+        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(a), &v, 8, &got) && got == 8 ? v : 0;   // no fault if it is not mapped
     };
+    const uint64_t m0 = peek(c->x[0]);
     const uint64_t x0_38 = peek(c->x[0] + 0x38);
     const uint64_t x20a = peek(c->x[20]), x20b = peek(c->x[20] + 8), x20c = peek(c->x[20] + 16);
-    if (hit <= limit || (hit & (hit - 1)) == 0)
-        NXLOG_I("trace", "site %llx #%u: x0 %llx [x0] %llx [x0+38] %llx x1 %llx x2 %llx x3 %llx x19 %llx x20 %llx [x20] %llx %llx %llx lr %llx sp %llx", (unsigned long long)addr, hit,
+    NXLOG_I("trace", "site %llx #%u: x0 %llx [x0] %llx [x0+38] %llx x1 %llx x2 %llx x3 %llx x19 %llx x20 %llx [x20] %llx %llx %llx lr %llx sp %llx", (unsigned long long)addr, hit,
                 (unsigned long long)c->x[0], (unsigned long long)m0, (unsigned long long)x0_38, (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[3],
                 (unsigned long long)c->x[19], (unsigned long long)c->x[20], (unsigned long long)x20a, (unsigned long long)x20b, (unsigned long long)x20c, (unsigned long long)c->x[30], (unsigned long long)c->x[31]);
-    if ((hit <= limit || (hit & (hit - 1)) == 0) && !peeks().empty()) {
+    if (!peeks().empty()) {
         std::string line;
         char buf[64];
         for (const auto& [reg, off] : peeks()) {
@@ -81,7 +90,7 @@ void trace_sites_install() {
         if (j == std::string::npos) j = list.size();
         if (j > i) {
             const uint64_t a = std::strtoull(list.substr(i, j - i).c_str(), nullptr, 0);
-            if (a) { hook_add_mid(a, trace_site, new unsigned(0)); ++n; }
+            if (a) { hook_add_mid(a, trace_site, new std::atomic<unsigned>(0)); ++n; }
         }
         i = j + 1;
     }

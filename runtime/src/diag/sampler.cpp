@@ -92,7 +92,9 @@ void loop() {
     auto last_flush = std::chrono::steady_clock::now();
     std::vector<Sample> batch;
     while (!s.stop.load()) {
-        std::this_thread::sleep_until(next);
+        for (auto now = std::chrono::steady_clock::now(); now < next && !s.stop.load(); now = std::chrono::steady_clock::now())
+            std::this_thread::sleep_until(std::min(next, now + std::chrono::milliseconds(100)));   // a low rate must not hold up the stop
+        if (s.stop.load()) break;
         next += period;
         if (next < std::chrono::steady_clock::now()) next = std::chrono::steady_clock::now() + period;   // do not catch up after a stall
         std::vector<ThreadRecord> recs = diag_threads_dup();   // private handles: a thread unregistering mid-sample cannot close ours

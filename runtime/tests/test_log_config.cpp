@@ -560,6 +560,46 @@ NXTEST(config_write_keys_all_or_nothing) {
     config_clear();
 }
 
+// A value the parser would read back as something else is refused, and the file stays as it was.
+NXTEST(config_write_keys_refuses_what_an_ini_cannot_hold) {
+    const std::string p = temp_path("cfgq");
+    REQUIRE(!p.empty());
+    clear_env();
+    const std::string original = "[a]\nk = 1\n";
+    std::FILE* f = std::fopen(p.c_str(), "wb");
+    REQUIRE(f != nullptr);
+    std::fputs(original.c_str(), f);
+    std::fclose(f);
+    REQUIRE(config_load_file(p.c_str()));
+    for (const char* bad : {"one\ntwo", "one\r", " say \"hi\" ; now"}) {
+        std::string err;
+        CHECK(!config_write_keys("a", {{"k", bad}}, &err));
+        CHECK(!err.empty());
+        CHECK(read_file(p) == original);
+    }
+    CHECK(config_get_int("a", "k", 0) == 1);
+    for (const char* good : {" blanks ", "a ; b # c", "plain"}) {
+        std::string err;
+        CHECK_MSG(config_write_keys("a", {{"k", good}}, &err), err);
+        config_clear();
+        CHECK(config_load_file(p.c_str()));
+        CHECK_EQ(config_get_str("a", "k", ""), std::string(good));
+    }
+    std::remove(p.c_str());
+    config_clear();
+}
+
+// A key of no section goes above the first one: at the end it would belong to the last.
+NXTEST(ini_merge_puts_a_new_sectionless_key_at_the_top) {
+    const std::string out = ini_merge("[a]\nk = 1\n", "loose = 2\n[a]\nk = 3\n");
+    config_clear();
+    config_load_string(out.c_str());
+    CHECK_EQ(config_get_int("", "loose", 0), 2);
+    CHECK_EQ(config_get_int("a", "k", 0), 3);
+    CHECK_EQ(config_get_int("a", "loose", 0), 0);
+    config_clear();
+}
+
 NXTEST(config_log_effective_lines) {
     quiet_init(LogLevel::Info);
     config_load_string("[diag]\nwatchdog_seconds = 10\n");
