@@ -19,6 +19,7 @@
 #include "nxrt/ipc.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "../core/guest_word.h"
 
 namespace nxrt::ipc {
 namespace detail {
@@ -108,6 +109,26 @@ std::vector<uint8_t> sfco(uint32_t result) {   // CmifOutHeader: 'SFCO', version
     push_raw(v, result);
     push_raw<uint32_t>(v, 0);
     return v;
+}
+
+// The console's kernel refuses a message with a buffer that is not there; a handler that read one would end the program. The first bad one,
+// or null.
+const Buffer* bad_buffer(const Request& req) {
+    for (const auto* list : {&req.a, &req.b, &req.w, &req.x, &req.c})
+        for (const Buffer& b : *list) {
+            if (!b.size) continue;
+            uint32_t v = 0;         // its first and last page are read: that also counts for memory that comes back or is made on first use
+            if (b.addr < 0x10000 || b.addr + b.size < b.addr || !guest_word::load32(b.addr & ~3ull, &v) ||
+                !guest_word::load32((b.addr + b.size - 1) & ~3ull, &v))
+                return &b;
+        }
+    return nullptr;
+}
+
+uint32_t refuse_buffer(const std::shared_ptr<Service>& svc, const Request& req, const Buffer& b) {
+    NXLOG_E("ipc", "%s command %u refused: its buffer 0x%llx (%llu bytes) is not mapped", svc ? svc->name().c_str() : "?", req.cmd,
+            static_cast<unsigned long long>(b.addr), static_cast<unsigned long long>(b.size));
+    return kernel::kInvalidCurrentMemory;
 }
 
 // Guest buffers the request describes, as the handler sees them.
@@ -490,6 +511,7 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
         req.in = m.raw.data();
         req.in_size = m.raw.size();
         fill_request_buffers(m, req);
+        if (const Buffer* b = bad_buffer(req)) return refuse_buffer(s->svc, req, *b);
         for (uint32_t h : m.move) {
             auto ks = kernel::handle_as<KSession>(h);
             req.in_services.push_back(ks ? ks->svc : nullptr);
@@ -552,6 +574,7 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
         req.ctx = c;
         req.msg_type = m.type;
         fill_request_buffers(m, req);
+        if (const Buffer* b = bad_buffer(req)) return refuse_buffer(s->svc, req, *b);
         {
             std::lock_guard<std::recursive_mutex> lk(mu());
             for (size_t i = 0; i < n_obj; ++i) {
@@ -601,6 +624,7 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
     req.in = m.raw.data() + kHeaderBytes;
     req.in_size = m.raw.size() - kHeaderBytes;
     fill_request_buffers(m, req);
+    if (const Buffer* b = bad_buffer(req)) return refuse_buffer(s->svc, req, *b);
     for (uint32_t h : m.move) {
         auto ks = kernel::handle_as<KSession>(h);
         req.in_services.push_back(ks ? ks->svc : nullptr);

@@ -651,13 +651,13 @@ static const std::vector<uint32_t>& aoc_indices() {
     return cached_idx;
 }
 
-static int32_t aoc_list(Request& req, size_t n) {
+// Up to `max` indices from the `first` on. 0 at the end: a game that reads the list in pages stops there.
+static int32_t aoc_list(Request& req, int32_t first, int32_t max) {
     const std::vector<uint32_t>& idx = aoc_indices();
     const ipc::Buffer b = req.out_buf(0);
-    const size_t room = static_cast<size_t>(b.size) / 4;
-    const size_t want = n ? (std::min)(n, room) : room;
-    const size_t count = (std::min)(idx.size(), want);
-    if (count) buf_write(b, idx.data(), count * 4);
+    if (first < 0 || max <= 0 || static_cast<size_t>(first) >= idx.size()) return 0;
+    const size_t count = (std::min)({idx.size() - static_cast<size_t>(first), static_cast<size_t>(max), static_cast<size_t>(b.size) / 4});
+    if (count) buf_write(b, idx.data() + first, count * 4);
     return static_cast<int32_t>(count);
 }
 
@@ -673,7 +673,7 @@ std::shared_ptr<Service> make_aoc() {
         });
         s.add_cmd(1, "ListAddOnContentByApplicationId", [](Request& req, Response& rsp) -> uint32_t {
             const bool ours = req.arg<uint64_t>(8) == profile().program_id;
-            const int32_t n = ours ? aoc_list(req, 0) : 0;
+            const int32_t n = ours ? aoc_list(req, req.arg<int32_t>(0), req.arg<int32_t>(4)) : 0;
             NXLOG_I("aoc", "ListAddOnContentByApplicationId(0x%016llX, offset %u) -> %d",
                     static_cast<unsigned long long>(req.arg<uint64_t>(8)), req.arg<uint32_t>(0), n);
             rsp.push<int32_t>(n);
@@ -686,8 +686,8 @@ std::shared_ptr<Service> make_aoc() {
             return 0;
         });
         s.add_cmd(3, "ListAddOnContent", [](Request& req, Response& rsp) -> uint32_t {
-            const int32_t n = aoc_list(req, req.arg<uint32_t>(0));
-            NXLOG_I("aoc", "ListAddOnContent(offset %u) -> %d", req.arg<uint32_t>(0), n);
+            const int32_t n = aoc_list(req, req.arg<int32_t>(0), req.arg<int32_t>(4));
+            NXLOG_I("aoc", "ListAddOnContent(offset %d, count %d) -> %d", req.arg<int32_t>(0), req.arg<int32_t>(4), n);
             rsp.push<int32_t>(n);
             return 0;
         });

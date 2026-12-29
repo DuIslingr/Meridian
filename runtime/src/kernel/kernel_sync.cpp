@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "kernel_internal.h"
+#include "../core/guest_word.h"
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
@@ -48,10 +49,12 @@ struct Guard {
 
 void remove_from(std::vector<KThread*>& v, KThread* t) { v.erase(std::remove(v.begin(), v.end(), t), v.end()); }
 
-uint32_t load32(uint64_t a) { return __atomic_load_n(reinterpret_cast<uint32_t*>(a), __ATOMIC_SEQ_CST); }
-void store32(uint64_t a, uint32_t v) { __atomic_store_n(reinterpret_cast<uint32_t*>(a), v, __ATOMIC_SEQ_CST); }
-bool cas32(uint64_t a, uint32_t expected, uint32_t v) {
-    return __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(a), &expected, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+using guest_word::Cas;
+using guest_word::cas32;
+using guest_word::store32;
+uint32_t word_or_0(uint64_t a) {        // for reports
+    uint32_t v = 0;
+    return a && guest_word::load32(a, &v) ? v : 0;
 }
 
 // The calling guest thread, or a per-host-thread stand-in (tests and host threads that call kernel functions directly).
@@ -69,19 +72,18 @@ KThread* pick_best(std::vector<KThread*>& v, uint64_t KThread::*field, uint64_t 
     return best;
 }
 
-// Hands the mutex word at addr to its best waiter (or clears it). g_k held.
-void unlock_mutex(uint64_t addr) {
+// Hands the mutex word at addr to its best waiter (or clears it). False: the word is not there any more; a waiter gets that as its answer
+// too. g_k held.
+bool unlock_mutex(uint64_t addr) {
     KThread* next = pick_best(g_mutex_waiters, &KThread::wait_mutex, addr);
-    if (!next) {
-        store32(addr, 0);
-        return;
-    }
+    if (!next) return store32(addr, 0);
     int more = 0;
     for (KThread* t : g_mutex_waiters)
         if (t != next && t->wait_mutex == addr) more++;
     remove_from(g_mutex_waiters, next);
-    store32(addr, next->wait_tag | (more ? kHandleWaitMask : 0));
-    wake_thread(*next);
+    const bool there = store32(addr, next->wait_tag | (more ? kHandleWaitMask : 0));
+    wake_thread(*next, there ? kOk : kInvalidCurrentMemory);
+    return there;
 }
 
 // Monotonic nanoseconds from the registered console's tick frequency, split so the multiplication cannot overflow.
@@ -89,6 +91,12 @@ int64_t now_ns() {
     const uint64_t t = system_tick();
     const uint64_t hz = tick_hz();
     return static_cast<int64_t>((t / hz) * 1000000000ull + (t % hz) * 1000000000ull / hz);
+}
+
+// When a wait that starts now ends. "For ever" is often written as the largest number there is, which must not wrap into the past.
+int64_t deadline(int64_t timeout_ns) {
+    const int64_t now = now_ns();
+    return timeout_ns > INT64_MAX - now ? INT64_MAX : now + timeout_ns;
 }
 
 // set_blocked_hook: the host thread that runs a hook while it is blocked in a kernel wait, and the hook.
@@ -234,12 +242,22 @@ uint32_t set_paused(KThread& t, bool pause) {
         WakeAllConditionVariable(thread_cv(t));
         return kOk;
     }
-    const int64_t until = now_ns() + 20'000'000;
+    // Inside a call into the runtime it does not move its registers, so 20 ms are enough there; in the game's own code it gets longer.
+    const int64_t start = now_ns();
+    bool moving = false;
     ++t.pauser;
     while (t.paused.load(std::memory_order_relaxed) && !t.parked && !t.blocked && !t.exited) {
-        const int64_t rem = until - now_ns();
+        const ::Ctx* ctx = t.active_ctx.load(std::memory_order_acquire);
+        moving = ctx && !ctx->in_import;
+        const int64_t rem = start + (moving ? 500'000'000 : 20'000'000) - now_ns();
         if (rem <= 0) break;
         sleep_cv(t, std::min<int64_t>(rem, 1'000'000));
+    }
+    if (moving && !t.parked && !t.blocked && !t.exited && t.paused.load(std::memory_order_relaxed)) {
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 20)
+            NXLOG_W("sched", "%s was paused but still runs: it has made no system call for 500 ms, and its registers are read while they change",
+                    t.name.c_str());
     }
     --t.pauser;
     return kOk;
@@ -247,7 +265,7 @@ uint32_t set_paused(KThread& t, bool pause) {
 
 // Waits (g_k held, released while sleeping) until t.wake or the timeout; false on timeout.
 bool block_on_wake(KThread& t, int64_t timeout_ns, int kind) {
-    const int64_t until = timeout_ns < 0 ? 0 : now_ns() + timeout_ns;
+    const int64_t until = timeout_ns < 0 ? 0 : deadline(timeout_ns);
     if (t.wake) return true;
     const WaitTuning& wt = wait_tuning();
     auto* stats = g_stats.load(std::memory_order_relaxed);
@@ -337,8 +355,8 @@ std::string sync_wait_report() {
             const uint64_t a = t->*field;
             // For a condition-variable wait the mutex word says who holds it (the owner's tag): that is the other half of the deadlock.
             std::snprintf(b, sizeof b, "  %-18s %s (guest %llu) address 0x%llx value 0x%08x tag 0x%x wake %d mutex 0x%llx = 0x%08x\n", kind,
-                          t->name.c_str(), static_cast<unsigned long long>(t->id), static_cast<unsigned long long>(a), a ? load32(a) : 0u, t->wait_tag,
-                          t->wake ? 1 : 0, static_cast<unsigned long long>(t->wait_mutex), t->wait_mutex ? load32(t->wait_mutex) : 0u);
+                          t->name.c_str(), static_cast<unsigned long long>(t->id), static_cast<unsigned long long>(a), word_or_0(a), t->wait_tag,
+                          t->wake ? 1 : 0, static_cast<unsigned long long>(t->wait_mutex), word_or_0(t->wait_mutex));
             out += b;
             // What the waiter is parked on: a SystemEvent has its type byte at +0x28 and its key at +0x20, so 0x60 bytes from
             // the key - 0x20 show the handle and any vtable the object carries (a name is not enough: this game waits on objects
@@ -382,15 +400,19 @@ uint32_t arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) {
     const WaitTuning& wt = wait_tuning();
     if (wt.lock_spin) {
         const int64_t end = qpc_now() + wt.lock_spin;
-        for (uint32_t i = 0; load32(addr) == (owner | kHandleWaitMask); i++) {
+        uint32_t v = 0;
+        for (uint32_t i = 0; guest_word::load32(addr, &v) && v == (owner | kHandleWaitMask); i++) {
             if ((i & 15) == 15 && qpc_now() >= end) break;
             YieldProcessor();
         }
     }
     Guard g;
     KThread& me = self();
-    if (load32(addr) != (owner | kHandleWaitMask)) return kOk;      // the owner already released it: the caller retries in guest code
+    uint32_t word = 0;
+    if (!guest_word::load32(addr, &word)) return kInvalidCurrentMemory;
+    if (word != (owner | kHandleWaitMask)) return kOk;      // the owner already released it: the caller retries in guest code
     me.wake = false;
+    me.wait_result = 0;
     me.wait_mutex = addr;
     me.wait_tag = tag;
     g_mutex_waiters.push_back(&me);
@@ -402,8 +424,7 @@ uint32_t arbitrate_unlock(uint64_t addr) {
     if (addr & 3) return kInvalidAddress;
     if (no_word(addr)) return kInvalidCurrentMemory;
     Guard g;
-    unlock_mutex(addr);
-    return kOk;
+    return unlock_mutex(addr) ? kOk : kInvalidCurrentMemory;
 }
 
 uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout_ns) {
@@ -420,9 +441,12 @@ uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64
     me.wait_key = key;
     me.wait_tag = tag;
     me.wait_result = 0;
+    if (!store32(key, 1)) return kInvalidCurrentMemory;
     g_cv_waiters.push_back(&me);
-    store32(key, 1);
-    unlock_mutex(mutex);
+    if (!unlock_mutex(mutex)) {
+        remove_from(g_cv_waiters, &me);
+        return kInvalidCurrentMemory;
+    }
     if (timeout_ns == 0 || !block_on_wake(me, timeout_ns, 2)) {
         // Timed out (not handed the mutex): leave the condition variable or the mutex queue a signal moved us to, return without
         // the mutex (the SDK re-locks it itself: TimedWait -> InternalCriticalSection::Enter).
@@ -491,8 +515,7 @@ void signal_system_event(uint64_t ev) {
     if (h) {
         auto k = handle_as<KEvent>(h);
         if (k) {
-            k->state->signaled = true;
-            notify_waitable_changed();
+            signal_event(*k->state);
         }
     }
 }
@@ -509,19 +532,18 @@ uint32_t signal_process_wide_key(uint64_t key, int32_t count) {
         n++;
         // Try to give it the mutex right away.
         for (;;) {
-            uint32_t v = load32(t->wait_mutex);
-            if (v == 0) {
-                if (!cas32(t->wait_mutex, 0, t->wait_tag)) continue;
-                wake_thread(*t);
-                break;
-            }
-            if (!(v & kHandleWaitMask) && !cas32(t->wait_mutex, v, v | kHandleWaitMask)) continue;
-            g_mutex_waiters.push_back(t);
+            uint32_t v = 0;
+            Cas done = guest_word::load32(t->wait_mutex, &v) ? Cas::Done : Cas::Gone;
+            if (done == Cas::Done && (v == 0 || !(v & kHandleWaitMask))) done = cas32(t->wait_mutex, v, v == 0 ? t->wait_tag : v | kHandleWaitMask);
+            if (done == Cas::Other) continue;
+            if (done == Cas::Gone) wake_thread(*t, kInvalidCurrentMemory);     // the mutex's page has gone since: the waiter gets the error
+            else if (v == 0) wake_thread(*t);
+            else g_mutex_waiters.push_back(t);
             break;
         }
     }
     bool others = std::any_of(g_cv_waiters.begin(), g_cv_waiters.end(), [&](KThread* t) { return t->wait_key == key; });
-    if (!others) store32(key, 0);
+    if (!others && !store32(key, 0)) return kInvalidCurrentMemory;
     return kOk;
 }
 
@@ -533,7 +555,10 @@ uint32_t wait_for_address(uint64_t addr, uint32_t type, int64_t value64, int64_t
     wait_tuning();
     Guard g;
     KThread& me = self();
-    int32_t cur = static_cast<int32_t>(load32(addr));
+    uint32_t word = 0;
+    uint64_t word64 = 0;
+    if (type == 3 ? !guest_word::load64(addr, &word64) : !guest_word::load32(addr, &word)) return kInvalidCurrentMemory;
+    int32_t cur = static_cast<int32_t>(word);
     switch (type) {
         case 0:  // WaitIfLessThan
             if (!(cur < value)) return kInvalidState;
@@ -542,15 +567,17 @@ uint32_t wait_for_address(uint64_t addr, uint32_t type, int64_t value64, int64_t
                  // with their own atomics without the kernel lock; a plain load and store lost their updates)
             for (;;) {
                 if (!(cur < value)) return kInvalidState;
-                if (cas32(addr, static_cast<uint32_t>(cur), static_cast<uint32_t>(cur) - 1u)) break;
-                cur = static_cast<int32_t>(load32(addr));
+                const Cas done = cas32(addr, static_cast<uint32_t>(cur), static_cast<uint32_t>(cur) - 1u);
+                if (done == Cas::Done) break;
+                if (done == Cas::Gone || !guest_word::load32(addr, &word)) return kInvalidCurrentMemory;
+                cur = static_cast<int32_t>(word);
             }
             break;
         case 2:  // WaitIfEqual
             if (cur != value) return kInvalidState;
             break;
         case 3:  // WaitIfEqual64 (after ScarletNX fae2c6715)
-            if (__atomic_load_n(reinterpret_cast<int64_t*>(addr), __ATOMIC_SEQ_CST) != value64) return kInvalidState;
+            if (static_cast<int64_t>(word64) != value64) return kInvalidState;
             break;
     }
     if (timeout_ns == 0) return kTimedOut;
@@ -575,7 +602,8 @@ uint32_t signal_to_address(uint64_t addr, uint32_t type, int32_t value, int32_t 
         case 0:  // Signal
             break;
         case 1:  // SignalAndIncrementIfEqual
-            if (!cas32(addr, static_cast<uint32_t>(value), static_cast<uint32_t>(value + 1))) return kInvalidState;
+            if (const Cas done = cas32(addr, static_cast<uint32_t>(value), static_cast<uint32_t>(value) + 1u); done != Cas::Done)
+                return done == Cas::Gone ? kInvalidCurrentMemory : kInvalidState;
             break;
         case 2: {  // SignalAndModifyByWaitingCountIfEqual
             int32_t updated;
@@ -585,7 +613,8 @@ uint32_t signal_to_address(uint64_t addr, uint32_t type, int32_t value, int32_t 
                 updated = waiters <= count ? value - 1 : value;
             else
                 updated = value + 1;
-            if (!cas32(addr, static_cast<uint32_t>(value), static_cast<uint32_t>(updated))) return kInvalidState;
+            if (const Cas done = cas32(addr, static_cast<uint32_t>(value), static_cast<uint32_t>(updated)); done != Cas::Done)
+                return done == Cas::Gone ? kInvalidCurrentMemory : kInvalidState;
             break;
         }
     }
@@ -604,8 +633,8 @@ uint32_t wait_synchronization(const uint32_t* handles, int32_t count, int64_t ti
     if (count < 0 || count > 0x40) return kOutOfRange;
     std::vector<std::shared_ptr<KObject>> objs;
     for (int i = 0; i < count; i++) {
-        auto o = handle_get(handles[i]);
-        if (!o || !o->waitable()) {        // the console refuses an event's writable end, a session or a shared memory the same way
+        auto o = handles[i] == kPseudoCurrentThread ? nullptr : handle_get(handles[i]);
+        if (!o || !o->waitable()) {        // the console refuses a pseudo handle, an event's writable end, a session or a shared memory the same way
             if (index_out) *index_out = -1;
             return kInvalidHandle;
         }
@@ -616,9 +645,18 @@ uint32_t wait_synchronization(const uint32_t* handles, int32_t count, int64_t ti
             if (objs[i]->signaled()) return i;
         return -1;
     };
-    const int64_t until = timeout_ns <= 0 ? 0 : now_ns() + timeout_ns;
+    const int64_t until = timeout_ns <= 0 ? 0 : deadline(timeout_ns);
     Guard g;
     KThread& me = self();
+    // On the console a signal ends the wait of every thread that waits at that moment, also when the event is cleared again before one of
+    // them runs: the counts tell (as nn::os events do in os/sync.cpp).
+    uint32_t before[0x40];
+    for (int i = 0; i < count; i++) before[i] = objs[i]->signals();
+    auto passed = [&]() -> int {
+        for (int i = 0; i < count; i++)
+            if (objs[i]->signals() != before[i]) return i;
+        return -1;
+    };
     g_sync_waiters.push_back(&me);
     struct Leave {
         KThread* t;
@@ -633,6 +671,10 @@ uint32_t wait_synchronization(const uint32_t* handles, int32_t count, int64_t ti
         if (i >= 0) {
             if (index_out) *index_out = i;
             objs[i]->consume();
+            return kOk;
+        }
+        if (i = passed(); i >= 0) {
+            if (index_out) *index_out = i;
             return kOk;
         }
         if (timeout_ns == 0) return kTimedOut;
@@ -670,6 +712,13 @@ uint32_t cancel_synchronization(uint32_t thread_handle) {
 
 void notify_waitable_changed() {
     Guard g;
+    for (KThread* t : g_sync_waiters) WakeConditionVariable(thread_cv(*t));
+}
+
+void signal_event(EventState& e) {
+    Guard g;
+    e.signals.fetch_add(1, std::memory_order_relaxed);
+    e.signaled = true;
     for (KThread* t : g_sync_waiters) WakeConditionVariable(thread_cv(*t));
 }
 

@@ -58,17 +58,21 @@ struct KObject {
     virtual bool waitable() const { return false; }        // WaitSynchronization takes it: threads and the readable end of an event
     virtual bool signaled() const { return false; }        // for WaitSynchronization
     virtual void consume() {}                              // called on the object WaitSynchronization returned
+    virtual uint32_t signals() const { return 0; }         // how often it was signaled so far (events)
 };
 
 struct EventState {
-    std::atomic<bool> signaled{false};   // set and read by any thread without the kernel lock (svc_thread.cpp, ServiceEvent)
+    std::atomic<bool> signaled{false};   // set by signal_event alone; cleared and read by any thread without the kernel lock
+    std::atomic<uint32_t> signals{0};    // how often it was signaled: a waiter sees a signal that was cleared before it ran
 };
+void signal_event(EventState& e);        // sets it and wakes who waits for it
 struct KEvent : KObject {                                  // readable and writable handles share `state`
     std::shared_ptr<EventState> state = std::make_shared<EventState>();
     bool writable = false;
     ObjType type() const override { return ObjType::Event; }
     bool waitable() const override { return !writable; }   // the console's writable end is no synchronization object
     bool signaled() const override { return state->signaled; }
+    uint32_t signals() const override { return state->signals.load(std::memory_order_relaxed); }
 };
 
 struct KSharedMemory : KObject {
@@ -152,6 +156,7 @@ uint32_t thread_start(uint32_t handle);                    // result code
 [[noreturn]] void thread_exit();                           // svcExitThread for the calling guest thread
 // Turns the calling host thread into the main guest thread (stack allocated in the kernel region). Returns its handle.
 uint32_t main_thread_adopt(uint64_t stack_size, const char* name = "main");
+uint64_t main_stack_size();                                // [boot] main_stack_kb, else the title's
 void main_thread_release();                                // the adopted main thread is done: unregisters it from diag and marks it exited
 KThread* current_thread();                                 // nullptr on a host thread that is not a guest thread
 ::Ctx* current_ctx();                                      // the registers in use on the calling guest thread, or nullptr

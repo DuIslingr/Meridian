@@ -157,8 +157,14 @@ void svc_sleep_thread(::Ctx* c) {              // x0 ns (0, -1, -2 = yield varia
     if (t) t->blocked = false;
 }
 
+// Handle 0 is the main thread for the retail 3.0.1 sdk (HANDOVER 89): its ThreadManagerImplByHorizon ctor reads a boot parameter whose handle
+// field is 0 and then asks for that thread's priority, id and core mask, turning any failure into svcBreak. The console's handle table starts
+// at 0, so index 0 is a real handle there; here it starts at 0x10000, so these three calls answer 0 with the calling thread. Every other call
+// refuses it: a wait on an unset handle would wait for the caller itself.
+std::shared_ptr<KThread> thread_or_self(uint32_t h) { return handle_as<KThread>(h ? h : kPseudoCurrentThread); }
+
 void svc_get_thread_priority(::Ctx* c) {       // w1 handle -> w1 priority
-    auto t = handle_as<KThread>(static_cast<uint32_t>(X(c, 1)));
+    auto t = thread_or_self(static_cast<uint32_t>(X(c, 1)));
     // The retail 3.0.1 sdk (HANDOVER 89) asks for the priority of a handle the process never handed out (12, from a global it
     // keeps next to the thread manager) and turns a failure into svcBreak. Horizon's handle table starts at small values, so a
     // small handle the table does not know is answered with the calling thread's priority instead of an error.
@@ -189,7 +195,7 @@ void svc_set_thread_priority(::Ctx* c) {       // w0 handle, w1 priority
 }
 
 void svc_get_thread_core_mask(::Ctx* c) {      // w2 handle -> w1 ideal core, x2 affinity mask
-    auto t = handle_as<KThread>(static_cast<uint32_t>(X(c, 2)));
+    auto t = thread_or_self(static_cast<uint32_t>(X(c, 2)));
     if (!t) return svc_ret(c, kInvalidHandle);
     X(c, 1) = static_cast<uint32_t>(t->ideal_core);
     X(c, 2) = t->core_mask;
@@ -234,8 +240,7 @@ void svc_signal_event(::Ctx* c) {              // w0 event handle (writable)
         if (n.fetch_add(1, std::memory_order_relaxed) < 20000)
             NXLOG_I("sched", "svc signal event: handle 0x%x state %p", static_cast<uint32_t>(X(c, 0)), static_cast<void*>(e->state.get()));
     }
-    e->state->signaled = true;
-    notify_waitable_changed();
+    signal_event(*e->state);
     svc_ret(c, kOk);
 }
 

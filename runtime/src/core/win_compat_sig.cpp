@@ -14,6 +14,7 @@
 #if !defined(_WIN32)
 #include "nxrt/win_compat.h"
 
+#include "guest_word.h"
 #include "win_compat_internal.h"
 
 #include <cstring>
@@ -513,6 +514,15 @@ void on_signal(int sig, siginfo_t* si, void* uc_) {
                 return;
             }
         }
+    }
+
+    // A guarded read or write of a guest word (guest_word.h): it goes on with "the word is gone".
+    if (const uint64_t to = rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION ? nxrt::guest_word::resume_at(ctx.Rip) : 0) {
+        ctx.Rip = to;
+        writeback_ctx(uc, ctx);
+        st.n = 0;
+        tls_in_handler = false;
+        return;
     }
 
     // 2) innermost NX_TRY frame on this thread.

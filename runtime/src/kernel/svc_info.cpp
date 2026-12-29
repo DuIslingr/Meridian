@@ -34,7 +34,6 @@ constexpr uint64_t kAslrRegionAddress = 0x0008000000ull;       // chosen value (
 constexpr uint64_t kAslrRegionSize = 0x7FF8000000ull;           // chosen value (Switchbrew: no value given)
 constexpr uint64_t kTotalMemorySwitch2 = 0x2A0000000ull;        // Switch 2 application: 10.5 GiB (nxrt choice; Pokopia alone pools ~8 GiB)
 constexpr uint64_t kTotalMemoryAvailable = 0xCD500000ull;       // chosen value: ~3.2 GiB, like an application ([memory] app_memory_mb overrides)
-constexpr uint64_t kUsedMemoryOverhead = 0x4000000ull;          // chosen value: 64 MiB added to the heap size for "used"
 constexpr uint64_t kGoldenRatio64 = 0x9E3779B97F4A7C15ull;      // used to separate the four RandomEntropy subtypes
 constexpr uint64_t kDefaultProcessId = 0x51;                    // chosen value (config [process] pid)
 constexpr uint32_t kInfoThreadTickCountOld = 0xF0000002u;       // ThreadTickCount id on firmware 1.0.0-12.1.0 (Switchbrew)
@@ -59,12 +58,14 @@ uint64_t svc_total_memory() {
     // Switch 2 applications get far more memory (12 GiB console): 10.5 GiB, inside nxrt's 12 GiB heap region.
     return game::info().platform == game::Platform::Switch2 ? kTotalMemorySwitch2 : kTotalMemoryAvailable;
 }
-namespace {
-uint64_t used_memory() {
-    uint64_t images = 0;
-    for (Module* m : modules()) images += m->size();          // the kernel counts the mapped code/data of the process as used
-    return svc_current_heap_size() + kUsedMemoryOverhead + images;
+// What the console charges a process for besides its heap: the program images and the main thread's stack (ScarletNX, memory-accounting.md).
+uint64_t svc_fixed_memory() {
+    uint64_t n = kernel::main_stack_size();
+    for (Module* m : modules()) n += m->size();
+    return n;
 }
+namespace {
+uint64_t used_memory() { return svc_current_heap_size() + svc_fixed_memory() + svc_physical_memory(); }
 
 // UserExceptionContextAddress: one committed kernel page, made on first use and again only if it has been unmapped.
 uint64_t user_exception_context() {

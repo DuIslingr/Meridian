@@ -1049,6 +1049,7 @@ NXTEST(handle_pseudo_current_thread) {
     CHECK_EQ(g_pseudo_rc.load(), k::kOk);
     CHECK_EQ(g_pseudo_id.load(), t->id);
     CHECK_EQ(g_pseudo_same.load(), 1);
+    CHECK(k::handle_get(0) == nullptr);            // no handle at all (three calls take it as the caller, svc_thread.cpp)
     // On a host thread that is not a guest thread the pseudo handle resolves to nothing.
     CHECK(k::handle_get(k::kPseudoCurrentThread) == nullptr);
     ::Ctx c{};

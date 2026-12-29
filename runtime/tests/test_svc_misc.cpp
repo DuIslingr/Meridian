@@ -174,11 +174,18 @@ NXTEST(misc_aoc_skips_what_the_game_files_already_hold) {
     CHECK_EQ(cnt.get<int32_t>(0), 2);
 
     uint32_t listed[8]{};
-    nxsvc::Reply lst = s.call(3, nxsvc::Args().u32(0).buf_b(listed, sizeof listed));
+    nxsvc::Reply lst = s.call(3, nxsvc::Args().u32(0).u32(8).buf_b(listed, sizeof listed));
     REQUIRE(lst.ok());
     CHECK_EQ(lst.get<int32_t>(0), 2);
     CHECK_EQ(listed[0], 1u);
     CHECK_EQ(listed[1], 99u);
+    // In pages: one at a time from an offset, and nothing past the end.
+    listed[0] = 0;
+    lst = s.call(3, nxsvc::Args().u32(1).u32(1).buf_b(listed, sizeof listed));
+    CHECK_EQ(lst.get<int32_t>(0), 1);
+    CHECK_EQ(listed[0], 99u);
+    lst = s.call(3, nxsvc::Args().u32(2).u32(8).buf_b(listed, sizeof listed));
+    CHECK_EQ(lst.get<int32_t>(0), 0);
 
     game::set_current(before);
     std::filesystem::remove_all(dir, ec);
@@ -217,7 +224,7 @@ NXTEST(misc_aoc_skips_non_hex_unicode_entries_without_throwing) {
     nxsvc::Session s = nxsvc::connect("aoc:u");
     REQUIRE(s.valid());
     uint32_t listed[8]{};
-    nxsvc::Reply lst = s.call(3, nxsvc::Args().u32(0).buf_b(listed, sizeof listed));
+    nxsvc::Reply lst = s.call(3, nxsvc::Args().u32(0).u32(8).buf_b(listed, sizeof listed));
     REQUIRE(lst.ok());
     CHECK_EQ(lst.get<int32_t>(0), 1);
     CHECK_EQ(listed[0], 1u);

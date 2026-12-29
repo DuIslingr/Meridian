@@ -690,6 +690,8 @@ struct Layout {
     std::map<std::string, uint32_t> by_path;
 };
 
+bool lay_out(Node& root, Layout& L, std::string* err);
+
 // Lays out the host folder: entries sorted by full path in each table, file data in that order, 16-byte aligned.
 bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
     std::string msg;
@@ -722,7 +724,11 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
         for (const romfs::AddOn add_on : romfs::add_ons()) add_on(b);
         if (!b.mods.empty() || !romfs::add_ons().empty()) sort_tree(root);
     }
+    return lay_out(root, L, err);
+}
 
+// The image of a tree whose names are sorted.
+bool lay_out(Node& root, Layout& L, std::string* err) {
     std::vector<Node*> dirs{&root}, files;
     flatten(root, dirs, files);
     auto by_path = [](const Node* a, const Node* b) { return a->path < b->path; };
@@ -918,6 +924,50 @@ bool RomfsImage::build(const std::string& host_dir, std::string* err) {
     p_->l = ok ? std::move(fresh) : Layout{};
     p_->read_seen.assign(p_->l.files.size(), 0);
     return ok;
+}
+
+bool RomfsImage::build_files(std::vector<std::pair<std::string, std::vector<uint8_t>>> files) {
+    Node root;
+    root.is_dir = true;
+    for (auto& [name, data] : files) {
+        Node k;
+        k.name = name;
+        k.path = "/" + name;
+        k.size = data.size();
+        k.source = std::make_shared<romfs::Bytes>(std::move(data));
+        root.kids.push_back(std::move(k));
+    }
+    sort_tree(root);
+    Layout fresh;
+    const bool ok = lay_out(root, fresh, nullptr);
+    std::lock_guard<std::mutex> lk(p_->mu);
+    p_->cache.clear();
+    p_->l = ok ? std::move(fresh) : Layout{};
+    p_->read_seen.assign(p_->l.files.size(), 0);
+    return ok;
+}
+
+bool RomfsImage::open_image(const std::string& image_file) {
+    std::wstring w;
+    if (!to_wide(image_file, w)) return false;
+    std::error_code ec;
+    const std::wstring host = long_path(std::filesystem::absolute(std::filesystem::path(w), ec).wstring());
+    const auto f = HostFile::open(host);
+    uint8_t head[8] = {};
+    if (!f || f->size() < kHeaderSize || !f->read(0, head, sizeof head)) return false;
+    static constexpr uint8_t kWant[8] = {0x50};              // the header's own size
+    if (std::memcmp(head, kWant, sizeof head) != 0) return false;
+    Layout L;
+    L.files.push_back({host, f->size(), 0, 0, "/", nullptr});
+    L.segs.push_back({0, f->size(), Segment::Kind::kFile, 0, 0});
+    L.size = f->size();
+    L.stats.files = 1;
+    L.built = true;
+    std::lock_guard<std::mutex> lk(p_->mu);
+    p_->cache.clear();
+    p_->l = std::move(L);
+    p_->read_seen.assign(1, 0);
+    return true;
 }
 
 bool RomfsImage::built() const { return p_->l.built; }

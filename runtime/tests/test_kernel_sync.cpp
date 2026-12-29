@@ -666,6 +666,35 @@ NXTEST(words_in_the_null_pages_are_refused) {
     end();
 }
 
+// Locks on memory that has been given back: an error, and the thread that waits for one gets it too.
+NXTEST(words_on_freed_memory_are_refused) {
+    begin();
+    void* page = VirtualAlloc(nullptr, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    REQUIRE(page != nullptr);
+    const uint64_t gone = reinterpret_cast<uint64_t>(page);
+    alignas(4) uint32_t mutex = 0, key = 0;
+    std::atomic<uint32_t> key_gone{99}, mutex_gone{99};
+    std::vector<std::thread> ts;
+    ts.emplace_back([&] { key_gone = ks::wait_process_wide_key(addr_of(&mutex), gone, 1, -1); });
+    ts.emplace_back([&] { mutex_gone = ks::wait_process_wide_key(gone + 8, addr_of(&key), 1, -1); });
+    sleep_ms(50);
+    DWORD old = 0;          // not freed: another thread's memory could land there
+    VirtualProtect(page, 0x10000, PAGE_NOACCESS, &old);
+    CHECK_EQ(ks::signal_process_wide_key(gone, 1), ks::kInvalidCurrentMemory);       // wakes the one that waited, tells the caller
+    CHECK_EQ(ks::signal_process_wide_key(addr_of(&key), 1), ks::kOk);
+    join_host("words_on_freed_memory_are_refused", ts);
+    CHECK_EQ(key_gone.load(), ks::kOk);
+    CHECK_EQ(mutex_gone.load(), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::wait_for_address(gone, 2, 7, 0), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::wait_for_address(gone, 3, 7, 0), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::signal_to_address(gone, 1, 7, 1), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::arbitrate_lock(1, gone, 2), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::arbitrate_unlock(gone), ks::kInvalidCurrentMemory);
+    CHECK_EQ(ks::wait_process_wide_key(gone, addr_of(&mutex), 1, 0), ks::kInvalidCurrentMemory);
+    VirtualFree(page, 0, MEM_RELEASE);
+    end();
+}
+
 // DecrementAndWaitIfLessThan is one atomic step: a guest thread adding to the word with its own atomics at the same time loses nothing
 // (the decrement was a plain load and store, which dropped the other thread's updates in between).
 NXTEST(wait_for_address_decrement_is_atomic) {
@@ -889,6 +918,55 @@ NXTEST(wait_synchronization_cross_thread_wake) {
     CHECK_EQ(rc, ks::kOk);
     CHECK_EQ(idx, 0);
     CHECK_MSG(el < 200.0, "the waiter was not woken promptly by the signal (more than 200 ms)");
+    end();
+}
+
+// A signal that is cleared at once still ends the wait of everyone who waited at that moment.
+NXTEST(a_short_signal_reaches_every_waiter) {
+    begin();
+    std::shared_ptr<ks::KEvent> e;
+    const uint32_t h = new_event(e, false);
+    for (int round = 0; round < 200; round++) {
+        std::atomic<int> in{0}, ok{0};
+        std::vector<std::thread> ts;
+        for (int i = 0; i < 3; i++)
+            ts.emplace_back([&] {
+                int32_t idx = -1;
+                in++;
+                if (wait_sync({h}, 2000 * kMs, idx) == ks::kOk && idx == 0) ok++;
+            });
+        while (in.load() < 3) std::this_thread::yield();
+        sleep_ms(2);
+        ks::signal_event(*e->state);
+        e->state->signaled = false;
+        join_host("a_short_signal_reaches_every_waiter", ts);
+        CHECK_EQ(ok.load(), 3);
+        if (ok.load() != 3) break;
+    }
+    int32_t idx = -1;
+    CHECK_EQ(wait_sync({h}, 0, idx), ks::kTimedOut);        // and no one who comes later
+    end();
+}
+
+// The largest timeout there is means "for ever", not "already over".
+NXTEST(the_largest_timeout_waits) {
+    begin();
+    std::shared_ptr<ks::KEvent> e;
+    const uint32_t h = new_event(e, false);
+    std::thread setter([&e] {
+        sleep_ms(30);
+        ks::signal_event(*e->state);
+    });
+    int32_t idx = -1;
+    CHECK_EQ(wait_sync({h}, INT64_MAX, idx), ks::kOk);
+    setter.join();
+    alignas(4) uint32_t w = 5;
+    std::thread waker([&w] {
+        sleep_ms(30);
+        ks::signal_to_address(addr_of(&w), 0, 0, 1);
+    });
+    CHECK_EQ(ks::wait_for_address(addr_of(&w), 2, 5, INT64_MAX), ks::kOk);
+    waker.join();
     end();
 }
 

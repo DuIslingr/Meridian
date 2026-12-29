@@ -83,7 +83,7 @@ NXTEST(info_total_and_used_memory) {
     Result r = call(kSvcGetInfo, 6);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(r.x1, nxrt::svc_total_memory());   // per platform: ~3.2 GiB Switch 1, 10.5 GiB Switch 2
-    uint64_t used = nxrt::svc_current_heap_size() + 0x4000000ull;
+    uint64_t used = nxrt::svc_current_heap_size() + nxrt::svc_fixed_memory();
     r = call(kSvcGetInfo, 7);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(r.x1, used);
@@ -253,7 +253,7 @@ NXTEST(system_info_total_physical_memory_per_pool) {
 }
 
 NXTEST(system_info_used_physical_memory_and_pid_range) {
-    uint64_t used = nxrt::svc_current_heap_size() + 0x4000000ull;
+    uint64_t used = nxrt::svc_current_heap_size() + nxrt::svc_fixed_memory();
     Result r = call(kSvcGetSystemInfo, 1, 0, 0);
     CHECK_EQ(r.rc, 0u);
     CHECK_EQ(r.x1, used);

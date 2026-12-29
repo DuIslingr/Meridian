@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nxrt::services::fs {
@@ -23,6 +24,10 @@ public:
     // package (nxrt/nup.h): its RomFS is served from the package file. False with *err set when the
     // folder does not exist or an entry cannot be described. Replaces an earlier build.
     bool build(const std::string& host_dir, std::string* err = nullptr);
+    // An image of these files (name, bytes), all in the root folder.
+    bool build_files(std::vector<std::pair<std::string, std::vector<uint8_t>>> files);
+    // Serves a finished RomFS image file as it is. False when it is not one.
+    bool open_image(const std::string& image_file);
     bool built() const;
     uint64_t size() const;                                  // total image size in bytes
     // Copies [offset, offset + len) of the image into dst. False when the range is outside the image or a host file cannot be read

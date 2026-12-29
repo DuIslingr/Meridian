@@ -226,9 +226,9 @@ void sleep_once(int64_t ns) {
         if (!timer) no_timer = true;
     }
     LARGE_INTEGER due;
-    due.QuadPart = -((ns + 99) / 100);
+    due.QuadPart = -(ns / 100 + (ns % 100 != 0));       // ns + 99 wraps for "for ever"
     if (!timer || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
-        Sleep(static_cast<DWORD>((ns + 999999) / 1000000));
+        Sleep(static_cast<DWORD>(std::min<int64_t>(ns / 1000000 + (ns % 1000000 != 0), INFINITE - 1)));
     else
         WaitForSingleObject(timer, INFINITE);
 }
@@ -243,7 +243,7 @@ void sleep_once(int64_t ns) {
     }
     static thread_local const int slack = prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);
     (void)slack;
-    const int64_t until = mono_ns() + ns;
+    const int64_t now = mono_ns(), until = ns > INT64_MAX - now ? INT64_MAX : now + ns;
     const timespec ts{static_cast<time_t>(until / 1000000000), static_cast<long>(until % 1000000000)};
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
 }

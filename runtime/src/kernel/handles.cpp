@@ -37,14 +37,6 @@ std::shared_ptr<KObject> handle_get(uint32_t h) {
         KThread* t = current_thread();
         return t ? t->self.lock() : nullptr;
     }
-    // Handle 0 is the main thread for the retail 3.0.1 sdk (HANDOVER 89): its ThreadManagerImplByHorizon ctor reads a boot
-    // parameter whose handle field is 0 and then asks for that thread's priority, id and core mask, turning any failure into
-    // svcBreak. The console's handle table starts at 0, so index 0 is a real handle there; here the table starts at 0x10000,
-    // so 0 is answered with the calling thread instead. handle_close(0) still fails: nothing is removed from the table.
-    if (h == 0) {
-        KThread* t = current_thread();
-        return t ? t->self.lock() : nullptr;
-    }
     AcquireSRWLockShared(&g_lock);
     auto it = g_handles.find(h);
     std::shared_ptr<KObject> r = it == g_handles.end() ? nullptr : it->second;

@@ -744,6 +744,44 @@ std::shared_ptr<fs::RomfsImage> aoc_image(uint64_t id) {
     return img;
 }
 
+// The console's own data archives (0100000000000800 to ..8FF), which games mount by id: the player's copy as system/archives/<id>.romfs or as a
+// folder <id>, else a made one. A failure here ends the game, since nn::fs aborts on it. The profanity filter's archive (NgWord2, SDK 13 and
+// older) needs its files: 51 of them hold a word list, each made to match nothing. After Eden (system_archive/ng_word.cpp) and ScarletNX
+// (hle/filesystem/fs.c), which give every other archive an empty RomFS as well.
+bool is_system_archive(uint64_t id) { return id >= 0x0100000000000800ull && id < 0x0100000000000900ull; }
+std::shared_ptr<fs::RomfsImage> system_archive(uint64_t id) {
+    static std::mutex mu;
+    static std::map<std::string, std::shared_ptr<fs::RomfsImage>> cache;
+    char name[24];
+    std::snprintf(name, sizeof name, "%016llx", static_cast<unsigned long long>(id));
+    const std::string own = config_get_str("fs", "system_archives", "system/archives") + "/" + name;
+    std::lock_guard<std::mutex> lk(mu);
+    if (const auto it = cache.find(own); it != cache.end()) return it->second;
+    auto img = std::make_shared<fs::RomfsImage>();
+    std::error_code ec;
+    if (img->open_image(own + ".romfs") || (stdfs::is_directory(stdfs::u8path(own), ec) && img->build(own))) {
+        NXLOG_I("fs", "system archive %s: the player's own copy", name);
+    } else if (id == 0x0100000000000823ull) {
+        static constexpr uint8_t kNoWords[] = {
+            0x1F, 0x8B, 0x08, 0x08, 0xD5, 0x2C, 0x09, 0x5C, 0x04, 0x00, 0x61, 0x63, 0x72, 0x61, 0x77, 0x00, 0xED, 0xC1, 0x01, 0x0D, 0x00, 0x00,
+            0x00, 0xC2, 0x20, 0xFB, 0xA7, 0xB6, 0xC7, 0x07, 0x0C, 0x00, 0x00, 0x00, 0xC8, 0x3B, 0x11, 0x00, 0x1C, 0xC7, 0x00, 0x10, 0x00, 0x00};
+        const std::vector<uint8_t> none(std::begin(kNoWords), std::end(kNoWords));
+        std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+        for (const char* kind : {"b1", "b2", "not_b"}) {
+            for (int i = 0; i < 16; ++i) files.emplace_back("ac_" + std::to_string(i) + "_" + kind + "_nx", none);
+            files.emplace_back(std::string("ac_common_") + kind + "_nx", none);
+        }
+        files.emplace_back("version.dat", std::vector<uint8_t>{0, 0, 0, 0x1A});
+        img->build_files(std::move(files));
+        NXLOG_I("fs", "system archive %s (word filter): one without words", name);
+    } else {
+        img->build_files({});
+        NXLOG_W("fs", "system archive %s: not here, the game gets an empty one (%s.romfs would be the console's)", name, own.c_str());
+    }
+    cache[own] = img;
+    return img;
+}
+
 std::shared_ptr<Service> make_event_notifier() {
     auto ev = std::make_shared<ServiceEvent>(false);
     return make_iface("nn::fssrv::sf::IEventNotifier", [ev](Service& s) {
@@ -819,6 +857,16 @@ void collect_saves(std::vector<std::string>* keys) {
     std::sort(keys->begin(), keys->end());
 }
 
+// The running title's cache storage number `index`.
+SaveAttr cache_attr(uint16_t index) {
+    uint8_t raw[0x40] = {};
+    const uint64_t id = profile().program_id;
+    std::memcpy(raw, &id, 8);
+    raw[32] = 5;
+    std::memcpy(raw + 34, &index, 2);
+    return parse_attr(raw);
+}
+
 std::shared_ptr<Service> make_info_reader(bool cache_only) {
     auto keys = std::make_shared<std::vector<std::string>>();
     collect_saves(keys.get());
@@ -845,7 +893,8 @@ std::shared_ptr<Service> make_info_reader(bool cache_only) {
 
 // The common tail of the save data opens: space id 1 (User) and 100/0 (system) are served; the SD card spaces are absent.
 uint32_t open_save(uint8_t space, const SaveAttr& a, bool read_only, std::shared_ptr<Service>* out) {
-    if (space == 2 || space == 4) return fs::rc::kPortSdCardNoDevice;
+    const bool made_on_mount = a.type == 4 || a.type == 5;       // temporary and cache storage: whatever medium was asked for, here it is one folder
+    if ((space == 2 || space == 4) && !made_on_mount) return fs::rc::kPortSdCardNoDevice;
     const std::string key = save_key(a);
     // The running title's device save data (type 3) exists before it starts on the console: the system creates it at launch from
     // control.nacp's DeviceSaveDataSize (Ryujinx: EnsureApplicationSaveData when the application is loaded). Here it is made on the
@@ -880,6 +929,12 @@ uint32_t open_save(uint8_t space, const SaveAttr& a, bool read_only, std::shared
             c.raw[32] = 1;
             create_save(c, static_cast<int64_t>(p.account_save_size), static_cast<int64_t>(p.account_save_journal), p.save_data_owner_id);
         }
+    }
+    // The console makes both when the title starts, and cache storage can be taken away at any time: a title expects to find it empty.
+    if (made_on_mount && !read_only && !save_exists(key)) {
+        SaveAttr n = a;
+        std::memcpy(n.raw, &n.application_id, 8);
+        create_save(n, static_cast<int64_t>(p.cache_save_size), static_cast<int64_t>(p.cache_save_journal), p.save_data_owner_id);
     }
     if (!save_exists(key)) {
         NXLOG_I("fs", "OpenSaveDataFileSystem %s: no such save data", key.c_str());
@@ -950,8 +1005,18 @@ std::shared_ptr<Service> make_fsp() {
         }
         return extend_save(key, req.arg<int64_t>(16), req.arg<int64_t>(24));
     });
-    s->add_cmd(33, "DeleteCacheStorage", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
-    s->add_cmd(34, "GetCacheStorageSize", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
+    s->add_cmd(33, "DeleteCacheStorage", [](Request& req, Response&) -> uint32_t {
+        const std::string key = save_key(cache_attr(req.arg<uint16_t>(0)));
+        return save_exists(key) ? delete_save(key) : fs::rc::kTargetNotFound;
+    });
+    s->add_cmd(34, "GetCacheStorageSize", [](Request& req, Response& rsp) -> uint32_t {
+        const std::string key = save_key(cache_attr(req.arg<uint16_t>(0)));
+        if (!save_exists(key)) return fs::rc::kTargetNotFound;
+        const SaveMeta m = read_meta(key);
+        rsp.push<int64_t>(m.size);
+        rsp.push<int64_t>(m.journal);
+        return 0;
+    });
     s->add_cmd(51, "OpenSaveDataFileSystem", [](Request& req, Response& rsp) -> uint32_t {
         if (req.in_size < 0x48) return fs::rc::kInvalidArgument;
         std::shared_ptr<Service> fsys;
@@ -1023,6 +1088,10 @@ std::shared_ptr<Service> make_fsp() {
         // HANDOVER 86.1: the 3.0.0 guest sends in 16 bytes and x21 held 0x0100E95004039001, so reading arg(0) found 0 and the mount
         // failed with kTargetNotFound. A guest that sends only the data id has it in arg(0), so that stays the fallback.
         const uint64_t id = req.arg<uint64_t>(8) ? req.arg<uint64_t>(8) : req.arg<uint64_t>(0);
+        if (is_system_archive(id)) {
+            rsp.push_object(make_storage_rom(system_archive(id)));
+            return 0;
+        }
         auto img = aoc_image(id);
         NXLOG_I("aoc", "OpenDataStorageByDataId(0x%016llX) -> %s", static_cast<unsigned long long>(id), img ? "served" : "not installed");
         if (!img) return fs::rc::kTargetNotFound;
@@ -1154,6 +1223,13 @@ uint32_t extend_account_save(uint64_t uid_hi, uint64_t uid_lo, int64_t size, int
     const std::string key = save_key(a);
     if (!save_exists(key)) return fs::rc::kTargetNotFound;
     return extend_save(key, size, journal);
+}
+
+uint32_t create_cache_storage(uint16_t index, int64_t size, int64_t journal) {
+    const SaveAttr a = cache_attr(index);
+    const std::string key = save_key(a);
+    if (save_exists(key)) return extend_save(key, size, journal);       // asked for again: at least as large as before
+    return create_save(a, size, journal, profile().save_data_owner_id);
 }
 
 void set_save_io_hook(SaveIoHook hook) { g_save_io_hook.store(hook, std::memory_order_release); }

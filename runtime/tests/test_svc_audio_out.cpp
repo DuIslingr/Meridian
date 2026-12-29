@@ -271,7 +271,7 @@ NXTEST(audout_append_rejects_unreadable_descriptor) {
     REQUIRE(open_out(audout, kRate48k, 2, out).ok());
     // The descriptor address 0x1000 is not mapped: refused before anything is read.
     nxsvc::Reply r = out.call(3, nxsvc::Args().u64(0x4001).buf_a(reinterpret_cast<void*>(0x1000), 0x28));
-    CHECK_EQ(r.result, kResOperationFailed);
+    CHECK_EQ(r.svc_rc, 0xD401u);
     CHECK_EQ(out.call(9).get<uint32_t>(0), 0u);
 }
 

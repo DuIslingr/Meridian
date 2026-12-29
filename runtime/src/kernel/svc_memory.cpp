@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <atomic>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -37,7 +38,6 @@ namespace {
 
 constexpr const char* kTag = "svc";
 constexpr uint64_t kHeapGranule = 0x200000;        // SetHeapSize: size must be a multiple of 2 MiB
-constexpr uint64_t kHeapOverhead = 0x4000000;       // same overhead GetInfo(UsedMemorySize) adds to the heap
 constexpr uint64_t kMaxHeapSvc = 0x100000000ull;   // SetHeapSize: larger than 4 GiB is refused
 constexpr uint64_t kPageMask = mem::kPage - 1;
 constexpr uint32_t kPermR = 1;                     // svc permission bits, same as mem::vm_set perm bits (bit0 R, bit1 W)
@@ -306,11 +306,10 @@ void set_heap_size(::Ctx* c) {
         fail(c, "SetHeapSize", kernel::kOutOfMemory, size, 0, 0);
         return;
     }
-    {   // the kernel's resource limit: heap + module images + overhead must fit the physical memory it advertises (GetInfo TotalMemorySize)
-        uint64_t images = 0;
-        for (Module* m : modules()) images += m->size();
-        if (size + images + kHeapOverhead > svc_total_memory()) {
-            fail(c, "SetHeapSize", kernel::kOutOfMemory, size, images, svc_total_memory());
+    {   // the kernel's resource limit: heap, module images and main stack must fit the physical memory it advertises (GetInfo TotalMemorySize)
+        const uint64_t fixed = svc_fixed_memory() + svc_physical_memory();
+        if (size + fixed > svc_total_memory()) {
+            fail(c, "SetHeapSize", kernel::kOutOfMemory, size, fixed, svc_total_memory());
             return;
         }
     }
@@ -577,6 +576,10 @@ void map_shared_memory(::Ctx* c) {
         fail(c, "MapSharedMemory (address)", kernel::kInvalidMemoryState, addr, size, h);
         return;
     }
+    // A second mapping of one object is a copy: only the newest one sees what the services write.
+    if (const auto first = g_windows.find(s->host); first != g_windows.end() && first->second.kind == WinKind::Shared)
+        NXLOG_W(kTag, "MapSharedMemory: %s is mapped a second time (at %llx, first at %llx); the first mapping gets no more news", s->name.c_str(), U(addr),
+                U(s->host));
     std::memcpy(reinterpret_cast<void*>(addr), reinterpret_cast<const void*>(s->host), size);
     g_windows[addr] = Window{size, WinKind::Shared, s->host};
     s->host = addr;
@@ -603,13 +606,20 @@ void unmap_shared_memory(::Ctx* c) {
     }
     std::lock_guard lk(g_mu);
     auto it = g_windows.find(addr);
-    if (it == g_windows.end() || it->second.kind != WinKind::Shared || it->second.size != size || s->host != addr) {
+    // The object works on its newest mapping, and each mapping knows what it was before: the older ones are found along that way.
+    auto newer = g_windows.end();
+    for (auto w = g_windows.find(s->host); w != g_windows.end() && w != it; w = g_windows.find(w->second.saved)) newer = w;
+    const bool ours = s->host == addr || (newer != g_windows.end() && newer->second.saved == addr);
+    if (it == g_windows.end() || it->second.kind != WinKind::Shared || it->second.size != size || !ours) {
         fail(c, "UnmapSharedMemory (not mapped here)", kernel::kInvalidMemoryState, addr, size, h);
         return;
     }
-    // Copy the view back into the object's own buffer (kept since MapSharedMemory), then point the object at it again.
-    std::memcpy(reinterpret_cast<void*>(it->second.saved), reinterpret_cast<const void*>(addr), size);
-    s->host = it->second.saved;
+    if (s->host == addr) {       // copy the view back into what the object had before, then point the object at that again
+        std::memcpy(reinterpret_cast<void*>(it->second.saved), reinterpret_cast<const void*>(addr), size);
+        s->host = it->second.saved;
+    } else {
+        newer->second.saved = it->second.saved;
+    }
     alias_free(addr);
     g_windows.erase(it);
     mem::vm_set(addr, size, mem::kMemFree, 0);
@@ -740,7 +750,7 @@ std::map<uint64_t, uint16_t> g_phys;   // granule base -> mask of the physical p
 // The pages set in g_phys, kept up to date by map and unmap. The limit check used to add them up over the whole map on every call: with
 // XC2 NS2's ~2.5 GiB of mesh pools that is ~40k granules, ~1 ms per call, and the game maps a new pool in ~70 calls on its main thread
 // (a ~70 ms frame mid-game, 2026-11-20).
-uint64_t g_phys_pages = 0;
+std::atomic<uint64_t> g_phys_pages{0};
 
 // The physical pages this process may map: the system resource size (GetInfo 16, [process] system_resource_size). VAMM maps its
 // address region granule by granule and keeps asking until MapPhysicalMemory refuses, which is what a console does once the pool
@@ -831,7 +841,8 @@ void map_physical_memory(::Ctx* c) {
         }
     }
     if (const uint64_t lim = physical_limit()) {
-        const uint64_t mapped = g_phys_pages * mem::kPage;
+        // One limit for all of it, as on the console: heap, images and main stack take from the same pool.
+        const uint64_t mapped = heap_now() + svc_fixed_memory() + g_phys_pages * mem::kPage;
         uint64_t want_bytes = 0;
         for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
             auto it = g_phys.find(g);
@@ -839,7 +850,7 @@ void map_physical_memory(::Ctx* c) {
             want_bytes += static_cast<uint64_t>(std::popcount(add)) * mem::kPage;
         }
         if (mapped + want_bytes > lim) {
-            fail(c, "MapPhysicalMemory (system resource exhausted)", kernel::kOutOfMemory, addr, size, 0);
+            fail(c, "MapPhysicalMemory (no memory left in the pool)", kernel::kOutOfMemory, addr, size, 0);
             return;
         }
     }
@@ -1027,6 +1038,8 @@ void svc_memory_reset_for_tests() {
     g_perm_locked.clear();
     g_heap_cur = 0;
 }
+
+uint64_t svc_physical_memory() { return g_phys_pages.load(std::memory_order_relaxed) * mem::kPage; }
 
 namespace kernel {
 // Diagnostics (diag/crash.cpp): was this guest page ever granted by MapPhysicalMemory? Answers, for a faulting address,

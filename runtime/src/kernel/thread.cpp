@@ -23,6 +23,7 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
+#include "nxrt/services.h"
 #include "../core/fp_mode.h"
 
 namespace nxrt {
@@ -109,7 +110,7 @@ uint32_t thread_create(const ThreadParams& p) {
     t->arg = p.arg;
     t->stack_top = p.stack_top;
     t->prio = p.prio;
-    int core = p.core == -2 ? 0 : p.core;
+    int core = p.core == -2 ? services::profile().main_thread_core : p.core;      // -2: the process's default core
     const int top = app_core_count() - 1;
     t->ideal_core = core > top ? top : core;             // Switch 1: the fourth (system) core maps onto core 2
     t->core_mask = 1ull << (t->ideal_core < 0 ? 0 : t->ideal_core);
@@ -200,11 +201,17 @@ void thread_exit() {
     for (;;) {}
 }
 
+uint64_t main_stack_size() {
+    const int64_t kb = config_get_int("boot", "main_stack_kb", 0);
+    const uint64_t n = kb > 0 ? static_cast<uint64_t>(kb) << 10 : services::profile().main_thread_stack;
+    return align_up(n ? n : 0x100000, 0x1000);
+}
+
 uint32_t main_thread_adopt(uint64_t stack_size, const char* name) {
     ThreadParams p;
     p.name = name ? name : "main";
-    p.prio = 44;
-    p.core = 0;
+    p.prio = std::clamp(services::profile().main_thread_priority, 0, 63);
+    p.core = services::profile().main_thread_core;
     const uint64_t stack = mem::alloc_kernel(stack_size, mem::kAllocGranularity);
     if (!stack) return 0;
     mem::vm_set(stack, stack_size, mem::kMemStack, 3);

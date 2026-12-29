@@ -489,6 +489,51 @@ NXTEST(save_extend_reaches_the_open_save) {
     CHECK_EQ(nxrt::services::fsapi::extend_account_save(3, 4, 2 << 20, 1 << 10), kTargetNotFound);
 }
 
+// Mounted without being made first, on the medium the title names; made, measured and deleted by number.
+NXTEST(cache_storage_is_there_when_asked_for) {
+    Fixture f;
+    Session s = open_fsp();
+    CHECK(s.sub(open_save(s, attr(5, 0, 0, 0), 4)).valid());           // space 4: cache storage on an SD card
+    CHECK(stdfs::is_directory(f.save / "cache" / "0"));
+    CHECK_EQ(s.call(34, Args().u32(3)).result, kTargetNotFound);
+    CHECK_EQ(nxrt::services::fsapi::create_cache_storage(3, 1 << 20, 1 << 18), 0u);
+    const Reply r = s.call(34, Args().u32(3));
+    CHECK_EQ(r.get<int64_t>(0), 1ll << 20);
+    CHECK_EQ(r.get<int64_t>(8), 1ll << 18);
+    CHECK(s.call(33, Args().u32(3)).ok());
+    CHECK_EQ(s.call(33, Args().u32(3)).result, kTargetNotFound);
+    CHECK_EQ(open_save(s, attr(1, 9, 9), 4).result, kSdNoDevice);      // a player's save is not made up
+}
+
+// The console's own data archives: the player's copy, else one that can be mounted.
+NXTEST(system_archives_can_be_mounted) {
+    Fixture f;
+    nxrt::config_set("fs", "system_archives", (f.dir / "archives").string().c_str());
+    stdfs::create_directories(f.dir / "archives" / "0100000000000806");
+    Fixture::write(f.dir / "archives" / "0100000000000806" / "tz.bin", "zone");
+    Session s = open_fsp();
+    auto open = [&](uint64_t id) { return s.sub(s.call(202, Args().u8(3).pad(7).u64(id))); };
+    auto files = [&](Session& st) {                                     // bytes in the file table, 0x20 + the padded name each
+        std::vector<uint64_t> head(10, 0);
+        CHECK(st.call(0, Args().i64(0).i64(0x50).buf_b(head.data(), 0x50)).ok());
+        CHECK_EQ(head[0], 0x50ull);
+        return head[8];
+    };
+    Session own = open(0x0100000000000806), words = open(0x0100000000000823), other = open(0x0100000000000802);
+    REQUIRE(own.valid() && words.valid() && other.valid());
+    CHECK_EQ(files(own), 0x28ull);
+    CHECK(files(words) > 52 * 0x20);
+    CHECK_EQ(files(other), 0ull);
+    // A finished image file goes first.
+    std::vector<uint8_t> img(static_cast<size_t>(own.call(4).get<int64_t>(0)));
+    CHECK(own.call(0, Args().i64(0).i64(static_cast<int64_t>(img.size())).buf_b(img.data(), img.size())).ok());
+    Fixture::write(f.dir / "archives" / "0100000000000810.romfs", std::string(img.begin(), img.end()));
+    Session file = open(0x0100000000000810);
+    REQUIRE(file.valid());
+    CHECK_EQ(file.call(4).get<int64_t>(0), static_cast<int64_t>(img.size()));
+    CHECK_EQ(files(file), 0x28ull);
+}
+
 NXTEST(save_info_reader_for_cache_storage_only) {
     Fixture f;
     Session s = open_fsp();

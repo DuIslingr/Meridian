@@ -332,7 +332,7 @@ int run(int argc, char** argv, const Game& game) {
     if (!module_link_all()) die("linking the modules failed (see %s)", args.log.c_str());
 
     // ---- the first instruction: x0 = 0, x1 = the main thread's handle, as the kernel starts a process ----
-    const uint64_t stack = static_cast<uint64_t>(config_get_int("boot", "main_stack_kb", 1024)) << 10;
+    const uint64_t stack = kernel::main_stack_size();
     g_ctx.main_thread_handle = kernel::main_thread_adopt(stack, "main");
     if (!g_ctx.main_thread_handle) die("cannot create the main thread");
     const uint64_t entry = g_ctx.base(args.entry.c_str());

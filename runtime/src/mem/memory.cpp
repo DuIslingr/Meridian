@@ -1291,6 +1291,7 @@ void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
 }
 
 VmInfo vm_query(uint64_t addr) {
+    if (addr >= kVmEnd) return VmInfo{kVmEnd, 0 - kVmEnd, kMemInaccessible, 0};     // the console's last block: base + size wraps to 0
     std::lock_guard lk(g_vm_mu);
     auto it = g_vm.upper_bound(addr);  // first block that starts after addr
     if (it != g_vm.begin()) {

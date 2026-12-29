@@ -366,6 +366,33 @@ NXTEST(shared_memory_create_map_unmap_keeps_content) {
     teardown();
 }
 
+NXTEST(shared_memory_mapped_twice_unmaps_in_any_order) {
+    for (const bool first_first : {true, false}) {
+        setup();
+        const uint32_t h = static_cast<uint32_t>(svc(0x50, 0, 0x1000, 3, 3).x1);
+        auto s = kernel::handle_as<kernel::KSharedMemory>(h);
+        REQUIRE(s != nullptr);
+        const uint64_t host = s->host, a = mem::kAliasBase + 0x10000, b = mem::kAliasBase + 0x20000;
+        CHECK_EQ(svc(0x13, h, a, 0x1000, 3).rc, 0u);
+        CHECK_EQ(svc(0x13, h, b, 0x1000, 3).rc, 0u);
+        word_at(b)[0] = 0x77u;
+        CHECK_EQ(svc(0x14, h, first_first ? a : b, 0x1000).rc, 0u);
+        CHECK_EQ(svc(0x14, h, first_first ? b : a, 0x1000).rc, 0u);
+        CHECK_EQ(s->host, host);
+        CHECK_EQ(*reinterpret_cast<uint32_t*>(host), 0x77u);
+        CHECK(svc(0x14, h, a, 0x1000).rc != 0u);
+        teardown();
+    }
+}
+
+NXTEST(query_past_the_address_space) {
+    setup();
+    const MemInfo q = query(~0ull);
+    CHECK_EQ(q.type, 0x10u);
+    CHECK_EQ(q.base + q.size, 0ull);            // a walk over all blocks ends here
+    teardown();
+}
+
 NXTEST(create_shared_memory_zero_size) {
     setup();
     CHECK_EQ(svc(0x50, 0, 0, 3, 3).rc, kRcCa01);

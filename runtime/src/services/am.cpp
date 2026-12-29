@@ -1371,7 +1371,14 @@ ServicePtr make_application_functions() {
             rsp.push<int64_t>(journal);
             return rc;
         });
-        s.add_cmd(27, "CreateCacheStorage", ignored("CreateCacheStorage", 16));
+        s.add_cmd(27, "CreateCacheStorage", [](Request& req, Response& rsp) -> uint32_t {     // u16 index, s64 size, s64 journal
+            const uint32_t rc = fsapi::create_cache_storage(req.arg<uint16_t>(0), req.arg<int64_t>(8), req.arg<int64_t>(16));
+            NXLOG_I("am", "CreateCacheStorage(%u, %lld bytes, journal %lld) -> 0x%x", req.arg<uint16_t>(0), static_cast<long long>(req.arg<int64_t>(8)),
+                    static_cast<long long>(req.arg<int64_t>(16)), rc);
+            rsp.push<uint64_t>(1);        // made in the console's own memory, not on an SD card
+            rsp.push<int64_t>(0);         // no more room needed
+            return rc;
+        });
         // Zero reads as "no save fits". The values are those of the emulators (Eden, ScarletNX): 256 MiB each for data and journal.
         const Handler size_max = [](Request&, Response& rsp) -> uint32_t {
             rsp.push<int64_t>(0xFFFFFFF);

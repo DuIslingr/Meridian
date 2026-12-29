@@ -19,6 +19,7 @@ uint32_t ensure_account_save(uint64_t uid_hi, uint64_t uid_lo, bool* created);
 uint32_t account_save_size(uint64_t uid_hi, uint64_t uid_lo, int64_t* size, int64_t* journal);
 // Grows both stored sizes of that save data (a smaller value changes nothing); the fs "target not found" result when there is none.
 uint32_t extend_account_save(uint64_t uid_hi, uint64_t uid_lo, int64_t size, int64_t journal);
+uint32_t create_cache_storage(uint16_t index, int64_t size, int64_t journal);   // am's CreateCacheStorage; there already: made larger
 // A title hook over save-data file I/O. Called after every save-data IFile::Read on the bytes returned, and before every Write on a
 // private copy of the guest's bytes, so a hook can repair what is loaded and what is stored without touching the game's own buffer.
 // `path` is the path inside the save ("/bf2savefile.sav"). `written`: when the file had last been written as it was opened (posix seconds,

@@ -618,8 +618,16 @@ NXTEST(hipc_vectors_route_to_stubs) {
         }
         Buf b;
         std::memcpy(b.p, v.words, v.n_words * 4u);
+        nxrt::hipc::Message sent;
+        std::string perr;
+        const bool parsed = nxrt::hipc::parse(b.p, 0x100 / 4, sent, &perr);
         const uint32_t rc = nxrt::ipc::send_sync_request(nullptr, h, b.addr(), 0x100);
-        if (v.type == 0) {   // a response sent as a request
+        // The vectors' buffers are made-up addresses: such a request is refused before it reaches the service.
+        const bool buffers = parsed && (v.type == nxrt::hipc::kInvoke2MethodOld || v.type == nxrt::hipc::kInvoke2Method || v.type >= nxrt::hipc::kTipcBase) &&
+                             !(sent.send.empty() && sent.recv.empty() && sent.exch.empty() && sent.ptrs.empty() && sent.recv_list.empty());
+        if (buffers) {
+            CHECK_MSG(rc == 0xD401u, name + ": a buffer that is not mapped must be refused");
+        } else if (v.type == 0) {   // a response sent as a request
             CHECK_MSG(rc == 0xE801u, name + ": response vector not rejected");
         } else if (v.type == nxrt::hipc::kRelease) {
             CHECK_MSG(rc == 0 && nxrt::kernel::handle_as<nxrt::ipc::KSession>(h) != nullptr, name + ": handle must stay open until svcCloseHandle");
