@@ -74,6 +74,22 @@ void expect_refused(const char* what, const NxModule* nx, RegStatus want) {
 
 }  // namespace
 
+// The player's program file against the one the code was made from.
+NXTEST(another_build_of_the_game_is_named) {
+    const std::string id(64, 'a'), other(64, 'b');
+    static const NxModule nx = {"main", 0u, kA, kA + kSpan, nullptr, 0, nullptr, 0, nullptr, 0, nullptr};
+    nxrt::Module m;
+    CHECK(nxrt::nxmodule_other_build(m, nx, id.c_str()).empty());         // no NSO: nothing to compare
+    m.set_nso_identity(id, kSpan);
+    CHECK(nxrt::nxmodule_other_build(m, nx, id.c_str()).empty());
+    CHECK(nxrt::nxmodule_other_build(m, nx, nullptr).empty());            // an older translation
+    CHECK(nxrt::nxmodule_other_build(m, nx, "").empty());
+    const std::string why = nxrt::nxmodule_other_build(m, nx, other.c_str());
+    CHECK(why.find(id.substr(0, 40)) != std::string::npos && why.find(other.substr(0, 40)) != std::string::npos);
+    m.set_nso_identity(id, kSpan + 0x1000);                               // the same id, edited code
+    CHECK(!nxrt::nxmodule_other_build(m, nx, id.c_str()).empty());
+}
+
 NXTEST(register_ok_and_call) {
     Reset guard;
     static const FnEntry fns[] = {{kA + 0x100, fa}, {kA + 0x200, fb}, {kA + 0x300, fc}};

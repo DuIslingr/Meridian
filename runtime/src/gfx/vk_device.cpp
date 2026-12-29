@@ -225,6 +225,16 @@ void own_driver_cache() {
 // already failed, so the cost does not matter; the 1.0 instance in vk_driver_report() is the only way to ask a driver
 // what it does support, because the 1.3 instance is exactly what it refused.
 
+// The Vulkan loader's own switch for every layer, implicit ones too (loader 1.3.234 on; older ones ignore it).
+void layers_off(bool off) {
+#ifdef _WIN32
+    SetEnvironmentVariableA("VK_LOADER_LAYERS_DISABLE", off ? "~all~" : nullptr);
+#else
+    if (off) setenv("VK_LOADER_LAYERS_DISABLE", "~all~", 1);
+    else unsetenv("VK_LOADER_LAYERS_DISABLE");
+#endif
+}
+
 std::string vk_version_text(uint32_t v) {
     char buf[32];
     std::snprintf(buf, sizeof buf, "%u.%u.%u", VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v), VK_API_VERSION_PATCH(v));
@@ -583,7 +593,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         const char* const* pe = platform::vulkan_instance_extensions(&cnt);
         for (uint32_t i = 0; pe && i < cnt; ++i) inst_exts.push_back(pe[i]);
     }
-    const bool x_colorspace = !headless && has_iext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);   // HDR10 / scRGB entries in the surface format list
+    bool x_colorspace = !headless && has_iext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);   // HDR10 / scRGB entries in the surface format list
     if (x_colorspace) inst_exts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 #ifdef _WIN32
     // needed by VK_EXT_full_screen_exclusive (below), which keeps borderless fullscreen from being turned into exclusive mode
@@ -644,6 +654,29 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     ici.pNext = vfeat_ok ? static_cast<void*>(&vfeat) : (debug_utils_ ? static_cast<void*>(&dbg) : nullptr);
     own_driver_cache();
     VkResult r = vkCreateInstance(&ici, nullptr, &instance_);
+    if (r != VK_SUCCESS && !validation_ && r != VK_ERROR_OUT_OF_HOST_MEMORY && r != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+        !std::getenv("VK_LOADER_LAYERS_DISABLE")) {
+        // An overlay, a recorder or a layer a removed program left behind can make this fail: once more without any.
+        std::string names;
+        for (const auto& l : layers) names += std::string(names.empty() ? "" : ", ") + l.layerName;
+        NXLOG_W(kTag, "vkCreateInstance failed (%s): trying again without the installed Vulkan layers (%s)", vk_result_text(r),
+                names.empty() ? "none listed" : names.c_str());
+        layers_off(true);
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        iexts.assign(n, {});
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, iexts.data());
+        iexts.resize(n);
+        const auto gone = [&](const char* e) { return !has_iext(e); };     // extensions a layer brought
+        inst_exts.erase(std::remove_if(inst_exts.begin(), inst_exts.end(), gone), inst_exts.end());
+        ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
+        ici.ppEnabledExtensionNames = inst_exts.data();
+        x_colorspace = x_colorspace && has_iext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+        features_.debug_labels = features_.debug_labels && has_iext(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        const VkResult again = vkCreateInstance(&ici, nullptr, &instance_);
+        layers_off(false);
+        if (again == VK_SUCCESS) NXLOG_W(kTag, "Vulkan starts without the layers: one of them is broken");
+        r = again == VK_SUCCESS ? again : r;
+    }
     if (r != VK_SUCCESS) {
         std::string why = "vkCreateInstance failed (" + std::string(vk_result_text(r)) + ", " +
                           std::to_string(static_cast<int>(r)) + ")";

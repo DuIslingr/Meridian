@@ -35,6 +35,7 @@ struct Module {
     const char* file;        // its name in the ExeFS: rtld, main, subsdk0.., sdk
     const NxModule* nx;
     const uint32_t* abi;
+    const char* build_id = nullptr;   // nxmod_<name>_build_id: the program file it was made from. Null (older translations): not checked
 };
 
 // What a game's hooks can ask for. Valid until run() returns.

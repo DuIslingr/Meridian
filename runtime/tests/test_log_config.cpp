@@ -512,6 +512,35 @@ NXTEST(config_load_file_roundtrip_and_missing) {
     config_clear();
 }
 
+#ifndef _WIN32
+// An ini that gives less than its size says (a folder of a sync tool or a network drive): nothing is written over it.
+NXTEST(config_write_refuses_a_short_read) {
+    clear_env();
+    config_clear();
+    const std::string p = temp_path("cfgs");
+    REQUIRE(!p.empty());
+    std::remove(p.c_str());
+    REQUIRE(::symlink("/proc/self/status", p.c_str()) == 0);      // size 0, content there: the two never agree
+    config_load_file(p.c_str());
+    std::string err;
+    CHECK(!config_write_keys("world", {{"a", "1"}}, &err));
+    CHECK(!err.empty());
+    CHECK(std::filesystem::is_symlink(p));
+    std::remove(p.c_str());
+    config_clear();
+}
+
+// Windows has no empty environment variables; here one must not blank a setting either.
+NXTEST(config_empty_env_is_not_set) {
+    clear_env();
+    config_load_string("[diag]\nwatchdog_seconds = 10\n");
+    ::setenv("NXRT_DIAG_WATCHDOG_SECONDS", "", 1);
+    CHECK(config_get_int("diag", "watchdog_seconds", 99) == 10);
+    ::unsetenv("NXRT_DIAG_WATCHDOG_SECONDS");
+    config_clear();
+}
+#endif
+
 // A locked ini: nothing is written and the old values stay; the retry writes every key, and a reload reads them back.
 NXTEST(config_write_keys_all_or_nothing) {
     const std::string p = temp_path("cfgw");

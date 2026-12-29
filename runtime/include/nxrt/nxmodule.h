@@ -49,6 +49,10 @@ struct RegResult {
 RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_version);
 #define NXRT_REGISTER_NXMODULE(image, nxmod) ::nxrt::nxmodule_register((image), &(nxmod), NXRECOMP_ABI_VERSION)
 
+// Whether the loaded program file `m` is another one than the code was translated from: "build id .. instead of ..", or a program part of
+// another size. Empty when it is the same, or when there is nothing to compare (a null or empty `build_id`, an image that is no NSO).
+std::string nxmodule_other_build(const Module& m, const NxModule& nx, const char* build_id);
+
 const NxModule* nxmodule_by_index(uint32_t index);
 const NxModule* nxmodule_by_name(const char* name);
 const NxModule* nxmodule_at(uint64_t addr);        // the registered module whose [base, text_end) contains addr, or null

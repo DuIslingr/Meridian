@@ -7,6 +7,7 @@ Rules:
 - Section and key names are case-insensitive.
 - Ini syntax: `[section]` lines, then `key = value`. A `;` or `#` that follows whitespace starts a comment. A quoted value is taken verbatim.
 - The environment variable for a key is `NXRT_` plus the upper-case section, an underscore, and the upper-case key, with every non-alphanumeric character replaced by `_`. Example: `[diag] watchdog_seconds` is `NXRT_DIAG_WATCHDOG_SECONDS`.
+- An environment variable that is empty counts as not set. To give a key an empty value, write it in the ini.
 - Integers accept decimal and `0x` hex. Booleans accept `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`. Doubles must parse completely. Text that does not parse keeps the default.
 
 ## Keys
@@ -368,6 +369,7 @@ Rules:
 | `boot` | `link` | `rtld` | `NXRT_BOOT_LINK` | `src/gfx/host/host.cpp` | `rtld`: the game's own loader relocates every module, as on the console. `host`: the runtime's linker does it instead, as a cross-check. |
 | `boot` | `probe` | empty | `NXRT_BOOT_PROBE` | `src/gfx/host/host.cpp` | `no-sdk-services`: bring-up probe that starts the game without the SDK's service initialisation. Logged as `PROBE`. |
 | `boot` | `press` | empty | `NXRT_BOOT_PRESS` | `src/gfx/host/host.cpp` | Scripted button presses for player 1, a comma list such as `A@12,A@20:500,PLUS@30,A#1500`. `NAME@seconds` counts from start, `NAME#frame` counts presented frames of the NVN back end, and `:ms` sets the hold (default 300). Names: A, B, X, Y, PLUS, MINUS, UP, DOWN, LEFT, RIGHT, L, R, ZL, ZR. |
+| `boot` | `any_build` | `false` | `NXRT_BOOT_ANY_BUILD` | `src/gfx/host/host.cpp` | `true`: a program file whose build id is not the one the port was made from is only warned about, not refused. For files edited by hand. |
 | `boot` | `main_stack_kb` | `1024` | `NXRT_BOOT_MAIN_STACK_KB` | `src/gfx/host/host.cpp` | Stack of the game's main thread, in KiB. |
 | `time` | `zone` | `host` | `NXRT_TIME_ZONE` | `src/services/time.cpp` | `utc` (any case) sets UTC. Any other value uses the host time zone. |
 | `aoc` | `dir` | `game/dlc` | `NXRT_AOC_DIR` | `src/services/aoc.cpp` | Add-on content root: one folder per title id, each with its own romfs. |

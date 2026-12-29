@@ -85,12 +85,17 @@ public:
     // resolver returns, so it is filled when the guest context exists (module_run_init), not while linking.
     const std::vector<std::pair<uint64_t, uint64_t>>& irelatives() const { return irel_; }
     const RelocStats& stats() const { return stats_; }
+    // Of an NSO: its build id (64 lower-case hex digits) and where its .text ends, module-relative. Empty and 0 for others.
+    const std::string& build_id() const { return build_id_; }
+    uint64_t text_end() const { return text_end_; }
+    void set_nso_identity(std::string id, uint64_t text_end) { build_id_ = std::move(id); text_end_ = text_end; }
     // Names the nearest preceding symbol: "name+0x10" or empty.
     std::string describe(uint64_t addr) const;
 
 private:
     friend struct LoaderAccess;
-    std::string name_;
+    std::string name_, build_id_;
+    uint64_t text_end_ = 0;
     uint64_t base_ = 0, size_ = 0, entry_ = 0;
     uint64_t bias_ = 0;        // added to every ELF virtual address (ET_DYN: the load base; ET_EXEC: 0)
     bool linked_ = false;

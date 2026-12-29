@@ -199,6 +199,13 @@ void load_modules(const Game& game, const std::string& exefs) {
         if (m->base() != g.nx->base)
             die("module %s is at 0x%llx, but its code was recompiled for 0x%llx", g.file, static_cast<unsigned long long>(m->base()),
                 static_cast<unsigned long long>(g.nx->base));
+        // Translated code holds the addresses of one version's data: another update of the game would run on data that has moved.
+        if (const std::string other = nxmodule_other_build(*m, *g.nx, g.build_id); !other.empty()) {
+            const std::string why = std::string(g.file) + " in " + exefs + " is from another version of the game than this port was made from (" + other +
+                                    "). Use the ExeFS of the version the port names, or build the port again from yours.";
+            if (!config_get_bool("boot", "any_build", false)) die("%s", why.c_str());
+            NXLOG_W("boot", "%s Going on because of [boot] any_build.", why.c_str());
+        }
         const RegResult r = nxmodule_register(m, g.nx, *g.abi);
         if (!r.ok()) die("the recompiled module %s was refused: %s", g.file, r.message.c_str());
         NXLOG_I("boot", "module %s at 0x%llx", g.file, static_cast<unsigned long long>(m->base()));

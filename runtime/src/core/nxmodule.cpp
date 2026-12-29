@@ -132,6 +132,19 @@ uint64_t find_export(const char* name, const NxModule* except) {
 
 }  // namespace
 
+std::string nxmodule_other_build(const Module& m, const NxModule& nx, const char* build_id) {
+    if (!build_id || !*build_id || m.build_id().empty()) return {};
+    if (m.build_id() != build_id) return "build id " + m.build_id().substr(0, 40) + " instead of " + std::string(build_id).substr(0, 40);
+    const uint64_t want = nx.text_end - nx.base;
+    if (m.text_end() != want) {
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "its code is 0x%llx bytes long instead of 0x%llx", static_cast<unsigned long long>(m.text_end()),
+                      static_cast<unsigned long long>(want));
+        return buf;
+    }
+    return {};
+}
+
 RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_version) {
     if (!nx) return refuse(RegStatus::Invalid, nx, "null descriptor");
     if (abi_version != kAbiVersion)

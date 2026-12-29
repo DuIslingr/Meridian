@@ -71,7 +71,7 @@ struct Found {
 // env > ini > nothing. Does not touch g_seen.
 Found lookup(const std::string& section, const std::string& key) {
     std::string env = config_env_name(section.c_str(), key.c_str());
-    if (const char* e = std::getenv(env.c_str())) return {true, e, "env"};
+    if (const char* e = std::getenv(env.c_str()); e && *e) return {true, e, "env"};   // empty counts as not set, as on Windows
     std::lock_guard<std::mutex> g(g_mu);
     auto it = g_ini.find(canon_id(section, key));
     if (it != g_ini.end()) return {true, it->second, "ini"};
@@ -270,7 +270,9 @@ bool read_ini_for_update(const std::string& path, std::string* base, std::string
     if (!there) return true;
     std::ifstream in(path, std::ios::binary);
     if (in) base->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    if (!in.is_open() || in.bad()) {
+    // A read that ends early looks like the end of the file: the rest of the settings would be gone after the write.
+    const auto size = fs::file_size(fs::path(path), ec);
+    if (!in.is_open() || in.bad() || ec || base->size() != size) {
         if (err) *err = "cannot read " + path + " (left as it is)";
         return false;
     }

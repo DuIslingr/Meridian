@@ -642,6 +642,9 @@ def write_module_files(env, outdir, all_funcs, resume, catchers):
     m.append('extern const NxModule nxmod_%s;' % name)
     m.append('extern const uint32_t nxmod_%s_abi;' % name)
     m.append('const uint32_t nxmod_%s_abi = NXRECOMP_ABI_VERSION;' % name)
+    bid = (getattr(img, 'meta', None) or {}).get('build_id') or ''       # what the runtime compares the player's file with (host.h)
+    m.append('extern const char nxmod_%s_build_id[];' % name)
+    m.append('const char nxmod_%s_build_id[] = "%s";' % (name, bid))
     m.append('const NxModule nxmod_%s = { "%s", %du, 0x%xULL, 0x%xULL, fns, %d, syms, %d, resume, %d, %s };'
              % (name, img.name, env.module_index, env.base, env.text_hi, len(fns), nsym, len(resume), eh_name))
     m.append('}')
