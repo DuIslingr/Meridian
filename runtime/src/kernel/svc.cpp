@@ -242,7 +242,7 @@ static void svc_dispatch_running(::Ctx* c, uint32_t number, uint64_t pc) {
     GameSvcTimer game_timer(number);
     nxrt::media::media_drain_signals(c);
     if (kernel::KThread* self = kernel::current_thread()) {
-        self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);   // the starvation line
+        self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_release);   // the starvation line, svc_start_thread
         if (number != 0x0B) self->yield_since = 0;                                                         // it does more than yield
     }
     if (auto fn = g_busy_hook.load(std::memory_order_relaxed)) fn();

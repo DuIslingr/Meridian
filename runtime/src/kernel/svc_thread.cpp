@@ -119,7 +119,41 @@ void svc_get_thread_context3(::Ctx* c) {      // x0 ThreadContext out, w1 thread
     svc_ret(c, kOk);
 }
 
-void svc_start_thread(::Ctx* c) { svc_ret(c, thread_start(static_cast<uint32_t>(X(c, 0)))); }
+// Would the console run t before its maker goes on, or at the same time? On the maker's core only a more important thread gets in; another core
+// has to be idle or busy with something less important.
+bool starts_at_once(const KThread& t, const KThread& maker) {
+    if (t.paused.load(std::memory_order_relaxed)) return false;
+    if (t.ideal_core == maker.ideal_core) return t.prio < maker.prio;
+    for (const auto& o : threads())
+        if (o.get() != &t && o->started && !o->exited && !o->blocked && o->ideal_core == t.ideal_core && o->prio <= t.prio) return false;
+    return true;
+}
+
+// On the console such a thread has read its arguments within microseconds, and some games use the memory they are in again right after the call.
+// Here the host makes a thread first, which takes longer. So the maker waits until the new thread has made its first system call, kStartWaitNs at
+// most. [kernel] start_wait (default on). After Lichii 38337aa388 (GPL-3.0-or-later).
+void svc_start_thread(::Ctx* c) {
+    constexpr int64_t kStartWaitNs = 5000000;
+    const uint32_t handle = static_cast<uint32_t>(X(c, 0)), rc = thread_start(handle);
+    static const bool on = config_get_bool("kernel", "start_wait", true);
+    const KThread* me = current_thread();
+    const auto t = on && me && rc == kOk ? handle_as<KThread>(handle) : nullptr;
+    if (t && starts_at_once(*t, *me)) {
+        const auto from = std::chrono::steady_clock::now();
+        while (t->last_proc.load(std::memory_order_acquire) < 0 && !t->exited) {
+            const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count();
+            if (ns >= kStartWaitNs) {
+                static std::atomic<unsigned> late{0};
+                const unsigned n = late.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (!(n & (n - 1))) NXLOG_I("kernel", "%s made no system call within 5 ms of its start: its maker goes on (%u so far)", t->name.c_str(), n);
+                break;
+            }
+            if (ns < 300000) SwitchToThread();
+            else Sleep(1);
+        }
+    }
+    svc_ret(c, rc);
+}
 
 void svc_exit_thread(::Ctx*) { thread_exit(); }
 

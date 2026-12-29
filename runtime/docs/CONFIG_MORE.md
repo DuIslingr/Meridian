@@ -40,6 +40,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[ipc] trace` | `false` | `runtime/src/ipc/ipc.cpp` |
 | `[kernel] ipc_log` | `false` | `runtime/src/kernel/svc_ipc.cpp` |
 | `[kernel] pwk_log` | `false` | `runtime/src/kernel/svc_thread.cpp` |
+| `[kernel] start_wait` | `true` | `runtime/src/kernel/svc_thread.cpp` |
 | `[kernel] tsc_tick` | `true` | `runtime/src/kernel/time.cpp` |
 | `[latency] gpu_frames_ahead` | `1` | `runtime/src/gfx/extras/lowlat.cpp` |
 | `[media] film_pace` | `true` | `runtime/src/media/video_codec.cpp` |

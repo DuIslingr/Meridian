@@ -383,6 +383,39 @@ NXTEST(thread_start_runs_entry_on_host_thread) {
     end_case();
 }
 
+// A maker that uses its argument block again right after StartThread, as the console lets it (svc_thread.cpp svc_start_thread).
+std::atomic<int> g_block_wrong{0}, g_block_seen{0};
+void fn_reads_block(::Ctx* c) {
+    if (*reinterpret_cast<volatile uint64_t*>(c->x[0]) != 0x600D) g_block_wrong++;
+    g_block_seen++;
+    nxrt::svc_dispatch(c, 0x1E);                                   // GetSystemTick
+}
+void fn_reuses_block(::Ctx* c) {
+    volatile uint64_t block = 0;
+    for (int i = 0; i < 200; ++i) {
+        block = 0x600D;
+        const uint32_t h = make_thread(fn_reads_block, reinterpret_cast<uint64_t>(&block), 40, 0, "reader");
+        c->x[0] = h;
+        nxrt::svc_dispatch(c, 0x09);
+        if (c->x[0] != k::kOk) g_block_wrong++;
+        block = 0xBAD;
+        k::thread_join(h, 20000);
+        k::handle_close(h);
+    }
+}
+
+NXTEST(thread_start_waits_for_the_arguments_to_be_read) {
+    begin();
+    g_block_wrong = 0, g_block_seen = 0;
+    const uint32_t h = make_thread(fn_reuses_block, 0, 44, 0, "maker");
+    REQUIRE(h);
+    CHECK_EQ(k::thread_start(h), k::kOk);
+    CHECK(join_guest(h, "maker"));
+    CHECK_EQ(g_block_seen.load(), 200);
+    CHECK_EQ(g_block_wrong.load(), 0);
+    end_case();
+}
+
 // ---- static TLS ---------------------------------------------------------------------------------------------------------------------
 
 NXTEST(static_tls_image_in_thread_block) {
