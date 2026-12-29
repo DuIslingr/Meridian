@@ -155,6 +155,11 @@ bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<
 // Rewrites FMin/FMax/FClamp (37/40/43) to NMin/NMax/NClamp (79/80/81), keeping identical operands and module size.
 bool spirv_nan_safe_minmax(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 
+// spirv_flush_denormals: asks the driver to take every 32-bit float too small for a normal number as 0, as the console's shaders are built to
+// (execution mode DenormFlushToZero, 32 bits). Only where the device has it: done by hand it costs far more than it is worth.
+// False (out untouched): no entry point, or the module says already what it wants.
+bool spirv_flush_denormals(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
 // spirv_exact_pack_half: every PackHalf2x16 becomes a call of a function that does the conversion with integers: round to nearest even, too
 // large becomes infinity, a NaN stays one, small values become denormal halves. What the instruction gives for those is the driver's own.
 // False (out untouched): the module has none.

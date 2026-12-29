@@ -529,6 +529,17 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const Sh
     static const bool exact_half = config_get_bool("nvn", "exact_pack_half", false);
     std::vector<uint32_t> with_exact_half;
     if (exact_half && spirv_exact_pack_half(*code, with_exact_half)) code = &with_exact_half;
+    // [nvn] flush_denormals (default true): 32-bit floats too small for a normal number are 0, as the console's shaders are built to
+    // (spirv_flush_denormals). Not on Qualcomm's driver, which says it can and then fails to build pipelines (xspe, ScarletNX).
+    static const bool flush_denormals = config_get_bool("nvn", "flush_denormals", true) && [] {
+        VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p12};
+        vkGetPhysicalDeviceProperties2(device().physical(), &p2);
+        return p12.shaderDenormFlushToZeroFloat32 && p12.denormBehaviorIndependence != VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE &&
+               p12.driverID != VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+    }();
+    std::vector<uint32_t> with_flush;
+    if (flush_denormals && spirv_flush_denormals(*code, with_flush)) code = &with_flush;
     // [nvn] demote_discards (default true): pixels that are cut out run on for their neighbours (nvn_spirv_demote.h). The last one that looks at the code.
     static const bool demote = config_get_bool("nvn", "demote_discards", true) && device().features().demote_to_helper;
     std::vector<uint32_t> demoted;

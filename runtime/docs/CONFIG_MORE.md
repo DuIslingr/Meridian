@@ -80,6 +80,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] fb_debug` | `false` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] fb_memo` | `1` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] fix_switch_fallthrough` | `true` | `runtime/src/gfx/nvn/nvn_pipeline.cpp` |
+| `[nvn] flush_denormals` | `true` | `runtime/src/gfx/nvn/nvn_pipeline.cpp` |
 | `[nvn] fragcoord_pixel_centre` | empty | `runtime/src/gfx/nvn/nvn_pipeline.cpp` |
 | `[nvn] front_face_mode` | `1` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] fs_debug` | `false` | `runtime/src/gfx/nvn/nvn_replay.cpp` |

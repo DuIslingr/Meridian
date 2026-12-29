@@ -60,7 +60,7 @@ struct DlssParamsData {                // NVNdlssParameters
 };
 static_assert(sizeof(DlssParamsData) == 0xC0, "NVNdlssParameters");
 
-constexpr size_t kDlssNetworkSize = 0x258;   // what the 231.40 driver's Initialize clears
+constexpr size_t kDlssNetworkSize = 0x218;   // the object in the oldest driver (231.16); 0x220 in 231.30, 0x258 in 231.40. More would clear what lies behind it
 
 // NVN builder flags (the driver turns them into NGX feature flags: bit 0 clear = HDR input).
 constexpr int kDlssFlagLdr = 0x1, kDlssFlagMvLowRes = 0x2, kDlssFlagMvJittered = 0x4, kDlssFlagDepthInverted = 0x8, kDlssFlagAutoExposure = 0x40;

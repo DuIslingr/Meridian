@@ -354,8 +354,7 @@ NXTEST(buffer_address_map_and_flush) {
     CHECK_EQ(get_size(&buf), size_t(256));
     CHECK(get_pool(&buf) == &pool);
     CHECK_EQ(get_off(&buf), ptrdiff_t(4096));
-    CHECK(get_id(&buf) == (addr_of(mem.p + 4096) & 0xffffffffull));
-    CHECK_EQ(get_id(&buf), get_id(&buf));                       // stable
+    CHECK_EQ(get_id(&buf), 0ull);                               // only a debug layer numbers its objects
 
     // Map gives the host pointer of the buffer, and writes through it are visible in the pool storage.
     uint8_t* host = static_cast<uint8_t*>(map(&buf));

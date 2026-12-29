@@ -450,7 +450,7 @@ NXTEST(network_initialize_resize_finalize) {
     CHECK_EQ(d.n_init(net, b), uint8_t(1));
     size_t dirty = 0;
     for (size_t i = 16; i < be::kDlssNetworkSize; ++i) dirty += net[i] != 0;
-    CHECK_EQ(dirty, size_t(0));                 // cleared as the driver clears it (0x258 bytes), the header aside
+    CHECK_EQ(dirty, size_t(0));                 // cleared, the header aside; nothing behind the smallest object
     CHECK_EQ(net[be::kDlssNetworkSize], uint8_t(0xEE));
     CHECK_EQ(d.n_resize(net, 4096, 1152), uint8_t(0));   // above the size it was made with
     CHECK_EQ(d.n_resize(net, 1920, 1080), uint8_t(1));

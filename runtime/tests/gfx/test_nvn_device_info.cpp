@@ -73,8 +73,10 @@ NXTEST(api_version_follows_the_sdk) {
     using namespace nxrt::nvn;
     CHECK_EQ(sdk_major_in("..SDK MW+Nintendo+NintendoSdk_nnSdk-10_4_0-Release.."), 10);
     CHECK_EQ(sdk_major_in("NintendoSdk_nnSdk-x NintendoSdk_nnSdk-6_5_0"), 6);
-    CHECK_EQ(sdk_major_in("NintendoSdk_nnSdk-"), 0);
-    CHECK_EQ(sdk_major_in("nothing"), 0);
+    CHECK_EQ(sdk_major_in("SDK MW+Nintendo+NintendoSDK_nnSdk-0_12_17-Release"), 0);      // both spellings; 0.x is a version
+    CHECK_EQ(sdk_major_in("NintendoSdk_nnSdk-"), -1);
+    CHECK_EQ(sdk_major_in("nothing"), -1);
+    CHECK(api_version_for(0, "auto").major == 53);
     const auto is = [](ApiVersion v, int major, int minor) { return v.major == major && v.minor == minor; };
     CHECK(is(api_version_for(6, "auto"), 53, 313));
     CHECK(is(api_version_for(10, ""), 53, 313));
@@ -82,8 +84,8 @@ NXTEST(api_version_follows_the_sdk) {
     CHECK(is(api_version_for(12, "auto"), 55, 15));
     CHECK_EQ(gpu_code_minor_for(api_version_for(10, "auto")), 15);
     CHECK_EQ(gpu_code_minor_for(api_version_for(11, "auto")), 16);
-    CHECK_EQ(gpu_code_minor_for(api_version_for(0, "auto")), 16);
+    CHECK_EQ(gpu_code_minor_for(api_version_for(-1, "auto")), 16);
     CHECK(is(api_version_for(20, "auto"), 55, 15));
-    CHECK(is(api_version_for(0, "auto"), 55, 15));          // no name found
+    CHECK(is(api_version_for(-1, "auto"), 55, 15));          // no name found
     CHECK(is(api_version_for(20, "53.207"), 53, 207));
 }

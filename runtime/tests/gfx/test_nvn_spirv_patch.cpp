@@ -812,6 +812,25 @@ NXTEST(nvn_spirv_nan_safe_minmax) {
     CHECK(none.empty());
 }
 
+// Capability, extension (before SPIR-V 1.4) and one execution mode for 32 bits, each in its place; never twice, and nothing where the module chose.
+NXTEST(flush_denormals_is_asked_for_once) {
+    const auto module = [](uint32_t version) {
+        return std::vector<uint32_t>{0x07230203u, version, 0u, 10u, 0u, (2u << 16) | 17u, 1u, (3u << 16) | 14u, 0u, 1u, (5u << 16) | 15u, 5u, 4u, 0x6e69616du, 0u,
+                                     (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u, (2u << 16) | 19u, 2u};
+    };
+    for (uint32_t version : {0x00010300u, 0x00010500u}) {
+        std::vector<uint32_t> out, again;
+        REQUIRE(gpu::spirv_flush_denormals(module(version), out));
+        CHECK(out[7] == ((2u << 16) | 17u) && out[8] == 4465u);
+        CHECK_EQ(out[9] & 0xffffu, version < 0x00010400u ? 10u : 14u);
+        size_t modes = 0, at = 5;
+        for (; at < out.size(); at += out[at] >> 16)
+            if ((out[at] & 0xffffu) == 16u && out[at + 2] == 4460u) { ++modes; CHECK(out[at + 1] == 4u && out[at + 3] == 32u); }
+        CHECK(modes == 1 && at == out.size());
+        CHECK(!gpu::spirv_flush_denormals(out, again));
+    }
+}
+
 NXTEST(switch_fallthrough_patches_case0_overwrite_and_validates) {
     // Synthetic shader matching the Maxwell-to-SPIR-V structurizer bug in XC3 particle simulator VSes:
     //   if (!flag) { pred = (sel != 0); if (!pred) { x = 1.0; } if (!pred) { y = 2.0; } }

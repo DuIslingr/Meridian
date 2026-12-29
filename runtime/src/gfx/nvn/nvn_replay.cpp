@@ -9254,6 +9254,12 @@ void run_list(const CmdList& list, int depth) {
                 }
                 // TIMESTAMP_TOP is a timestamp too (taken when the command reaches the top of the pipe): its counter word is 0 like TIMESTAMP's
                 const bool stamp = p.type == NVN_COUNTER_TYPE_TIMESTAMP || p.type == NVN_COUNTER_TYPE_TIMESTAMP_TOP;
+                if (p.type == NVN_COUNTER_TYPE_ZCULL_STATS) {        // four words of its own, no time: nothing was culled (as deko3d describes them)
+                    rep = {0, 0};
+                    note_report(p.address, 0);
+                    if (p.address) do_write_memory(p.address, &rep, sizeof rep);
+                    break;
+                }
                 if (!stamp) note_unsupported("statistics counters other than samples passed, primitives generated and feedback primitives written are reported as non-zero");
                 if (stamp) rep.counter = 0;
                 note_report(p.address, rep.counter);

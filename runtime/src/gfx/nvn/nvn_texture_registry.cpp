@@ -37,7 +37,7 @@ OverflowKey overflow_key(const Texture* t) { return {t->overflow_pool, t->overfl
 bool same_shape(const Texture* o, const Texture* t) {
     return o->storage_size == t->storage_size && o->levels == t->levels && o->layers == t->layers && o->fmt == t->fmt && o->block_linear == t->block_linear &&
            o->block_height_gobs == t->block_height_gobs && o->b.target == t->b.target && o->b.width == t->b.width && o->b.height == t->b.height &&
-           o->b.depth == t->b.depth && o->b.samples == t->b.samples;
+           o->b.depth == t->b.depth && std::max(o->b.samples, 1) == std::max(t->b.samples, 1);   // never set (0) is one sample
 }
 }  // namespace
 

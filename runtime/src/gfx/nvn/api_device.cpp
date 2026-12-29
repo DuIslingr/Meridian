@@ -28,6 +28,8 @@
 #include <cstring>
 #include <vector>
 
+#include "nxrt/frame_history.h"
+#include "nxrt/kernel.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/extras.h"
@@ -119,12 +121,13 @@ static_assert(sizeof kNvn2InfoFrom0x62 / sizeof(int) == 0xAA - 0x62);
 // [nvn] api_version, else by the SDK the game was built with (its sdk module names it).
 const ApiVersion& switch1_api_version() {
     static const ApiVersion v = [] {
-        int sdk = 0;
+        int sdk = -1;
+        for (const bool sub : {false, true})           // "sdk", "nnSdk" first; a game linked otherwise has it in a "subsdk0"
         for (const Module* m : modules()) {
-            const std::string& name = m->name();       // "sdk", "nnSdk"; not "subsdk0"
-            if ((name.find("sdk") == std::string::npos && name.find("Sdk") == std::string::npos) || name.find("subsdk") != std::string::npos) continue;
+            if (sdk >= 0) break;
+            const std::string& name = m->name();
+            if ((name.find("sdk") == std::string::npos && name.find("Sdk") == std::string::npos) || (name.find("subsdk") != std::string::npos) != sub) continue;
             if (m->size() && mem::is_mapped(m->base(), m->size())) sdk = sdk_major_in({reinterpret_cast<const char*>(m->base()), static_cast<size_t>(m->size())});
-            if (sdk) break;
         }
         const ApiVersion a = api_version_for(sdk, config_get_str("nvn", "api_version", "auto"));
         NXLOG_I(kTag, "NVN API version %d.%d (the game's SDK: %d)", a.major, a.minor, sdk);
@@ -424,7 +427,9 @@ void nvnQueuePresentTexture(NVNqueue* queue, NVNwindow* window, int index) {
     // A movie's pictures are handed over here, on the presenting guest thread, so the player's events are signalled from guest code
     // as the console does (media::movie_tick_guest).
     media::movie_tick_guest(abi::current_ctx());
+    frame_history().queued(static_cast<int64_t>(kernel::system_tick()));
     be::gpu::present(w, index);
+    frame_history().shown(static_cast<int64_t>(kernel::system_tick()));
     const auto t1 = GuestNvnProf::clk::now();
     t_gprof.present_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
     if (t_gprof.last_present != GuestNvnProf::clk::time_point{}) {

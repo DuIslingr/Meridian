@@ -359,10 +359,8 @@ size_t nvnBufferGetSize(const NVNbuffer* buffer) {
     return buffer_load(buffer, d) ? static_cast<size_t>(d.size) : 0;
 }
 
-uint64_t nvnBufferGetDebugID(const NVNbuffer* buffer) {
-    BufferData d{};
-    return buffer_load(buffer, d) ? (d.address & 0xffffffffull) : 0;
-}
+// The number the debug layer gave the object: a release driver has none (amberlith t_nvn.c)
+uint64_t nvnBufferGetDebugID(const NVNbuffer*) { return 0; }
 
 // ---- texture pools ---------------------------------------------------------------------------------------------------------
 NVNboolean nvnTexturePoolInitialize(NVNtexturePool* pool, const NVNmemoryPool* memory, ptrdiff_t offset, int count) {

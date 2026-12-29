@@ -1980,6 +1980,44 @@ bool spirv_nan_safe_minmax(const std::vector<uint32_t>& in, std::vector<uint32_t
     return true;
 }
 
+bool spirv_flush_denormals(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    enum : uint32_t { OpExtension = 10, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17, DenormPreserve = 4464, DenormFlushToZero = 4465, ModeFlush = 4460 };
+    static const char kExt[] = "SPV_KHR_float_controls";       // part of SPIR-V from 1.4 on
+    if (in.size() < 5 || in[0] != 0x07230203u) return false;
+    size_t after_caps = 5, after_entries = 0;
+    bool has_ext = in[1] >= 0x00010400u;
+    std::vector<uint32_t> entries;
+    for (size_t at = 5; at < in.size();) {
+        const uint32_t len = in[at] >> 16, op = in[at] & 0xffffu;
+        if (!len || at + len > in.size()) return false;
+        if (op == OpCapability) {
+            if (in[at + 1] == DenormPreserve || in[at + 1] == DenormFlushToZero) return false;
+            after_caps = at + len;
+        } else if (op == OpExtension && (len - 1) * 4 >= sizeof kExt && std::memcmp(&in[at + 1], kExt, sizeof kExt) == 0) {
+            has_ext = true;
+        } else if (op == OpEntryPoint && len >= 3) {
+            entries.push_back(in[at + 2]);
+            after_entries = at + len;
+        }
+        at += len;
+    }
+    if (entries.empty()) return false;
+    const auto from = [&](size_t a, size_t b) { out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(a), in.begin() + static_cast<std::ptrdiff_t>(b)); };
+    out.clear();
+    from(0, after_caps);
+    out.insert(out.end(), {(2u << 16) | OpCapability, uint32_t(DenormFlushToZero)});
+    if (!has_ext) {
+        uint32_t text[(sizeof kExt + 3) / 4] = {};
+        std::memcpy(text, kExt, sizeof kExt);
+        out.push_back(static_cast<uint32_t>((std::size(text) + 1) << 16) | OpExtension);
+        out.insert(out.end(), std::begin(text), std::end(text));
+    }
+    from(after_caps, after_entries);
+    for (uint32_t id : entries) out.insert(out.end(), {(4u << 16) | OpExecutionMode, id, uint32_t(ModeFlush), 32u});
+    from(after_entries, in.size());
+    return true;
+}
+
 bool spirv_exact_pack_half(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
     enum : uint32_t {
         ExtInstImport = 11, ExtInst = 12, TypeBool = 20, TypeInt = 21, TypeFloat = 22, TypeVector = 23, TypeFunction = 33, Constant = 43,
