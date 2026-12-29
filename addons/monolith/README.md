@@ -7,6 +7,7 @@ For games by Monolith Soft (the Xenoblade series), kept out of the base because 
 | `archives.h` | mods for the `.ard` archives, files and single bytes |
 | `picture.h` | view distance, depth of field, motion blur, outlines |
 | `shadows.h` | shadow resolution |
+| `fov.h` | field of view of the player's camera |
 | `frame_rate.h` | rates above 60: which one is wanted, and what counts frames brought back to its speed at 60 |
 | `textures.h` | how much the texture streamer may load at a time |
 | `graphics_config.h` | the game's own graphics file as a page of the settings menu |

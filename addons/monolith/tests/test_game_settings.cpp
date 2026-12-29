@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 
+#include "nxrt/monolith/fov.h"
 #include "nxrt/monolith/frame_rate.h"
 #include "nxrt/monolith/graphics_config.h"
 #include "nxrt/monolith/shadows.h"
@@ -184,4 +185,26 @@ NXTEST(graphics_page_of_the_older_engine) {
     Game::put(g.renderer + 0x30, &far, 4);
     gc::after_scene(c.get(), 0, nullptr);
     nxrt::settings::set_table(nullptr);
+}
+
+NXTEST(field_of_view) {
+    namespace fov = nxrt::monolith::fov;
+    CHECK(fov::factor_of(1.5) == 1.5f && fov::factor_of(0.5) == 1.0f && fov::factor_of(9) == 2.0f && fov::factor_of(kNan) == 1.0f);
+    CHECK(fov::widened(40, 1) == 40.0f && fov::widened(0, 1.5f) == 0.0f && fov::widened(-5, 1.5f) == -5.0f && fov::widened(150, 1.5f) == 150.0f);
+    CHECK(std::isnan(fov::widened(static_cast<float>(kNan), 1.5f)));
+    CHECK(std::fabs(fov::widened(90, 1.2f) - 2 * std::atan(1.2) * 180 / 3.14159265) < 1e-3);
+    CHECK(fov::widened(40, 1.5f) > 57.2f && fov::widened(40, 1.5f) < 57.4f);         // tan(20 degrees) x 1.5
+    CHECK(fov::widened(109, 2) == fov::kWidest);
+    // Only the lane with the angle changes, and what was stored is never the input of the next frame.
+    auto c = std::make_unique<::Ctx>();
+    nxrt::config_set("fovtest", "field_of_view", "1.5");
+    fov::g_section = "fovtest";
+    c->v[0].f[0] = 40;
+    c->v[0].f[1] = 7;
+    fov::at_place(c.get(), 0, nullptr);
+    CHECK(c->v[0].f[0] > 57 && c->v[0].f[1] == 7.0f);
+    nxrt::config_set("fovtest", "field_of_view", "1");         // live
+    c->v[0].f[0] = 40;
+    fov::at_place(c.get(), 0, nullptr);
+    CHECK(c->v[0].f[0] == 40.0f);
 }
