@@ -7,7 +7,9 @@
 #include <string>
 #include <vector>
 
+#include "../src/loader/sha256.h"
 #include "../src/loader/unpack.h"
+#include "nxrt/log.h"
 #include "nxrt/module.h"
 #include "test_framework.h"
 NXTEST_GROUP(unpack)
@@ -72,6 +74,50 @@ void check(Unpack unpack, const Bytes& packed) {
 
 NXTEST(zbic) { check(unpack::zbic, file("sample.zbic")); }
 NXTEST(lz4_frame) { check(unpack::lz4_frame, file("sample.lz4")); }
+
+NXTEST(sha256_of_known_texts) {
+    const auto hex = [](const std::string& s) {
+        std::string out;
+        char b[3];
+        for (const uint8_t x : sha256(s.data(), s.size())) std::snprintf(b, sizeof b, "%02x", x), out += b;
+        return out;
+    };
+    CHECK_EQ(hex(""), std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    CHECK_EQ(hex("abc"), std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    CHECK_EQ(hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), std::string("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    CHECK_EQ(hex(std::string(1000000, 'a')), std::string("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
+}
+
+// A program file whose checksums do not fit is loaded, and the log names the file and the part.
+NXTEST(a_damaged_program_file_is_named) {
+    static std::string log;
+    nxrt::log_set_sink([](LogLevel l, const char* line, void*) { if (l == LogLevel::Error) log += std::string(line) + "\n"; }, nullptr);
+    Bytes nso(0x100 + 0x3000);
+    std::memcpy(nso.data(), "NSO0", 4);
+    for (uint32_t i = 0; i < 3; i++) {
+        const uint32_t seg[3] = {0x100 + i * 0x1000, i * 0x1000, 0x1000};
+        std::memcpy(nso.data() + 0x10 + 16 * i, seg, sizeof seg);
+        std::memset(nso.data() + seg[0], static_cast<int>(i + 1), 0x1000);
+        std::memcpy(nso.data() + 0xA0 + 0x20 * i, sha256(nso.data() + seg[0], 0x1000).data(), 32);
+    }
+    const auto load = [&](uint32_t flags) {
+        std::memcpy(nso.data() + 12, &flags, 4);
+        log.clear();
+        LoadOptions opt;
+        opt.name = "subsdk7";
+        std::string err;
+        CHECK(module_load_nso_memory(nso.data(), nso.size(), opt, &err) != nullptr);
+        modules_unload_all();
+        return log;
+    };
+    CHECK_EQ(load(0x38), std::string());
+    nso[0x100 + 0x1234] ^= 1;
+    const std::string said = load(0x38);
+    CHECK_MSG(said.find("\"subsdk7\" is damaged") != std::string::npos && said.find("constants") != std::string::npos, said);
+    CHECK_MSG(said.find("its code") == std::string::npos && said.find("its data") == std::string::npos, said);
+    CHECK_EQ(load(0x28), std::string());                 // no checksum for that part
+    log_set_sink(nullptr, nullptr);
+}
 
 // A program file with one segment of each kind.
 NXTEST(a_program_file_packed_with_zbic) {

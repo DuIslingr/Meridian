@@ -9,11 +9,13 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <future>
 
 #include "elf.h"
 #include "nxrt/cheats.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
+#include "sha256.h"
 #include "unpack.h"
 
 namespace nxrt {
@@ -141,6 +143,21 @@ Module* module_load_nso_memory(const void* data, size_t size, const LoadOptions&
             std::memcpy(img + seg[i].mem_off, d + seg[i].file_off, seg[i].dsize);
         }
     }
+
+    // The file's own checksums, of the parts whose flag says there is one. A damaged dump still starts and then fails somewhere far from the
+    // cause, so it is said here. It is not refused: a mod may have changed the file and left the old checksum in it.
+    std::future<bool> same[3];
+    for (int i = 0; i < 3; i++)
+        if (flags & (8u << i))
+            same[i] = std::async(std::launch::async, [at = img + seg[i].mem_off, n = seg[i].dsize, want = d + 0xA0 + 0x20 * i] {
+                return std::memcmp(sha256(at, n).data(), want, 32) == 0;
+            });
+    for (int i = 0; i < 3; i++)
+        if (same[i].valid() && !same[i].get()) {
+            static constexpr const char* kPart[3] = {"code", "constants", "data"};
+            NXLOG_E(kTag, "the program file \"%s\" is damaged or was changed: its %s do not match the checksum in the file. If no mod did that, dump "
+                          "the game again", opt.name.c_str(), kPart[i]);
+        }
 
     const uint64_t dyn_vaddr = write_headers(elf, seg, bss, opt.name.c_str());
     NXLOG_I(kTag, "NSO %s: text 0x%x ro 0x%x data 0x%x bss 0x%x, flags 0x%x, dynamic at 0x%llx", opt.name.c_str(), seg[0].dsize, seg[1].dsize, seg[2].dsize, bss, flags,
