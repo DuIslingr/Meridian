@@ -168,7 +168,15 @@ NXTEST(subroutine_linkage_and_sample_shading_are_accepted) {
     NVNprogram prog;
     std::memset(&prog, 0, sizeof prog);
     init(&prog, nullptr);
-    CHECK_EQ(set_sub(&prog, 1, nullptr), 1);   // accepted, ignored
+    static uint32_t map[20] = {};
+    const NVNsubroutineLinkageMapPtr maps[1] = {map};
+    CHECK_EQ(set_sub(&prog, 1, maps), 0);       // no stage of this program has subroutines
+    CHECK_EQ(set_sub(&prog, 0, maps), 0);
+    CHECK_EQ(set_sub(&prog, 1, nullptr), 0);
+    // one argument: whatever the other registers hold is not written through
+    int mark[2] = {7, 7};
+    CHECK_EQ(abi::proc<int (*)(const NVNprogram*, int*, int*)>("nvnProgramGetSubtileSize")(&prog, &mark[0], &mark[1]), 0);
+    CHECK(mark[0] == 7 && mark[1] == 7);
     set_shade(&prog, 1);                        // accepted, ignored
     set_shade(&prog, 0);
     CHECK(be::host_of<be::Program>(&prog) != nullptr);
@@ -311,6 +319,7 @@ NXTEST(program_builder_initializes_the_program) {
     auto fin = abi::proc<PFNNVNPROGRAMFINALIZEPROC>("nvnProgramFinalize");
     Builder b;
     std::memset(&b, 0xCD, sizeof b);
+    set_device(&b, nullptr);
     set_defaults(&b);
     CHECK(get_device(&b) == nullptr);
     CHECK_EQ(shader_count(&b), 0);

@@ -9,6 +9,7 @@
 // (layout/defaults checked, no code copied). nvnProgramSetShadersExt(NVNprogram*, int count, entries): 0x18-byte entries whose first
 // two words are NVNshaderData's {data, control}; the third word is not used here. Stride from ACNH 3.0.3 main+0x24d9a8 (the caller
 // fills the array with `mov w24, #0x18`), as ACNHRecomp (MIT) found. nvnProgramSetSubroutineLinkage is accepted and ignored: the back end has no subroutine support.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -210,10 +211,11 @@ NVNboolean nvnProgramSetShadersExt(NVNprogram* program, int count, const ShaderD
     return nvnProgramSetShaders(program, count, plain);
 }
 
-NVNboolean nvnProgramSetSubroutineLinkage(NVNprogram* program, int stage, const NVNsubroutineLinkageMapPtr* map) {
-    (void)stage;
-    (void)map;
-    if (!host_of<Program>(program)) return 0;
+// False for a program that has no stage with subroutines (one without shaders), for no maps and for no array of them.
+NVNboolean nvnProgramSetSubroutineLinkage(NVNprogram* program, int count, const NVNsubroutineLinkageMapPtr* maps) {
+    const Program* p = host_of<Program>(program);
+    if (!p || count <= 0 || !maps) return 0;
+    if (std::none_of(std::begin(p->stage), std::end(p->stage), [](const ShaderInfo* s) { return s != nullptr; })) return 0;
     if (first_report("subroutine-linkage")) NXLOG_W("nvn", "nvnProgramSetSubroutineLinkage: subroutines are not supported; the linkage is ignored");
     return 1;
 }
@@ -224,12 +226,8 @@ void nvnProgramSetSampleShading(NVNprogram* program, int mode) {
     if (!host_of<Program>(program)) return;
 }
 
-// NVN 55 name the game asks for and never calls (signature assumed): the sub-tile size is not modelled; it reports 0 x 0.
-int nvnProgramGetSubtileSize(const NVNprogram*, int* width, int* height) {
-    if (width) *width = 0;
-    if (height) *height = 0;
-    return 0;
-}
+// One argument and a number (the 231.40 driver reads x0 only): the sub-tile size is not modelled, 0 is "none asked for".
+int nvnProgramGetSubtileSize(const NVNprogram*) { return 0; }
 
 // NVN2's program builder (not in the NVN1 table). nn::gfx 22.2 builds every program with SetDefaults, SetDevice, SetShaders and
 // nvnProgramInitializeFromBuilder, which replaces nvnProgramInitialize + nvnProgramSetShaders and must return 1 (Fortune's Weave main
@@ -248,7 +246,10 @@ struct ProgramBuilder {
 static_assert(sizeof(ProgramBuilder) <= 0x40, "within the bytes the game gives the builder");
 
 void nvnProgramBuilderSetDefaults(ProgramBuilder* b) {
-    if (b) std::memset(b, 0, sizeof *b);
+    if (!b) return;
+    NVNdevice* const device = b->device;             // set before or after the defaults
+    std::memset(b, 0, sizeof *b);
+    b->device = device;
 }
 void nvnProgramBuilderSetDevice(ProgramBuilder* b, NVNdevice* device) { if (b) b->device = device; }
 NVNdevice* nvnProgramBuilderGetDevice(const ProgramBuilder* b) { return b ? b->device : nullptr; }

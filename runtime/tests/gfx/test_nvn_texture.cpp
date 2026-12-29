@@ -528,6 +528,7 @@ NXTEST(sparse_tile_shapes) {
         NVNtextureBuilder bld;
         build(a, bld, pool, static_cast<NVNtextureTarget>(c.target), c.w, c.h, c.d, 1, static_cast<NVNformat>(c.format));
         NVNtextureSparseTileLayout l{};
+        a.bflags(&bld, NVN_TEXTURE_FLAGS_SPARSE);
         a.bget_sparse(&bld, &l);
         CHECK_EQ(l.tileWidth, c.tw);
         CHECK_EQ(l.tileHeight, c.th);
@@ -576,10 +577,10 @@ NXTEST(initialize_getters_and_finalize) {
     sparse.numTiledLevels = 9;
     sparse.tileWidth = 7;
     a.bget_sparse(&bld, &sparse);
-    CHECK_EQ(sparse.numTiledLevels, 0);   // 64 x 64 is smaller than one 128 x 128 tile: every level is mip tail
-    CHECK_EQ(sparse.tileWidth, 128);   // a 64 KiB tile of 32-bit texels: 128 x 128
-    CHECK_EQ(sparse.tileHeight, 128);
-    CHECK_EQ(sparse.tileDepth, 1);
+    CHECK_EQ(sparse.numTiledLevels, 0);   // not a sparse texture: all zero
+    CHECK_EQ(sparse.tileWidth, 0);
+    CHECK_EQ(sparse.tileHeight, 0);
+    CHECK_EQ(sparse.tileDepth, 0);
 
     const size_t before = be::texture_registry_size();
     NVNtexture tex;
@@ -609,10 +610,10 @@ NXTEST(initialize_getters_and_finalize) {
     sparse.numTiledLevels = 9;
     sparse.tileWidth = 7;
     a.sparse(&tex, &sparse);
-    CHECK_EQ(sparse.numTiledLevels, 0);   // 64 x 64 is smaller than one 128 x 128 tile: every level is mip tail
-    CHECK_EQ(sparse.tileWidth, 128);
-    CHECK_EQ(sparse.tileHeight, 128);
-    CHECK_EQ(sparse.tileDepth, 1);
+    CHECK_EQ(sparse.numTiledLevels, 0);
+    CHECK_EQ(sparse.tileWidth, 0);
+    CHECK_EQ(sparse.tileHeight, 0);
+    CHECK_EQ(sparse.tileDepth, 0);
     CHECK(a.debug_id(&tex) != 0);
     a.label(&tex, "test texture");   // accepted, nothing to read back
     CHECK_EQ(a.compare(&tex, &tex), 1);

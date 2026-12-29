@@ -19,6 +19,14 @@ using QueueSetDeviceFn = void (*)(NVNqueueBuilder*, NVNdevice*);
 using QueueGetDeviceFn = NVNdevice* (*)(const NVNqueueBuilder*);
 using QueueGetFlagsFn = int (*)(const NVNqueueBuilder*);
 using QueueSizeGetFn = size_t (*)(const NVNqueueBuilder*);
+using QueueGivenGetFn = NVNboolean (*)(const NVNqueueBuilder*, int*);
+// The size a getter gives, or -1 when it says that none was set.
+template <class Get>
+long long given(Get get, const NVNqueueBuilder* b) {
+    int v = -7;
+    if (get(b, &v)) return v;
+    return v == -7 ? -1 : -2;      // -2: it wrote without saying so
+}
 using QueueGetMemoryFn = void* (*)(const NVNqueueBuilder*);
 using QueueSetPriorityFn = void (*)(NVNqueueBuilder*, int);
 using QueueGetPriorityFn = int (*)(const NVNqueueBuilder*);
@@ -119,24 +127,25 @@ NXTEST(queue_builder_defaults) {
     auto defaults = abi::proc<PFNNVNQUEUEBUILDERSETDEFAULTSPROC>("nvnQueueBuilderSetDefaults");
     auto get_device = abi::proc<QueueGetDeviceFn>("nvnQueueBuilderGetDevice");
     auto get_flags = abi::proc<QueueGetFlagsFn>("nvnQueueBuilderGetFlags");
-    auto get_cmd = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetCommandMemorySize");
-    auto get_compute = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetComputeMemorySize");
-    auto get_control = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetControlMemorySize");
-    auto get_threshold = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetCommandFlushThreshold");
+    auto get_cmd = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetCommandMemorySize");
+    auto get_compute = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetComputeMemorySize");
+    auto get_control = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetControlMemorySize");
+    auto get_threshold = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetCommandFlushThreshold");
     auto get_memory = abi::proc<QueueGetMemoryFn>("nvnQueueBuilderGetMemory");
     auto get_memory_size = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetMemorySize");
     auto get_priority = abi::proc<QueueGetPriorityFn>("nvnQueueBuilderGetQueuePriority");
     auto get_queue_size = abi::proc<PFNNVNQUEUEBUILDERGETQUEUEMEMORYSIZEPROC>("nvnQueueBuilderGetQueueMemorySize");
     NVNqueueBuilder q;
     fill(q, 0xCD);
+    abi::proc<QueueSetDeviceFn>("nvnQueueBuilderSetDevice")(&q, nullptr);     // SetDefaults leaves the device alone
     defaults(&q);
     // smo-recomp runtime/gfx/nvn_gl.c: command 0x10000, compute 0x40000, control 0x4000, flush threshold 0, priority 100.
     CHECK(get_device(&q) == nullptr);
     CHECK_EQ(get_flags(&q), 0);
-    CHECK_EQ(static_cast<unsigned long long>(get_cmd(&q)), 0x10000ull);
-    CHECK_EQ(static_cast<unsigned long long>(get_compute(&q)), 0x40000ull);
-    CHECK_EQ(static_cast<unsigned long long>(get_control(&q)), 0x4000ull);
-    CHECK_EQ(static_cast<unsigned long long>(get_threshold(&q)), 0ull);
+    CHECK_EQ(given(get_cmd, &q), -1ll);
+    CHECK_EQ(given(get_compute, &q), -1ll);
+    CHECK_EQ(given(get_control, &q), -1ll);
+    CHECK_EQ(given(get_threshold, &q), -1ll);
     CHECK(get_memory(&q) == nullptr);
     CHECK_EQ(static_cast<unsigned long long>(get_memory_size(&q)), 0ull);
     CHECK_EQ(get_priority(&q), 100);
@@ -161,13 +170,13 @@ NXTEST(queue_builder_round_trip_and_decode) {
     auto set_flags = abi::proc<QueueSetFlagsFn>("nvnQueueBuilderSetFlags");
     auto get_flags = abi::proc<QueueGetFlagsFn>("nvnQueueBuilderGetFlags");
     auto set_cmd = abi::proc<PFNNVNQUEUEBUILDERSETCOMMANDMEMORYSIZEPROC>("nvnQueueBuilderSetCommandMemorySize");
-    auto get_cmd = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetCommandMemorySize");
+    auto get_cmd = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetCommandMemorySize");
     auto set_compute = abi::proc<PFNNVNQUEUEBUILDERSETCOMPUTEMEMORYSIZEPROC>("nvnQueueBuilderSetComputeMemorySize");
-    auto get_compute = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetComputeMemorySize");
+    auto get_compute = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetComputeMemorySize");
     auto set_control = abi::proc<PFNNVNQUEUEBUILDERSETCONTROLMEMORYSIZEPROC>("nvnQueueBuilderSetControlMemorySize");
-    auto get_control = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetControlMemorySize");
+    auto get_control = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetControlMemorySize");
     auto set_threshold = abi::proc<PFNNVNQUEUEBUILDERSETCOMMANDFLUSHTHRESHOLDPROC>("nvnQueueBuilderSetCommandFlushThreshold");
-    auto get_threshold = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetCommandFlushThreshold");
+    auto get_threshold = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetCommandFlushThreshold");
     auto set_priority = abi::proc<QueueSetPriorityFn>("nvnQueueBuilderSetQueuePriority");
     auto get_priority = abi::proc<QueueGetPriorityFn>("nvnQueueBuilderGetQueuePriority");
     auto set_memory = abi::proc<PFNNVNQUEUEBUILDERSETQUEUEMEMORYPROC>("nvnQueueBuilderSetQueueMemory");
@@ -192,19 +201,19 @@ NXTEST(queue_builder_round_trip_and_decode) {
         CHECK_EQ(decode(&q).flags, v);
     }
 
-    const size_t size_values[] = {0, 1, 4096, 0x40000, static_cast<size_t>(-1)};
+    const size_t size_values[] = {0, 1, 4096, 0x40000, 0x7fffffff};
     for (size_t v : size_values) {
         set_cmd(&q, v);
-        CHECK_EQ(static_cast<unsigned long long>(get_cmd(&q)), static_cast<unsigned long long>(v));
+        CHECK_EQ(given(get_cmd, &q), static_cast<long long>(v));
         CHECK_EQ(static_cast<unsigned long long>(decode(&q).command_memory), static_cast<unsigned long long>(v));
         set_compute(&q, v);
-        CHECK_EQ(static_cast<unsigned long long>(get_compute(&q)), static_cast<unsigned long long>(v));
+        CHECK_EQ(given(get_compute, &q), static_cast<long long>(v));
         CHECK_EQ(static_cast<unsigned long long>(decode(&q).compute_memory), static_cast<unsigned long long>(v));
         set_control(&q, v);
-        CHECK_EQ(static_cast<unsigned long long>(get_control(&q)), static_cast<unsigned long long>(v));
+        CHECK_EQ(given(get_control, &q), static_cast<long long>(v));
         CHECK_EQ(static_cast<unsigned long long>(decode(&q).control_memory), static_cast<unsigned long long>(v));
         set_threshold(&q, v);
-        CHECK_EQ(static_cast<unsigned long long>(get_threshold(&q)), static_cast<unsigned long long>(v));
+        CHECK_EQ(given(get_threshold, &q), static_cast<long long>(v));
         CHECK_EQ(static_cast<unsigned long long>(decode(&q).flush_threshold), static_cast<unsigned long long>(v));
     }
 
@@ -252,12 +261,12 @@ NXTEST(queue_builder_setting_one_field_leaves_others) {
     auto set_device = abi::proc<QueueSetDeviceFn>("nvnQueueBuilderSetDevice");
     auto set_flags = abi::proc<QueueSetFlagsFn>("nvnQueueBuilderSetFlags");
     auto set_cmd = abi::proc<PFNNVNQUEUEBUILDERSETCOMMANDMEMORYSIZEPROC>("nvnQueueBuilderSetCommandMemorySize");
-    auto get_cmd = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetCommandMemorySize");
-    auto get_compute = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetComputeMemorySize");
-    auto get_control = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetControlMemorySize");
+    auto get_cmd = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetCommandMemorySize");
+    auto get_compute = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetComputeMemorySize");
+    auto get_control = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetControlMemorySize");
     auto get_flags = abi::proc<QueueGetFlagsFn>("nvnQueueBuilderGetFlags");
     auto get_priority = abi::proc<QueueGetPriorityFn>("nvnQueueBuilderGetQueuePriority");
-    auto get_threshold = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetCommandFlushThreshold");
+    auto get_threshold = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetCommandFlushThreshold");
     auto get_memory = abi::proc<QueueGetMemoryFn>("nvnQueueBuilderGetMemory");
     auto get_memory_size = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetMemorySize");
     auto get_device = abi::proc<QueueGetDeviceFn>("nvnQueueBuilderGetDevice");
@@ -271,12 +280,12 @@ NXTEST(queue_builder_setting_one_field_leaves_others) {
     set_flags(&q, 5);
     set_memory(&q, backing, 0x2000);
     set_cmd(&q, 0x20000);   // the one field that changes
-    CHECK_EQ(static_cast<unsigned long long>(get_cmd(&q)), 0x20000ull);
-    CHECK_EQ(static_cast<unsigned long long>(get_compute(&q)), 0x40000ull);
-    CHECK_EQ(static_cast<unsigned long long>(get_control(&q)), 0x4000ull);
+    CHECK_EQ(given(get_cmd, &q), 0x20000ll);
+    CHECK_EQ(given(get_compute, &q), -1ll);
+    CHECK_EQ(given(get_control, &q), -1ll);
     CHECK_EQ(get_flags(&q), 5);
     CHECK_EQ(get_priority(&q), 100);
-    CHECK_EQ(static_cast<unsigned long long>(get_threshold(&q)), 0ull);
+    CHECK_EQ(given(get_threshold, &q), -1ll);
     CHECK(get_memory(&q) == static_cast<void*>(backing));
     CHECK_EQ(static_cast<unsigned long long>(get_memory_size(&q)), 0x2000ull);
     CHECK(get_device(&q) == &dev);
@@ -286,14 +295,14 @@ NXTEST(queue_builder_copies_stay_independent) {
     setup();
     auto defaults = abi::proc<PFNNVNQUEUEBUILDERSETDEFAULTSPROC>("nvnQueueBuilderSetDefaults");
     auto set_cmd = abi::proc<PFNNVNQUEUEBUILDERSETCOMMANDMEMORYSIZEPROC>("nvnQueueBuilderSetCommandMemorySize");
-    auto get_cmd = abi::proc<QueueSizeGetFn>("nvnQueueBuilderGetCommandMemorySize");
+    auto get_cmd = abi::proc<QueueGivenGetFn>("nvnQueueBuilderGetCommandMemorySize");
     NVNqueueBuilder a, b;
     defaults(&a);
     set_cmd(&a, 0x30000);
     std::memcpy(&b, &a, sizeof a);
     set_cmd(&a, 0x50000);
-    CHECK_EQ(static_cast<unsigned long long>(get_cmd(&b)), 0x30000ull);
-    CHECK_EQ(static_cast<unsigned long long>(get_cmd(&a)), 0x50000ull);
+    CHECK_EQ(given(get_cmd, &b), 0x30000ll);
+    CHECK_EQ(given(get_cmd, &a), 0x50000ll);
 }
 
 NXTEST(window_builder_defaults_interval_and_native_window) {
@@ -437,12 +446,22 @@ NXTEST(memory_pool_builder_defaults_storage_flags_and_decode) {
     auto get_flags = abi::proc<PFNNVNMEMORYPOOLBUILDERGETFLAGSPROC>("nvnMemoryPoolBuilderGetFlags");
 
     NVNmemoryPoolBuilder p;
+    NVNdevice kept;
     fill(p, 0x77);
+    set_device(&p, &kept);
     defaults(&p);
+    CHECK(get_device(&p) == &kept);           // set before the defaults, still there after them
+    set_device(&p, nullptr);
     CHECK(all_bytes_are(p, 0));
     CHECK(get_device(&p) == nullptr);
     CHECK_EQ(static_cast<int>(get_flags(&p)), 0);
     CHECK_EQ(static_cast<unsigned long long>(get_size(&p)), 0ull);
+    abi::Caller<void(NVNmemoryPoolBuilder*, uint32_t)> set_native(proc_address("nvnMemoryPoolBuilderSetNativeHandleNVX"));
+    int some = 0;
+    set_storage(&p, &some, 0x3000);
+    set_native(&p, 7);                        // memory of another origin takes the place of the builder's own
+    CHECK_EQ(static_cast<unsigned long long>(get_size(&p)), 0ull);
+    CHECK(decode(&p).storage == nullptr);
     get_memory(&p);   // returns nothing; the storage is visible through decode()
     CHECK(decode(&p).storage == nullptr);
     CHECK_EQ(static_cast<unsigned long long>(decode(&p).size), 0ull);
@@ -495,6 +514,7 @@ NXTEST(buffer_builder_defaults_storage_and_decode) {
 
     NVNbufferBuilder b;
     fill(b, 0x33);
+    set_device(&b, nullptr);
     defaults(&b);
     CHECK(all_bytes_are(b, 0));
     CHECK(get_device(&b) == nullptr);

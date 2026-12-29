@@ -274,7 +274,7 @@ void hdr_note_window_hdr(int color_space, const float* display, const float* con
     std::lock_guard<std::mutex> lk(g_note_mu);
     HdrState hs = hdr_state();
     if (color_space >= 0) hs.game_color_space = color_space;
-    if (display) hs.game_display_max_nits = display[8];
+    if (display) hs.game_display_max_nits = std::max(display[8], display[9]);      // the greatest is the last
     if (content) {
         hs.game_max_cll = content[0];
         hs.game_max_fall = content[1];

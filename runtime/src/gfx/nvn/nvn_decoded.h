@@ -56,8 +56,9 @@ BufferBuilderInfo decode(const NVNbufferBuilder* b);
 struct WindowHdrInfo {
     int color_space = -1;            // the game's NVN2 value as given (-1: never set)
     bool has_display = false, has_content = false;
-    float display[10] = {};          // red x, y, green x, y, blue x, y, white x, y, max luminance, min luminance (nits)
-    float content[2] = {};           // max content light level, max frame-average light level (nits)
+    // red x, y, green x, y, blue x, y, white x, y, min luminance, max luminance (nits). What a new builder answers, from a driver (ScarletNX).
+    float display[10] = {0.64f, 0.33f, 0.3f, 0.6f, 0.15f, 0.06f, 0.3127f, 0.329f, 0.03f, 1000.0f};
+    float content[2] = {200.0f, 60.0f};   // max content light level, max frame-average light level (nits)
 };
 
 struct WindowBuilderInfo {

@@ -11,6 +11,7 @@
 // coverage to colour, bit 1 sample locations, bit 2 sample locations grid, bits 3..4 coverage modulation mode, bits 5..7
 // coverage to colour output), 4 samples, 5 raster samples, 8..23 sample locations: one byte per sample, x in the low nibble
 // and y in the high nibble, in sixteenths of a pixel.
+#include <algorithm>
 #include <cstring>
 
 #include "nvn_impl.h"
@@ -115,7 +116,7 @@ NVNpolygonOffsetEnable nvnPolygonStateGetPolygonOffsetEnables(const NVNpolygonSt
 }
 
 // ---- multisample state (0x18 bytes)
-constexpr size_t kMsEnable = 0, kMsA2C = 1, kMsA2CDither = 2, kMsFlags = 3, kMsSamples = 4, kMsRasterSamples = 5;
+constexpr size_t kMsEnable = 0, kMsA2C = 1, kMsA2CDither = 2, kMsFlags = 3, kMsSamples = 4, kMsRasterSamples = 5, kMsTruncate = 6;
 constexpr size_t kMsLocations = 8;
 constexpr unsigned kMsLocationCount = 16;
 static_assert(kMsLocations + kMsLocationCount <= sizeof(NVNmultisampleState), "multisample layout fits the NVN object");
@@ -179,13 +180,14 @@ void nvnMultisampleStateSetSampleLocationsEnable(NVNmultisampleState* s, NVNbool
 NVNboolean nvnMultisampleStateGetSampleLocationsEnable(const NVNmultisampleState* s) {
     return static_cast<NVNboolean>(get_flag(s, kFlagLocations, 1));
 }
-// The grid is the pixel grid the GPU repeats the sample locations over. It is a property of the GPU, which this family does
-// not touch, so 1 x 1 is reported (smo reports 1 x 1 when the grid is off, and asks the GL driver when it is on).
+// The pixels the sample locations repeat over: the GPU has 16 of them, shared out by the larger of the two sample counts (amberlith).
 void nvnMultisampleStateGetSampleLocationsGrid(NVNmultisampleState* s, int* width, int* height) {
-    (void)s;
-    if (width) *width = 1;
-    if (height) *height = 1;
+    const int n = std::max({1, static_cast<int>(rdb(s, kMsSamples)), static_cast<int>(rdb(s, kMsRasterSamples))});
+    if (width) *width = n >= 8 ? 1 : n >= 2 ? 2 : 4;
+    if (height) *height = n >= 8 ? 2 : n >= 4 ? 2 : 4;
 }
+void nvnMultisampleStateSetCoverageTruncationEnable(NVNmultisampleState* s, NVNboolean v) { wrb(s, kMsTruncate, v & 1); }
+NVNboolean nvnMultisampleStateGetCoverageTruncationEnable(const NVNmultisampleState* s) { return rdb(s, kMsTruncate) & 1; }
 void nvnMultisampleStateSetSampleLocationsGridEnable(NVNmultisampleState* s, NVNboolean v) { set_flag(s, kFlagGrid, 1, v & 1); }
 NVNboolean nvnMultisampleStateGetSampleLocationsGridEnable(const NVNmultisampleState* s) {
     return static_cast<NVNboolean>(get_flag(s, kFlagGrid, 1));
@@ -289,6 +291,8 @@ void register_api_depth_poly_ms() {
     NVN_REG(nvnMultisampleStateSetSampleLocationsEnable);
     NVN_REG(nvnMultisampleStateGetSampleLocationsEnable);
     NVN_REG(nvnMultisampleStateGetSampleLocationsGrid);
+    NVN2_REG(nvnMultisampleStateSetCoverageTruncationEnable);
+    NVN2_REG(nvnMultisampleStateGetCoverageTruncationEnable);
     NVN_REG(nvnMultisampleStateSetSampleLocationsGridEnable);
     NVN_REG(nvnMultisampleStateGetSampleLocationsGridEnable);
     NVN_REG(nvnMultisampleStateSetSampleLocations);

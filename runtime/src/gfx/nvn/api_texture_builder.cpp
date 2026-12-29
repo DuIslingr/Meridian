@@ -45,8 +45,10 @@ void edit_b(NVNtextureBuilder* b, F f) {
 
 void nvnTextureBuilderSetDevice(NVNtextureBuilder* b, NVNdevice* device) { edit_b(b, [&](TexBuilderData& d) { d.device = device; }); }
 void nvnTextureBuilderSetDefaults(NVNtextureBuilder* b) {
+    NVNdevice* const device = load_b(b).device;      // set before or after the defaults
     std::memset(b, 0, sizeof(NVNtextureBuilder));
     TexBuilderData d = load_b(b);
+    d.device = device;
     d.target = static_cast<int32_t>(NVN_TEXTURE_TARGET_2D);
     d.levels = 1;
     d.swizzle[0] = static_cast<int32_t>(NVN_TEXTURE_SWIZZLE_R);

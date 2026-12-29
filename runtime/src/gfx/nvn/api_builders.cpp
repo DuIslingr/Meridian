@@ -46,12 +46,20 @@ template <class T>
 inline T* ptr_of(uint64_t v) { return reinterpret_cast<T*>(static_cast<uintptr_t>(v)); }
 template <class T>
 inline void zero_object(T* o) { std::memset(static_cast<void*>(o), 0, sizeof(T)); }
+// SetDefaults leaves the device alone: programs set it before or after.
+template <class T>
+inline void zero_object_but_device(T* o, size_t device_off) {
+    const uint64_t device = rd<uint64_t>(o, device_off);
+    zero_object(o);
+    wr<uint64_t>(o, device_off, device);
+}
 
 // ---- layout offsets -------------------------------------------------------------------------------------------------------
 constexpr size_t kDevFlags = 0;
 
 constexpr size_t kQMemory = 0x00, kQMemorySize = 0x08, kQCommand = 0x10, kQCompute = 0x18, kQControl = 0x20, kQFlush = 0x28,
                  kQFlags = 0x30, kQPriority = 0x34, kQDevice = 0x38;
+constexpr uint64_t kQGiven = 1ull << 63;      // in each of the four sizes: the program set it
 
 constexpr size_t kWDevice = 0x00, kWNative = 0x08, kWTextures = 0x10, kWCount = 0x30, kWInterval = 0x34, kWActive = 0x38;
 
@@ -89,7 +97,7 @@ void nvnQueueBuilderSetDevice(NVNqueueBuilder* b, NVNdevice* d) { wr<uint64_t>(b
 NVNdevice* nvnQueueBuilderGetDevice(const NVNqueueBuilder* b) { return ptr_of<NVNdevice>(rd<uint64_t>(b, kQDevice)); }
 
 void nvnQueueBuilderSetDefaults(NVNqueueBuilder* b) {
-    zero_object(b);
+    zero_object_but_device(b, kQDevice);
     wr<uint64_t>(b, kQCommand, kDefaultCommandMemory);
     wr<uint64_t>(b, kQCompute, kDefaultComputeMemory);
     wr<uint64_t>(b, kQControl, kDefaultControlMemory);
@@ -99,17 +107,25 @@ void nvnQueueBuilderSetDefaults(NVNqueueBuilder* b) {
 void nvnQueueBuilderSetFlags(NVNqueueBuilder* b, int flags) { wr<int32_t>(b, kQFlags, flags); }
 int nvnQueueBuilderGetFlags(const NVNqueueBuilder* b) { return rd<int32_t>(b, kQFlags); }
 
-void nvnQueueBuilderSetCommandMemorySize(NVNqueueBuilder* b, size_t size) { wr<uint64_t>(b, kQCommand, size); }
-size_t nvnQueueBuilderGetCommandMemorySize(const NVNqueueBuilder* b) { return rd<uint64_t>(b, kQCommand); }
-void nvnQueueBuilderSetComputeMemorySize(NVNqueueBuilder* b, size_t size) { wr<uint64_t>(b, kQCompute, size); }
-size_t nvnQueueBuilderGetComputeMemorySize(const NVNqueueBuilder* b) { return rd<uint64_t>(b, kQCompute); }
-void nvnQueueBuilderSetControlMemorySize(NVNqueueBuilder* b, size_t size) { wr<uint64_t>(b, kQControl, size); }
-size_t nvnQueueBuilderGetControlMemorySize(const NVNqueueBuilder* b) { return rd<uint64_t>(b, kQControl); }
+// The four sizes: a getter says whether the program set one, and only then writes it (sdk 0x5E8650..0x5E8690: builder and int*).
+void set_queue_size(NVNqueueBuilder* b, size_t off, size_t size) { wr<uint64_t>(b, off, size | kQGiven); }
+uint64_t queue_size(const NVNqueueBuilder* b, size_t off) { return rd<uint64_t>(b, off) & ~kQGiven; }
+NVNboolean get_queue_size(const NVNqueueBuilder* b, size_t off, int* out) {
+    if (!(rd<uint64_t>(b, off) & kQGiven)) return 0;
+    if (out) *out = static_cast<int>(queue_size(b, off));
+    return 1;
+}
+void nvnQueueBuilderSetCommandMemorySize(NVNqueueBuilder* b, size_t size) { set_queue_size(b, kQCommand, size); }
+NVNboolean nvnQueueBuilderGetCommandMemorySize(const NVNqueueBuilder* b, int* size) { return get_queue_size(b, kQCommand, size); }
+void nvnQueueBuilderSetComputeMemorySize(NVNqueueBuilder* b, size_t size) { set_queue_size(b, kQCompute, size); }
+NVNboolean nvnQueueBuilderGetComputeMemorySize(const NVNqueueBuilder* b, int* size) { return get_queue_size(b, kQCompute, size); }
+void nvnQueueBuilderSetControlMemorySize(NVNqueueBuilder* b, size_t size) { set_queue_size(b, kQControl, size); }
+NVNboolean nvnQueueBuilderGetControlMemorySize(const NVNqueueBuilder* b, int* size) { return get_queue_size(b, kQControl, size); }
 
 // The command, compute and control sizes, each rounded up to 4096, added together.
 size_t nvnQueueBuilderGetQueueMemorySize(const NVNqueueBuilder* b) {
-    return round_up_4k(rd<uint64_t>(b, kQCommand)) + round_up_4k(rd<uint64_t>(b, kQCompute)) +
-           round_up_4k(rd<uint64_t>(b, kQControl));
+    return round_up_4k(queue_size(b, kQCommand)) + round_up_4k(queue_size(b, kQCompute)) +
+           round_up_4k(queue_size(b, kQControl));
 }
 
 void nvnQueueBuilderSetQueueMemory(NVNqueueBuilder* b, void* memory, size_t size) {
@@ -119,8 +135,8 @@ void nvnQueueBuilderSetQueueMemory(NVNqueueBuilder* b, void* memory, size_t size
 void* nvnQueueBuilderGetMemory(const NVNqueueBuilder* b) { return ptr_of<void>(rd<uint64_t>(b, kQMemory)); }
 size_t nvnQueueBuilderGetMemorySize(const NVNqueueBuilder* b) { return rd<uint64_t>(b, kQMemorySize); }
 
-void nvnQueueBuilderSetCommandFlushThreshold(NVNqueueBuilder* b, size_t threshold) { wr<uint64_t>(b, kQFlush, threshold); }
-size_t nvnQueueBuilderGetCommandFlushThreshold(const NVNqueueBuilder* b) { return rd<uint64_t>(b, kQFlush); }
+void nvnQueueBuilderSetCommandFlushThreshold(NVNqueueBuilder* b, size_t threshold) { set_queue_size(b, kQFlush, threshold); }
+NVNboolean nvnQueueBuilderGetCommandFlushThreshold(const NVNqueueBuilder* b, int* size) { return get_queue_size(b, kQFlush, size); }
 
 // NVN2 only (not in the NVN1 table): nvnQueueBuilderSetPrimaryQueue(builder, queue). Pokopia calls it once at start-up. It names an
 // existing queue as the primary one, which the new queue is created next to (NVN2 lets a title have a second queue on the same
@@ -154,7 +170,7 @@ void edit_builder_hdr(const void* b, F f) {
 }
 
 void nvnWindowBuilderSetDefaults(NVNwindowBuilder* b) {
-    zero_object(b);
+    zero_object_but_device(b, kWDevice);
     wr<int32_t>(b, kWInterval, kDefaultPresentInterval);
     std::lock_guard<std::mutex> lk(g_whdr_mu);
     g_whdr.erase(b);
@@ -168,17 +184,17 @@ int nvnWindowBuilderGetColorSpace(const NVNwindowBuilder* b) {
     return cs < 0 ? 0 : cs;
 }
 void nvnWindowBuilderSetHdrDisplayMetadata(NVNwindowBuilder* b, float rx, float ry, float gx, float gy, float bx, float by, float wx, float wy,
-                                           float max_lum, float min_lum) {
+                                           float min_lum, float max_lum) {
     edit_builder_hdr(b, [&](WindowHdrInfo& h) {
-        const float v[10] = {rx, ry, gx, gy, bx, by, wx, wy, max_lum, min_lum};
+        const float v[10] = {rx, ry, gx, gy, bx, by, wx, wy, min_lum, max_lum};
         std::memcpy(h.display, v, sizeof v);
         h.has_display = true;
     });
 }
 void nvnWindowBuilderGetHdrDisplayMetadata(const NVNwindowBuilder* b, float* rx, float* ry, float* gx, float* gy, float* bx, float* by, float* wx,
-                                           float* wy, float* max_lum, float* min_lum) {
+                                           float* wy, float* min_lum, float* max_lum) {
     const WindowHdrInfo h = builder_hdr(b);
-    float* out[10] = {rx, ry, gx, gy, bx, by, wx, wy, max_lum, min_lum};
+    float* out[10] = {rx, ry, gx, gy, bx, by, wx, wy, min_lum, max_lum};
     for (int i = 0; i < 10; ++i)
         if (out[i]) *out[i] = h.display[i];
 }
@@ -227,10 +243,14 @@ void nvnMemoryPoolBuilderSetDevice(NVNmemoryPoolBuilder* b, NVNdevice* d) { wr<u
 NVNdevice* nvnMemoryPoolBuilderGetDevice(const NVNmemoryPoolBuilder* b) {
     return ptr_of<NVNdevice>(rd<uint64_t>(b, kPDevice));
 }
-void nvnMemoryPoolBuilderSetDefaults(NVNmemoryPoolBuilder* b) { zero_object(b); }
+void nvnMemoryPoolBuilderSetDefaults(NVNmemoryPoolBuilder* b) { zero_object_but_device(b, kPDevice); }
 void nvnMemoryPoolBuilderSetStorage(NVNmemoryPoolBuilder* b, void* memory, size_t size) {
     wr<uint64_t>(b, kPStorage, bits_of(memory));
     wr<uint64_t>(b, kPSize, size);
+}
+// The memory another process or API made: there is none here, but the builder's own storage goes, as SetStorage takes the handle away again.
+void nvnMemoryPoolBuilderSetNativeHandleNVX(NVNmemoryPoolBuilder* b, uint32_t handle) {
+    if (handle) nvnMemoryPoolBuilderSetStorage(b, nullptr, 0);
 }
 // Returns the storage pointer given to SetStorage (the original header typedef said void; the driver returns void*).
 void* nvnMemoryPoolBuilderGetMemory(const NVNmemoryPoolBuilder* b) { return ptr_of<void>(rd<uint64_t>(b, kPStorage)); }
@@ -243,7 +263,7 @@ NVNmemoryPoolFlags nvnMemoryPoolBuilderGetFlags(const NVNmemoryPoolBuilder* b) {
 // ---- NVNbufferBuilder ------------------------------------------------------------------------------------------------------
 void nvnBufferBuilderSetDevice(NVNbufferBuilder* b, NVNdevice* d) { wr<uint64_t>(b, kBDevice, bits_of(d)); }
 NVNdevice* nvnBufferBuilderGetDevice(const NVNbufferBuilder* b) { return ptr_of<NVNdevice>(rd<uint64_t>(b, kBDevice)); }
-void nvnBufferBuilderSetDefaults(NVNbufferBuilder* b) { zero_object(b); }
+void nvnBufferBuilderSetDefaults(NVNbufferBuilder* b) { zero_object_but_device(b, kBDevice); }
 void nvnBufferBuilderSetStorage(NVNbufferBuilder* b, NVNmemoryPool* pool, ptrdiff_t offset, size_t size) {
     wr<uint64_t>(b, kBPool, bits_of(pool));
     wr<int64_t>(b, kBOffset, static_cast<int64_t>(offset));
@@ -288,10 +308,10 @@ QueueBuilderInfo decode(const NVNqueueBuilder* b) {
     QueueBuilderInfo i;
     i.device = ptr_of<NVNdevice>(rd<uint64_t>(b, kQDevice));
     i.flags = rd<int32_t>(b, kQFlags);
-    i.command_memory = rd<uint64_t>(b, kQCommand);
-    i.compute_memory = rd<uint64_t>(b, kQCompute);
-    i.control_memory = rd<uint64_t>(b, kQControl);
-    i.flush_threshold = rd<uint64_t>(b, kQFlush);
+    i.command_memory = queue_size(b, kQCommand);
+    i.compute_memory = queue_size(b, kQCompute);
+    i.control_memory = queue_size(b, kQControl);
+    i.flush_threshold = queue_size(b, kQFlush);
     i.queue_memory = ptr_of<void>(rd<uint64_t>(b, kQMemory));
     i.queue_memory_size = rd<uint64_t>(b, kQMemorySize);
     return i;
@@ -387,6 +407,7 @@ void register_api_builders() {
     NVN_REG(nvnMemoryPoolBuilderGetDevice);
     NVN_REG(nvnMemoryPoolBuilderSetDefaults);
     NVN_REG(nvnMemoryPoolBuilderSetStorage);
+    NVN2_REG(nvnMemoryPoolBuilderSetNativeHandleNVX);
     NVN_REG(nvnMemoryPoolBuilderGetMemory);
     NVN_REG(nvnMemoryPoolBuilderGetSize);
     NVN_REG(nvnMemoryPoolBuilderSetFlags);

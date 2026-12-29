@@ -63,7 +63,8 @@ NXTEST(builder_defaults_and_zero_object) {
     auto get_offset = abi::proc<PFNNVNTEXTUREBUILDERGETMEMORYOFFSETPROC>("nvnTextureBuilderGetMemoryOffset");
 
     NVNtextureBuilder b;
-    std::memset(&b, 0xAB, sizeof b);   // a dirty object must be fully overwritten
+    std::memset(&b, 0xAB, sizeof b);   // a dirty object must be fully overwritten, but for the device
+    abi::proc<PFNNVNTEXTUREBUILDERSETDEVICEPROC>("nvnTextureBuilderSetDevice")(&b, nullptr);
     defaults(&b);
     CHECK_EQ(static_cast<int>(get_flags(&b)), 0);
     CHECK_EQ(static_cast<int>(get_target(&b)), static_cast<int>(NVN_TEXTURE_TARGET_2D));

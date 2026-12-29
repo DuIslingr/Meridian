@@ -97,12 +97,12 @@ void nvnDeviceFinalize(NVNdevice* device) {
 void nvnDeviceSetDebugLabel(NVNdevice*, const char*) {}
 
 // NVN 55 debugging calls the game asks for by name and never makes (signatures assumed from their names): accepted, nothing to do.
-void nvnDeviceSetAutomaticCheckpointsEnable(NVNdevice*, NVNboolean) {}
-void nvnDeviceSetAutomaticCheckpointsMask(NVNdevice*, uint32_t) {}
-void nvnDeviceSetAutomaticCheckpointsSamplingInterval(NVNdevice*, uint32_t) {}
-void nvnDeviceSetAutomaticCheckpointsByDebugGroup(NVNdevice*, NVNboolean) {}
-void nvnDeviceSetCheckpointCallStacksEnable(NVNdevice*, NVNboolean) {}
-void nvnDeviceSetCheckpointMaxCallStacksDepth(NVNdevice*, int) {}
+NVNboolean nvnDeviceSetAutomaticCheckpointsEnable(NVNdevice*, NVNboolean) { return 1; }
+NVNboolean nvnDeviceSetAutomaticCheckpointsMask(NVNdevice*, uint32_t) { return 1; }
+NVNboolean nvnDeviceSetAutomaticCheckpointsSamplingInterval(NVNdevice*, uint32_t) { return 1; }
+NVNboolean nvnDeviceSetAutomaticCheckpointsByDebugGroup(NVNdevice*, NVNboolean) { return 1; }
+NVNboolean nvnDeviceSetCheckpointCallStacksEnable(NVNdevice*, NVNboolean) { return 1; }
+NVNboolean nvnDeviceSetCheckpointMaxCallStacksDepth(NVNdevice*, int) { return 1; }
 
 // NVN2-only queries 0x62..0xA9 (no names known): the constants of the 231.40 driver (NintendoSDK 22.2, Fortune's Weave's sdk, the
 // nvnDeviceGetInteger switch at sdk 0x655220). 0 where that driver reads a device field. 0x85 = 32: texture ids the DLSS network
@@ -178,6 +178,10 @@ uint64_t nvnDeviceGetCurrentTimestampInNanoseconds(const NVNdevice* device) {
 
 void nvnDeviceSetIntermediateShaderCache(NVNdevice*, int) {}
 
+// The address in units of 16 bytes, and from bit 45 the size in the same units, rounded up (amberlith).
+uint64_t nvnDeviceGetUniformBufferHandle(const NVNdevice*, NVNbufferAddress address, size_t size) {
+    return (((static_cast<uint64_t>(size) + 15) >> 4) << 45) | (static_cast<uint64_t>(address) >> 4);
+}
 NVNtextureHandle nvnDeviceGetTextureHandle(const NVNdevice* device, int texture_id, int sampler_id) {
     if (!be::host_of<be::Device>(device)) return 0;
     return be::make_texture_handle(static_cast<uint32_t>(texture_id), static_cast<uint32_t>(sampler_id));
@@ -657,11 +661,11 @@ void nvnWindowSetNumActiveTextures(NVNwindow* window, int count) {
 }
 
 // NVN2 HDR metadata of a live window (the sdk driver forwards it to the display; here it goes to the HDR output, src/gfx/extras).
-void nvnWindowSetHdrDisplayMetadata(NVNwindow* window, float rx, float ry, float gx, float gy, float bx, float by, float wx, float wy, float max_lum,
-                                    float min_lum) {
+void nvnWindowSetHdrDisplayMetadata(NVNwindow* window, float rx, float ry, float gx, float gy, float bx, float by, float wx, float wy, float min_lum,
+                                    float max_lum) {
     be::Window* w = be::host_of<be::Window>(window);
     if (!w) return;
-    const float v[10] = {rx, ry, gx, gy, bx, by, wx, wy, max_lum, min_lum};
+    const float v[10] = {rx, ry, gx, gy, bx, by, wx, wy, min_lum, max_lum};
     {
         std::lock_guard<std::mutex> lk(w->lock);
         std::memcpy(w->hdr.display, v, sizeof v);
@@ -671,9 +675,9 @@ void nvnWindowSetHdrDisplayMetadata(NVNwindow* window, float rx, float ry, float
 }
 
 void nvnWindowGetHdrDisplayMetadata(const NVNwindow* window, float* rx, float* ry, float* gx, float* gy, float* bx, float* by, float* wx, float* wy,
-                                    float* max_lum, float* min_lum) {
+                                    float* min_lum, float* max_lum) {
     const be::Window* w = be::host_of<be::Window>(window);
-    float* out[10] = {rx, ry, gx, gy, bx, by, wx, wy, max_lum, min_lum};
+    float* out[10] = {rx, ry, gx, gy, bx, by, wx, wy, min_lum, max_lum};
     for (int i = 0; i < 10; ++i)
         if (out[i]) *out[i] = w ? w->hdr.display[i] : 0.0f;
 }
@@ -718,6 +722,7 @@ void register_api_device() {
     NVN_REG(nvnDeviceGetCurrentTimestampInNanoseconds);
     NVN_REG(nvnDeviceSetIntermediateShaderCache);
     NVN_REG(nvnDeviceGetTextureHandle);
+    NVN2_REG(nvnDeviceGetUniformBufferHandle);
     NVN_REG(nvnDeviceGetTexelFetchHandle);
     NVN_REG(nvnDeviceGetImageHandle);
     NVN_REG(nvnDeviceInstallDebugCallback);

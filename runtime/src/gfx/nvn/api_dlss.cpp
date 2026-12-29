@@ -120,7 +120,7 @@ const NVNtexturePool* nvnDlssNetworkBuilderGetTexturePool(const NVNdlssNetworkBu
 
 // (builder, &optimal w, &optimal h, &min w, &min h, &max w, &max h): the driver forwards the output size and method to the DLSS module
 // (sdk 0x658AC0 -> subsdk0 0xAA760); Fortune's Weave passes an eighth argument (null) that the driver does not read.
-void nvnDlssNetworkBuilderGetOptimalSettings(const NVNdlssNetworkBuilder* b, int* opt_w, int* opt_h, int* min_w, int* min_h, int* max_w, int* max_h) {
+NVNboolean nvnDlssNetworkBuilderGetOptimalSettings(const NVNdlssNetworkBuilder* b, int* opt_w, int* opt_h, int* min_w, int* min_h, int* max_w, int* max_h) {
     const DlssOptimal o = dlss_optimal(bd(b)->out_w, bd(b)->out_h, bd(b)->method);
     if (opt_w) *opt_w = o.opt_w;
     if (opt_h) *opt_h = o.opt_h;
@@ -128,6 +128,7 @@ void nvnDlssNetworkBuilderGetOptimalSettings(const NVNdlssNetworkBuilder* b, int
     if (min_h) *min_h = o.min_h;
     if (max_w) *max_w = o.max_w;
     if (max_h) *max_h = o.max_h;
+    return 1;
 }
 
 size_t nvnDlssNetworkBuilderGetStorageSize(const NVNdlssNetworkBuilder*) { return kDlssStorageSize; }

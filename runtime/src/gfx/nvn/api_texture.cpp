@@ -533,9 +533,11 @@ NVNtextureAddress nvnTextureGetTextureAddress(const NVNtexture* texture) {
     return pool ? pool->gpu_base + static_cast<uint64_t>(t->b.offset) : 0;
 }
 
+// All zero for a texture without the sparse flag, as the driver answers (ScarletNX's reading, amberlith's test).
 void fill_sparse_layout(const TextureBuilderInfo& b, NVNtextureSparseTileLayout* layout) {
     if (!layout) return;
     std::memset(layout, 0, sizeof *layout);
+    if (!(b.flags & NVN_TEXTURE_FLAGS_SPARSE)) return;
     int shape[3];
     if (!be::sparse_tile_shape(b.target, format_info(b.format), shape)) return;
     layout->tileWidth = shape[0];
