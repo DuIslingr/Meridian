@@ -790,6 +790,7 @@ struct Mirror {
     LateWrites late_writes;             // render thread, long bindings: cpu_wr_at
     std::vector<uint64_t> gpu_wr;       // serial of the submission that last wrote the page on the GPU (0: never): CPU snapshots wait for it
     bool unshared = false;              // [nvn] pool_unshared: results go back through wb_apply, commands use the copy
+    std::unordered_map<uint64_t, uint64_t> left_out;   // g_wb_mu: pages the game wrote that a capture left bytes out of, and the last submission that was why
     std::unordered_map<uint64_t, std::array<uint8_t, 4096>> self_wr;   // g_wb_mu: pages only wb_apply wrote since the last capture, as it left them
     uint64_t cap_id = 0;                // [nvn] mirror_capture: unique id (a game-thread capture names its mirror by pointer and id)
     // [nvn] mirror_gfx_subpage: render-thread index of live vertex buffer ranges (bucketed by 1 MiB) so graphics-stage
@@ -1672,11 +1673,30 @@ int64_t g_cap_binds = 0, g_cap_wbinds = 0, g_cap_first = 0, g_cap_poll = 0, g_ca
 // copy (Mirror::self_wr), unless the game had written to it already, and a capture leaves it out while it still looks like that.
 constexpr uint64_t kWbArenaBytes = 1ull << 20;
 struct WbArena { gfx::Buffer buf; };
-struct WbCopy { uint64_t serial; Mirror* m; uint64_t off, len; const uint8_t* src; };
+// The bytes of pool range [lo, hi) as they were in the copy before the submission's first write to it.
+//
+// A result is a whole binding, and most of it is usually not what the shader wrote. Put back whole it lands on what the game wrote to its
+// neighbours meanwhile. So words the GPU left as they were are not put back, and what the game wrote there, if the capture of its page had to leave
+// the range out, goes into the copy with the next submission (WbPatch). Words, not bytes: half of a float each from two writers is a third value.
+// (After LMWorks/CradleKit e3699eb2 and LuvAbyss/B3-Express 8309e6fe, GPL-3.0.) A store of the value that was there cannot be seen.
+struct WbBefore { uint64_t lo, hi; const uint8_t* p; };
+struct WbCopy { uint64_t serial; Mirror* m; uint64_t off, len; const uint8_t* src; std::vector<WbBefore> before; };
+struct WbPatch { Mirror* m; uint64_t id, off; std::vector<uint8_t> bytes; };
 std::mutex g_wb_mu;                          // everything here; taken inside g_cap_mu, never around it
 std::deque<WbCopy> g_wb;                     // in serial order
 std::deque<std::pair<uint64_t, WbArena*>> g_wb_live;
 std::vector<WbArena*> g_wb_free;
+std::vector<Mirror*> g_wb_touched;           // wb_apply's own
+std::vector<WbPatch> g_wb_patch;             // the game's words for the copies (mirror_capture_begin)
+std::atomic<int64_t> g_wb_kept{0}, g_wb_patched{0};   // words of the game's that a result would have taken; bytes patched into the copies
+struct CapBefore { const Mirror* m; VkBuffer src; uint64_t lo, hi; const uint8_t* p; };
+std::vector<CapBefore> g_cap_before;         // render thread: of the submission being recorded
+std::vector<WbArena*> g_cap_before_mem;
+uint64_t g_cap_before_at = 0;
+bool wb_merge_on() {
+    static const bool on = config_get_bool("nvn", "writeback_merge", true);
+    return on;
+}
 std::atomic<uint64_t> g_wb_first{UINT64_MAX};   // serial of the oldest one not applied yet
 std::atomic<int64_t> g_wb_n{0}, g_wb_bytes{0}, g_wb_ns{0}, g_wb_self{0};
 
@@ -1716,30 +1736,130 @@ bool wb_read(void* dst, const void* src, size_t n) {
     return guest_read(dst, src, n);
 }
 
+// The runs [first, second) of page bytes in which `want` differs from `now`, on 4-byte bounds within [lo, hi).
+void word_runs(const uint8_t* want, const uint8_t* now, uint64_t lo, uint64_t hi, std::vector<std::pair<uint32_t, uint32_t>>& runs) {
+    runs.clear();
+    for (uint64_t a = lo; a < hi;) {
+        const uint64_t e = std::min(hi, (a & ~uint64_t{3}) + 4);
+        if (std::memcmp(want + a, now + a, static_cast<size_t>(e - a)) != 0) {
+            if (!runs.empty() && runs.back().second == a) runs.back().second = static_cast<uint32_t>(e);
+            else runs.emplace_back(static_cast<uint32_t>(a), static_cast<uint32_t>(e));
+        }
+        a = e;
+    }
+}
+void wb_put_runs(uint8_t* page, const uint8_t* want, const std::vector<std::pair<uint32_t, uint32_t>>& runs) {
+#ifndef _WIN32
+    static std::vector<iovec> l, r;
+    l.clear();
+    r.clear();
+    size_t n = 0;
+    for (const auto& [a, e] : runs) {        // at most 512 runs in a page, under the limit of 1024
+        l.push_back({const_cast<uint8_t*>(want + a), e - a});
+        r.push_back({page + a, e - a});
+        n += e - a;
+    }
+    static const pid_t pid = getpid();
+    if (process_vm_writev(pid, l.data(), l.size(), r.data(), r.size(), 0) == static_cast<ssize_t>(n)) return;
+#endif
+    for (const auto& [a, e] : runs) guest_write(page + a, want + a, e - a);
+}
+
 void wb_apply_one(const WbCopy& c) {   // g_wb_mu
     Mirror& m = *c.m;
     uint8_t* base = m.pg->base;
-    static std::array<uint8_t, 4096> now;
+    static std::array<uint8_t, 4096> now, want;
+    static std::vector<std::pair<uint32_t, uint32_t>> runs;
     for (uint64_t a = c.off; a < c.off + c.len;) {
-        const uint64_t p = a / kPageBytes, e = std::min(c.off + c.len, (p + 1) * kPageBytes);
-        uint8_t* page = base + p * kPageBytes;
+        const uint64_t p = a / kPageBytes, e = std::min(c.off + c.len, (p + 1) * kPageBytes), p0 = p * kPageBytes;
+        uint8_t* page = base + p0;
         const uint8_t* src = c.src + (a - c.off);
-        auto it = m.self_wr.find(p);
-#ifndef _WIN32
-        // First the bytes, then whether the game wrote: a write in between shows in one of the two.
-        if (it == m.self_wr.end() && mem::ww::all_armed(m.ww, p, 1) && wb_read(now.data(), page, kPageBytes) && !nxrt_ww_page_written(page)) {
-            // Most results are what the page holds already. Writing them would only mark it as written, for the next capture to look at.
-            if (std::memcmp(now.data() + (a - p * kPageBytes), src, static_cast<size_t>(e - a)) == 0) {
-                a = e;
-                continue;
-            }
-            it = m.self_wr.emplace(p, now).first;
+        if (!wb_read(now.data(), page, kPageBytes)) {       // partly given back: what is there gets it whole
+            if (const auto it = m.self_wr.find(p); it != m.self_wr.end()) std::memcpy(it->second.data() + (a - p0), src, static_cast<size_t>(e - a));
+            wb_copy(base + a, src, static_cast<size_t>(e - a));
+            a = e;
+            continue;
         }
+        std::memcpy(want.data() + (a - p0), src, static_cast<size_t>(e - a));
+        const auto out = m.left_out.find(p);
+        const bool patch = out != m.left_out.end() && c.serial <= out->second;
+        for (const WbBefore& b : c.before) {
+            const uint64_t lo = std::max(a, b.lo), hi = std::min(e, b.hi);
+            for (uint64_t w = lo; w < hi;) {
+                const uint64_t we = std::min(hi, (w & ~uint64_t{3}) + 4);
+                const size_t n = static_cast<size_t>(we - w);
+                uint8_t* to = want.data() + (w - p0);
+                if (std::memcmp(b.p + (w - b.lo), to, n) == 0 && std::memcmp(now.data() + (w - p0), to, n) != 0) {
+                    // the GPU left it, and the pool has something else: the game's
+                    std::memcpy(to, now.data() + (w - p0), n);
+                    g_wb_kept.fetch_add(1, std::memory_order_relaxed);
+                    if (patch) {
+                        if (g_wb_patch.empty() || g_wb_patch.back().m != &m || g_wb_patch.back().off + g_wb_patch.back().bytes.size() != w)
+                            g_wb_patch.push_back({&m, m.cap_id, w, {}});
+                        auto& bytes = g_wb_patch.back().bytes;
+                        bytes.insert(bytes.end(), to, to + n);
+                    }
+                }
+                w = we;
+            }
+        }
+        // Most results are what the page holds already. Writing them would only mark it as written, for the next capture to look at.
+        word_runs(want.data(), now.data(), a - p0, e - p0, runs);
+        if (!runs.empty()) {
+            auto it = m.self_wr.find(p);
+#ifndef _WIN32
+            // First the bytes (`now`), then whether the game wrote: a write in between shows in one of the two.
+            if (it == m.self_wr.end() && mem::ww::all_armed(m.ww, p, 1) && !nxrt_ww_page_written(page)) it = m.self_wr.emplace(p, now).first;
 #endif
-        if (it != m.self_wr.end()) std::memcpy(it->second.data() + (a - p * kPageBytes), src, static_cast<size_t>(e - a));
-        wb_copy(base + a, src, static_cast<size_t>(e - a));
+            if (it != m.self_wr.end())
+                for (const auto& [x, y] : runs) std::memcpy(it->second.data() + x, want.data() + x, y - x);
+            wb_put_runs(page, want.data(), runs);
+        }
         a = e;
     }
+}
+
+// The capture's bytes of pool range [lo, hi) go into the copies without `excl`, which submissions still running write: remember the pages.
+void wb_note_left_out(Mirror& m, uint64_t lo, uint64_t hi, const std::vector<std::pair<uint64_t, uint64_t>>& excl) {
+    if (!m.unshared || excl.empty() || !wb_merge_on()) return;
+    const uint64_t last = current_serial() - 1;
+    std::lock_guard<std::mutex> lk(g_wb_mu);
+    for (const auto& x : excl) {
+        const uint64_t a = std::max(lo, x.first), b = std::min(hi, x.second);
+        if (a < b)
+            for (uint64_t p = a / kPageBytes; p <= (b - 1) / kPageBytes; ++p) m.left_out[p] = last;
+    }
+}
+
+// Render thread, before the commands that write pool range [lo, hi) through copy `src` (byte 0 is pool offset src_lo), whose pages are current in it.
+void cap_take_before(Mirror* m, VkBuffer src, uint64_t src_lo, uint64_t src_hi, uint64_t lo, uint64_t hi) {
+    if (!m->unshared || !src || !g_cur_frame || !wb_merge_on()) return;
+    hi = std::min(hi, src_hi);
+    static std::vector<std::pair<uint64_t, uint64_t>> have, parts;
+    have.clear();
+    for (const CapBefore& b : g_cap_before)      // written before in this submission: the first look counts
+        if (b.m == m && b.src == src && b.lo < hi && lo < b.hi) have.emplace_back(b.lo, b.hi);
+    std::sort(have.begin(), have.end());
+    ranges_without(lo, hi, have, parts);
+    if (parts.empty()) return;
+    VkCommandBuffer pc = g_cur_frame->prologue();
+    if (!pc) return;
+    memory_barrier(pc);                          // after what earlier parts and first uses wrote into the copy
+    for (const auto& [a, e] : parts) {
+        g_cap_before_at = ((g_cap_before_at + 15) & ~uint64_t{15}) + (a & 15);
+        if (g_cap_before_mem.empty() || g_cap_before_at + (e - a) > g_cap_before_mem.back()->buf.size) {
+            WbArena* n = wb_arena(e - a + 16);
+            if (!n) return;                      // no memory: this range is put back whole
+            g_cap_before_mem.push_back(n);
+            g_cap_before_at = a & 15;
+        }
+        const WbArena* mem = g_cap_before_mem.back();
+        const VkBufferCopy c{a - src_lo, g_cap_before_at, e - a};
+        vkCmdCopyBuffer(pc, src, mem->buf.buffer, 1, &c);
+        g_cap_before.push_back({m, src, a, e, static_cast<const uint8_t*>(mem->buf.mapped) + g_cap_before_at});
+        g_cap_before_at += e - a;
+    }
+    memory_barrier(pc);
 }
 
 // Pages a capture found written that only wb_apply wrote: the copy has those bytes (it is where they came from). g_wb_mu.
@@ -1808,8 +1928,9 @@ void cap_log() {
     uint64_t hn = 0, hns = 0;
     nxrt_ww_held_stats(&hn, &hns);
     NXLOG_I(kTag, "pool_unshared, last 10 s: %llu ranges (%lld KiB) copied back by the CPU in %.1f ms; %lld pages only that had written; the captures met CPU writes "
-            "in imported memory %llu times (%.1f ms, waiting for the GPU)", (unsigned long long)g_wb_n.exchange(0), (long long)(g_wb_bytes.exchange(0) >> 10),
-            g_wb_ns.exchange(0) / 1e6, (long long)g_wb_self.exchange(0), (unsigned long long)hn, hns / 1e6);
+            "in imported memory %llu times (%.1f ms, waiting for the GPU); %lld words of the game's kept, %lld bytes of them patched into the copies", (unsigned long long)g_wb_n.exchange(0), (long long)(g_wb_bytes.exchange(0) >> 10),
+            g_wb_ns.exchange(0) / 1e6, (long long)g_wb_self.exchange(0), (unsigned long long)hn, hns / 1e6,
+            (long long)g_wb_kept.exchange(0), (long long)g_wb_patched.exchange(0));
 #endif
     g_cap_apply_ns = g_cap_ensure_ns = 0;
     g_cap_again = 0;
@@ -1869,7 +1990,10 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         guest_read(u.ptr, m.pg->base + p * kPageBytes, static_cast<size_t>(len));
         if (pc != g_cap_pc) { memory_barrier(pc); g_cap_pc = pc; }   // earlier work on the copy (previous parts) first
         const uint64_t copy_lo = p * kPageBytes, copy_hi = q * kPageBytes;
-        g_cap_excl += static_cast<int64_t>(ranges_without(copy_lo, copy_hi, excl, parts));
+        if (const uint64_t left = ranges_without(copy_lo, copy_hi, excl, parts)) {
+            g_cap_excl += static_cast<int64_t>(left);
+            wb_note_left_out(m, copy_lo, copy_hi, excl);
+        }
         for_each_copy(m, copy_lo, copy_hi, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
             for (const auto& part : parts) {
                 const uint64_t sub_lo = std::max(part.first, c_lo), sub_hi = std::min(part.second, c_hi);
@@ -1906,6 +2030,7 @@ bool cap_note_write(Mirror* m, uint64_t lo, uint64_t hi) {
     }
     for (size_t i = g_cap_wb.size(), k = 0; i-- > 0 && k < 32; ++k)   // draws bind the same ranges again and again
         if (g_cap_wb[i].m == m && g_cap_wb[i].src == src && g_cap_wb[i].lo <= lo && g_cap_wb[i].hi >= hi) return false;
+    cap_take_before(m, src, src_lo, src_hi, lo, hi);
     g_cap_wb.push_back({m, lo, hi, ser, src, src_lo, src_hi});
     g_cap_wr.push_back({m, lo, hi, ser});
     return true;
@@ -2319,7 +2444,10 @@ void cap_put(VkCommandBuffer cb, bool& barrier, Mirror& m, VkBuffer buf, uint64_
     static std::vector<std::pair<uint64_t, uint64_t>> spans;
     static std::vector<VkBufferCopy> copies;
     if (!g_shapes.empty()) shape_check(m, lo, hi);
-    g_cap_excl += static_cast<int64_t>(ranges_without(lo, hi, excl, spans));
+    if (const uint64_t left = ranges_without(lo, hi, excl, spans)) {
+        g_cap_excl += static_cast<int64_t>(left);
+        wb_note_left_out(m, lo, hi, excl);
+    }
     if (spans.empty()) return;
     for_each_copy(m, lo, hi, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
         copies.clear();
@@ -2353,6 +2481,23 @@ void mirror_capture_begin(Frame& f) {
     static std::vector<uint64_t> pages;
     static std::vector<std::pair<uint64_t, uint64_t>> excl;
     bool barrier = false;
+    if (pools_unshared()) {
+        std::vector<WbPatch> patches;
+        {
+            std::lock_guard<std::mutex> lk(g_wb_mu);
+            patches.swap(g_wb_patch);
+        }
+        static const std::vector<std::pair<uint64_t, uint64_t>> none;
+        for (const WbPatch& x : patches) {       // before the captures, which can have newer bytes
+            if (!mirror_alive(x.m, x.id)) continue;
+            UploadAlloc u = f.upload(x.bytes.size(), 16);
+            if (!u) continue;
+            std::memcpy(u.ptr, x.bytes.data(), x.bytes.size());
+            cap_put(f.cb, barrier, *x.m, u.buffer, u.offset, x.off, x.off + x.bytes.size(), none);
+            g_wb_patched.fetch_add(static_cast<int64_t>(x.bytes.size()), std::memory_order_relaxed);
+        }
+        if (barrier) memory_barrier(f.cb);
+    }
     if (cap) {
         const Mirror* last = nullptr;
         bool alive = false;
@@ -2478,7 +2623,9 @@ void mirror_capture_end(VkCommandBuffer cb) {
             }
             arena_at = ((arena_at + 15) & ~uint64_t{15}) + (lo & 15);   // as aligned as in the pool
             wb_batch.push_back(VkBufferCopy{lo - c_lo, arena_at, hi - lo});
-            back.push_back({current_serial(), m, lo, hi - lo, static_cast<const uint8_t*>(arena->buf.mapped) + arena_at});
+            back.push_back({current_serial(), m, lo, hi - lo, static_cast<const uint8_t*>(arena->buf.mapped) + arena_at, {}});
+            for (const CapBefore& b : g_cap_before)
+                if (b.m == m && b.src == src && b.lo < hi && lo < b.hi) back.back().before.push_back({b.lo, b.hi, b.p});
             arena_at += hi - lo;
             g_cap_wbb += static_cast<int64_t>(hi - lo);
             ++g_cap_wbn;
@@ -2514,7 +2661,11 @@ void mirror_capture_end(VkCommandBuffer cb) {
     }
     g_cap_wb.clear();
     memory_barrier(cb);
-    if (!arena) return;
+    g_cap_before.clear();
+    g_cap_before_at = 0;
+    std::vector<WbArena*> before_mem = std::move(g_cap_before_mem);
+    g_cap_before_mem.clear();
+    if (!arena && before_mem.empty()) return;
     VkMemoryBarrier2 hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     hb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     hb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -2527,8 +2678,9 @@ void mirror_capture_end(VkCommandBuffer cb) {
     const uint64_t ser = current_serial();
     {
         std::lock_guard<std::mutex> lk(g_wb_mu);
-        g_wb.insert(g_wb.end(), back.begin(), back.end());
-        g_wb_live.emplace_back(ser, arena);
+        g_wb.insert(g_wb.end(), std::make_move_iterator(back.begin()), std::make_move_iterator(back.end()));
+        if (arena) g_wb_live.emplace_back(ser, arena);
+        for (WbArena* a : before_mem) g_wb_live.emplace_back(ser, a);
         if (g_wb_first.load(std::memory_order_relaxed) == UINT64_MAX) g_wb_first.store(ser, std::memory_order_release);
     }
     writeback_expect(ser);
@@ -2541,10 +2693,13 @@ void wb_apply(uint64_t done) {
     std::lock_guard<std::mutex> lk(g_wb_mu);
     while (!g_wb.empty() && g_wb.front().serial <= done) {
         wb_apply_one(g_wb.front());
+        if (Mirror* m = g_wb.front().m; !m->left_out.empty() && std::find(g_wb_touched.begin(), g_wb_touched.end(), m) == g_wb_touched.end()) g_wb_touched.push_back(m);
         g_wb_n.fetch_add(1, std::memory_order_relaxed);
         g_wb_bytes.fetch_add(static_cast<int64_t>(g_wb.front().len), std::memory_order_relaxed);
         g_wb.pop_front();
     }
+    for (Mirror* m : g_wb_touched) std::erase_if(m->left_out, [done](const auto& x) { return x.second <= done; });
+    g_wb_touched.clear();
     while (!g_wb_live.empty() && g_wb_live.front().first <= done) {
         WbArena* a = g_wb_live.front().second;
         g_wb_live.pop_front();
@@ -2561,11 +2716,17 @@ namespace {
 void wb_forget(Mirror* m) {
     std::lock_guard<std::mutex> lk(g_wb_mu);
     std::erase_if(g_wb, [m](const WbCopy& c) { return c.m == m; });
+    std::erase_if(g_wb_patch, [m](const WbPatch& x) { return x.m == m; });
+    m->left_out.clear();
     m->self_wr.clear();
 }
 }  // namespace
 void wb_shutdown() {   // the device is idle
     std::lock_guard<std::mutex> lk(g_wb_mu);
+    g_wb_patch.clear();
+    g_cap_before.clear();
+    g_wb_free.insert(g_wb_free.end(), g_cap_before_mem.begin(), g_cap_before_mem.end());
+    g_cap_before_mem.clear();
     g_wb.clear();
     for (const auto& [ser, a] : g_wb_live) g_wb_free.push_back(a);
     g_wb_live.clear();

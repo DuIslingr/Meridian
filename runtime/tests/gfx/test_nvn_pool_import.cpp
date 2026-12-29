@@ -775,6 +775,54 @@ NXTEST(unshared_pool_gets_results_and_captures_without_waiting) {
     });
     o = look(0, 4096);
     CHECK(o[256] == 0x99 && o[3000] == 0x22 && o[3001] == 0x23);
+    // A binding of 64 KB of which the GPU writes one word: what the game writes to the rest while it runs stays the game's, here and for the GPU,
+    // also when the next submission is on its way before the result is back. The word itself is the GPU's.
+    {
+        constexpr uint64_t at = 6 * MiB + 512, n = 65536;
+        auto* w = reinterpret_cast<volatile uint32_t*>(mem + at);
+        nxrt::gfx::Buffer slow;
+        CHECK(r.dev->create_buffer(512 * MiB, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::GpuOnly, &slow, "slow") == VK_SUCCESS);
+        const auto start = [&](uint32_t word, uint32_t v) {        // submitted, not waited for
+            const auto cap = gpu::mirror_capture_take();
+            return gpu::submit_frame_for_test([&, cap, word, v](gpu::Frame& f) {
+                gpu::mirror_capture_set(cap);
+                gpu::mirror_begin_submit(f, true);
+                for (uint32_t k = 0; k < 12; ++k) {
+                    vkCmdFillBuffer(f.cb, slow.buffer, 0, VK_WHOLE_SIZE, k);
+                    gpu::memory_barrier(f.cb);
+                }
+                const gpu::BufRef b = gpu::resolve_command(p->gpu_base + at, n, true);
+                CHECK(b.ok && b.snapped);
+                if (b.ok) vkCmdFillBuffer(f.cb, b.buffer, b.offset + word * 4, 4, v);
+                gpu::memory_barrier(f.cb);
+                gpu::mirror_capture_end(f.cb);
+                gpu::mirror_end_submit();
+            });
+        };
+        frame([&](gpu::Frame&) { (void)gpu::resolve_command(p->gpu_base + at, n, true); });      // the pages are tracked
+        for (uint32_t round = 0; round < 3; ++round) {
+            const uint32_t v = 0xA0000000u + round;
+            const uint64_t s1 = start(5, v);
+            gpu::serial_done(s1);
+            w[1000 + round] = 0xB0000000u + round;
+            const uint64_t s2 = start(6, v + 16);        // its capture finds that write, in a range the first one still writes
+            gpu::serial_done(s2);
+            w[9000 + round] = 0xC0000000u + round;
+            CHECK(gpu::wait_serial(s2, 5000000000ull));
+            CHECK_EQ(w[5], v);
+            CHECK_EQ(w[6], v + 16);
+            CHECK_EQ(w[7], 0x11111111u);
+            CHECK_EQ(w[1000 + round], 0xB0000000u + round);
+            CHECK_EQ(w[9000 + round], 0xC0000000u + round);
+            const auto* q = reinterpret_cast<const uint32_t*>(look(at, n - 512));
+            CHECK_EQ(q[5], v);
+            CHECK_EQ(q[6], v + 16);
+            CHECK_EQ(q[1000 + round], 0xB0000000u + round);
+            CHECK_EQ(q[9000 + round], 0xC0000000u + round);
+        }
+        gpu::finish();
+        r.dev->destroy_buffer(slow);
+    }
     // A result over many pages and an unaligned range, read back through memory alone (nobody asks whether the submission is done).
     {
         const uint64_t at = 5 * MiB + 100, n = 300 * 1024 + 4;
