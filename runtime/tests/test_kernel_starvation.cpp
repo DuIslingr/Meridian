@@ -24,6 +24,7 @@
 #include "nxrt/memory.h"
 #include "nxrt/svc.h"
 #include "test_framework.h"
+#include "../src/kernel/kernel_internal.h"
 
 NXTEST_GROUP(kernel_starvation)
 
@@ -140,3 +141,19 @@ NXTEST(a_lowered_priority_leaves_the_real_time_class) {
     CHECK_EQ(lowered.load(), SCHED_OTHER);
 }
 #endif
+
+// A thread that works a little and often looks ready at every poll now and then. Only one that waits for a processor is starved.
+NXTEST(only_waiting_for_a_processor_counts_as_starved) {
+    using k::detail::RunCount;
+    using k::detail::starved_between;
+    constexpr uint64_t ms = 1000000, window = 100 * ms;
+    const RunCount a{5000 * ms, 700 * ms, 900};
+    CHECK(!starved_between(a, {5015 * ms, 700 * ms, 911}, window));      // 15 ms of work in the window and no waiting: it slept the rest
+    CHECK(!starved_between(a, {5010 * ms, 710 * ms, 911}, window));
+    CHECK(!starved_between(a, {5100 * ms, 700 * ms, 900}, window));      // ran all the time
+    CHECK(!starved_between(a, {5030 * ms, 770 * ms, 940}, window));      // waits a lot, but gets on
+    CHECK(starved_between(a, {5006 * ms, 790 * ms, 902}, window));       // two short turns, waiting otherwise
+    CHECK(starved_between(a, a, window));                                // never got a turn: the wait is only counted when it ends
+    CHECK(!starved_between(a, {1 * ms, 0, 1}, window));                  // another thread under the same number
+    CHECK(!starved_between(a, a, 0));
+}

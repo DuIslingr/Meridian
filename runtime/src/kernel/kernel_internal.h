@@ -30,6 +30,12 @@ uint32_t set_paused(KThread& t, bool pause);         // result code
 // The set_blocked_hook function when the calling thread is the one it names, else null (kernel_sync.cpp).
 void (*blocked_hook_here())();
 
+// What Linux counts for a thread (/proc/<pid>/task/<tid>/schedstat): ns on a processor, ns ready but waiting for one (added up when it gets
+// one), and how often it got one.
+struct RunCount { uint64_t ran = 0, waited = 0, runs = 0; };
+// True when a thread found ready at both ends of this window was kept off the processors for most of it.
+bool starved_between(const RunCount& a, const RunCount& b, uint64_t window_ns);
+
 }  // namespace nxrt::kernel::detail
 
 namespace nxrt::kernel {

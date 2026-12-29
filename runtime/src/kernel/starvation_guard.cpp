@@ -45,6 +45,14 @@
 #include "nxrt/log.h"
 
 namespace nxrt::kernel {
+
+bool detail::starved_between(const RunCount& a, const RunCount& b, uint64_t window_ns) {
+    if (!window_ns || b.ran < a.ran || b.waited < a.waited) return false;
+    if (b.ran - a.ran >= window_ns / 4) return false;
+    if (b.runs == a.runs && b.ran == a.ran) return true;       // never ran, and a thread that had gone to sleep would have had to: it still waits
+    return b.waited - a.waited >= window_ns / 2;
+}
+
 namespace {
 
 // The parts of the NtQuerySystemInformation(SystemProcessInformation) records that are used (stable since Windows Vista, x64 layout).
@@ -81,7 +89,25 @@ Guard& guard() {
     return *g;
 }
 
+#ifndef _WIN32
+// The counts of one thread now; false where this kernel does not keep them.
+bool read_run_count(uint32_t tid, detail::RunCount* out) {
+    char path[64];
+    std::snprintf(path, sizeof path, "/proc/self/task/%u/schedstat", tid);
+    FILE* f = std::fopen(path, "re");
+    if (!f) return false;
+    unsigned long long ran = 0, waited = 0, runs = 0;
+    const bool ok = std::fscanf(f, "%llu %llu %llu", &ran, &waited, &runs) == 3 && ran;
+    std::fclose(f);
+    *out = {ran, waited, runs};
+    return ok;
+}
+#endif
+
 struct Seen {
+#ifndef _WIN32
+    std::deque<std::pair<int64_t, detail::RunCount>> counts;   // at each of the last polls that found it ready, with the time (ns)
+#endif
     ULONG switches = 0;
     int ready_polls = 0;
     int boost_polls = 0;
@@ -260,16 +286,31 @@ void loop(Guard* g, int poll_ms, int need_polls) {
             // switch count.
             if (ready) s.ready_polls++;
             else s.ready_polls = 0;
+            detail::RunCount rc;
+            const bool counted = ready && read_run_count(htid, &rc);
+            if (counted) {
+                s.counts.emplace_back(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), rc);
+                while (s.counts.size() > static_cast<size_t>(need_polls)) s.counts.pop_front();
+            } else {
+                s.counts.clear();
+            }
 #endif
             s.switches = r.context_switches;
 #ifdef _WIN32
             const bool starved_now = s.ready_polls >= need_polls;
 #else
-            // The same "ready for (need - 1) polls without running" test on the CPU counters instead: ready at
-            // every poll of the window, and under a quarter of the window's wall time actually used. A thread
-            // that shares its processor fairly uses most of the window; the starved loader uses a few percent.
-            bool starved_now = s.ready_polls >= need_polls && hist.size() >= 2;
-            if (starved_now) {
+            // Ready at every poll of the window, hardly any time on a processor, and most of the window spent waiting for one. The last
+            // part matters: a thread that works a little and often is found ready at three polls in a row every minute or so by chance
+            // (R is also what a running thread shows), and took a boost it had no use for.
+            // Without the kernel's counts only the processor time is left to go by: under a quarter of the window.
+            bool starved_now = s.ready_polls >= need_polls;
+            if (starved_now && counted) {
+                starved_now = s.counts.size() >= static_cast<size_t>(need_polls) &&
+                              detail::starved_between(s.counts.front().second, s.counts.back().second,
+                                                      static_cast<uint64_t>(s.counts.back().first - s.counts.front().first));
+            } else if (starved_now && hist.size() < 2) {
+                starved_now = false;
+            } else if (starved_now) {
                 const auto fnd_f = hist.front().mine.find(t->host_tid);
                 const auto fnd_b = hist.back().mine.find(t->host_tid);
                 starved_now = fnd_f != hist.front().mine.end() && fnd_b != hist.back().mine.end() &&
@@ -285,6 +326,9 @@ void loop(Guard* g, int poll_ms, int need_polls) {
                     sched_apply(*t);                            // its band, and under strict its own processor again
                     s.boosted = false;
                     s.ready_polls = 0;
+#ifndef _WIN32
+                    s.counts.clear();
+#endif
                 }
             } else if (starved_now) {
                 any_ready = true;
