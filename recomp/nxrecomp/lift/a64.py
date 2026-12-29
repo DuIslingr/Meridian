@@ -247,11 +247,11 @@ class Fn:
         if (w & 0xffffffe0) == 0xd53b4400:               # mrs xt, fpcr
             return SET(rt, 1, 'c->fpcr')
         if (w & 0xffffffe0) == 0xd53b4420:               # mrs xt, fpsr
-            return SET(rt, 1, 'c->fpsr')
+            return SET(rt, 1, 'nx_get_fpsr(c)')
         if (w & 0xffffffe0) == 0xd51b4400:               # msr fpcr, xt
             return 'nx_set_fpcr(c, %s & 0x07f70000ULL);' % X(rt)     # the bits a Cortex-A57 implements
         if (w & 0xffffffe0) == 0xd51b4420:               # msr fpsr, xt
-            return 'c->fpsr = %s & 0xf800009fULL;' % X(rt)
+            return 'nx_set_fpsr(c, %s & 0xf800009fULL);' % X(rt)
         if (w & 0xffffffe0) == 0xd53b4200:               # mrs xt, nzcv
             return SET(rt, 1, 'get_nzcv(c)')
         if (w & 0xffffffe0) == 0xd51b4200:               # msr nzcv, xt

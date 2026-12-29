@@ -61,7 +61,7 @@ typedef struct Ctx {
     uint64_t x[32];              /* x0..x30; x[31] is SP. XZR is handled by the lifter, never stored */
     V128 v[32];
     uint32_t N, Z, C, V;         /* PSTATE.NZCV, each 0 or 1 */
-    uint64_t fpcr, fpsr;         /* read back by MRS; nx_set_fpcr for what the FP code honours (docs/GAPS.md) */
+    uint64_t fpcr, fpsr;         /* nx_set_fpcr and nx_get_fpsr for what the FP code honours (docs/GAPS.md) */
     uint64_t tpidr;              /* TPIDR_EL0   (read/write at EL0) */
     uint64_t tpidrro;            /* TPIDRRO_EL0 (read-only at EL0; the console keeps the thread's TLS block here) */
     uint64_t ex_addr;            /* exclusive monitor: address of the last LDXR / LDXP, or ~0 when open */
@@ -494,6 +494,27 @@ static inline void nx_set_fpcr(Ctx *c, uint64_t v) {
     }
 #endif
     c->fpcr = v;
+}
+
+/* FPSR: the sticky marks of floating-point arithmetic (invalid, division by zero, overflow, underflow, inexact) are the host processor's own,
+ * asked for only when the game looks: the SDK's fetestexcept, fma and nearbyint do. Not modelled: IDC (a denormal taken for zero) and QC
+ * (saturation), whose bits only keep what was written. The barrier keeps arithmetic whose result is already in the Ctx before the look. */
+static inline uint64_t nx_get_fpsr(Ctx *c) {
+#ifdef NX_X86_VEC
+    unsigned f;
+    __asm__ __volatile__("" ::: "memory");
+    f = _mm_getcsr();
+    return c->fpsr | (f & 1u) | (f >> 1 & 0x1eu);
+#else
+    return c->fpsr;
+#endif
+}
+static inline void nx_set_fpsr(Ctx *c, uint64_t v) {
+#ifdef NX_X86_VEC
+    __asm__ __volatile__("" ::: "memory");
+    if (_mm_getcsr() & 0x3fu) _mm_setcsr(_mm_getcsr() & ~0x3fu);
+#endif
+    c->fpsr = v;
 }
 
 /* WFE (kind 1) and YIELD (kind 0): the hints a spin-wait loop gives. AArch64 hardware pauses the core; here the runtime may set

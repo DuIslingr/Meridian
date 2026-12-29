@@ -195,6 +195,23 @@ class ExtOps:
     i_sha256h2 = lambda self, f, i, ops: self.crypto3(i, ops, "sha256h2")
     i_sha256su1 = lambda self, f, i, ops: self.crypto3(i, ops, "sha256su1")
 
+    i_sm4e = lambda self, f, i, ops: self.crypto2(i, ops, "sm4e")
+    i_sha512su0 = lambda self, f, i, ops: self.crypto2(i, ops, "sha512su0")
+    i_sha512su1 = lambda self, f, i, ops: self.crypto3(i, ops, "sha512su1")
+    i_sha512h = lambda self, f, i, ops: self.crypto3(i, ops, "sha512h")
+    i_sha512h2 = lambda self, f, i, ops: self.crypto3(i, ops, "sha512h2")
+
+    def crypto_out(self, i, ops, fn):    # the destination is not read; the last operand may be a number
+        d = self.regop(i, ops[0])
+        args = ", ".join(str(o.imm) if o.type == A.ARM64_OP_IMM else f"c->v[{self.regop(i, o).n}]" for o in ops[1:])
+        return f"c->v[{d.n}] = nx::{fn}({args});"
+
+    i_sm4ekey = lambda self, f, i, ops: self.crypto_out(i, ops, "sm4ekey")
+    i_eor3 = lambda self, f, i, ops: self.crypto_out(i, ops, "eor3")
+    i_bcax = lambda self, f, i, ops: self.crypto_out(i, ops, "bcax")
+    i_xar = lambda self, f, i, ops: self.crypto_out(i, ops, "xar")
+    i_rax1 = lambda self, f, i, ops: self.crypto_out(i, ops, "rax1")
+
     def sha1_rounds(self, i, ops, fn):  # sha1c q0, s1, v2.4s
         d, e, w = (self.regop(i, o) for o in ops[:3])
         return f"c->v[{d.n}] = nx::{fn}(c->v[{d.n}], c->v[{e.n}].u32[0], c->v[{w.n}]);"
