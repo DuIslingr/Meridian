@@ -47,6 +47,7 @@
 #include "nvn_mask_clear.h"
 #include "nvn_count_sum.h"
 #include "nvn_depth_copy.h"
+#include "nvn_atlas.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_tess_gen.h"
 #include "nvn_viewport_fit.h"
@@ -5529,7 +5530,15 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         { RsScope rs(kRsKey); build_key(key, topo); }
         bool once = false;            // a target that is not drawn every frame: this draw is not skipped while its pipeline is built
         for (uint32_t i = 0; i < S.ncolor && !once; ++i) once = S.color_tex[i] && !tex_drawn_steadily(S.color_tex[i].get());
-        if (!once && !S.ncolor && S.depth_tex) once = !tex_drawn_steadily(S.depth_tex.get());   // depth alone: a shadow map kept for many frames
+        // depth: a shadow map kept for many frames, alone or beside a colour target
+        if (!once && S.depth_tex && (!S.ncolor || S.ds.depth_write)) once = !tex_drawn_steadily(S.depth_tex.get());
+        if (!once && S.nvp) {
+            if (Texture* t = S.ncolor ? S.color_tex[0].get() : S.depth_tex.get()) {
+                const Target view = S.ncolor ? make_target(t, S.color_view[0], S.color_has_view[0]) : make_target(t, S.depth_view, S.depth_has_view);
+                const VkExtent3D e = tex_extent(t, view.level);
+                once = atlas_piece(e.width, e.height, S.vp[0]);
+            }
+        }
         { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, once); }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;

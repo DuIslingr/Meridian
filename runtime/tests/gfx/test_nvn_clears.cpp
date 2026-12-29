@@ -7,6 +7,7 @@
 #include <functional>
 #include <vector>
 
+#include "../../src/gfx/nvn/nvn_atlas.h"
 #include "../../src/gfx/vk_fault.h"
 #include "nvn_app.h"
 #include "synth_shader.h"
@@ -61,6 +62,21 @@ constexpr uint32_t kRedPx = 0xff0000ffu, kBluePx = 0x00ff0000u;
 constexpr NVNcopyRegion kPart{5, 3, 0, 11, 7, 1};
 
 }  // namespace
+
+// Which draws are pieces of an atlas and must not be left out while their pipeline is built (nvn_atlas.h).
+NXTEST(atlas_pieces_are_told_from_whole_pictures) {
+    using nxrt::nvn::be::gpu::atlas_piece;
+    const float whole[4] = {0, 0, 2048, 2048}, flipped[4] = {0, 2048, 2048, -2048}, tile[4] = {512, 0, 512, 512}, flipped_tile[4] = {0, 512, 512, -512};
+    const float none[4] = {0, 0, 0, 0}, outside[4] = {4096, 0, 512, 512}, scene[4] = {0, 0, 1280, 720};
+    CHECK(!atlas_piece(2048, 2048, whole));
+    CHECK(!atlas_piece(2048, 2048, flipped));
+    CHECK(atlas_piece(2048, 2048, tile));
+    CHECK(atlas_piece(2048, 2048, flipped_tile));
+    CHECK(!atlas_piece(2048, 2048, none));
+    CHECK(!atlas_piece(2048, 2048, outside));
+    CHECK(!atlas_piece(1920, 1080, scene));     // dynamic resolution, not an atlas
+    CHECK(!atlas_piece(64, 64, tile));
+}
 
 NXTEST(clear_texture_keeps_to_its_region_and_mask) {
     App app;

@@ -1868,6 +1868,12 @@ void async_pipelines_log() {
 }
 
 namespace {
+bool writes_image(const ShaderInfo* s) {
+    if (!s) return false;
+    for (const DescriptorBinding& b : s->refl.bindings)
+        if (b.used && b.written && b.type == DescriptorType::StorageImage) return true;
+    return false;
+}
 bool writes_buffer(const ShaderInfo* s) {
     if (!s) return false;
     for (const DescriptorBinding& b : s->refl.bindings)
@@ -1877,8 +1883,9 @@ bool writes_buffer(const ShaderInfo* s) {
 // Work whose result is not a picture that the next frame draws again is never skipped while its pipeline is built: stream-out draws, and
 // vertices a vertex shader writes into a storage buffer. XC3 blends a face's shapes with such draws and captures the eyes from the result
 // once, when the character is set up: with one of them skipped the eyes stayed broken until the character was made again.
+// The same goes for what a fragment shader writes beside its targets, a list of lights or a counter (after ProjectReLink 9fc9a8317d).
 bool must_run(const GraphicsKey& key) {
-    return key.xfb || writes_buffer(key.stage[0]) || writes_buffer(key.stage[2]) || writes_buffer(key.tess[0]) || writes_buffer(key.tess[1]);
+    return key.xfb || writes_buffer(key.stage[1]) || writes_image(key.stage[1]) || writes_buffer(key.stage[0]) || writes_buffer(key.stage[2]) || writes_buffer(key.tess[0]) || writes_buffer(key.tess[1]);
 }
 }  // namespace
 
