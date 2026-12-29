@@ -321,7 +321,6 @@ public:
         if (!resources_ready_ ||
             f.render.width > render_capacity_.width || f.render.height > render_capacity_.height ||
             f.out.width != upscale_extent_.width || f.out.height != upscale_extent_.height) {
-            dev_->wait_idle();
             if (!create_resources({std::max(f.render.width, f.out.width), std::max(f.render.height, f.out.height)}, f.out)) {
                 NXLOG_E(kTag, "FSR 3.1 resource allocation failed for %ux%u -> %ux%u",
                         f.render.width, f.render.height, f.out.width, f.out.height);
@@ -652,7 +651,7 @@ private:
     }
 
     bool create_resources(VkExtent2D render_cap, VkExtent2D out_ext) {
-        destroy_resources();
+        retire_resources();
         const uint32_t rw = render_cap.width;
         const uint32_t rh = render_cap.height;
         const uint32_t uw = out_ext.width;
@@ -710,6 +709,24 @@ private:
         frame_parity_ = 0;
         resources_ready_ = true;
         return true;
+    }
+
+    // The current set goes when the commands recorded so far are done with it.
+    void retire_resources() {
+        if (!dev_ || (all_images_.empty() && spd_mip_views_.empty())) return;
+        std::vector<gfx::Image> images;
+        for (gfx::Image* img : all_images_) {
+            images.push_back(*img);
+            *img = {};
+        }
+        temporal_retire(dev_, [dev = dev_, images = std::move(images), views = std::move(spd_mip_views_)]() mutable {
+            for (VkImageView v : views)
+                if (v) vkDestroyImageView(dev->device(), v, nullptr);
+            for (gfx::Image& img : images) dev->destroy_image(img);
+        });
+        spd_mip_views_.clear();
+        all_images_.clear();
+        resources_ready_ = false;
     }
 
     void destroy_resources() {
@@ -1655,12 +1672,15 @@ public:
     }
 
 private:
+    // Destroys a context once the commands recorded so far are done with it. (The library stays loaded for as long as the process runs.)
+    void retire(ffxContext* ctx) {
+        if (!*ctx) return;
+        temporal_retire(dev_, [destroy = destroy_, old = *ctx]() mutable { destroy(&old, nullptr); });
+        *ctx = nullptr;
+    }
+
     bool make(VkExtent2D render, VkExtent2D out) {
-        if (ctx_) {
-            dev_->wait_idle();
-            destroy_(&ctx_, nullptr);
-            ctx_ = nullptr;
-        }
+        retire(&ctx_);
         ffxCreateBackendVKDesc be = {};
         be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
         be.deviceContext.vkDevice = dev_->device();
@@ -1822,8 +1842,7 @@ private:
             size_t victim = 0;
             for (size_t i = 1; i < slots_.size(); ++i)
                 if (slots_[i].used < slots_[victim].used) victim = i;
-            if (dev_) dev_->wait_idle();
-            if (slots_[victim].ctx) destroy_(&slots_[victim].ctx, nullptr);
+            retire(&slots_[victim].ctx);
             slots_.erase(slots_.begin() + static_cast<long>(victim));
         }
         slots_.push_back(Slot{});
@@ -1844,14 +1863,8 @@ private:
     void reset_contexts() {
         if (!ctx_ && slots_.empty()) return;
         cur_slot_ = static_cast<size_t>(-1);
-        if (dev_) dev_->wait_idle();
-        if (ctx_) {
-            destroy_(&ctx_, nullptr);
-            ctx_ = nullptr;
-        }
-        for (Slot& s : slots_) {
-            if (s.ctx) destroy_(&s.ctx, nullptr);
-        }
+        retire(&ctx_);
+        for (Slot& s : slots_) retire(&s.ctx);
         slots_.clear();
         active_slot_ = nullptr;
         active_ = nullptr;

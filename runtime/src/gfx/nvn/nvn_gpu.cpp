@@ -45,6 +45,7 @@
 #include "nvn_pipeline.h"
 #include "nvn_present_pass.h"
 #include "extras/output_pass.h"
+#include "extras/temporal.h"
 
 namespace nxrt::media { bool media_film_active(); }   // video_codec.cpp
 
@@ -1824,6 +1825,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     auto* gp = new Gpu();
     gp->dev = &dev;
     dev.set_memory_relief(&relieve_memory);
+    extras::temporal_set_retire([](std::function<void()> fn) { defer_destroy(std::move(fn)); });
     gp->rend = rend;
     gp->limiter = limiter;
     gp->keep_aspect.store(keep_aspect, std::memory_order_relaxed);

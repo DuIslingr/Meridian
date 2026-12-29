@@ -11,12 +11,17 @@
 //   motion   made here by a compute pass from depth, the current jittered and the previous unjittered view-projection (camera motion only).
 // The projection jitter is added by the runtime (temporal_jitter_block): the game's own TAA jitter does not reach the scene camera.
 #pragma once
+#include <functional>
 #include <volk.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+namespace nxrt::gfx {
+class Device;
+}
 
 namespace nxrt::extras {
 
@@ -28,6 +33,13 @@ struct TemporalImage {
     uint32_t width = 0, height = 0;
     VkImageUsageFlags usage = 0;
 };
+// Frees what an upscaler made (images, a context) once nothing can use it any more. Waiting for an idle GPU is not enough: commands recorded
+// earlier into the command buffer that is still being filled use it too, and a second view with another size in the same frame came to that
+// (after AksharDP/xc2-recomp c00bc8f2bd). The NVN back end gives the sink, its queue of things to free after the submission in progress;
+// without one the GPU is waited for and `fn` runs at once.
+void temporal_set_retire(std::function<void(std::function<void()>)> sink);
+void temporal_retire(gfx::Device* dev, std::function<void()> fn);
+
 struct TemporalFrame {
     TemporalImage color, depth, motion, output;
     VkExtent2D render = {}, out = {};

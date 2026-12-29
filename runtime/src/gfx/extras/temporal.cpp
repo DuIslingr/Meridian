@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 
@@ -337,10 +338,15 @@ bool init_gpu(State& s, gfx::Device& dev) {
 
 bool ensure(State& s, Target& t, VkExtent2D e, VkFormat fmt, const char* name);
 
+std::function<void(std::function<void()>)>& retire_sink() {
+    static std::function<void(std::function<void()>)> f;
+    return f;
+}
+
 void drop_targets(State& s, State::TargetSet& set) {
     for (Target* t : {&set.color, &set.depth, &set.motion, &set.output}) {
         if (!t->img) continue;
-        s.dev->destroy_image(t->img);
+        temporal_retire(s.dev, [dev = s.dev, img = t->img]() mutable { dev->destroy_image(img); });
         t->img = {};
         t->ready = false;
     }
@@ -356,7 +362,6 @@ bool targets_for(State& s, VkExtent2D render, VkExtent2D out, State::TargetSet**
         return true;
     }
     if (s.by_size.size() >= State::kMaxSets) {   // the game is not supposed to use that many: start over
-        s.dev->wait_idle();
         for (auto& kv : s.by_size) drop_targets(s, kv.second);
         s.by_size.clear();
     }
@@ -378,8 +383,7 @@ bool targets_for(State& s, VkExtent2D render, VkExtent2D out, State::TargetSet**
 bool ensure(State& s, Target& t, VkExtent2D e, VkFormat fmt, const char* name) {
     if (t.img && t.img.extent.width == e.width && t.img.extent.height == e.height && t.img.format == fmt) return true;
     if (t.img) {
-        s.dev->wait_idle();
-        s.dev->destroy_image(t.img);
+        temporal_retire(s.dev, [dev = s.dev, img = t.img]() mutable { dev->destroy_image(img); });
     }
     gfx::ImageDesc d;
     d.format = fmt;
@@ -532,6 +536,14 @@ bool temporal_camera_lens(bool inverted, bool depth_neg_one, float* near_z, floa
     *far_z = f;
     *fov_y = static_cast<float>(2.0 * std::atan(1.0 / std::fabs(c.proj_u.at(1, 1))));
     return true;
+}
+
+void temporal_set_retire(std::function<void(std::function<void()>)> sink) { retire_sink() = std::move(sink); }
+
+void temporal_retire(gfx::Device* dev, std::function<void()> fn) {
+    if (retire_sink()) return retire_sink()(std::move(fn));
+    if (dev) dev->wait_idle();
+    fn();
 }
 
 VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView color, VkImageView depth, VkImageLayout depth_layout, VkExtent2D render,
