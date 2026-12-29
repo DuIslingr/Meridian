@@ -93,6 +93,14 @@ def load_sites(path, env):
                     raise ValueError('%s:%d: jtable %x is not a br' % (path, ln, addr))
 
 
+def dead_sites(env, funcs):
+    """Sites that can never do anything: a function hook where no function starts, and any site outside the code. Mostly addresses
+    of another version of the game."""
+    funcs = set(funcs)
+    return ([('entryhook', a, 'no function starts here') for a in sorted(env.sites['entryhook'] - funcs)] +
+            [(k, a, 'outside the code') for k in ('inline', 'dynimm') for a in sorted(env.sites[k]) if not env.text_lo <= a < env.text_hi])
+
+
 def dynimm_stmt(w, pc):
     """The instruction at pc with its immediate fetched from guest memory (add/sub immediate, movz, movn)."""
     sf, rd, rn = bits(w, 31, 31), bits(w, 4, 0), bits(w, 9, 5)
@@ -536,6 +544,8 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print):
                     env.ends[a] = end
             pending = sorted(new | set(again))
         all_funcs.sort()
+        for kind, a, why in dead_sites(env, all_funcs):
+            log('WARNING: %s %x does nothing: %s' % (kind, a, why))
         # workers must know the new entries too (their extents are by the next start): rebuild the spec
         if len(all_funcs) != len(starts):
             spec['ends'] = {a: env.ends.get(a, env.extent(a)) for a in all_funcs}

@@ -4,11 +4,13 @@
 import os
 import struct
 import sys
+import types
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from nxrecomp import eh  # noqa: E402
 from nxrecomp.image import Image  # noqa: E402
+from nxrecomp.program import SITE_KINDS, dead_sites  # noqa: E402
 
 FRAME = 0x100
 STARTS = (0x10, 0x20, 0x34)
@@ -88,6 +90,14 @@ class Program32(unittest.TestCase):
     def test_a_64_bit_one_is_not(self):
         entries = [(5, 0x40), (6, 0x40), (10, 1), (11, 24), (0, 0)]
         self.assertEqual(Image.from_nso(nso(b''.join(struct.pack('<QQ', *e) for e in entries)), 0, 'main').dt[11], 24)
+
+
+class DeadSites(unittest.TestCase):
+    def test_hooks_that_can_never_run_are_named(self):
+        env = types.SimpleNamespace(text_lo=0x1000, text_hi=0x2000, sites={k: set() for k in SITE_KINDS})
+        env.sites['entryhook'] = {0x1000, 0x1104, 0x9000}      # a function, inside one, outside the code
+        env.sites['inline'] = {0x1108, 0x2000}
+        self.assertEqual([(k, a) for k, a, _ in dead_sites(env, [0x1000, 0x1100])], [('entryhook', 0x1104), ('entryhook', 0x9000), ('inline', 0x2000)])
 
 
 if __name__ == '__main__':
