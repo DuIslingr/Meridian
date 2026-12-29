@@ -197,6 +197,19 @@ class LoadedModules(unittest.TestCase):
     def test_functions_before_a_mod0_behind_the_code_are_found(self):
         self.assertIn(0x90, [r['start'] for r in funcs.analyse(Image.from_nro(nro_file(), 0x7300000000, 'nro_a'))[0]])
 
+    def test_the_header_of_a_newer_program_module_is_not_code(self):
+        text = bytearray(struct.pack('<8I', 1, 0x1000, 0x1034, 0, 0, 0, 0, 0)) + struct.pack('<5I', 0x94000002, 0xd65f03c0, 0xd65f03c0, 0, 0)
+        ro = bytearray(0x100)
+        struct.pack_into('<4s6i', ro, 0, b'MOD0', 0x1000, 0x1100, 0x1100, 0x40, 0x40, 0)
+        struct.pack_into('<4BiI', ro, 0x40, 1, 0x1b, 0x03, 0x3b, 0x20, 0)
+        data = bytearray(0x100)
+        struct.pack_into('<QQQQQQQQQQ', data, 0, 5, 0x1080, 6, 0x1080, 7, 0x2080, 8, 48, 0, 0)
+        struct.pack_into('<QQqQQq', data, 0x80, 0x20c0, 0x403, 8, 0x20c8, 0x403, 0x28)       # pointers: into the header, to the second function
+        img = Image.from_nso(segments(bytes(text).ljust(0x1000, b'\0'), bytes(ro).ljust(0x1000, b'\0'), bytes(data)), 0x7100000000, 'main')
+        starts = [r['start'] for r in funcs.analyse(img)[0]]
+        self.assertNotIn(8, starts)
+        self.assertIn(0x28, starts)
+
     def test_damaged_ones_are_refused(self):
         for at, value in ((0x18, 0x4000), (0x18, 0x2000), (0x28, 0x1800), (0x2c, 0x1001), (0x10, 0)):
             d = bytearray(nro_file())
