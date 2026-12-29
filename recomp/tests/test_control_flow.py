@@ -110,5 +110,43 @@ class Joints(unittest.TestCase):
         self.assertEqual(env.jt, {BASE + 0x18: [BASE + 0x1c, BASE + 0x20]})
 
 
+class JumpTables(unittest.TestCase):
+    """`br` through a table: the entries' size, sign and scale, and where the table ends."""
+
+    LDRH, LDRB = 0x78605841, 0x38604841                             # ldrh w1, [x2, w0, uxtw #1]; ldrb w1, [x2, w0, uxtw]
+    SXTH, SXTB, UXTB, LSL = 0x8b21a861, 0x8b218861, 0x8b210861, 0x8b010861     # add x1, x3, w1, <extend> #2
+    BR, ANCHOR = 0x18, 0x1c
+
+    def table(self, load, add, form, entries, bound=None):
+        """The jump's targets. The anchor is the instruction behind the br, as GCC and clang have it; eight more follow, then the table."""
+        words = [NOP, NOP, 0x10000002 | (0x3c - 8) // 4 << 5, 0x10000003 | (self.ANCHOR - 0xc) // 4 << 5,      # adr x2, table; adr x3, anchor
+                 load, add, 0xd61f0020] + [RET] * 8
+        if bound is not None:
+            words[:2] = 0x7100001f | bound - 1 << 10, 0x54000008 | 6 << 5       # cmp w0, #bound - 1; b.hi anchor
+        code = struct.pack('<15I', *words)
+        env = Env(Image('main', BASE, code + struct.pack('<%d%s' % (len(entries), form), *entries), (0, len(code))))
+        env.starts, env.ends = [BASE], {BASE: BASE + len(code)}
+        jumptables.resolve(env)
+        return [t - BASE - self.ANCHOR for t in env.jt.get(BASE + self.BR, [])], env
+
+    def test_gcc_signed_entries(self):
+        self.assertEqual(self.table(self.LDRH, self.SXTH, 'h', [0, 3, -7, 2], 4)[0], [-0x1c, 0, 8, 12])
+        self.assertEqual(self.table(self.LDRB, self.SXTB, 'b', [1, -6], 2)[0], [-0x18, 4])
+        self.assertEqual(self.table(self.LDRB, self.UXTB, 'B', [1, 7], 2)[0], [4, 0x1c])
+
+    def test_clang_entries(self):
+        self.assertEqual(self.table(self.LDRB, self.LSL, 'B', [0, 5, 5], 3)[0], [0, 0x14])
+
+    def test_an_entry_that_leads_nowhere(self):
+        """The table was not understood: every instruction of the function stays a target."""
+        got, env = self.table(self.LDRB, self.LSL, 'B', [0, 200, 1], 3)
+        self.assertEqual(got, [])
+        self.assertIn('goto L_dispatch', lift_function(env, BASE)[0])
+
+    def test_a_long_table_without_a_bound(self):
+        """Tables of 502 entries exist whose bound is on another copy of the index."""
+        self.assertEqual(self.table(self.LDRB, self.LSL, 'B', [0] * 400 + [3] + [255] * 8)[0], [0, 12])
+
+
 if __name__ == '__main__':
     unittest.main()

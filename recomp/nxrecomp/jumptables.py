@@ -6,6 +6,7 @@ recomp/THIRD_PARTY.md): the backward search for the `add anchor, entry << shift`
 read, and the bound from `cmp idx, #N; b.hi / b.hs`. Shapes understood:
   * clang's compressed tables:  adr/adrp+add anchor; ldrb/ldrh/ldrsb/ldrsh/ldrsw/ldr entry, [table, idx{, lsl #n}];
                                 add target, anchor, entry{, lsl #s}; br target
+  * GCC's compressed tables, which extend the entry in the add: ldrb/ldrh entry; add target, anchor, entry, sxtb/sxth/uxtb/uxth #2
   * table-relative ldrsw tables (anchor = the table itself), as GCC / older clang emit them
 env.jt[br address] = sorted list of target addresses inside the function; the lifter then emits a switch over exactly
 those targets (default: call_indirect, so a target outside the list still works). A `br` that does not match keeps the
@@ -126,10 +127,11 @@ def _jump_table(img, f, br):
     if not d or d[1] != 'add' or len(d[2]) < 3:
         return None
     a_add, _, ops = d
-    shift = 0
-    m = re.search(r'(lsl|sxtw|uxtw) #(\d+)', ','.join(ops[2:]))
+    shift, extend = 0, None
+    m = re.search(r'\b(lsl|[su]xt[bhwx])(?: #(\d+))?$', ','.join(ops[2:]))
     if m:
-        shift = int(m.group(2))
+        shift = int(m.group(2) or 0)
+        extend = m.group(1)
     ld = anchor = None
     for ent_op, anc_op in ((ops[2], ops[1]), (ops[1], ops[2])):
         cand = _find_def(f, a_add, _regno(ent_op))
@@ -144,6 +146,11 @@ def _jump_table(img, f, br):
     a_ld, ld_mn, ld_ops = ld
     size = {'ldrb': 1, 'ldrh': 2, 'ldrsb': 1, 'ldrsh': 2, 'ldrsw': 4, 'ldr': 4}.get(ld_mn)
     signed = ld_mn in ('ldrsb', 'ldrsh', 'ldrsw')
+    bits = {'b': 8, 'h': 16, 'w': 32}.get(extend[3]) if extend and extend[1:3] == 'xt' else None
+    if bits and size and bits < 8 * size:
+        return None                                        # the add uses part of the entry only: no compiler's table
+    if bits == 8 * (size or 0):                            # the add extends the entry itself; a wider one keeps what the load made of it
+        signed = extend[0] == 's'
     mem = re.match(r'\[(\w+)(?:, (\w+))?', ld_ops[1])
     if not size or not mem or not mem.group(2):
         return None
@@ -152,7 +159,7 @@ def _jump_table(img, f, br):
     lo, hi = img.base, img.base + len(img.mem)
 
     def entries(table):
-        limit = count if count is not None else 256
+        limit = count if count is not None else 4096        # no bound found: up to where the entries stop making sense
         out, misses = [], 0
         for k in range(limit):
             p = table + k * size
@@ -170,7 +177,9 @@ def _jump_table(img, f, br):
 
     table = _const(f, a_ld, base_reg)
     if table is not None and lo <= table < hi:
-        out, _ = entries(table)
+        out, misses = entries(table)
+        if count is not None and (misses or len(out) < count):
+            return None                                    # an entry leads nowhere: the table was not understood
         return sorted(set(out)) if out else None
     if count is None:
         return None
