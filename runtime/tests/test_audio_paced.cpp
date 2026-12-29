@@ -17,6 +17,8 @@ using namespace nxrt;
 namespace {
 constexpr uint32_t kRate = 48000;
 void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+using Clock = std::chrono::steady_clock;
+double frames_in(Clock::duration d) { return std::chrono::duration<double>(d).count() * kRate; }
 }  // namespace
 
 NXTEST(paced_has_a_device_clock_and_the_null_sink_does_not) {
@@ -31,11 +33,21 @@ NXTEST(paced_queue_drains_at_the_sample_rate) {
     auto p = audio::make_paced_sink();
     REQUIRE(p->open(kRate, 2));
     std::vector<int16_t> pcm(static_cast<size_t>(kRate / 10) * 2, 0);   // 100 ms
+    const auto before = Clock::now();
     CHECK_EQ(p->write(pcm.data(), kRate / 10), kRate / 10);
-    CHECK(p->queued_frames() > kRate / 10 - 480);   // just written: still about 100 ms
+    const auto written = Clock::now();
+    CHECK(p->queued_frames() > kRate / 10 - 480 - frames_in(Clock::now() - before));   // just written: still about 100 ms
     sleep_ms(50);
+    const auto asked = Clock::now();
     const uint32_t q = p->queued_frames();
-    CHECK(q > 1500 && q < 3300);                     // about 50 ms left: 2400 frames, generous bounds for a loaded machine
+    const auto after = Clock::now();
+    if (frames_in(after - before) > kRate / 10 - 960) {
+        nxtest::skip("the 50 ms sleep took over 80 ms: the queue may have run dry");
+        return;
+    }
+    // what the clock says is left, give or take 10 ms: a loaded machine sleeps longer than asked
+    CHECK(q > kRate / 10 - frames_in(after - before) - 480);
+    CHECK(q < kRate / 10 - frames_in(asked - written) + 480);
     audio::SinkStats s = p->stats();
     CHECK_EQ(s.underruns, 0ull);
     CHECK_EQ(s.frames_accepted, static_cast<uint64_t>(kRate / 10));
@@ -74,11 +86,17 @@ NXTEST(paced_skew_changes_the_drain_rate) {
     auto slow = audio::make_paced_sink(-100000.0);  // and 10 % slow
     REQUIRE(fast->open(kRate, 2) && slow->open(kRate, 2));
     std::vector<int16_t> pcm(static_cast<size_t>(kRate / 10) * 2, 0);
+    const auto start = Clock::now();
     fast->write(pcm.data(), kRate / 10);
     slow->write(pcm.data(), kRate / 10);
     sleep_ms(80);
     // 80 ms of the host clock: the fast device consumed about 88 ms, the slow one about 72 ms
-    CHECK(slow->queued_frames() > fast->queued_frames());
+    const uint32_t s = slow->queued_frames(), f = fast->queued_frames();
+    if (Clock::now() - start > std::chrono::milliseconds(105)) {   // the slow one is dry after 111 ms
+        nxtest::skip("the 80 ms sleep took over 105 ms: both queues may have run dry");
+        return;
+    }
+    CHECK(s > f);
     fast->close();
     slow->close();
 }

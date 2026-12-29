@@ -93,6 +93,7 @@ inline int64_t barriers_per_small_dispatch(Compute& k) {
     k.begin();
     for (int i = 0; i < kCount; ++i) k.add(in[i].address, 256, out[i].address, 256, 5, 1);
     const int64_t before = full_barriers();
+    CHECK(before >= 0);   // -1: the gauge is gone, and the difference of two of those says nothing
     k.run();
     const int64_t n = full_barriers() - before;
     for (uint32_t i = 0; i < kCount; ++i) CHECK_EQ(k.get(out[i], 63), i + 63 + 5);

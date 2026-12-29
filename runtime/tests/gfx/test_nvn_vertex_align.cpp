@@ -131,7 +131,7 @@ NXTEST(odd_address_and_stride) {
     const char* un = std::getenv("NXRT_NVN_POOL_UNSHARED");   // as the game runs, with NXRT_NVN_MIRROR_CAPTURE=1
     const bool unshared = un && !std::strcmp(un, "1");
     std::vector<std::unique_ptr<Pool>> pools;   // alive until the back end is gone
-    uint64_t imports = 0;
+    uint64_t imports = 0, start_errors = 0;
     for (const Case& k : cases) {
         // a pool of its own: nothing but the draw reads it
         auto pool = app.make_pool(1 << 20);
@@ -162,11 +162,13 @@ NXTEST(odd_address_and_stride) {
         const uint64_t now = nxrt::nvn::backend_stats().pools_imported;
         if (unshared && k.copies) CHECK_EQ(now, imports);
         imports = now;
+        if (&k == cases) start_errors = app.validation().errors;
     }
     std::printf("    pools imported: %llu\n", static_cast<unsigned long long>(imports));
     const auto v = app.validation();
     std::printf("    validation: %llu errors %s\n", static_cast<unsigned long long>(v.errors), v.first_error.c_str());
     // (lavapipe: the stream-out pipelines built at start have a complaint of their own)
     CHECK(v.errors == 0 || v.first_error.find("PointSize-12588") != std::string::npos);
+    CHECK_EQ(v.errors, start_errors);   // only the first error's text is kept: the draws after the aligned one must add none
     app.shutdown();
 }

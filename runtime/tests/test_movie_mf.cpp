@@ -127,9 +127,10 @@ struct FakeReader {
 std::string md5_hex(const uint8_t* d, size_t n) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     uint8_t h[16] = {};
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_MD5_ALGORITHM, nullptr, 0) != 0) return "";
-    BCryptHash(alg, nullptr, 0, const_cast<uint8_t*>(d), static_cast<ULONG>(n), h, 16);
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_MD5_ALGORITHM, nullptr, 0) != 0) return "md5 failed";   // not empty: that means "not hashed"
+    const bool hashed = BCryptHash(alg, nullptr, 0, const_cast<uint8_t*>(d), static_cast<ULONG>(n), h, 16) == 0;
     BCryptCloseAlgorithmProvider(alg, 0);
+    if (!hashed) return "md5 failed";
     char s[33];
     for (int i = 0; i < 16; i++) std::snprintf(s + 2 * i, 3, "%02x", h[i]);
     return s;
@@ -512,7 +513,8 @@ NXTEST(movie_all_fmv) {
                 if (k >= ref.size() || r.md5[k] != ref[k]) bad_md5++;
             }
         }
-        if (bad_ts) std::printf("  %s: first video ts: ours %lld %lld %lld, container %lld %lld %lld\n", tag.c_str(), (long long)r.video_ts[0], (long long)r.video_ts[1], (long long)r.video_ts[2], (long long)pts[0], (long long)pts[1], (long long)pts[2]);
+        for (size_t k = 0; bad_ts && k < 3 && k < r.video_ts.size() && k < pts.size(); k++)
+            std::printf("  %s: video ts %zu: ours %lld, container %lld\n", tag.c_str(), k, (long long)r.video_ts[k], (long long)pts[k]);
         CHECK_MSG(bad_ts == 0, tag + ": " + std::to_string(bad_ts) + " frame timestamps differ from the container by more than 2 us");
         CHECK_MSG(bad_md5 == 0, tag + ": " + std::to_string(bad_md5) + " of " + std::to_string(hashed) + " frames differ from the ffmpeg decode");
         if (e.audio_ch) {

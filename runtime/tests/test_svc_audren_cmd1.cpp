@@ -411,7 +411,7 @@ NXTEST(device_sink_saturates_and_interleaves) {
     cmd.Process(list);
     CHECK_EQ(dev.Appends, 1);
     CHECK_EQ(dev.LastChannelCount, 2u);
-    CHECK_EQ(dev.Data.size(), 480u);
+    REQUIRE(dev.Data.size() == 480u);
     CHECK_EQ(dev.Data[0], int16_t{32767});
     CHECK_EQ(dev.Data[1], int16_t{-32768});
     CHECK_EQ(dev.Data[2], int16_t{1});
@@ -427,7 +427,7 @@ NXTEST(device_sink_saturates_and_interleaves) {
     cmd.Process(list);
     CHECK_EQ(dev.Appends, 2);
     CHECK_EQ(dev.LastChannelCount, 6u);
-    CHECK_EQ(dev.Data.size(), 1440u);
+    REQUIRE(dev.Data.size() == 1440u);
     CHECK_EQ(dev.Data[0], int16_t{32767});
     CHECK_EQ(dev.Data[1], int16_t{-32768});
     CHECK_EQ(dev.Data[6], int16_t{1});   // frame 1, left

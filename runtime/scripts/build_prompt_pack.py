@@ -288,7 +288,7 @@ def open_kenney(arg: str, tmp_dirs: list[Path]) -> Path:
         with zipfile.ZipFile(p) as zf:
             for m in zf.infolist():
                 target = (dest / m.filename).resolve()
-                if dest_resolved not in target.parents:
+                if target != dest_resolved and dest_resolved not in target.parents:   # "./" is the folder itself
                     raise SystemExit(f"unsafe path in zip: {m.filename}")
             zf.extractall(dest)
         p = dest
@@ -411,7 +411,7 @@ def verify(path: Path) -> int:
         for i in range(count):
             raw, off, size = struct.unpack_from(ENTRY_FMT, data, HEADER_SIZE + ENTRY_SIZE * i)
             nm = raw.rstrip(b"\0")
-            if b"\0" in nm or raw[len(nm):].strip(b"\0"):
+            if len(nm) == NAME_FIELD or b"\0" in nm or raw[len(nm):].strip(b"\0"):
                 problems.append(f"entry {i}: name not NUL padded")
             try:
                 entries.append((nm.decode("ascii"), off, size))
@@ -442,7 +442,7 @@ def verify(path: Path) -> int:
         missing = [n for n in bases if n.startswith(p) and n + "_pressed" not in s]
         orphan = [n for n in names if n.endswith("_pressed") and n[: -len("_pressed")] not in s]
         print(f"{p:8s} pressed twins missing: {len(missing)}, orphan pressed: {len(orphan)}")
-        if p in ("xbox/", "ps/") and missing:
+        if missing:
             problems.append(f"{p} base names without _pressed twin: {missing}")
         if orphan:
             problems.append(f"orphan _pressed entries: {orphan[:5]}")

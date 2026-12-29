@@ -366,6 +366,49 @@ NXTEST(layout_random_sweep_matches_reference_and_tegra) {
     CHECK_EQ(compared, 400);
 }
 
+NXTEST(layout_refuses_impossible_sizes) {
+    // Sizes and level counts no texture has, from a broken file: no layout, instead of a shift by 32 and sums past 64 bits.
+    const auto valid = [](uint32_t w, uint32_t h, uint32_t levels, uint32_t layers) {
+        tegra::TextureDesc d;
+        d.width = w;
+        d.height = h;
+        d.levels = levels;
+        d.layers = layers;
+        d.bytes_per_block = 16;
+        return tegra::compute_layout(d).valid;
+    };
+    CHECK(valid(65536, 65536, 17, 1));
+    CHECK(valid(16, 16, 32, 65536));
+    CHECK(!valid(16, 16, 33, 1));
+    CHECK(!valid(65537, 16, 1, 1));
+    CHECK(!valid(16, 65537, 1, 1));
+    CHECK(!valid(16, 16, 1, 65537));
+}
+
+NXTEST(tiled_address_agrees_with_untile_in_both_gob_orders) {
+    for (const bool switch2 : {false, true}) {
+        tegra::TextureDesc d;
+        d.width = 70;
+        d.height = 37;
+        d.bytes_per_block = 4;
+        d.gob_blocks_y = 2;
+        d.gob_switch2 = switch2;
+        const tegra::Layout l = tegra::compute_layout(d);
+        REQUIRE(l.valid);
+        std::vector<uint8_t> tiled(l.tiled_size), linear(l.linear_size);
+        std::mt19937 rng(7u);
+        for (uint8_t& b : tiled) b = static_cast<uint8_t>(rng());
+        REQUIRE(tegra::untile(d, l, tiled.data(), linear.data()));
+        const tegra::LevelLayout& lv = l.levels[0];
+        int wrong = 0;
+        for (uint32_t y = 0; y < lv.blocks_y; ++y)
+            for (uint32_t x = 0; x < lv.blocks_x; ++x)
+                wrong += std::memcmp(&tiled[lv.tiled_offset + tegra::tiled_address(lv, 4, x, y, 0, 0, switch2)],
+                                     &linear[lv.linear_offset + y * lv.linear_row_stride + x * 4], 4) != 0;
+        CHECK_EQ(wrong, 0);
+    }
+}
+
 NXTEST(layout_survey_gpu_sizes) {
     // work/survey/textures/txtr_all.tsv: one row per texture file, with the GPU buffer size the game allocated (gpu_size).
     // All 47 3D textures are checked, plus 200 random rows; a row whose format name is not mapped here is counted and skipped.

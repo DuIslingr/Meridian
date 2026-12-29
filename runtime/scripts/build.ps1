@@ -22,6 +22,6 @@ if ($CMakeArgs) { $cfg += " $CMakeArgs" }
 $bld = "cmake --build `"$bd`" -j $Jobs"
 if ($Verbose) { $bld += " --verbose" }
 $cmd = "call `"$env_cmd`" && $cfg && $bld"
-if ($Test) { $cmd += " && ctest --test-dir `"$bd`" --output-on-failure"; if ($Filter) { $cmd += " -R $Filter" } }
+if ($Test) { $cmd += " && ctest --test-dir `"$bd`" --output-on-failure"; if ($Filter) { $cmd += " -R `"$Filter`"" } }
 cmd /c $cmd
 exit $LASTEXITCODE

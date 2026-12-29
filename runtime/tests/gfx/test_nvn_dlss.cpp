@@ -544,6 +544,7 @@ NXTEST(constant_picture_fills_the_output) {
                 for (int x = 0; x < 64; ++x) {
                     float px[4];
                     ps.at(x, y, px);
+                    if (!std::isfinite(px[0] + px[1] + px[2])) worst = INFINITY;   // max() would drop a NaN
                     worst = std::max({worst, std::fabs(px[0] - 0.5f), std::fabs(px[1] - 0.25f), std::fabs(px[2] - 0.125f)});
                 }
             std::printf("    output %s, frame %d: worst channel error %.5f\n", fmt == NVN_FORMAT_RGBA8 ? "RGBA8" : "RGBA16F", frame, worst);

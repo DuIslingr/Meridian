@@ -528,7 +528,8 @@ NXTEST(condvar_signal_one_at_a_time) {
         // The has-waiters word is 1 while anybody is still waiting, and 0 after the last one has been taken off the queue.
         CHECK_EQ(load_word(&c.key), k < 6 ? 1u : 0u);
         mutex_unlock(m);
-        sleep_ms(50);
+        CHECK_MSG(wait_until([&] { return done.load() >= k; }), "the signal woke nobody");
+        sleep_ms(50);   // time for a second one that must not come
         CHECK_MSG(done.load() == k, "a signal with count 1 must wake exactly one waiter");
     }
     for (uint32_t h : hs) join_guest("condvar_signal_one_at_a_time", h);
@@ -732,20 +733,24 @@ NXTEST(signal_to_address_wakes_count) {
     begin();
     alignas(4) uint32_t w = 0;
     const uint64_t a = addr_of(&w);
-    std::atomic<int> done{0}, bad{0};
+    std::atomic<int> started{0}, done{0}, bad{0};
     std::vector<std::thread> ts;
     for (int i = 0; i < 3; i++) {
         ts.emplace_back([&, a] {
+            started++;
             if (ks::wait_for_address(a, 2, 0, -1) != ks::kOk) bad++;   // WaitIfEqual 0, no timeout
             done++;
         });
     }
+    CHECK_MSG(wait_until([&started] { return started.load() == 3; }), "not all three threads started");
     sleep_ms(100);                                                     // all three sleep on the address
     CHECK_EQ(ks::signal_to_address(a, 0, 0, 1), ks::kOk);
+    CHECK_MSG(wait_until([&done] { return done.load() >= 1; }), "a signal with count 1 woke nobody");
     sleep_ms(100);
     CHECK_EQ(done.load(), 1);                                          // count 1 wakes exactly one
     CHECK_EQ(ks::signal_to_address(a, 0, 0, -1), ks::kOk);             // -1: the rest
     CHECK_MSG(wait_until([&done] { return done.load() == 3; }), "signal -1 did not wake the other two");
+    wait_until([&] { ks::signal_to_address(a, 0, 0, -1); return done.load() == 3; });   // after a failure: let a late one go, or the join hangs
     join_host("signal_to_address_wakes_count", ts);
     CHECK_EQ(bad.load(), 0);
     end();

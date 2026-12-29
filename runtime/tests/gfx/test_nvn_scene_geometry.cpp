@@ -55,6 +55,7 @@ void expect_square(const std::vector<uint8_t>& px, const char* what) {
     const Census c = census(px);
     std::printf("    %s: %zu magenta, %zu other\n", what, c.magenta, c.other);
     CHECK_EQ(c.magenta, size_t(768));
+    CHECK_EQ(c.green, size_t(0));
     CHECK_EQ(c.other, size_t(0));
     CHECK(is_magenta(px, 16, 12) && is_magenta(px, 47, 35) && is_black(px, 15, 12) && is_black(px, 48, 35));
 }

@@ -55,12 +55,13 @@ struct TempDir {
 // [nvn] settings for one case: the key and cache files in the temp folder, prewarm off (a prewarm worker could build a pipeline and write
 // the pipeline cache there), gpl on. Puts back what it found when the case ends, on any return.
 struct PrepareConfig {
-    std::string keys, cache, prewarm, gpl;
+    std::string keys, cache, prewarm, gpl, prepare;
     explicit PrepareConfig(const fs::path& dir)
         : keys(nxrt::config_get_str("nvn", "pipeline_keys", "pipeline_keys.bin")),
           cache(nxrt::config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin")),
           prewarm(nxrt::config_get_str("nvn", "prewarm", "1")),
-          gpl(nxrt::config_get_str("nvn", "gpl", "1")) {
+          gpl(nxrt::config_get_str("nvn", "gpl", "1")),
+          prepare(nxrt::config_get_str("nvn", "prepare_cache", "1")) {
         const std::string k = (dir / "pipeline_keys.bin").string(), c = (dir / "pipeline_cache.bin").string();
         nxrt::config_set("nvn", "pipeline_keys", k.c_str());
         nxrt::config_set("nvn", "pipeline_cache", c.c_str());
@@ -73,6 +74,7 @@ struct PrepareConfig {
         nxrt::config_set("nvn", "pipeline_cache", cache.c_str());
         nxrt::config_set("nvn", "prewarm", prewarm.c_str());
         nxrt::config_set("nvn", "gpl", gpl.c_str());
+        nxrt::config_set("nvn", "prepare_cache", prepare.c_str());
     }
 };
 

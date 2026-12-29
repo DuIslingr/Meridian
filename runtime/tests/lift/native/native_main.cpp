@@ -9,7 +9,11 @@ int main(int argc, char** argv) {
     test_main();
     FILE* f = std::fopen(argv[1], "wb");
     if (!f) { std::fprintf(stderr, "cannot write %s\n", argv[1]); return 3; }
-    std::fwrite(results, sizeof(uint64_t), 512, f);
-    std::fclose(f);
+    const bool written = std::fwrite(results, sizeof(uint64_t), 512, f) == 512;
+    if (std::fclose(f) != 0 || !written) {   // a short file would pass for a finished build output
+        std::fprintf(stderr, "cannot write %s\n", argv[1]);
+        std::remove(argv[1]);
+        return 3;
+    }
     return 0;
 }

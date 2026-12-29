@@ -80,6 +80,8 @@ NXTEST(triangle_with_real_shaders) {
     CHECK(above.r == 0 && above.g == 0 && above.b == 0);
     CHECK(below.r == 0 && below.g == 0 && below.b == 0);
     CHECK(left.r == 0 && left.g == 0 && left.b == 0);
+    const Rgba beside = at(px, 64, 20, 14);   // beside the apex: covered only when the picture is upside down
+    CHECK(beside.r == 0 && beside.g == 0 && beside.b == 0);
     size_t magenta = 0;
     for (size_t i = 0; i < px.size(); i += 4) if (px[i] == 255 && px[i + 1] == 0 && px[i + 2] == 255) ++magenta;
     std::printf("    magenta pixels %zu (base 32 px x height 24 px / 2 = 384)\n", magenta);

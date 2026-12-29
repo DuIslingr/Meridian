@@ -28,12 +28,14 @@ inline bool dds_read(const std::vector<uint8_t>& f, a2b_input& in, const uint8_t
     uint32_t h = rd(f, 12), w = rd(f, 16), pf_flags = rd(f, 80), fourcc = rd(f, 84);
     size_t off = 128;
     a2b_format fmt = (a2b_format)0;
+    if (rd(f, 112) & 0x200) { err = "cube maps are not supported"; return false; }   // DDSCAPS2_CUBEMAP
     if (!(pf_flags & 4)) { err = "uncompressed DDS is not a BCn texture"; return false; }
     if (fourcc == 0x30315844) {  // DX10
         if (f.size() < 148) { err = "truncated DX10 header"; return false; }
         uint32_t dxgi = rd(f, 128);
         for (auto& m : kMap) if (m.dxgi == dxgi) fmt = m.fmt;
-        if (rd(f, 136) > 1 && rd(f, 140) > 1) { err = "texture arrays are not supported"; return false; }
+        if (rd(f, 136) & 4) { err = "cube maps are not supported"; return false; }
+        if (rd(f, 140) > 1) { err = "texture arrays are not supported"; return false; }
         off = 148;
     } else {
         switch (fourcc) {

@@ -116,7 +116,7 @@ NXTEST(soak_sampler_writes_json_lines) {
     }
     f.close();
     std::remove(path.c_str());
-    CHECK(n >= 2);
+    REQUIRE(n >= 2);
     CHECK(last.find("\"test.sampled\":7") != std::string::npos);
     CHECK(last.find("\"ws\":") != std::string::npos);
     CHECK(last.find("\"handles\":") != std::string::npos);

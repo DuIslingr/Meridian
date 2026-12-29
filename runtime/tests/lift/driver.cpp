@@ -106,11 +106,11 @@ void on_terminate(::Ctx* c, const char* why) {
     g_terminated = true;
     bool ok = true;
     const uint64_t* got = reinterpret_cast<const uint64_t*>(g_results);
-    int count = static_cast<int>(got[kNres - 2]);
-    if (count < 0 || count > kNres - 2 || static_cast<uint64_t>(count) != g_expected[kNres - 2]) {
-        std::fprintf(stderr, "terminate: recorded count %d, expected %llu\n", count, (unsigned long long)g_expected[kNres - 2]);
+    const uint64_t count = got[kNres - 2];
+    if (count > static_cast<uint64_t>(kNres - 2) || count != g_expected[kNres - 2]) {
+        std::fprintf(stderr, "terminate: recorded count %llu, expected %llu\n", (unsigned long long)count, (unsigned long long)g_expected[kNres - 2]);
         ok = false;
-    } else if (!compare_results(count, "terminate prefix")) {
+    } else if (!compare_results(static_cast<int>(count), "terminate prefix")) {
         ok = false;
     }
     std::string bt = nxrt::eh::guest_backtrace(c);

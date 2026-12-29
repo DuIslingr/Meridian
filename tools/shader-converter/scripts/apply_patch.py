@@ -75,7 +75,8 @@ def apply(src_text, hunks):
     for n, (start, old, new) in enumerate(hunks, 1):
         old = [l.rstrip("\r") for l in old]
         new = [l.rstrip("\r") for l in new]
-        want = max(start - 1, 0) + offset
+        base = max(start - 1, 0) if old else start   # a hunk without old lines goes after line `start`
+        want = base + offset
         pos = find(src, old, want)
         if pos < cursor:
             if find(src, new, want) >= cursor:
@@ -83,7 +84,7 @@ def apply(src_text, hunks):
             raise ValueError(f"hunk {n} FAILED at line {start}")
         out += src[cursor:pos] + new
         cursor = pos + len(old)
-        offset = pos - (start - 1)
+        offset = pos - base
     out += src[cursor:]
     return eol.join(out) + (eol if final_eol else "")
 

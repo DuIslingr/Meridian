@@ -82,7 +82,8 @@ Layout compute_layout(const TextureDesc& d) {
     const bool is3d = d.depth > 1 || d.gob_blocks_z > 1;
     if (!d.width || !d.height || !d.depth || !d.levels || !d.layers || !d.block_w || !d.block_h || !bpb_ok ||
         !pow2(d.gob_blocks_y) || !pow2(d.gob_blocks_z) || d.gob_blocks_y > 32 || d.gob_blocks_z > 32 ||
-        !d.linear_stride_align || (is3d && d.layers != 1))
+        !d.linear_stride_align || (is3d && d.layers != 1) || d.levels > 32 ||   // a size is shifted by the level
+        d.width > 65536 || d.height > 65536 || d.depth > 65536 || d.layers > 65536)   // the products below stay in 64 bits
         return out;
 
     uint32_t mgy = d.gob_blocks_y, mgz = d.gob_blocks_z;
@@ -166,7 +167,7 @@ bool tile(const TextureDesc& d, const Layout& l, const uint8_t* linear, uint8_t*
     return true;
 }
 
-uint64_t tiled_address(const LevelLayout& lv, uint32_t bpb, uint32_t bx, uint32_t by, uint32_t z, uint32_t byte) {
+uint64_t tiled_address(const LevelLayout& lv, uint32_t bpb, uint32_t bx, uint32_t by, uint32_t z, uint32_t byte, bool gob_switch2) {
     const uint64_t x = (uint64_t)bx * bpb + byte;  // byte x
     const uint32_t mgy = lv.gob_blocks_y, mgz = lv.gob_blocks_z;
     const uint64_t gobs_x = div_up((uint64_t)lv.blocks_x * bpb, kGobWidth);
@@ -174,8 +175,8 @@ uint64_t tiled_address(const LevelLayout& lv, uint32_t bpb, uint32_t bx, uint32_
     const uint64_t slice = div_up(lv.blocks_y, kGobRows * mgy) * rob;
     const uint32_t yh = by / kGobRows;
     return (uint64_t)(z / mgz) * slice + (uint64_t)(yh / mgy) * rob + (x / 64) * ((uint64_t)kGobBytes * mgy * mgz) +
-           (uint64_t)((z % mgz) * mgy + yh % mgy) * kGobBytes + ((x & 63) >> 5) * 256 + ((by & 7) >> 1) * 64 +
-           ((x & 31) >> 4) * 32 + (by & 1) * 16 + (x & 15);
+           (uint64_t)((z % mgz) * mgy + yh % mgy) * kGobBytes +
+           gob_piece_offset((uint32_t)(x & 63) >> 4, by & 7, gob_switch2) + (x & 15);
 }
 
 }  // namespace tegra

@@ -121,10 +121,17 @@ int main(int argc, char** argv) {
     const VkShaderModule vertex = module(argv[2]);
 
     std::istringstream list([&] { const std::vector<char> t = file(dir + "/expected.txt"); return std::string(t.begin(), t.end()); }());
-    std::string name;
+    std::string name, line;
     uint32_t want[4];
-    int count = 0, failed = 0;
-    while (list >> name >> std::hex >> want[0] >> want[1] >> want[2] >> want[3]) {
+    int count = 0, failed = 0, row = 0;
+    while (std::getline(list, line)) {
+        ++row;
+        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+        std::istringstream words(line);
+        if (!(words >> name >> std::hex >> want[0] >> want[1] >> want[2] >> want[3])) {
+            std::fprintf(stderr, "expected.txt line %d is not a name and four values\n", row);
+            return 1;
+        }
         const VkPipelineShaderStageCreateInfo stages[] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vertex, "main", nullptr},
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, module(dir + "/" + name + ".spv"), "main", nullptr}};

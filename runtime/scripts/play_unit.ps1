@@ -1,6 +1,6 @@
 # Build and run ONE play-mode unit test without CMake (several people can do this at once, each with its own output folder).
 #   pwsh scripts\play_unit.ps1 -Name config -Test tests\gfx\test_play_config.cpp -Src src\gfx\play\play_types.cpp [-Src more.cpp ...] [-Group play_config]
-# Always linked in: tests\test_main.cpp, SDL3 (static, only the scancode name tables are used), the OS layer nxrt.lib and, with -Imgui, ImGui.
+# Always linked in: tests\test_main.cpp, SDL3 (static, only the scancode name tables are used), the OS layer nxrt.lib. ImGui: pass its .lib with -Lib.
 # The libraries come from the game-build\build\play tree (build it first with boot_play.sh (local test script) or game-build\scripts\build.ps1); override with
 # -Build <dir>. Output: build\unit\<Name>\unit.exe. This script never touches the main build directories.
 param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Test, [string[]]$Src = @(), [string]$Group = "", [string[]]$Lib = @(), [string[]]$Inc = @(), [string]$Build = "", [switch]$NoRun)

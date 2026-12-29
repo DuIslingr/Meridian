@@ -47,7 +47,7 @@ struct MemArena {
 struct TempDir {
     std::filesystem::path root;
     explicit TempDir(const char* name) {
-        root = std::filesystem::temp_directory_path() / name;
+        root = std::filesystem::temp_directory_path() / (std::string(name) + "-" + std::to_string(GetCurrentProcessId()));
         std::error_code ec;
         std::filesystem::remove_all(root, ec);
         std::filesystem::create_directories(root, ec);

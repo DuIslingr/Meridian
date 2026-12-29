@@ -312,12 +312,14 @@ NXTEST(acc_profile_digest_and_stored_context) {
     const std::vector<uint8_t> digest(a.out.begin(), a.out.begin() + 16);
     CHECK(digest != std::vector<uint8_t>(16, 0));
     nxsvc::Reply b = s.call(6, Args().bytes(kLocalUid, 16));
+    REQUIRE(b.ok() && b.out.size() >= 16);
     CHECK(std::vector<uint8_t>(b.out.begin(), b.out.begin() + 16) == digest);
     CHECK_EQ(s.call(6, Args().bytes(kNullUid, 16)).result, 0x287Cu);
     CHECK_EQ(s.call(6, Args().bytes(kOtherUid, 16)).result, 0xC87Cu);
     config_set("account", "nickname", "Somebody");
     services::profile_reload();
     b = s.call(6, Args().bytes(kLocalUid, 16));
+    REQUIRE(b.ok() && b.out.size() >= 16);
     CHECK(std::vector<uint8_t>(b.out.begin(), b.out.begin() + 16) != digest);
     // ListOpenContextStoredUsers (131, 60 on 5.x): nobody until the program stores its open context (IManagerForApplication 160)
     for (uint32_t cmd : {60u, 131u}) {

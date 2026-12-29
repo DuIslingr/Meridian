@@ -1844,7 +1844,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         static void EmitTld4Ampere(EmitterContext ctx, SassInst i)
         {
-            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i);
+            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out _, false, out Op urHandle);
+            if (IsBindlessTex(i)) throw Unsup("bindless handle");   // where TLD4.B's handle register is has not been seen
             if (rd.Reg >= 255 && rd2.Reg >= 255) return;
             // PTP is AOFFI's register-sourced form (nvdisasm prints the mode at 76..78; nxnative's Instructions.cs notes "AOFFI / PTP
             // from a non-immediate"), so it takes the same path: the packed offsets come from Rb. HANDOVER 76.
@@ -1860,6 +1861,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IrOperand Rb(int k) => rb == null || rb.Reg >= 255 ? Const(0) : ctx.Copy(Gpr(rb.Reg + k));
             List<IrOperand> sources = new();
             TextureFlags flags = TextureFlags.Gather;
+            if (urHandle != null) { sources.Add(ctx.Copy(Src(ctx, urHandle))); flags |= TextureFlags.Bindless; }
             int rbk = 0;
             if (array)
             {
@@ -1882,7 +1884,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             if (dc) { dcv = Rb(rbk++); sources.Insert(dcIndex, dcv); type |= SamplerType.Shadow; }
             else sources.Add(Const(comp));
-            SetBindingPair binding = ctx.ResourceManager.GetTextureOrImageBinding(Instruction.TextureSample, type, TextureFormat.Unknown, flags, CbufSlotOf(ctx, bank), handle);
+            SetBindingPair binding = urHandle != null ? default
+                : ctx.ResourceManager.GetTextureOrImageBinding(Instruction.TextureSample, type, TextureFormat.Unknown, flags, CbufSlotOf(ctx, bank), handle);
             ctx.TextureSample(type, flags, binding, mask, TexDests(rd, rd2, mask), sources.ToArray());
         }
 

@@ -1,6 +1,6 @@
 """Run mpr.exe in a window for a fixed time with the frame trace on, then print the report.
 
-  python prof_run.py --exe game-build\\build\\display\\mpr.exe --cap 120 --seconds 40 --tag base120 [--vsync] [--env K=V ...] [--ini-extra "[sec]\\nkey=v"]
+  python prof_run.py --exe game-build\\build\\display\\mpr.exe --cap 120 --seconds 40 --tag base120 [--vsync] [--env K=V ...] [--ini-append "[sec]\\nkey=v"]
 
 Runs in work\\run_prof_<tag> (its own controls.ini with the requested cap), shares work\\run\\bc7_cache. Output: work\\prof\\<tag>.trace,
 <tag>.json (the numbers) and the report on stdout. Needs the game folder at <project root>\\game (romfs) as boot.py does.
@@ -69,6 +69,7 @@ def main():
     if a.ini_append: ini += chr(10) + a.ini_append.replace(chr(92) + 'n', chr(10)) + chr(10)
     open(os.path.join(run, 'controls.ini'), 'w').write(ini)
     trace = os.path.join(ROOT, 'work', 'prof', a.tag + '.trace')
+    if os.path.exists(trace): os.remove(trace)   # a run that does not start must not be reported with the old trace
     if a.fresh_cache and os.path.exists(os.path.join(run, 'pipeline_cache.bin')):
         os.remove(os.path.join(run, 'pipeline_cache.bin'))
     env = dict(os.environ)
@@ -82,17 +83,23 @@ def main():
     cmd = [a.exe, '--log', 'mpr.log', '--max-seconds', str(a.seconds), '--link', 'rtld']
     t = time.time()
     flags = {'high': 0x80, 'above': 0x8000, 'idle': 0x40, 'realtime': 0x100}.get(a.prio, 0)
-    hogs = [subprocess.Popen([sys.executable, '-c', 'while True: pass']) for _ in range(a.hogs)]
-    time.sleep(1 if hogs else 0)
-    load = CpuLoad()
-    p = subprocess.Popen(cmd, cwd=run, env=env, creationflags=flags, stdout=open(os.path.join(run, 'run.out'), 'w'), stderr=subprocess.STDOUT)
+    hogs = []
     try:
-        rc = p.wait(timeout=a.seconds + 25)
-    except subprocess.TimeoutExpired:
-        p.kill(); rc = 124
-    for h in hogs: h.kill()
+        for _ in range(a.hogs): hogs.append(subprocess.Popen([sys.executable, '-c', 'while True: pass']))
+        time.sleep(1 if hogs else 0)
+        load = CpuLoad()
+        p = subprocess.Popen(cmd, cwd=run, env=env, creationflags=flags, stdout=open(os.path.join(run, 'run.out'), 'w'), stderr=subprocess.STDOUT)
+        try:
+            rc = p.wait(timeout=a.seconds + 25)
+        except subprocess.TimeoutExpired:
+            p.kill(); rc = 124
+    finally:   # also when the program does not start or the run is stopped by hand
+        for h in hogs: h.kill()
+        for h in hogs: h.wait()
     print('exit %d after %.1fs (run dir %s), system CPU busy %.0f%%' % (rc, time.time() - t, run, load.mean()))
     if a.no_report: return rc
+    if not os.path.exists(trace):
+        print('no trace written'); return rc or 1
     r, *_ = ftrace_report.analyse(trace, a.skip, a.seconds - a.skip - 2, 50, 6)
     import json
     json.dump(r, open(os.path.join(ROOT, 'work', 'prof', a.tag + '.json'), 'w'), indent=1)

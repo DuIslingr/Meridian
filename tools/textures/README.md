@@ -34,10 +34,10 @@ background re-encode; `runtime/docs/CONFIG.md`).
 
 ```powershell
 powershell -File tools\textures\scripts\fetch_third_party.ps1     # astc-encoder 5.7.0, bc7enc_rdo, ISPC 1.32.0 into third_party\
-pwsh -File tools\textures\scripts\build.ps1                       # C++ build: CMake + Ninja + clang-cl (runtime\scripts\env.cmd) -> build\release\astc2bc7.exe
-pwsh -File tools\textures\scripts\build.ps1 -Ispc                 # ISPC build -> build\release\astc2bc7.exe + 3 DLLs (+ bc7e_ispc.lib)
-build\release\astc2bc7.exe in.astc out.dds --srgb [--quality 5] [--threads N] [--dump-rgba f.rgba] [--bench N]
-build\release\astc2bc7.exe blocks.bin out.dds --raw 1024x1024:6x6 [--raw-out]     # bare ASTC blocks
+pwsh -File tools\textures\scripts\build.ps1                       # C++ build: CMake + Ninja + clang-cl (runtime\scripts\env.cmd) -> tools\textures\build\release\astc2bc7.exe
+pwsh -File tools\textures\scripts\build.ps1 -Ispc                 # ISPC build -> tools\textures\build\release\astc2bc7.exe + 3 DLLs (+ bc7e_ispc.lib)
+tools\textures\build\release\astc2bc7.exe in.astc out.dds --srgb [--quality 5] [--threads N] [--dump-rgba f.rgba] [--bench N]
+tools\textures\build\release\astc2bc7.exe blocks.bin out.dds --raw 1024x1024:6x6 [--raw-out]     # bare ASTC blocks
 python -I tools\textures\scripts\port_bc7e.py                     # regenerate src\bc7e_cpp.{h,cpp} after bc7e.ispc changes
 ```
 

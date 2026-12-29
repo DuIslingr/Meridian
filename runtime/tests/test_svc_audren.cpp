@@ -110,6 +110,7 @@ NXTEST(audren_request_update_rejects_garbage) {
     REQUIRE(rend.valid());
     std::vector<uint8_t> in(0x80, 0xFF), out(0x400, 0), perf(0x100, 0);
     Reply r = rend.call(4, Args().buf_b(out.data(), out.size()).buf_b(perf.data(), perf.size()).buf_a(in.data(), in.size()));
+    REQUIRE(r.svc_rc == 0);   // the service answered
     CHECK(r.result != 0);   // InvalidUpdateInfo (153-41) or the revision error, never success
 }
 

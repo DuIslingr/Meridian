@@ -110,10 +110,12 @@ NXTEST(poll_reports_the_first_press_on_a_virtual_gamepad) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     if (!cap.has_pad()) {
+        const bool known = SDL_IsGamepad(id);
         SDL_CloseJoystick(joy);
         SDL_DetachVirtualJoystick(id);
         cap.close();
-        nxtest::skip("SDL did not list the virtual gamepad as a game controller here");
+        CHECK_MSG(!known, "SDL lists the virtual pad as a gamepad, but the capture did not open it");
+        if (!known) nxtest::skip("SDL did not list the virtual gamepad as a game controller here");
         return;
     }
 

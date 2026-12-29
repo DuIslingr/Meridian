@@ -493,14 +493,17 @@ NXTEST(swkbdui_ask_answer) {
         for (int i = 0; i < 5000 && !(id = sk::pending(nullptr)); ++i) Sleep(1);
         return id;
     };
-    sk::Request req;
-    req.header = "Your name?";
-    req.initial = "Jo";
-    req.max_len = 10;
-    std::string got;
-    std::atomic<bool> done{false};
-    bool ok = false;
-    std::thread t([&] { ok = sk::ask(req, &got); done = true; });
+    struct Asked {   // shared with the thread: a question that never opens leaves the thread behind when the test returns
+        sk::Request req;
+        std::string got;
+        std::atomic<bool> done{false};
+        bool ok = false;
+    };
+    auto first = std::make_shared<Asked>();
+    first->req.header = "Your name?";
+    first->req.initial = "Jo";
+    first->req.max_len = 10;
+    std::thread t([first] { first->ok = sk::ask(first->req, &first->got); first->done = true; });
     const uint64_t id = wait_open();
     CHECK(id != 0);
     if (!id) { t.detach(); return; }
@@ -511,24 +514,26 @@ NXTEST(swkbdui_ask_answer) {
     CHECK(seen.max_len == 10u);
     sk::answer(id + 1, true, "wrong");               // not the open question: ignored
     Sleep(30);
-    CHECK(!done.load());
+    CHECK(!first->done.load());
     CHECK(sk::pending(nullptr) == id);
     sk::answer(id, true, "Josh");
     t.join();
-    CHECK(ok);
-    CHECK(got == "Josh");
+    CHECK(first->ok);
+    CHECK(first->got == "Josh");
     CHECK(sk::pending(nullptr) == 0);
 
-    std::string got2 = "unchanged";
-    bool ok2 = true;
-    std::thread t2([&] { ok2 = sk::ask(req, &got2); });
+    auto second = std::make_shared<Asked>();
+    second->req = first->req;
+    second->got = "unchanged";
+    second->ok = true;
+    std::thread t2([second] { second->ok = sk::ask(second->req, &second->got); });
     const uint64_t id2 = wait_open();
     CHECK(id2 > id);
     if (!id2) { t2.detach(); return; }
     sk::answer(id2, false, "ignored");
     t2.join();
-    CHECK(!ok2);
-    CHECK(got2 == "unchanged");
+    CHECK(!second->ok);
+    CHECK(second->got == "unchanged");
     sk::answer(id2, true, "late");                   // already answered: no effect
     CHECK(sk::pending(nullptr) == 0);
 }

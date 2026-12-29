@@ -25,6 +25,16 @@ std::string spirv_val() {
     return "spirv-val";   // from PATH (Vulkan SDK)
 }
 
+// By running it: the name alone is looked up in PATH.
+bool have_spirv_val() {
+#ifdef _WIN32
+    const char* quiet = "\" --version > NUL 2>&1\"";
+#else
+    const char* quiet = "\" --version > /dev/null 2>&1\"";
+#endif
+    return nxtest::shell("\"\"" + spirv_val() + quiet) == 0;
+}
+
 int run_val(const std::vector<uint32_t>& w, const std::string& tag, std::string& log) {
     const std::string spv = tag + ".spv", txt = tag + ".log";
     {
@@ -55,8 +65,7 @@ tessgen::Io io(uint32_t loc, uint32_t comps = 4, tessgen::Kind k = tessgen::Kind
 }  // namespace
 
 NXTEST(validates) {
-    std::error_code ec;
-    if (!fs::exists(spirv_val(), ec)) { nxtest::skip("spirv-val not found (NXRT_SPIRV_VAL)"); return; }
+    if (!have_spirv_val()) { nxtest::skip("spirv-val not found (NXRT_SPIRV_VAL)"); return; }
     using tessgen::Kind;
     struct Case {
         const char* tag;

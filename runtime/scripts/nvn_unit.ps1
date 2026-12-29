@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 . (Join-Path $PSScriptRoot "proj.ps1")
 $srcs = @($Test) + $Src + @("src\gfx\nvn\nvn_loader.cpp", "src\gfx\nvn\nvn_abi.cpp", "tests\test_main.cpp") | ForEach-Object { if ([System.IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $root $_ } }
 $srcList = ($srcs | ForEach-Object { '"' + $_ + '"' }) -join " "
-$lib = Join-Path $root "build\release\nxrt.lib"
+$nxrtlib = Join-Path $root "build\release\nxrt.lib"
 $libs = ($Lib | ForEach-Object { '"' + $_ + '"' }) -join " "
 $incs = ($Inc | ForEach-Object { '/I"' + $_ + '"' }) -join " "
 $env_cmd = Join-Path $PSScriptRoot "env.cmd"

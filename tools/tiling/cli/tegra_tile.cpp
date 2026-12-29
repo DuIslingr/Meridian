@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
         else if (a == "--gob-y") d.gob_blocks_y = atoi(v());
         else if (a == "--gob-z") d.gob_blocks_z = atoi(v());
         else if (a == "--tight") d.linear_stride_align = 1;
-        else if (a == "--block") { if (sscanf(v(), "%ux%u", &d.block_w, &d.block_h) != 2) return 2; }
+        else if (a == "--block") { if (sscanf(v(), "%ux%u", &d.block_w, &d.block_h) != 2 || !d.block_w || !d.block_h) { fprintf(stderr, "bad --block\n"); return 2; } }
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
     if (!d.gob_blocks_y) d.gob_blocks_y = tegra::default_gob_blocks_y((d.height + d.block_h - 1) / d.block_h);
@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
     else tegra::tile(d, l, in.data(), out.data());
     f = fopen(argv[3], "wb");
     if (!f || fwrite(out.data(), 1, out.size(), f) != out.size()) { fprintf(stderr, "cannot write %s\n", argv[3]); return 1; }
-    fclose(f);
+    if (fclose(f) != 0) { fprintf(stderr, "cannot write %s\n", argv[3]); return 1; }
     printf("%s: linear %llu bytes, tiled %llu bytes, layer stride %llu\n", argv[1], (unsigned long long)l.linear_size,
            (unsigned long long)l.tiled_size, (unsigned long long)l.tiled_layer_stride);
     for (size_t i = 0; i < l.levels.size(); i++)

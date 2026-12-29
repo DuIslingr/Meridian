@@ -25,9 +25,14 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 def default_of(text, i):
     """The third argument of the call, text[i:] being what follows the key; None when there is none or it is not a plain value."""
     depth, start = 0, None
-    for k in range(i, min(len(text), i + 200)):
+    k, end = i - 1, min(len(text), i + 200)
+    while (k := k + 1) < end:
         ch = text[k]
-        if ch in '([{':
+        if ch == '"':   # brackets and commas inside a string do not count
+            k += 1
+            while k < end and text[k] != '"':
+                k += 2 if text[k] == '\\' else 1
+        elif ch in '([{':
             depth += 1
         elif ch in ')]}' and depth:
             depth -= 1

@@ -1344,6 +1344,7 @@ void beating_thread(::Ctx* c) {
 
 NXTEST(a_paused_thread_stands_still_and_shows_its_registers) {
     begin();
+    Deadline dl("a_paused_thread_stands_still_and_shows_its_registers");
     g_beats = 0;
     g_stop_beating = false;
     const uint32_t h = make_thread(beating_thread, 0, 44, -2, "beating");

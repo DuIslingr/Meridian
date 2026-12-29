@@ -3,9 +3,12 @@
 
 Looks for names of games, their file formats and title ids in the code of runtime/ and recomp/nxrecomp, outside comments. A comment may say in which
 game something was seen; code may not depend on it. What is left over is listed in ALLOWED with the reason, and the list should only get shorter."""
+import ast
+import io
 import os
 import re
 import sys
+import tokenize
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLACES = ['runtime/src', 'runtime/include', 'runtime/apps', 'recomp/nxrecomp', 'recomp/include', 'cmake', 'runtime/cmake']
@@ -20,8 +23,24 @@ ALLOWED = {
 SUFFIXES = ('.cpp', '.h', '.c', '.py', '.cmake', '.inc', '.frag', '.vert', '.comp', '.glsl', '.txt')
 
 
+def without_python_comments(text):
+    """Comments and strings that are a statement of their own (docstrings) go; a string with a value stays, whatever its quotes and '#'."""
+    lines = text.split('\n')
+    docs = {(n.lineno, len(lines[n.lineno - 1].encode()[:n.col_offset].decode())) for n in ast.walk(ast.parse(text))
+            if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)}
+    for t in reversed(list(tokenize.generate_tokens(io.StringIO(text).readline))):
+        if t.type == tokenize.COMMENT or (t.type == tokenize.STRING and t.start in docs):
+            (first, a), (last, b) = t.start, t.end
+            rest = lines[last - 1][b:]
+            lines[first - 1:last] = [lines[first - 1][:a]] + [''] * (last - first)
+            lines[last - 1] += rest
+    return '\n'.join(lines)
+
+
 def without_comments(text, path):
-    if path.endswith(('.py', '.cmake', '.txt')):
+    if path.endswith('.py'):
+        return without_python_comments(text)
+    if path.endswith(('.cmake', '.txt')):
         text = re.sub(r'("""|\'\'\')(?:.|\n)*?\1', lambda m: '\n' * m.group(0).count('\n'), text)
         return re.sub(r'#.*', '', text)
     token = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'', re.S)

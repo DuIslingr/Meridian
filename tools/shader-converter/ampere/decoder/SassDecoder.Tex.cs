@@ -62,8 +62,10 @@ namespace Nx.Shaders.Ampere
             Op12(0xf60, c => TexCommon(c, "TEX", false, texMods));
             Op12(0xb66, c => TexCommon(c, "TLD", false, tldMods));
             Op12(0x367, c => TexCommon(c, "TLD", true, tldMods));
+            Op12(0xf66, c => TexCommon(c, "TLD", false, tldMods));
             Op12(0xb63, c => TexCommon(c, "TLD4", false, tld4Mods));
             Op12(0x364, c => TexCommon(c, "TLD4", true, tld4Mods));
+            Op12(0xf63, c => TexCommon(c, "TLD4", false, tld4Mods));
             Op12(0xb69, c => TexCommon(c, "TMML", false, tmmlMods));
             Op12(0x36a, c => TexCommon(c, "TMML", true, tmmlMods));
             Op12(0xb6c, c => TexCommon(c, "TXD", false, txdMods));

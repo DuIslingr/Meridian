@@ -48,7 +48,7 @@ struct Layout {
     uint64_t linear_size = 0;           // total linear bytes (all levels and layers)
     uint64_t tiled_layer_stride = 0;    // distance between layers in the tiled buffer
     uint64_t tiled_size = 0;            // total tiled bytes
-    bool valid = false;                 // false for bad parameters (zero sizes, non power-of-two block heights, 3D layers)
+    bool valid = false;                 // false for bad parameters (zero or impossible sizes, non power-of-two block heights, 3D layers)
 };
 
 Layout compute_layout(const TextureDesc& d);
@@ -65,7 +65,9 @@ void tile_level(const TextureDesc& d, const LevelLayout& lv, const uint8_t* line
 // Byte offset of the block at (block x, block y, z) inside one level's tiled data. Slow, formula-only reference used by
 // the tests; untile()/tile() do not call it.
 // `byte` addresses one byte inside the block (blocks of 12 bytes straddle 16-byte pieces, so they are not contiguous).
-uint64_t tiled_address(const LevelLayout& lv, uint32_t bytes_per_block, uint32_t bx, uint32_t by, uint32_t z, uint32_t byte = 0);
+// `gob_switch2`: the order inside a GOB, as TextureDesc::gob_switch2.
+uint64_t tiled_address(const LevelLayout& lv, uint32_t bytes_per_block, uint32_t bx, uint32_t by, uint32_t z, uint32_t byte = 0,
+                       bool gob_switch2 = false);
 
 // Default block height (GOBs) NVN picks for a texture of this many block rows: smallest power of two >= rows / 8,
 // at most 16. Packaged (BNTX) textures carry their own value, which is often one step smaller: use the file's.

@@ -286,11 +286,11 @@ NXTEST(truncated_input_never_reads_past_end) {
     for (std::size_t i = 0; i < nxrt_test::kHipcVectorCount; ++i) {
         const HipcVec& v = nxrt_test::kHipcVectors[i];
         const std::size_t n = v.n_words;
-        // The words end exactly where the guard page starts.
-        uint32_t* at = gp.guard_words() - n;
-        std::memcpy(at, v.words, n * sizeof(uint32_t));
         std::string why;
         for (std::size_t k = 0; k < n && why.empty(); ++k) {
+            // The k words end exactly where the guard page starts.
+            uint32_t* at = gp.guard_words() - k;
+            std::memcpy(at, v.words, k * sizeof(uint32_t));
             Message m;
             std::string err;
             if (nxrt::hipc::parse(at, k, m, &err))
@@ -298,6 +298,8 @@ NXTEST(truncated_input_never_reads_past_end) {
             else if (err.empty())
                 why = "no error text for " + to_s(k) + " words";
         }
+        uint32_t* at = gp.guard_words() - n;
+        std::memcpy(at, v.words, n * sizeof(uint32_t));
         Message full;
         std::string err;
         if (why.empty() && !nxrt::hipc::parse(at, n, full, &err)) why = "full message rejected: " + err;

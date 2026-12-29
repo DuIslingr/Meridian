@@ -28,7 +28,7 @@ namespace SpirvHarness
         readonly byte[] _code;        // the whole code block (0x30-byte NVN header, SPH, instructions, constant data)
         readonly int _constOff, _constSize;
         readonly int _stageSlot;      // 0 vertex/compute, 1 fragment (Ryujinx's GetStageIndex remap)
-        int _localX, _localY, _localZ, _sharedSize;
+        int _localX, _localY, _localZ, _sharedSize, _localMemory;
         int _staticTextures, _staticImages, _arrayTextures, _arrayImages;
         // Tessellation evaluation input layout (domain, spacing, winding) from the NVN2 control section; see TessFromNvn2Control.
         readonly TessPatchType _tessPatchType = TessPatchType.Triangles;
@@ -88,9 +88,10 @@ namespace SpirvHarness
             if (!Program.IsNvn2(ctrl) && ctrl != null && ctrl.Length >= 0x758) _sharedSize = BitConverter.ToInt32(ctrl, 0x754);
         }
 
-        /// CUDA kernels: the work group and static shared memory come from the kernel descriptor, not a control section.
-        public void SetCompute(int x, int y, int z, int sharedBytes)
+        /// CUDA kernels: the work group, static shared memory and stack frame come from the kernel descriptor, not a control section.
+        public void SetCompute(int x, int y, int z, int sharedBytes, int frameBytes)
         {
+            _localMemory = frameBytes;
             (_localX, _localY, _localZ, _sharedSize) = (Math.Max(1, x), Math.Max(1, y), Math.Max(1, z), sharedBytes);
         }
 
@@ -218,6 +219,7 @@ namespace SpirvHarness
         public int QueryComputeLocalSizeX() => _localX;
         public int QueryComputeLocalSizeY() => _localY;
         public int QueryComputeLocalSizeZ() => _localZ;
+        public int QueryComputeLocalMemorySize() => Math.Max(0x1000, _localMemory);   // 4 KB: the translator's default
         public int QueryComputeSharedMemorySize() => _sharedSize;  // 0: the translator uses 4 KB (never happens here)
 
         // Sizes of bindless arrays: pool sizes are draw-time state; a fixed bound makes the SPIR-V valid. Handles index the pools

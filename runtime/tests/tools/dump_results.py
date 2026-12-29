@@ -5,8 +5,7 @@ import sys
 
 data = open(sys.argv[1], 'rb').read()
 words = struct.unpack('<%dQ' % (len(data) // 8), data)
-last = max((i for i, w in enumerate(words) if w), default=-1)
 for i, w in enumerate(words):
-    if w and (i < 40 or i == len(words) - 1 or i > last - 3):
+    if w:
         print('%4d: %x' % (i, w))
 print('nonzero words: %d of %d' % (sum(1 for w in words if w), len(words)))

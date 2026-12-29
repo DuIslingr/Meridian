@@ -21,6 +21,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -144,11 +145,19 @@ void parallel_for(size_t count, int threads, F&& fn) {
         return;
     }
     std::atomic<size_t> next{0};
+    const auto work = [&](int t) {
+        for (size_t i; (i = next.fetch_add(1)) < count;) fn(i, t);
+    };
     std::vector<std::thread> pool;
-    for (int t = 0; t < threads; t++)
-        pool.emplace_back([&, t] {
-            for (size_t i; (i = next.fetch_add(1)) < count;) fn(i, t);
-        });
+    pool.reserve(threads);
+    for (int t = 0; t < threads; t++) {
+        try {
+            pool.emplace_back(work, t);
+        } catch (const std::system_error&) {   // the system has no more threads: those there are do the work
+            break;
+        }
+    }
+    if (pool.empty()) work(0);
     for (auto& th : pool) th.join();
 }
 
@@ -431,6 +440,9 @@ a2b_status a2b_transcode(const a2b_input* in, const void* data, size_t data_size
         if (out_format) *out_format = in->format;
         return A2B_OK;
     }
+    const uint64_t expect = a2b_astc_size(in->width, in->height, in->block_w, in->block_h);   // before the picture is allocated
+    if (!expect) return A2B_ERR_ARGS;
+    if (data_size != expect) return A2B_ERR_SIZE;
     std::vector<uint8_t> rgba((size_t)in->width * in->height * 4);
     a2b_status st = a2b_decode_astc_rgba8(in, data, data_size, opt ? opt->threads : 0, rgba.data(), stats);
     if (st != A2B_OK) return st;

@@ -76,7 +76,7 @@ static class Program
         var total = new ConcurrentDictionary<string, long>();
         var bad = new ConcurrentDictionary<string, long>();
         var ex = new ConcurrentDictionary<string, ConcurrentQueue<string>>();
-        long nInst = 0, nOk = 0, nUnknown = 0;
+        long nInst = 0, nOk = 0, nUnknown = 0, nExtra = 0;
         var sw = Stopwatch.StartNew();
         Parallel.ForEach(hashes, new ParallelOptions { MaxDegreeOfParallelism = jobs }, h =>
         {
@@ -107,6 +107,7 @@ static class Program
             }
             Interlocked.Add(ref nInst, lines.Length);
             Interlocked.Add(ref nOk, ok);
+            Interlocked.Add(ref nExtra, Math.Max(0, insts.Count - lines.Length));
             foreach (var kv in tl) total.AddOrUpdate(kv.Key, kv.Value, (_, v) => v + kv.Value);
             foreach (var kv in bl) bad.AddOrUpdate(kv.Key, kv.Value, (_, v) => v + kv.Value);
         });
@@ -120,7 +121,8 @@ static class Program
             Console.WriteLine($"-- {kv.Key}");
             foreach (var s in kv.Value) Console.WriteLine(s);
         }
-        return nOk == nInst ? 0 : 1;
+        if (nExtra > 0) Console.WriteLine($"decoded past the end of the listing: {nExtra} instructions");
+        return nInst > 0 && nOk == nInst && nExtra == 0 ? 0 : 1;   // nothing compared is no success
     }
 
     static int WholeCorpus(string corpus, string[] a)

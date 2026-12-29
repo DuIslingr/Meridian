@@ -83,7 +83,9 @@ NXTEST(patches_both_tone_maps_into_valid_modules) {
             nxtest::skip("NXTEST_XC2_SPIRV not set or the tone-map shaders are not in it");
             return;
         }
-        CHECK(hdr::spirv_hdr_tonemap_scene(in, out));
+        const bool patched = hdr::spirv_hdr_tonemap_scene(in, out);
+        CHECK(patched);
+        if (!patched || out.size() < 5) continue;
         CHECK(out.size() > in.size() && out.size() < in.size() + 400);
         for (size_t i = 0; i < 5 && out.size() >= 5; ++i)
             if (i != 3) CHECK_EQ(out[i], in[i]);
@@ -100,7 +102,7 @@ NXTEST(patches_both_tone_maps_into_valid_modules) {
         std::error_code ec;
         if (!fs::is_regular_file(kSpirvVal, ec)) {
             nxtest::skip("spirv-val not present");
-            return;
+            continue;   // the checks above still run for the other shaders
         }
         const char* temp = std::getenv("TEMP");
         const fs::path tmp = fs::path(temp ? temp : ".") / "nxrt_hdr_scene.spv";

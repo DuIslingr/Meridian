@@ -165,7 +165,9 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         // ---- control flow ----------------------------------------------------------------------------------------
 
-        internal static bool IsUnconditional(SassInst i) => i.Pred == 7 && !i.PredNeg;
+        /// Neither a guard nor a condition predicate ("BRA P5, target", "BRA.U !UP0, target"); the emitter honours both.
+        internal static bool IsUnconditional(SassInst i) => i.Pred == 7 && !i.PredNeg &&
+            i.Operands.TakeWhile(o => o.Kind is OperandKind.Pred or OperandKind.UPred).All(o => o.Reg == 7 && !o.Not);
 
         static int? LabelOf(SassInst i) => i.Operands.FirstOrDefault(o => o.Kind == OperandKind.Label) is Operand o ? (int)o.Offset : null;
 
@@ -179,7 +181,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 for (int k = idx; k < p.Insts.Count && k < idx + 4096; k++)
                 {
                     SassInst x = p.Insts[k];
-                    if (x.Opcode == "RET") { p.Subroutines[c.Address] = (target, x.Address); break; }
+                    if (x.Opcode == "RET" && IsUnconditional(x)) { p.Subroutines[c.Address] = (target, x.Address); break; }
                     if (x.Opcode == "EXIT" && IsUnconditional(x)) break;
                 }
             }
@@ -279,6 +281,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             if (ldc == null) { p.Fail(brx, "jump table not found"); return result; }
             int tableOff = (int)ldc.Operands[1].Offset;
             int count = bound >= 0 ? bound + 1 : 64;
+            if (count > 4096) { p.Fail(brx, "jump table too long"); return result; }   // a mask or the like taken for the bound
             List<int> targets = new();
             for (int e = 0; e < count; e++)
             {
@@ -319,8 +322,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             switch (i.Opcode)
             {
                 case "LDL": case "STL": features |= FeatureFlags.LocalMemory; break;
-                case "LDS": case "STS": case "ATOMS": features |= FeatureFlags.SharedMemory; break;
-                case "STG": case "ATOMG": case "ATOM": case "RED": case "SUST": case "SUATOM": case "SURED": features |= FeatureFlags.Store; break;
+                case "LDS": case "LDSM": case "STS": case "ATOMS": features |= FeatureFlags.SharedMemory; break;
+                case "STG": case "ATOMG": case "ATOM": case "RED": case "SUST": case "SUATOM": case "SUATOM.CAS": case "SURED": features |= FeatureFlags.Store; break;
                 case "SHFL": case "REDUX": case "MATCH": case "FSWZADD": features |= FeatureFlags.Shuffle; break;
                 case "ALD": case "AST": case "IPA":
                     AttributeUses(definitions, usage, ref features, ref clip, i);

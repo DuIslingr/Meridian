@@ -81,10 +81,14 @@ struct Reply {
     std::vector<uint32_t> copy, move;   // handles returned
     std::vector<uint32_t> objects;      // domain replies: object ids (needs the output size; see Session::call_obj)
     bool ok() const { return svc_rc == 0 && result == 0; }
+    // A value of a reply that must have been answered: the zero of a refused or short one would pass for a zero the service sent.
     template <class T>
     T get(size_t off) const {
         T v{};
-        if (off + sizeof(T) <= out.size()) std::memcpy(&v, out.data() + off, sizeof(T));
+        if (ok() && off + sizeof(T) <= out.size()) std::memcpy(&v, out.data() + off, sizeof(T));
+        else
+            nxtest::fail(__FILE__, __LINE__, "a reply with this value", "offset " + std::to_string(off) + " of " + std::to_string(out.size()) + " bytes, SVC result " +
+                         std::to_string(svc_rc) + ", service result " + std::to_string(result));
         return v;
     }
     std::string str(size_t off, size_t max) const {

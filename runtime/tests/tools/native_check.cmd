@@ -8,9 +8,13 @@ call "%HERE%..\..\scripts\env.cmd"
 set "SRC=%~f1"
 set "OUT=%~2"
 if "%OUT%"=="" set "OUT=%TEMP%\nx_native.expected"
-set "EXE=%TEMP%\nx_native_check.exe"
-clang-cl /nologo /EHsc /std:c++20 /O1 -Wno-everything /I "%HERE%..\lift\native" /I "%HERE%..\..\..\recomp\oracle\e2e\progs" "%SRC%" "%HERE%..\lift\native\native_main.cpp" /Fe"%EXE%" /Fo"%TEMP%\\" || exit /b 1
-"%EXE%" "%OUT%" || exit /b 2
+rem a folder of its own: checks can run side by side
+set "DIR=%TEMP%\nx_native_%RANDOM%%RANDOM%"
+mkdir "%DIR%" || exit /b 1
+set "EXE=%DIR%\nx_native_check.exe"
+clang-cl /nologo /EHsc /std:c++20 /O1 -Wno-everything /I "%HERE%..\lift\native" /I "%HERE%..\..\..\recomp\oracle\e2e\progs" "%SRC%" "%HERE%..\lift\native\native_main.cpp" /Fe"%EXE%" /Fo"%DIR%\\" || (rmdir /s /q "%DIR%" & exit /b 1)
+"%EXE%" "%OUT%" || (rmdir /s /q "%DIR%" & exit /b 2)
+rmdir /s /q "%DIR%"
 echo native run ok: %OUT%
 python -I "%HERE%dump_results.py" "%OUT%"
 exit /b 0

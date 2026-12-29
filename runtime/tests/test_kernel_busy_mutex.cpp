@@ -56,12 +56,14 @@ NXTEST(waiter_that_outranks_the_holder_does_not_starve_it) {
     nxrt::kernel::install_busy_mutex_hle();
     Fake f;
     f.word()->store(1);                                       // held by the other thread
-    std::atomic<bool> holder_ready{false}, acquired{false}, holder_done{false};
+    std::atomic<bool> holder_ready{false}, waiter_started{false}, acquired{false}, holder_done{false};
+    std::atomic<int> pinned{0};
     const DWORD_PTR cpu = DWORD_PTR(1) << 1;                  // both threads on host processor 1
     std::thread holder([&] {
-        SetThreadAffinityMask(GetCurrentThread(), cpu);
+        pinned += SetThreadAffinityMask(GetCurrentThread(), cpu) != 0;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         holder_ready = true;
+        while (!waiter_started) Sleep(1);
         volatile uint64_t sink = 0;
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
         while (std::chrono::steady_clock::now() < until) sink += 1;     // 300 ms of work while holding the lock (it needs the processor)
@@ -70,9 +72,10 @@ NXTEST(waiter_that_outranks_the_holder_does_not_starve_it) {
     });
     while (!holder_ready) Sleep(1);
     std::thread waiter([&] {
-        SetThreadAffinityMask(GetCurrentThread(), cpu);
+        pinned += SetThreadAffinityMask(GetCurrentThread(), cpu) != 0;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         SetThreadPriorityBoost(GetCurrentThread(), TRUE);
+        waiter_started = true;
         call_lock(f);
         acquired = true;
     });
@@ -82,6 +85,10 @@ NXTEST(waiter_that_outranks_the_holder_does_not_starve_it) {
     if (!got) f.word()->store(0);                             // let the threads end whatever happens
     holder.join();
     waiter.join();
+    if (pinned != 2) {
+        nxtest::skip("host processor 1 is not for this process: the two threads did not share one");
+        return;
+    }
     CHECK_MSG(got, "the waiter did not get the lock within 10 s: the holder was starved");
     CHECK(holder_done.load());
     CHECK_EQ(f.word()->load(), (uint32_t)1);
@@ -117,9 +124,10 @@ NXTEST(wfe_spin_loop_does_not_starve_the_thread_it_waits_for) {
     alignas(64) static std::atomic<uint32_t> flag;
     flag.store(0);
     std::atomic<bool> done{false}, spinner_started{false};
+    std::atomic<int> pinned{0};
     const DWORD_PTR cpu = DWORD_PTR(1) << 1;
     std::thread releaser([&] {
-        SetThreadAffinityMask(GetCurrentThread(), cpu);
+        pinned += SetThreadAffinityMask(GetCurrentThread(), cpu) != 0;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
         while (!spinner_started) Sleep(1);
         volatile uint64_t sink = 0;
@@ -128,7 +136,7 @@ NXTEST(wfe_spin_loop_does_not_starve_the_thread_it_waits_for) {
         flag.store(1, std::memory_order_release);
     });
     std::thread spinner([&] {
-        SetThreadAffinityMask(GetCurrentThread(), cpu);
+        pinned += SetThreadAffinityMask(GetCurrentThread(), cpu) != 0;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         SetThreadPriorityBoost(GetCurrentThread(), TRUE);
         spinner_started = true;
@@ -141,5 +149,9 @@ NXTEST(wfe_spin_loop_does_not_starve_the_thread_it_waits_for) {
     if (!got) flag.store(1);
     releaser.join();
     spinner.join();
+    if (pinned != 2) {
+        nxtest::skip("host processor 1 is not for this process: the two threads did not share one");
+        return;
+    }
     CHECK_MSG(got, "the spinner was not released within 10 s: the WFE hint did not give the processor away");
 }

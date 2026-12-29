@@ -48,7 +48,7 @@ results.tsv line; changed translations invalidate those entries too.
 Build the translator, then run:
 
 ```
-dotnet tools/shaders/build/bin/Release/net10.0/spirv_harness.dll --warp-tests work/warp/unit
+tools/shader-converter/bin/spirv_harness --warp-tests work/warp/unit
 python runtime/tests/gfx/generate_subgroup_probe.py --glslang PATH/TO/glslangValidator.exe
 runtime/build/release/nxrt_gfx_tests.exe gfx_nvn_subgroup
 ```

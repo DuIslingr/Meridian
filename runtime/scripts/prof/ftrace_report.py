@@ -61,19 +61,26 @@ def analyse(path, skip=8.0, seconds=60.0, stall_ms=50.0, top=8):
     t1 = t0 + int(seconds * 1e9)
     fr = [t for t in frames if t0 <= t <= t1]
     if len(fr) < 3:
-        fr = frames; t0, t1 = frames[0], frames[-1]
+        return out, zones, threads, ev   # the whole trace instead would count the start-up that skip leaves out
     iv = [(fr[i] - fr[i - 1]) / 1e6 for i in range(1, len(fr))]
     span = (fr[-1] - fr[0]) / 1e9
     out.update(frames=len(iv), seconds=round(span, 2), fps=round(len(iv) / span, 2) if span else 0,
                p50=round(pct(iv, .5), 3), p90=round(pct(iv, .9), 3), p99=round(pct(iv, .99), 3), p999=round(pct(iv, .999), 3), max=round(max(iv), 2),
                stalls50=sum(1 for d in iv if d > 50), stalls100=sum(1 for d in iv if d > 100), stalls_user=sum(1 for d in iv if d > stall_ms))
+    names = collections.Counter(nm for _, nm in threads.values())
+
+    def label(th):   # threads without a name are all '-'
+        tid, nm = threads.get(th, (0, '?'))
+        return '%s (%d)' % (nm, tid) if names[nm] > 1 else nm
+
     # zone totals per thread inside the window
     tot = collections.defaultdict(lambda: [0, 0, 0])
     for t, d, th, z, a in ev:
-        if t < t0 or t > t1 or name(z) == 'frame' or name(z) == 'main.update': continue
-        k = (threads.get(th, (0, '?'))[1], zn(z, a))
+        if t + d < t0 or t > t1 or name(z) == 'frame' or name(z) == 'main.update': continue
+        d = min(t1, t + d) - max(t0, t)   # only the part inside the window
+        k = (th, zn(z, a))
         r = tot[k]; r[0] += 1; r[1] += d; r[2] = max(r[2], d)
-    out['zones'] = sorted(([k[0], k[1], v[0], round(v[1] / 1e6, 1), round(v[2] / 1e6, 2)] for k, v in tot.items()), key=lambda r: -r[3])
+    out['zones'] = sorted(([label(k[0]), k[1], v[0], round(v[1] / 1e6, 1), round(v[2] / 1e6, 2)] for k, v in tot.items()), key=lambda r: -r[3])
     # worst stalls
     idx = sorted(range(len(iv)), key=lambda i: -iv[i])[:top]
     st = []
@@ -82,8 +89,8 @@ def analyse(path, skip=8.0, seconds=60.0, stall_ms=50.0, top=8):
         ov = collections.defaultdict(float)
         for t, d, th, z, ar in ev:
             if d >= 1e6 and t < b and t + d > a and name(z) not in ('frame', 'main.update'):
-                ov[(threads.get(th, (0, '?'))[1], zn(z, ar))] += (min(b, t + d) - max(a, t)) / 1e6
-        ovl = sorted(([k[0], k[1], round(v, 1)] for k, v in ov.items()), key=lambda r: -r[2])
+                ov[(th, zn(z, ar))] += (min(b, t + d) - max(a, t)) / 1e6
+        ovl = sorted(([label(k[0]), k[1], round(v, 1)] for k, v in ov.items()), key=lambda r: -r[2])
         st.append({'at_s': round((a - frames[0]) / 1e9, 2), 'ms': round(iv[i], 1), 'zones': ovl[:14]})
     out['worst'] = st
     return out, zones, threads, ev
@@ -111,7 +118,7 @@ def main():
     if a.chrome: chrome(a.trace, a.chrome)
     if a.json: json.dump(r, open(a.json, 'w'), indent=1)
     if not r.get('frames'):
-        print('no frames in the trace'); return 1
+        print('fewer than 3 frames in the window (--skip, --seconds)'); return 1
     print('frames %d over %.1fs = %.1f fps | interval ms p50 %.2f p90 %.2f p99 %.2f p99.9 %.2f max %.1f | stalls >50ms %d, >100ms %d' % (
         r['frames'], r['seconds'], r['fps'], r['p50'], r['p90'], r['p99'], r['p999'], r['max'], r['stalls50'], r['stalls100']))
     print('\nzone time in the window (thread, zone, count, total ms, max ms):')

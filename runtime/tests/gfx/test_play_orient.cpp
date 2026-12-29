@@ -57,7 +57,10 @@ double one_step_change(const float accel[3]) {
     const float gyro[3] = {0.f, 0.f, 0.f};
     o.step(gyro, accel, 0.005, 0.5);
     double worst = 0.0;
-    for (int i = 0; i < 9; ++i) worst = std::max(worst, std::fabs(static_cast<double>(o.direction[i]) - before[i]));
+    for (int i = 0; i < 9; ++i) {
+        if (!std::isfinite(o.direction[i])) return INFINITY;   // max() would drop a NaN
+        worst = std::max(worst, std::fabs(static_cast<double>(o.direction[i]) - before[i]));
+    }
     return worst;
 }
 

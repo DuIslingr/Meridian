@@ -111,6 +111,7 @@ NXTEST(xc3_cache_counts) {
     for (const auto& ent : fs::directory_iterator(d, ec)) {
         if (ent.path().extension() != ".spv") continue;
         std::ifstream f(ent.path(), std::ios::binary | std::ios::ate);
+        if (!f || f.tellg() < 0) { ++bad; continue; }
         std::vector<uint32_t> w(static_cast<size_t>(f.tellg()) / 4);
         f.seekg(0);
         f.read(reinterpret_cast<char*>(w.data()), static_cast<std::streamsize>(w.size() * 4));

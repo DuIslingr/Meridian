@@ -8,7 +8,7 @@ import os
 def project_root():
     e = os.environ.get('NXRT_ROOT')
     if e:
-        return e
+        return os.path.abspath(e)   # the programs started here run in another folder
     d = os.path.dirname(os.path.abspath(__file__))
     while True:
         if os.path.isdir(os.path.join(d, 'runtime')) and os.path.isdir(os.path.join(d, 'work')):

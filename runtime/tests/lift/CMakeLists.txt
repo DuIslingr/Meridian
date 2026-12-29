@@ -24,7 +24,7 @@ function(nxrt_lift_case name)
   if(L_EXPECT STREQUAL "unicorn")
     add_custom_command(OUTPUT "${expected}"
       COMMAND "${NX_PYTHON}" "${NXRT_LIFT_TOOLS}/unicorn_expect.py" "${elf}" "${expected}"
-      DEPENDS "${elf}" "${NXRT_LIFT_TOOLS}/unicorn_expect.py"
+      DEPENDS "${elf}" "${NXRT_LIFT_TOOLS}/unicorn_expect.py" "${NXRT_RECOMP_ROOT}/oracle/e2e/unicorn_side.py"
       COMMENT "expected results ${name} (Unicorn)" VERBATIM)
   else()
     add_executable(native_${name} "${L_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/native/native_main.cpp")
@@ -69,7 +69,7 @@ function(nxrt_lift_case name)
   set_tests_properties(lift_${name} PROPERTIES TIMEOUT 300)
   if(L_ABI_TEST)
     add_test(NAME lift_${name}_abi_mismatch COMMAND liftrun_${name} ${args} --abi-mismatch WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
-    set_tests_properties(lift_${name}_abi_mismatch PROPERTIES TIMEOUT 300 PASS_REGULAR_EXPRESSION "ABI mismatch refused")
+    set_tests_properties(lift_${name}_abi_mismatch PROPERTIES TIMEOUT 300)   # the exit code decides: refused first, then the whole run is right
   endif()
   if(L_SPAWN_LOG)
     add_test(NAME lift_${name}_exit COMMAND liftrun_${name} --elf "${elf}" --expected "${expected}" --log "${out}_exit.log"
@@ -95,11 +95,10 @@ foreach(p 00_smoke.c 01_int.c 02_switch.c 03_fp.c 04_neon_int.c 05_neon_fp_mem.c
   endif()
   nxrt_lift_case(${pname} SRC "${S1}/${p}" EXPECT unicorn ${abi_arg})
 endforeach()
-# 09_tls reads TPIDRRO_EL0 and words behind it (results[100..110]), the distance of the thread pointer from a static buffer ([113]) and ends
-# in a hash of everything it recorded ([285]): those depend on where the harness put the TLS regions (Unicorn: fixed addresses and a
-# pattern; the runtime: its kernel-region TLS blocks), so they are masked. The 500 other words (TLS variable offsets and contents,
-# local-exec addressing, TPIDR_EL0 writes) must match.
-nxrt_lift_case(09_tls SRC "${S1}/09_tls.c" EXPECT unicorn MASK "100,101,102,103,104,105,106,107,108,109,110,113,285")
+# 09_tls reads TPIDRRO_EL0 and words behind it (results[100..110]) and ends in a hash of everything it recorded ([285]): those depend on
+# where the harness put the TLS regions (Unicorn: fixed addresses and a pattern; the runtime: its kernel-region TLS blocks), so they are
+# masked. The 500 other words (TLS variable offsets and contents, local-exec addressing, TPIDR_EL0 writes) must match.
+nxrt_lift_case(09_tls SRC "${S1}/09_tls.c" EXPECT unicorn MASK "100,101,102,103,104,105,106,107,108,109,110,285")
 endif()
 
 # This work's exception programs (libc++abi-shaped guest runtime, tests/lift/guest/rt2.h; expected from the host's exceptions)

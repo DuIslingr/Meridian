@@ -340,20 +340,23 @@ NXTEST(sample_count_arrives_before_its_timestamp) {
         api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
         api.nvnCommandBufferReportCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep.address + static_cast<uint64_t>(i) * 16);
     }
-    std::atomic<bool> stop{false};
+    std::atomic<bool> stop{false}, polling{false};
     int early = 0, seen = 0;
     std::thread poll([&] {
         auto* w = reinterpret_cast<std::atomic<uint64_t>*>(rep.ptr);
+        polling = true;
         for (int i = 0; i < kReports; ++i) {
             while (!w[i * 2 + 1].load(std::memory_order_acquire))
-                if (stop.load()) return;
+                if (stop.load() && !w[i * 2 + 1].load(std::memory_order_acquire)) return;
             ++seen;
             if (w[i * 2].load(std::memory_order_acquire) != kW * kH) ++early;
         }
     });
+    while (!polling) std::this_thread::yield();
     s.read(t->obj.get());
     stop = true;
     poll.join();
+    CHECK_EQ(seen, kReports);
     CHECK_EQ(early, 0);
     for (int i = 0; i < kReports; ++i) {
         uint64_t v[2];

@@ -121,6 +121,18 @@ std::vector<Deco> decorations(const std::vector<uint32_t>& w) {
     return out;
 }
 
+// The ids of the module's Output variables: OpVariable (59) with storage class 3. An input may have the same Location.
+std::set<uint32_t> output_variables(const std::vector<uint32_t>& w) {
+    std::set<uint32_t> out;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t len = w[i] >> 16;
+        if (!len || i + len > w.size()) break;
+        if ((w[i] & 0xffff) == 59 && len >= 4 && w[i + 3] == 3) out.insert(w[i + 2]);
+        i += len;
+    }
+    return out;
+}
+
 std::set<uint32_t> locations(const std::vector<ShaderIo>& v) {
     std::set<uint32_t> s;
     for (const ShaderIo& io : v) s.insert(io.location);
@@ -260,8 +272,9 @@ NXTEST(dual_source_on_real_fragment_shader) {
     // The variable that carries Location 1 in the input.
     bool have_t1 = false;
     uint32_t t1 = 0;
+    const std::set<uint32_t> in_outputs = output_variables(in);
     for (const Deco& d : decorations(in))
-        if (d.kind == kDecorationLocation && d.value == 1) {
+        if (d.kind == kDecorationLocation && d.value == 1 && in_outputs.count(d.target)) {
             t1 = d.target;
             have_t1 = true;
         }
@@ -282,8 +295,9 @@ NXTEST(dual_source_on_real_fragment_shader) {
         CHECK_MSG(o.location == 0, "output at Location " + std::to_string(o.location) + " after the patch");
 
     bool loc0 = false, index1 = false, loc1 = false;
+    const std::set<uint32_t> out_outputs = output_variables(out);
     for (const Deco& d : decorations(out)) {
-        if (d.kind == kDecorationLocation && d.value == 1) loc1 = true;
+        if (d.kind == kDecorationLocation && d.value == 1 && out_outputs.count(d.target)) loc1 = true;
         if (d.target == t1 && d.kind == kDecorationLocation && d.value == 0) loc0 = true;
         if (d.target == t1 && d.kind == kDecorationIndex && d.value == 1) index1 = true;
     }
@@ -489,6 +503,8 @@ NXTEST(int_attributes_give_the_shader_raw_bits) {
 // Vertex data on 2-byte boundaries ([nvn] split_unaligned_attributes): a 32-bit attribute arrives as 16-bit halves in one or two uvec4 inputs. The
 // module is written out by hand here, so the test needs no shader of the game: a vertex shader with one vec4 input, and no integer type at all.
 NXTEST(split_attributes_join_the_halves) {
+    std::error_code ec;
+    if (!fs::exists(kSpirvVal, ec)) { nxtest::skip("spirv-val not found"); return; }
     const std::vector<uint32_t> in = {
         0x07230203u, 0x00010300u, 0u, 20u, 0u,
         (2u << 16) | 17, 1u,                                                      // OpCapability Shader

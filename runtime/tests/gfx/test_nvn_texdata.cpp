@@ -147,7 +147,9 @@ void expect_image(const Built& bt, const PreparedTexture& out, const char* what)
     CHECK(!out.transcoded);
     CHECK(!out.from_cache);
     CHECK_MSG(out.data.size() == bt.lin.size(), what);
-    for (size_t i = 0; i < bt.L.layout.levels.size() && i < out.level.size(); ++i) {
+    CHECK_MSG(out.level.size() == bt.L.layout.levels.size(), what);
+    if (out.data.size() != bt.lin.size() || out.level.size() != bt.L.layout.levels.size()) return;
+    for (size_t i = 0; i < bt.L.layout.levels.size(); ++i) {
         const tegra::LevelLayout& lv = bt.L.layout.levels[i];
         CHECK_EQ(out.level[i].offset, lv.linear_offset);
         CHECK_EQ(out.level[i].size, lv.linear_slice_size * bt.L.layers);

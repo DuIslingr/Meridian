@@ -73,8 +73,9 @@ namespace Nx.Shaders.Ampere
             // the rounding 78..80 as F2I's (ScarletNX 403be1788)
             Op9(0x043, c =>
             {
+                // another mode than the one known form: reported as an unsupported opcode, not translated as if it were that one
+                if ((c.I(72, 8) & 7) != 4 || (c.I(72, 8) & 0x20) != 0) { c.Op = ".UNKNOWN_043"; return; }
                 c.Op = "F2IP"; c.Mod(c.B(76) ? "S8" : "U8"); c.Mod("F32"); c.Mod(c.B(75), "RELU"); c.Mod(78, 2, RndInt); c.Mod("NTZ");
-                if ((c.I(72, 8) & 7) != 4 || (c.I(72, 8) & 0x20) != 0) c.Unknown = true;
                 c.ANeg = -1; c.AAbs = -1; c.CNeg = -1; c.CAbs = -1; c.ImmK = ImmKind.F32; c.Dst = 1; c.Add(c.R(16), c.SrcA(), c.Src2(), c.R(64));
             });
             // F2FP 0x03e [NAK]: MERGE_C 78 (dst, B slot, R64; .H1 72), else PACK_AB (dst, A, B slot); rounding 79..81

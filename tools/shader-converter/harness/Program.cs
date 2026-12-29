@@ -277,7 +277,7 @@ namespace SpirvHarness
             {
                 StaticGpuAccessor gpu = new(code, 0, 0, ShaderStage.Compute, null);
                 (int x, int y, int z) = k.LocalSize;
-                gpu.SetCompute(x, y, z, k.Shared);
+                gpu.SetCompute(x, y, z, k.Shared, k.FrameSize);
                 TranslationFlags flags = TranslationFlags.Compute | (attempt == 2 || Debug ? TranslationFlags.DebugMode : TranslationFlags.None);
                 TranslationOptions options = new(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv, TargetApi.Vulkan, flags);
                 AmpereProgram prog = null;
@@ -521,8 +521,15 @@ namespace SpirvHarness
                     Result x = Translate(File.ReadAllBytes(job.CodePath), File.ReadAllBytes(job.CtrlPath), out byte[] s, false, job.GlslcPath);
                     return (x, s);
                 });
-                if (t.Wait(Timeout)) (r, spv) = t.Result;
-                else r = new Result { Status = "timeout", Error = $"no result after {Timeout.TotalSeconds} s" };
+                try
+                {
+                    if (t.Wait(Timeout)) (r, spv) = t.Result;
+                    else r = new Result { Status = "timeout", Error = $"no result after {Timeout.TotalSeconds} s" };
+                }
+                catch (AggregateException e)   // a broken block is a row of the results, not the end of the batch
+                {
+                    r = new Result { Status = "exception", Error = e.InnerException?.Message ?? e.Message };
+                }
                 r.Hash = job.Hash;
                 r.Group = job.Group;
                 r.Stages = job.Stages;

@@ -424,6 +424,7 @@ NXTEST(channel_mask_writes_only_enabled_channels) {
         ok = region_is(px, 0, kW - 1, 0, kH - 1, f.want, 0, f.name) && ok;
     }
     ok = report(app, s0, std::size(frames), false) && ok;
+    CHECK(ok);   // ref_check checks nothing without a reference picture
     ref_check("state_channel_mask", captured, ok);
     app.shutdown();
 }
@@ -578,6 +579,7 @@ NXTEST(polygon_offset_lets_second_quad_win_lequal) {
         ok = region_is(px, 0, kW - 1, 0, kH - 1, want, 0, offset ? "with offset" : "without offset") && ok;
     }
     ok = report(app, s0, 4, false) && ok;
+    CHECK(ok);
     ref_check("state_polygon_offset", captured, ok);
     app.shutdown();
 }

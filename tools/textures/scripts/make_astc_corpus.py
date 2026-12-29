@@ -20,7 +20,7 @@ Outputs: <out>\\
 Conversion (Pillow, before encoding):
   - 16-bit gray (I;16): value / 257 -> 8-bit L (full 0..65535 range maps linearly to 0..255),
     then RGB.
-  - Any mode with an alpha channel (RGBA, LA, PA, P+transparency): RGBA, alpha kept.
+  - Any mode with an alpha channel (RGBA, LA, PA; P, L, RGB with a transparent colour): RGBA, alpha kept.
   - Everything else (RGB, L, P): RGB.
   - has_alpha = 1 when the encoded input has an alpha channel with at least one pixel < 255.
 Encoding: kind albedo/noise/alpha -> sRGB (-cs, srgb=1); kind normal/gray -> linear (-cl, srgb=0).
@@ -51,7 +51,7 @@ def _project_root():
     for p in here.parents:
         if (p / 'tools').is_dir() and (p / 'work').is_dir():
             return p.as_posix()
-    return here.parents[2].as_posix()
+    return here.parents[3].as_posix()
 
 
 ROOT = Path(_project_root()) / "work" / "corpus"
@@ -75,11 +75,11 @@ BLOCK_RE = re.compile(r"__b(\d+)x(\d+)__")
 
 
 def to_8bit_input(img: Image.Image) -> Image.Image:
+    if img.mode in ("P", "L", "RGB") and "transparency" in img.info:
+        return img.convert("RGBA")
     if img.mode in ("I;16", "I;16B", "I"):
         img = img.convert("I").point(lambda v: v / 257.0).convert("L")
     if img.mode in ("RGBA", "LA", "PA", "RGBa", "La"):
-        return img.convert("RGBA")
-    if img.mode == "P" and "transparency" in img.info:
         return img.convert("RGBA")
     return img.convert("RGB")
 

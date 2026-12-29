@@ -22,9 +22,13 @@ def run(size, tag, sets):
     cmd = [sys.executable, os.path.join(HERE, 'prof_run.py'), '--cap', '60', '--seconds', '58', '--tag', tag, '--size', size, '--shots', '28', '--shots-every', '22',
            '--press', 'A@34', '--no-report']
     for s in sets: cmd += ['--set', s]
-    subprocess.run(cmd, capture_output=True, text=True)
     d = os.path.join(ROOT, 'work', 'run_prof_' + tag)
-    return [os.path.join(d, 'shot_%d.png' % i) for i in (0, 1)]
+    shots = [os.path.join(d, 'shot_%d.png' % i) for i in (0, 1)]
+    for s in shots:   # pictures of an earlier run must not stand for a run that fails
+        if os.path.exists(s): os.remove(s)
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode: print('%s: exit %d\n%s' % (tag, p.returncode, p.stderr[-2000:]), flush=True)
+    return shots
 
 
 def bright_bbox(path, thr=120, centre=False):

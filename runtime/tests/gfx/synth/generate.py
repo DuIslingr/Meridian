@@ -32,7 +32,7 @@ def main():
             out += '};\n'
             table.append(f'    {{"{src.name}", {name}, {len(words)}, "{RESOURCES.get(src.name, "")}"}},\n')
     out += 'static const SynthEntry kSynthShaders[] = {\n' + ''.join(table) + '};\n'
-    (here / 'synth_shaders.inc').write_text(out, encoding='utf-8', newline='\n')
+    (here / 'synth_shaders.inc').write_bytes(out.encode('utf-8'))   # the same bytes on every system
 
 
 if __name__ == '__main__':

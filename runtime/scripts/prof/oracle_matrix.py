@@ -21,9 +21,12 @@ def run_one(tag, cap, seconds, extra, hogs):
     cmd = [sys.executable, os.path.join(HERE, 'prof_run.py'), '--cap', str(cap), '--seconds', str(seconds), '--tag', tag, '--skip', '12', '--press', 'A@38']
     if hogs: cmd += ['--hogs', str(hogs)]
     cmd += extra
-    out = subprocess.run(cmd, capture_output=True, text=True).stdout
     path = os.path.join(ROOT, 'work', 'prof', tag + '.json')
+    if os.path.exists(path): os.remove(path)   # an earlier run's numbers must not stand for a run that fails
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    out = p.stdout
     r = json.load(open(path)) if os.path.exists(path) else {}
+    if not r.get('frames'): print('%s: no measurement (exit %d)\n%s' % (tag, p.returncode, p.stderr[-2000:]), flush=True)
     busy = None
     for line in out.splitlines():
         if 'system CPU busy' in line:
@@ -54,6 +57,9 @@ def main():
     print('|---|---|---|---|---|---|---|---|---|')
     for key, runs in res.items():
         v, cap = key.split('@')
+        runs = [r for r in runs if r.get('frames')]
+        if not runs:
+            print('| %s | %s | - | - | - | - | - | - | - |' % ('uncapped' if cap == '0' else cap, v)); continue
         med = lambda k: statistics.median([r.get(k, 0) or 0 for r in runs])
         print('| %s | %s | %.1f | %.2f | %.2f | %.0f | %.0f | %.0f | %.0f |' % ('uncapped' if cap == '0' else cap, v, med('fps'), med('p50'), med('p99'), med('max'), med('stalls50'), med('stalls100'), med('cpu_busy')))
 

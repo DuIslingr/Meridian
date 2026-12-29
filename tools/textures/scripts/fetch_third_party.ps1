@@ -4,11 +4,13 @@ $tp = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\third_party'))
 New-Item -ItemType Directory -Force $tp | Out-Null
 if (-not (Test-Path "$tp\astc-encoder")) {
     git clone https://github.com/ARM-software/astc-encoder.git "$tp\astc-encoder"
-    git -C "$tp\astc-encoder" checkout 5.7.0
+    if ($LASTEXITCODE -eq 0) { git -C "$tp\astc-encoder" checkout 5.7.0 }
+    if ($LASTEXITCODE) { Remove-Item -Recurse -Force "$tp\astc-encoder" -ErrorAction SilentlyContinue; throw 'git failed: astc-encoder' }   # else the next run takes the folder for done
 }
 if (-not (Test-Path "$tp\bc7enc_rdo")) {
     git clone https://github.com/richgel999/bc7enc_rdo.git "$tp\bc7enc_rdo"
-    git -C "$tp\bc7enc_rdo" checkout b9438627eef73a1157e84201b6fa6eb2ffd6d9f0
+    if ($LASTEXITCODE -eq 0) { git -C "$tp\bc7enc_rdo" checkout b9438627eef73a1157e84201b6fa6eb2ffd6d9f0 }
+    if ($LASTEXITCODE) { Remove-Item -Recurse -Force "$tp\bc7enc_rdo" -ErrorAction SilentlyContinue; throw 'git failed: bc7enc_rdo' }
 }
 if (-not (Test-Path "$tp\ispc\ispc-v1.32.0-windows\bin\ispc.exe")) {
     $zip = Join-Path $env:TEMP 'ispc-v1.32.0-windows.zip'

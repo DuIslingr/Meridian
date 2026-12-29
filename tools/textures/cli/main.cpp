@@ -113,6 +113,13 @@ int main(int argc, char** argv) {
     a2b_status st = a2b_init(dll_dir.empty() ? nullptr : dll_dir.c_str());
     if (st != A2B_OK && a2b_is_astc(in.format)) { fprintf(stderr, "init: %s\n", a2b_status_string(st)); return 1; }
 
+    if (a2b_is_astc(in.format)) {   // before a size from the file is allocated
+        const uint64_t expect = a2b_astc_size(in.width, in.height, in.block_w, in.block_h);
+        if (!expect || data_size != expect) {
+            fprintf(stderr, "%s: %s\n", in_path.c_str(), a2b_status_string(expect ? A2B_ERR_SIZE : A2B_ERR_ARGS));
+            return 1;
+        }
+    }
     std::vector<uint8_t> out((size_t)a2b_output_size(&in));
     a2b_format out_format = in.format;
     a2b_stats stats{};

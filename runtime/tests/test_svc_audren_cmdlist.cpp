@@ -44,7 +44,7 @@ NXTEST(command_list_runs_enabled_commands_in_order) {
     list.AddCommand(std::make_unique<AddOne>(3, &order, 13));
     Dev dev;
     list.Process(&dev);
-    CHECK_EQ(order.size(), 3u);
+    REQUIRE(order.size() == 3u);
     CHECK_EQ(order[0], 10);
     CHECK_EQ(order[1], 11);
     CHECK_EQ(order[2], 13);

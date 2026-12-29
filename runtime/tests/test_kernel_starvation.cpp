@@ -80,6 +80,15 @@ NXTEST(boosts_a_lowest_band_thread_that_other_programs_starve) {
     // Six ordinary-priority spinners on the thread's processor, as a build or another program would be.
     std::vector<std::thread> hogs;
     std::atomic<bool> hogs_stop{false};
+    struct StopHogs {   // on every way out: a running std::thread that is destroyed ends the program
+        std::vector<std::thread>& threads;
+        std::atomic<bool>& stop;
+        ~StopHogs() {
+            stop = true;
+            for (auto& th : threads)
+                if (th.joinable()) th.join();
+        }
+    } stop_hogs{hogs, hogs_stop};
     for (int i = 0; i < 6; i++)
         hogs.emplace_back([&] {
             SetThreadAffinityMask(GetCurrentThread(), mask);

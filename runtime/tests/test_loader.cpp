@@ -66,6 +66,7 @@ Module* load_linked(const char* path = kFull) {
 
 std::vector<uint8_t> read_file(const char* p) {
     std::ifstream f(p, std::ios::binary | std::ios::ate);
+    if (!f || f.tellg() < 0) return {};
     std::vector<uint8_t> v(static_cast<size_t>(f.tellg()));
     f.seekg(0);
     f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(v.size()));

@@ -77,6 +77,7 @@ NXTEST(overrun_trips_callback_and_peak) {
     nxrt::memguard_start(opt);
 
     void* p = commit_and_touch();
+    if (!p) nxrt::memguard_stop();   // not left running for the tests after this one
     REQUIRE(p != nullptr);
 
     const auto deadline = Clock::now() + std::chrono::seconds(5);
@@ -131,6 +132,7 @@ NXTEST(on_exceed_called_exactly_once) {
     nxrt::memguard_start(opt);
 
     void* p = commit_and_touch();
+    if (!p) nxrt::memguard_stop();   // not left running for the tests after this one
     REQUIRE(p != nullptr);
 
     const auto deadline = Clock::now() + std::chrono::seconds(5);
