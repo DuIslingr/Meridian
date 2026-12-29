@@ -7006,8 +7006,7 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
         b.srcOffsets[1] = {static_cast<int32_t>(se.width), static_cast<int32_t>(se.height), 1};
         b.dstOffsets[1] = {static_cast<int32_t>(de.width), static_cast<int32_t>(de.height), 1};
         const VkFilter filter = (!tex_is_depth(src) && !vk_format_is_integer(tex_vk_format(src))) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-        vkCmdBlitImage(F->cb, tex_image(src), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(dst), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
-                       filter);
+        blit_image(*F, tex_image(src), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(dst), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, tex_vk_format(dst), 1, &b, filter);
     }
     memory_barrier(F->cb);
     if (gpass_on()) gstamp("cs 0794->copy");
@@ -8115,7 +8114,7 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
         if (mirror & NVN_COPY_FLAGS_MIRROR_Z_BIT) std::swap(b.dstOffsets[0].z, b.dstOffsets[1].z);
         const bool linear = ((p.flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) || tex_scale(s) != tex_scale(d)) &&
                             !tex_is_depth(s) && !tex_is_depth(d) && !vk_format_is_integer(tex_vk_format(s)) && !vk_format_is_integer(tex_vk_format(d));
-        vkCmdBlitImage(F->cb, tex_image(s), sl, tex_image(d), dl, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        blit_image(*F, tex_image(s), sl, tex_image(d), dl, tex_vk_format(d), 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     draw_ring_note_blit(s, d, static_cast<uint32_t>(sr.w), static_cast<uint32_t>(sr.h),
                         static_cast<uint32_t>(dr.w), static_cast<uint32_t>(dr.h), copy_only);

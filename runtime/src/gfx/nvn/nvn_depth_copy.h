@@ -25,6 +25,15 @@ struct DepthCopy {
 };
 // Records the copy outside a rendering pass; the caller orders it against what comes before and after. False: nothing was recorded (no memory).
 bool record_depth_copy(Frame& f, const DepthCopy& c);
+
+// A nearest-texel scaling of a rectangle from one depth-stencil image to another of the same format, for GPUs that cannot blit into the format
+// (RADV: "Don't support blitting surfaces with depth/stencil"). Layouts and regions as for vkCmdBlitImage; `aspects`: what is written.
+struct DepthScale {
+    VkImage src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
+    VkImageLayout src_layout = VK_IMAGE_LAYOUT_UNDEFINED, dst_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageAspectFlags aspects = 0;
+};
+bool record_depth_scale(Frame& f, const DepthScale& c, const VkImageBlit& region);
 void depth_copy_shutdown();
 
 }  // namespace nxrt::nvn::be::gpu

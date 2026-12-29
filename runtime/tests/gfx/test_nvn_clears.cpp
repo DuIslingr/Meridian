@@ -248,6 +248,65 @@ NXTEST(depth_stencil_copies_have_the_console_layout) {
     if (!app.validation().first_error.empty()) std::printf("    %s\n", app.validation().first_error.c_str());
 }
 
+// A copy that scales a depth-stencil texture has to write both parts. One region for both together writes neither on RADV.
+NXTEST(scaled_depth_stencil_copies_write_depth_and_stencil) {
+    App app;
+    if (!app.init()) { nxtest::skip(app.error.c_str()); return; }
+    auto& api = app.api;
+    constexpr int W = 16, H = 8;
+    constexpr uint64_t in_stride = 128, out_stride = 256;               // 8-byte texels: the depth float, then the stencil in the low byte
+    auto small = app.make_texture_2d(NVN_FORMAT_DEPTH32F_STENCIL8, W, H, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    auto big = app.make_texture_2d(NVN_FORMAT_DEPTH32F_STENCIL8, 2 * W, 2 * H, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    REQUIRE(small != nullptr && big != nullptr);
+    App::Buf in = app.make_buffer(in_stride * H), out = app.make_buffer(out_stride * 2 * H);
+    std::memset(out.ptr, 0xee, out.size);
+    auto word = [](int x, int y) {
+        const float z = static_cast<float>(y * W + x + 1) / 400.0f;
+        uint32_t zb;
+        std::memcpy(&zb, &z, 4);
+        return static_cast<uint64_t>(static_cast<uint8_t>((y * W + x) * 7 + 3)) << 32 | zb;
+    };
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const uint64_t v = word(x, y);
+            std::memcpy(in.ptr + static_cast<uint64_t>(y) * in_stride + static_cast<uint64_t>(x) * 8, &v, 8);
+        }
+    auto cb = app.make_cmdbuf();
+    NVNcommandBuffer* c = cb->obj.get();
+    const NVNcopyRegion rs{0, 0, 0, W, H, 1}, rb{0, 0, 0, 2 * W, 2 * H, 1};
+    api.nvnCommandBufferBeginRecording(c);
+    api.nvnCommandBufferSetCopyRowStride(c, static_cast<ptrdiff_t>(in_stride));
+    api.nvnCommandBufferCopyBufferToTexture(c, in.address, small->obj.get(), nullptr, &rs, NVN_COPY_FLAGS_NONE);
+    api.nvnCommandBufferCopyTextureToTexture(c, small->obj.get(), nullptr, &rs, big->obj.get(), nullptr, &rb, NVN_COPY_FLAGS_NONE);
+    api.nvnCommandBufferSetCopyRowStride(c, static_cast<ptrdiff_t>(out_stride));
+    api.nvnCommandBufferCopyTextureToBuffer(c, big->obj.get(), nullptr, &rb, out.address, NVN_COPY_FLAGS_NONE);
+    // and back down into the small one, turned around left to right
+    api.nvnCommandBufferCopyTextureToTexture(c, big->obj.get(), nullptr, &rb, small->obj.get(), nullptr, &rs, NVN_COPY_FLAGS_MIRROR_X_BIT);
+    api.nvnCommandBufferSetCopyRowStride(c, static_cast<ptrdiff_t>(in_stride));
+    App::Buf back = app.make_buffer(in_stride * H);
+    api.nvnCommandBufferCopyTextureToBuffer(c, small->obj.get(), nullptr, &rs, back.address, NVN_COPY_FLAGS_NONE);
+    app.end_and_submit(*cb);
+    app.finish();
+    int bad_depth = 0, bad_stencil = 0, bad_mirrored = 0;
+    for (int y = 0; y < 2 * H; ++y)
+        for (int x = 0; x < 2 * W; ++x) {
+            uint64_t got = 0;
+            std::memcpy(&got, out.ptr + static_cast<uint64_t>(y) * out_stride + static_cast<uint64_t>(x) * 8, 8);
+            bad_depth += static_cast<uint32_t>(got) != static_cast<uint32_t>(word(x / 2, y / 2));
+            bad_stencil += (got >> 32 & 0xff) != word(x / 2, y / 2) >> 32;
+        }
+    CHECK_EQ(bad_depth, 0);
+    CHECK_EQ(bad_stencil, 0);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            uint64_t got = 0;
+            std::memcpy(&got, back.ptr + static_cast<uint64_t>(y) * in_stride + static_cast<uint64_t>(x) * 8, 8);
+            bad_mirrored += (got & 0xffffffffffull) != word(W - 1 - x, y);
+        }
+    CHECK_EQ(bad_mirrored, 0);
+    check_validation(app);
+}
+
 NXTEST(texture_without_memory_gets_its_image_later) {
     App app;
     REQUIRE(app.init());

@@ -128,6 +128,12 @@ void image_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImag
 // True when [nvn] early_fragment_tests patched this fragment shader with hardware EarlyFragmentTests / EarlyAndLateFragmentTestsAMD.
 bool early_fragment_tests_patched(const std::string& fs_hash);
 
+// vkCmdBlitImage into an image of `format`. RADV cannot blit into a combined depth-stencil format and does not say so: a region with both aspects
+// writes nothing (found by B2recomp, 9acfba44). There the copy goes through a compute shader (record_depth_scale); elsewhere one blit per aspect.
+void blit_image(Frame& f, VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, VkFormat format, uint32_t count,
+                const VkImageBlit* regions, VkFilter filter);
+// Whether blit_image can write an image of this format.
+bool can_blit_to(VkFormat format);
 // All commands before, all commands after, all memory (used after passes, dispatches, copies and fills).
 void memory_barrier(VkCommandBuffer cb);
 // Vulkan-spec-legal in-pass memory barrier (graphics stages only + BY_REGION_BIT): keeps dynamic rendering pass open.

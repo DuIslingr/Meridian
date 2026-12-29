@@ -1813,11 +1813,10 @@ bool tex_scale_fixed(Texture* t) {
 // Puts `ni` (shape s, format nf) in place of the texture's image, the content blitted over when the formats allow it. The old image and its
 // views are destroyed after the frames that use them.
 static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gfx::Image& ni, VkFormat nf) {
-    VkFormatProperties fp = {}, fq = {};
+    VkFormatProperties fp = {};
     vkGetPhysicalDeviceFormatProperties(device().physical(), g->format, &fp);
-    vkGetPhysicalDeviceFormatProperties(device().physical(), nf, &fq);
     const bool can_blit = g->layout != VK_IMAGE_LAYOUT_UNDEFINED && s.samples <= 1 && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
-                          (fq.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
+                          can_blit_to(nf) &&
                           (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && (g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     VkImageLayout nl = VK_IMAGE_LAYOUT_UNDEFINED;
     if (can_blit) {
@@ -1836,8 +1835,8 @@ static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gf
         const VkFilter filter = (!g->depth && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
                                     ? VK_FILTER_LINEAR
                                     : VK_FILTER_NEAREST;
-        vkCmdBlitImage(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ni.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()),
-                       regions.data(), filter);
+        blit_image(f, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ni.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, nf, static_cast<uint32_t>(regions.size()),
+                   regions.data(), filter);
         memory_barrier(f.cb);      // the image stays in the layout of the blit: a copy or clear that follows needs no layout change
         nl = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     }

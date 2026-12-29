@@ -39,6 +39,7 @@
 #include "nxrt/lowlat.h"
 #include "vk_gauges.h"
 #include "vk_fault.h"
+#include "nvn_depth_copy.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
@@ -1086,6 +1087,43 @@ void image_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImag
     di.imageMemoryBarrierCount = 1;
     di.pImageMemoryBarriers = &b;
     vkCmdPipelineBarrier2(cb, &di);
+}
+
+static bool blit_dst(VkFormat format) {
+    VkFormatProperties p = {};
+    vkGetPhysicalDeviceFormatProperties(device().physical(), format, &p);
+    return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
+}
+static bool depth_stencil_format(VkFormat f) {
+    return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT;
+}
+
+bool can_blit_to(VkFormat format) { return format == VK_FORMAT_D32_SFLOAT_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT || blit_dst(format); }
+
+void blit_image(Frame& f, VkImage src, VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout, VkFormat format, uint32_t count,
+                const VkImageBlit* regions, VkFilter filter) {
+    if (!depth_stencil_format(format)) {
+        vkCmdBlitImage(f.cb, src, src_layout, dst, dst_layout, count, regions, filter);
+        return;
+    }
+    if (!blit_dst(format)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const DepthScale c = {src, dst, src_layout, dst_layout, regions[i].srcSubresource.aspectMask & regions[i].dstSubresource.aspectMask};
+            static std::atomic<bool> said{false};
+            if (!record_depth_scale(f, c, regions[i]) && !said.exchange(true)) NXLOG_W("nvn.gpu", "a scaled depth-stencil copy was left out: no memory for it");
+        }
+        return;
+    }
+    std::vector<VkImageBlit> part;
+    for (const VkImageAspectFlagBits aspect : {VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
+        part.clear();
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!(regions[i].srcSubresource.aspectMask & regions[i].dstSubresource.aspectMask & aspect)) continue;
+            part.push_back(regions[i]);
+            part.back().srcSubresource.aspectMask = part.back().dstSubresource.aspectMask = aspect;
+        }
+        if (!part.empty()) vkCmdBlitImage(f.cb, src, src_layout, dst, dst_layout, static_cast<uint32_t>(part.size()), part.data(), VK_FILTER_NEAREST);
+    }
 }
 
 void memory_barrier(VkCommandBuffer cb) {
