@@ -3,7 +3,7 @@
 `spirv_harness` turns the game's own shader code (NVN, Maxwell and Ampere) into SPIR-V for Vulkan. The port uses it twice, both times on
 the player's machine and with the player's own dump:
 
-- **at setup**: `tools/shader-cache/convert_dump.py` takes every shader stored in the dump's archives and converts it (under a minute);
+- **at setup**: `addons/monolith/tools/shaders_from_dump.py` takes every shader stored in the dump's archives and converts it (under a minute);
 - **while playing**: the runtime (`runtime/src/gfx/nvn/nvn_shader_convert.h`) keeps `spirv_harness --serve` running and hands it each
   shader that has no translation yet. The game puts some of its shaders together at run time, so those are in no file.
 
@@ -20,7 +20,7 @@ Needs the .NET 11 SDK, clang and `patch`. The result, `bin/spirv_harness`, is on
 ## Use
 
 ```bash
-spirv_harness --batch <blocks> --out <folder> --jobs 8 --no-val   # a folder written by tools/shader-cache/xc3_extract.py
+spirv_harness --batch <blocks> --out <folder> --jobs 8 --no-val   # a folder written by addons/monolith/tools/shader_blocks.py
 spirv_harness --serve                                             # requests on stdin, answers on stdout; format in harness/Serve.cs
 spirv_harness --version                                           # raised when the same code is translated differently
 ```

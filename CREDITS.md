@@ -130,7 +130,8 @@ Authors: leitoga
 | [BluetufieBugado/SuperMarioWonderRecomp](https://github.com/BluetufieBugado/SuperMarioWonderRecomp) | MIT | 4a992630: zeros past the end of a vertex stream |
 | [CheezerWheezer/CheezyEmu](https://github.com/CheezerWheezer/CheezyEmu) | GPL-3.0-or-later | c08bd7432b: robust storage reads (as a setting) |
 | [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | b1f1bb3b0: small dispatches work in the pool |
-| [masagrator/xc3fsr](https://github.com/masagrator/xc3fsr), [xc1fsr](https://github.com/masagrator/xc1fsr), [xc2fsr](https://github.com/masagrator/xc2fsr) | GPL-2.0: ideas only | which parts of the Xenoblade games count frames instead of time (`addons/monolith`, and the ports) |
+| [a55uka/nup](https://github.com/a55uka/nup) | MIT | SPEC.md: the layout of .nup packages (`runtime/src/loader/nup.cpp`, `tools/unpack_nup.py`) |
+| [masagrator/xc3fsr](https://github.com/masagrator/xc3fsr), [xc1fsr](https://github.com/masagrator/xc1fsr), [xc2fsr](https://github.com/masagrator/xc2fsr) | GPL-2.0: facts and ideas, no code | which parts of the Xenoblade games count frames instead of time (`addons/monolith`, and the ports) |
 | [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | 1da87a642d: presents on a queue of their own (as a setting) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | db1432ec, 4748053b: memory the game has given back reads as zeros |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 1792baba, 5c5043c3, d4e946eb: the pipelines at the driver are named in reports; compiles that hang or allocate without end are remembered |
