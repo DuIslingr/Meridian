@@ -35,6 +35,9 @@ public:
     Engine();
     explicit Engine(const Settings& s);
 
+    // The player bound this input, for the current context or for all (also to nothing).
+    bool bound(const InputId& id) const;
+
     // Replaces bindings, outputs and timing; keeps what is held (held inputs are consumed if their bindings changed).
     void set_settings(const Settings& s, uint64_t now_ns);
     Settings settings() const;

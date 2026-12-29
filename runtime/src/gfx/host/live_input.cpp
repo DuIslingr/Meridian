@@ -32,6 +32,8 @@
 namespace nxrt::host {
 namespace {
 bool down(int vk) { return (::GetAsyncKeyState(vk) & 0x8000) != 0; }
+// A key of the built-in layout: not when the player gave it a binding of its own.
+bool play_key(int vk) { return down(vk) && !play::key_is_bound(vk); }
 // A hotkey is polled now and then, so a quick tap can fall between two polls. The low bit is set when the key went down since the previous call and
 // is cleared by it, which catches that tap. Both bits from one call: a second call would find the low one cleared by the first.
 bool hit(int vk) { return (::GetAsyncKeyState(vk) & 0x8001) != 0; }
@@ -107,25 +109,35 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     }
     if (focused && !menu_blocked) {
         // left stick: WASD or the arrow keys; right stick (camera): IJKL
-        const bool up = down('W') || down(VK_UP), dn = down('S') || down(VK_DOWN), rt = down('D') || down(VK_RIGHT), lt = down('A') || down(VK_LEFT);
+        const bool up = play_key('W') || play_key(VK_UP), dn = play_key('S') || play_key(VK_DOWN);
+        const bool rt = play_key('D') || play_key(VK_RIGHT), lt = play_key('A') || play_key(VK_LEFT);
         kx = key_axis(rt, lt, up != dn);
         ky = key_axis(up, dn, rt != lt);
-        const bool cu = down('I'), cd = down('K'), cr = down('L'), cl = down('J');
+        const bool cu = play_key('I'), cd = play_key('K'), cr = play_key('L'), cl = play_key('J');
         klx = key_axis(cr, cl, cu != cd);
         kly = key_axis(cu, cd, cr != cl);
         // face buttons and shoulders: Space/Enter = A, Backspace/Esc = B, U = X, O = Y, Q/E = L/R, 1/2 = ZL/ZR
-        if (down(VK_SPACE) || (down(VK_RETURN) && !down(VK_MENU))) kb |= btn(kBtnA);   // Alt+Enter is the full screen key
-        if (down(VK_BACK)) kb |= btn(kBtnB);   // Escape is left to the settings menu ([gfx] overlay_key)
-        if (down('U')) kb |= btn(kBtnX);
-        if (down('O')) kb |= btn(kBtnY);
-        if (down('Q')) kb |= btn(kBtnL);
-        if (down('E')) kb |= btn(kBtnR);
-        if (down('1')) kb |= btn(kBtnZL);
-        if (down('2')) kb |= btn(kBtnZR);
-        if (down(VK_TAB) || down(VK_OEM_PLUS)) kb |= btn(kBtnPlus);
-        if (down(VK_OEM_MINUS)) kb |= btn(kBtnMinus);
-        if (down(VK_SHIFT)) kb |= btn(kBtnStickL);
-        if (down(VK_CONTROL)) kb |= btn(kBtnStickR);
+        if (play_key(VK_SPACE) || (play_key(VK_RETURN) && !down(VK_MENU))) kb |= btn(kBtnA);   // Alt+Enter is the full screen key
+        if (play_key(VK_BACK)) kb |= btn(kBtnB);   // Escape is left to the settings menu ([gfx] overlay_key)
+        if (play_key('U')) kb |= btn(kBtnX);
+        if (play_key('O')) kb |= btn(kBtnY);
+        if (play_key('Q')) kb |= btn(kBtnL);
+        if (play_key('E')) kb |= btn(kBtnR);
+        if (play_key('1')) kb |= btn(kBtnZL);
+        if (play_key('2')) kb |= btn(kBtnZR);
+        if (play_key(VK_TAB) || play_key(VK_OEM_PLUS)) kb |= btn(kBtnPlus);
+        if (play_key(VK_OEM_MINUS)) kb |= btn(kBtnMinus);
+        if (play_key(VK_SHIFT)) kb |= btn(kBtnStickL);
+        if (play_key(VK_CONTROL)) kb |= btn(kBtnStickR);
+        // the player's own bindings ([bindings.*])
+        uint64_t bound = 0;
+        float lx = 0, ly = 0, rx = 0, ry = 0;
+        if (nxrt::play::binding_output(nxrt::FrameLimiter::now_ns(), &bound, &lx, &ly, &rx, &ry)) {
+            kb |= bound;
+            const auto full = [](float v) { return static_cast<int>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f)); };
+            if (lx != 0 || ly != 0) { kx = full(lx); ky = full(ly); }
+            if (rx != 0 || ry != 0) { klx = full(rx); kly = full(ry); }
+        }
     }
     // The mouse: pointing at an entry of a menu selects it and a left click confirms that entry; where the game has no entries on screen a
     // left click is A. Right click = B, the wheel = one step up or down. (The buttons are read here, the pointer below, after the pads.)
@@ -136,7 +148,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         static nxrt::input::WheelSteps wheel;
         const bool ours = focused && !menu_blocked;
         const uint64_t ms = ::GetTickCount64();
-        const unsigned held = clicks.poll(ours, (down(VK_LBUTTON) ? 1u : 0u) | (down(VK_RBUTTON) ? 2u : 0u), ms);
+        const unsigned held = clicks.poll(ours, (play_key(VK_LBUTTON) ? 1u : 0u) | (play_key(VK_RBUTTON) ? 2u : 0u), ms);
         mouse_held = held;
         const float notches = nxrt::play::take_external_wheel();
         if (ours) wheel.add(notches);
@@ -240,6 +252,8 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     uint64_t pb = 0;
     uint32_t raw_buttons = 0;   // the SDL button mask as the pads report it (NX_PAD_DEBUG)
     uint32_t raw_unmapped = 0;  // the device's own mask, before SDL's gamepad mapping
+    bool have_motion = false;
+    SixAxisSample motion;
     if (nxrt::input::gamepad_count()) {
         // SDL hands a pad that went away and came back a NEW instance id (a power-save drop, a Bluetooth hiccup, the
         // window losing the foreground and getting it again: the log shows "gamepad 3 added ... removed ... gamepad 4
@@ -254,56 +268,12 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         for (size_t i = 0; i < n; ++i) {
             nxrt::platform::GamepadRaw raw;
             if (!nxrt::platform::gamepad_poll(list[i].id, &raw)) continue;
-            // SDL's gamepad mapping can report axes but no buttons at all (a synthetic pad, or a device it has no mapping for):
-            // then the unmapped mask is the only thing left, so fall back to it. The bit positions differ:
-            // SDL's gamepad order has BACK 4 / START 6 / LB 9 / RB 10 / L3 7 / R3 8, a device's own order is the HID one
-            // (LB 4 / RB 5 / BACK 6 / START 7 / L3 8 / R3 9), so the fallback maps by that.
-            const uint32_t m = raw.buttons;
-            const bool raw_mode = (m == 0 && raw.raw_buttons != 0);
-            raw_buttons |= raw_mode ? raw.raw_buttons : m;
+            // SDL's gamepad mapping can report axes but no buttons at all (a synthetic pad, or a device it has no mapping for): then the unmapped
+            // mask is used. Label or position, the trigger's threshold and [padmap] are the settings page's.
+            raw_buttons |= raw.buttons ? raw.buttons : raw.raw_buttons;
             raw_unmapped |= raw.raw_buttons;
-            auto has = [&](int bit) { return (m >> bit) & 1u; };
-            auto hasr = [&](int bit) { return (raw.raw_buttons >> bit) & 1u; };
-            auto map_face = [&](bool south, bool east, bool west, bool north) {
-                if (pcfg.label_abxy) {
-                    if (south) pb |= btn(kBtnA);
-                    if (east)  pb |= btn(kBtnB);
-                    if (west)  pb |= btn(kBtnX);
-                    if (north) pb |= btn(kBtnY);
-                } else {
-                    if (east)  pb |= btn(kBtnA);
-                    if (south) pb |= btn(kBtnB);
-                    if (north) pb |= btn(kBtnX);
-                    if (west)  pb |= btn(kBtnY);
-                }
-            };
-            if (raw_mode) {
-                map_face(hasr(0), hasr(1), hasr(2), hasr(3));
-                if (hasr(4)) pb |= btn(kBtnL);
-                if (hasr(5)) pb |= btn(kBtnR);
-                if (hasr(6)) pb |= btn(kBtnMinus);
-                if (hasr(7)) pb |= btn(kBtnPlus);
-                if (hasr(8)) pb |= btn(kBtnStickL);
-                if (hasr(9)) pb |= btn(kBtnStickR);
-                if (hasr(11)) pb |= btn(kBtnUp);
-                if (hasr(12)) pb |= btn(kBtnDown);
-                if (hasr(13)) pb |= btn(kBtnLeft);
-                if (hasr(14)) pb |= btn(kBtnRight);
-            } else {
-                map_face(has(0), has(1), has(2), has(3));
-                if (has(9)) pb |= btn(kBtnL);
-                if (has(10)) pb |= btn(kBtnR);
-                if (has(6)) pb |= btn(kBtnPlus);
-                if (has(4)) pb |= btn(kBtnMinus);
-                if (has(7)) pb |= btn(kBtnStickL);
-                if (has(8)) pb |= btn(kBtnStickR);
-                if (has(11)) pb |= btn(kBtnUp);
-                if (has(12)) pb |= btn(kBtnDown);
-                if (has(13)) pb |= btn(kBtnLeft);
-                if (has(14)) pb |= btn(kBtnRight);
-            }
-            if (raw.axes[4] > 8000) pb |= btn(kBtnZL);
-            if (raw.axes[5] > 8000) pb |= btn(kBtnZR);
+            pb |= nxrt::play::live_pad_buttons(raw);
+            if (!have_motion) have_motion = nxrt::play::live_pad_motion(list[i].id, &motion);
             // sticks: keep the largest deflection any pad reports, so a second (silent) pad cannot zero a real one
             if (raw.axes[0] * raw.axes[0] > px * px) px = raw.axes[0];
             { const int v = -raw.axes[1]; if (v * v > py * py) py = v; }   // SDL y is down-positive, hid y is up-positive
@@ -405,6 +375,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     if (b_all) nxrt::fast_start::end("a button was pressed");
     const uint64_t menu_mask = nxrt::play::note_external_pad(b_all, sx, sy, rx, ry);
     if (menu_blocked) return;
+    if (have_motion) out.npad[0].six_axis = out.npad[9].six_axis = motion;
     const uint64_t b = b_all & ~menu_mask;
     if (!b && !sx && !sy && !rx && !ry) return;
     // player 1 and the handheld entry the service also fills: some games ask for both

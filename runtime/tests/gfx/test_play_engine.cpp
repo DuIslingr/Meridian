@@ -558,3 +558,17 @@ NXTEST(engine_aux_sticks_add_and_clamp) {
     e.key(SDL_SCANCODE_W, false, ms(1300));
     e.set_aux_sticks(0, 0, 0, 0);
 }
+
+// A source with a keyboard layout of its own leaves the keys alone the player bound, also to nothing.
+NXTEST(bound_inputs) {
+    Engine e(settings_from("[bindings.all]\nQ = none\n[bindings.gameplay]\nW = btn_a\n[bindings.menu]\nE = btn_b\n"));
+    to_gameplay(e);
+    const auto key = [&](int code) { return e.bound({play::InKind::Key, code}); };
+    CHECK(key(SDL_SCANCODE_W));
+    CHECK(key(SDL_SCANCODE_Q));
+    CHECK(!key(SDL_SCANCODE_E));
+    CHECK(!key(SDL_SCANCODE_R));
+    e.set_context(Ctx::Menu, ms(2000));
+    CHECK(key(SDL_SCANCODE_E));
+    CHECK(!key(SDL_SCANCODE_W));
+}

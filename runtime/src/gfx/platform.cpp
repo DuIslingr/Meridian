@@ -668,6 +668,8 @@ static SDL_Scancode vk_to_scancode(int vk) {
     }
 }
 
+int key_scancode(int vk) { return static_cast<int>(vk_to_scancode(vk)); }
+
 bool key_down(int vk) {
     // Only reads the state: this is called from the input service's thread, and SDL may only be pumped on the window's thread, which play
     // mode does (keyboard_service).

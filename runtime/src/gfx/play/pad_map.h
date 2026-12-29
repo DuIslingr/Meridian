@@ -20,6 +20,10 @@ namespace nxrt::play {
 // Stick dead zones: cfg.stick_deadzone for the left stick, cfg.right_deadzone for the right one.
 // Outer zone (left stick only): cfg.stick_max (0.5..1, default 1 = off). The travel from the dead zone to stick_max is rescaled to 0..1, so a raw
 // radius at or past stick_max gives full deflection.
+// A device SDL has no gamepad mapping for reports its own button order only (the HID one: shoulders 4 and 5, Back 6, Start 7, sticks 8 and 9):
+// its mask as SDL's gamepad mask. raw.buttons when there is one.
+uint32_t gamepad_buttons(const platform::GamepadRaw& raw);
+
 void map_pad(const platform::GamepadRaw& raw, const PadSettings& cfg, hid::NpadInput* out);
 
 // The right stick as the game's look input, in play: vertical flipped when cfg.invert_y, both axes times cfg.look_sens (clamped to 0.25..3), then pulled back
@@ -31,9 +35,10 @@ hid::StickValue adjust_look_stick(hid::StickValue right, const PadSettings& cfg)
 // LEFT_TRIGGER -> ZL, RIGHT_TRIGGER -> ZR, the other sources as in map_pad. Returns 0 for kCount.
 uint64_t pad_default_buttons(PadSrc src, bool label_abxy);
 
-// Gyro and accelerometer in SDL axes (m/s^2, rad/s) to the six-axis sample the hid service stores (G, revolutions per second), the
-// mapping that smo-recomp uses: accel = (-ax, ay, -az) / 9.80665, gyro = (-gx, gy, -gz) / (2 pi) * cfg.gyro_scale. A pad lying still, face up
-// (SDL accel (0, 0, +9.80665)) gives accel (0, 0, -1). at_rest = |gyro| < 0.01 rev/s on every axis. cfg.gyro = false gives the rest sample
+// Gyro and accelerometer in SDL axes (m/s^2, rad/s; x right, y up out of the pad's face, z to the player) to the six-axis sample the hid
+// service stores (G, revolutions per second), as yuzu's SDL driver does it: accel = (-ax, az, -ay) / 9.80665, gyro = (gx, -gz, gy) / (2 pi)
+// * cfg.gyro_scale. A pad lying still, face up (SDL accel (0, +9.80665, 0)) gives accel (0, 0, -1). at_rest = |gyro| < 0.01 rev/s on every axis.
+// cfg.gyro = false gives the rest sample
 // (accel (0, 0, -1), gyro 0, at_rest).
 void map_sensors(const float accel_sdl[3], const float gyro_sdl[3], const PadSettings& cfg, hid::SixAxisSample* out);
 

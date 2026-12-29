@@ -300,7 +300,10 @@ struct G {
     std::atomic<uint64_t> vib_ns{0};      // when the game last sent one
 
     // external input source bridge (the host's LiveInput): lock-free pad config & pad state -> F1 menu/monitor
+    std::mutex pad_cfg_mu;               // guards pad_cfg, the whole [pad] and [padmap]
+    PadSettings pad_cfg;
     std::atomic<bool> pad_cfg_label_abxy{false};
+    std::atomic<bool> ctx_told{false};    // somebody says when the game is in a menu (GamePlay, set_external_context)
     std::atomic<int> pad_cfg_prompt_style{static_cast<int>(PromptStyle::Auto)};
     std::atomic<int> pad_cfg_prompt_confirm{static_cast<int>(ConfirmButton::South)};
     std::atomic<float> pad_cfg_ls_dz{0.10f};
@@ -385,6 +388,10 @@ void apply_audio(const AudioSettings& a) { audio::set_master_volume(static_cast<
 
 void publish_live_pad_config(const PadSettings& p) {
     G& st = g();
+    {
+        std::lock_guard<std::mutex> lk(st.pad_cfg_mu);
+        st.pad_cfg = p;
+    }
     st.pad_cfg_label_abxy.store(p.label_abxy, std::memory_order_relaxed);
     st.pad_cfg_ls_dz.store(static_cast<float>(std::clamp(p.stick_deadzone, 0.0, 0.5)), std::memory_order_relaxed);
     st.pad_cfg_rs_dz.store(static_cast<float>(std::clamp(p.right_deadzone, 0.0, 0.5)), std::memory_order_relaxed);
@@ -1313,6 +1320,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
     if (!in_game) ctx = st.map_hint ? Ctx::Map : Ctx::Menu;
     else if (game_menu) ctx = Ctx::Menu;
     else ctx = gf.play_ctx;
+    if (gp) st.ctx_told.store(true, std::memory_order_relaxed);
     st.engine->set_context(ctx, now);
 
     {   // button prompts: the style that shows, and the icon textures behind it
@@ -1990,12 +1998,47 @@ void publish_raw_left_stick(float x, float y) {
 bool binding_output(uint64_t now_ns, uint64_t* buttons, float* lx, float* ly, float* rx, float* ry) {
     const G& st = g();
     if (!st.started || !st.engine) return false;
+    // Nobody says when this game is in a menu: the bindings of play are the ones a player means.
+    if (!st.ctx_told.load(std::memory_order_relaxed)) st.engine->set_context(Ctx::Play, now_ns);
     const EngineOut o = st.engine->output(now_ns);
     if (buttons) *buttons = o.buttons;
     if (lx) *lx = o.lx;
     if (ly) *ly = o.ly;
     if (rx) *rx = o.rx;
     if (ry) *ry = o.ry;
+    return true;
+}
+
+bool key_is_bound(int vk) {
+    const G& st = g();
+    if (!st.started || !st.engine) return false;
+    const auto key = [&](int scancode) { return scancode && st.engine->bound({InKind::Key, scancode}); };
+    switch (vk) {
+        case 0x01: return st.engine->bound({InKind::Mouse, 1});       // VK_LBUTTON, VK_RBUTTON
+        case 0x02: return st.engine->bound({InKind::Mouse, 3});
+        case 0x10: return key(SDL_SCANCODE_LSHIFT) || key(SDL_SCANCODE_RSHIFT);
+        case 0x11: return key(SDL_SCANCODE_LCTRL) || key(SDL_SCANCODE_RCTRL);
+        case 0x12: return key(SDL_SCANCODE_LALT) || key(SDL_SCANCODE_RALT);
+        default: return key(platform::key_scancode(vk));
+    }
+}
+
+uint64_t live_pad_buttons(const platform::GamepadRaw& raw) {
+    G& st = g();
+    platform::GamepadRaw r = raw;
+    r.buttons = gamepad_buttons(raw);
+    hid::NpadInput n;
+    std::lock_guard<std::mutex> lk(st.pad_cfg_mu);
+    map_pad(r, st.pad_cfg, &n);
+    return n.buttons;
+}
+
+bool live_pad_motion(uint32_t pad_id, hid::SixAxisSample* out) {
+    G& st = g();
+    float a[3], gy[3];
+    if (!platform::gamepad_sensors(pad_id, a, gy)) return false;
+    std::lock_guard<std::mutex> lk(st.pad_cfg_mu);
+    map_sensors(a, gy, st.pad_cfg, out);
     return true;
 }
 
@@ -2067,6 +2110,7 @@ void set_external_context(int ctx) {
     if (ctx <= static_cast<int>(Ctx::All) || ctx >= static_cast<int>(Ctx::kCount)) return;
     G& st = g();
     if (!st.engine) return;
+    st.ctx_told.store(true, std::memory_order_relaxed);
     st.engine->set_context(static_cast<Ctx>(ctx), now_ns());
 }
 

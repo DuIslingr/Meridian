@@ -50,6 +50,11 @@ std::vector<int> Engine::effective(Ctx c, const InputId& id) const {
     return r;
 }
 
+bool Engine::bound(const InputId& id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return std::any_of(st_.bindings.begin(), st_.bindings.end(), [&](const Binding& b) { return b.in == id && (b.ctx == ctx_ || b.ctx == Ctx::All); });
+}
+
 void Engine::rebuild() {
     cur_.clear();
     std::vector<InputId> ids;

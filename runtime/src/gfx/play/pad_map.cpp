@@ -70,6 +70,16 @@ uint16_t motor(float amp, double scale) {
 
 }  // namespace
 
+uint32_t gamepad_buttons(const platform::GamepadRaw& raw) {
+    if (raw.buttons || !raw.raw_buttons) return raw.buttons;
+    static constexpr int8_t kSdl[15] = {0, 1, 2, 3, kSdlLeftShoulder, kSdlRightShoulder, kSdlBack, kSdlStart, kSdlLeftStick, kSdlRightStick, -1,
+                                        kSdlDpadUp, kSdlDpadDown, kSdlDpadLeft, kSdlDpadRight};
+    uint32_t m = 0;
+    for (int i = 0; i < 15; ++i)
+        if (kSdl[i] >= 0 && ((raw.raw_buttons >> i) & 1u)) m |= 1u << kSdl[i];
+    return m;
+}
+
 void map_pad(const platform::GamepadRaw& raw, const PadSettings& cfg, hid::NpadInput* out) {
     uint64_t bits = 0;
     // A pressed source adds its remap, or its built-in buttons when it has none (kPadDefault).
@@ -132,18 +142,21 @@ uint64_t pad_default_buttons(PadSrc src, bool label_abxy) {
 void map_sensors(const float accel_sdl[3], const float gyro_sdl[3], const PadSettings& cfg, hid::SixAxisSample* out) {
     constexpr double kGravity = 9.80665;
     constexpr double kTwoPi = 6.283185307179586;
-    constexpr double kSign[3] = {-1.0, 1.0, -1.0};   // SDL x, y, z to hid
+    // SDL: x to the right, y up out of a pad that lies flat, z towards the player; a pad at rest reports +9.8 on y. The console's: a pad at rest
+    // reports (0, 0, -1), y points away from the player. The same table as yuzu's SDL driver.
+    constexpr int kFrom[3] = {0, 2, 1};
+    constexpr double kAccel[3] = {-1.0, 1.0, -1.0}, kGyro[3] = {1.0, -1.0, 1.0};
 
     if (!cfg.gyro) {
         *out = hid::SixAxisSample{};   // the rest sample: accel (0, 0, -1), gyro 0, at_rest
         return;
     }
     for (int i = 0; i < 3; ++i) {
-        out->accel[i] = static_cast<float>(kSign[i] * accel_sdl[i] / kGravity);
+        out->accel[i] = static_cast<float>(kAccel[i] * accel_sdl[kFrom[i]] / kGravity);
     }
     bool at_rest = true;
     for (int i = 0; i < 3; ++i) {
-        out->gyro[i] = static_cast<float>(kSign[i] * gyro_sdl[i] / kTwoPi * cfg.gyro_scale);
+        out->gyro[i] = static_cast<float>(kGyro[i] * gyro_sdl[kFrom[i]] / kTwoPi * cfg.gyro_scale);
         if (std::fabs(out->gyro[i]) >= 0.01f) at_rest = false;
     }
     out->at_rest = at_rest;

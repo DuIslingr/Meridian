@@ -225,7 +225,7 @@ NXTEST(map_pad_fills_buttons_and_keeps_other_fields) {
 }
 
 NXTEST(sensors_rest_pose) {
-    const float accel[3] = {0.0f, 0.0f, 9.80665f};   // face up, at rest
+    const float accel[3] = {0.0f, 9.80665f, 0.0f};   // face up, at rest: SDL_sensor.h
     const float gyro[3] = {0.0f, 0.0f, 0.0f};
     hid::SixAxisSample s;
     play::map_sensors(accel, gyro, play::PadSettings{}, &s);
@@ -238,26 +238,40 @@ NXTEST(sensors_rest_pose) {
     CHECK(s.at_rest);
 }
 
-NXTEST(sensors_gyro_and_axis_flip) {
-    // SDL x is flipped: 2 pi rad/s on SDL x is -1 rev/s on hid x. Accel x is flipped too.
-    const float accel[3] = {9.80665f, 0.0f, 0.0f};
-    const float gyro[3] = {6.2831853f, 0.0f, 0.0f};
-    hid::SixAxisSample s;
-    play::map_sensors(accel, gyro, play::PadSettings{}, &s);
-    CHECK(approx(s.gyro[0], -1.0, 1e-4));
-    CHECK(approx(s.gyro[1], 0.0));
-    CHECK(approx(s.accel[0], -1.0, 1e-4));
-    CHECK(!s.at_rest);
+NXTEST(sensors_axes) {
+    // Each SDL axis on its own: x right, y up, z towards the player.
+    const float g = 9.80665f, turn = 6.2831853f;
+    const float want_accel[3][3] = {{-1, 0, 0}, {0, 0, -1}, {0, 1, 0}}, want_gyro[3][3] = {{1, 0, 0}, {0, 0, 1}, {0, -1, 0}};
+    for (int axis = 0; axis < 3; ++axis) {
+        float accel[3] = {}, gyro[3] = {};
+        accel[axis] = g;
+        gyro[axis] = turn;
+        hid::SixAxisSample s;
+        play::map_sensors(accel, gyro, play::PadSettings{}, &s);
+        for (int k = 0; k < 3; ++k) {
+            CHECK(approx(s.accel[k], want_accel[axis][k], 1e-4));
+            CHECK(approx(s.gyro[k], want_gyro[axis][k], 1e-4));
+        }
+        CHECK(!s.at_rest);
+    }
+}
+
+NXTEST(a_pad_without_a_mapping_keeps_its_buttons) {
+    nxrt::platform::GamepadRaw raw;
+    raw.raw_buttons = 1u << 0 | 1u << 4 | 1u << 7 | 1u << 14;       // the device's own order: bottom, left shoulder, Start, d-pad right
+    CHECK_EQ(play::gamepad_buttons(raw), 1u << 0 | 1u << 9 | 1u << 6 | 1u << 14);
+    raw.buttons = 1u << 1;                                          // SDL knows the pad: its mask is the one that counts
+    CHECK_EQ(play::gamepad_buttons(raw), 1u << 1);
 }
 
 NXTEST(sensors_gyro_scale_and_rest_threshold) {
-    const float accel[3] = {0.0f, 0.0f, 9.80665f};
+    const float accel[3] = {0.0f, 9.80665f, 0.0f};
     const float gyro[3] = {6.2831853f, 0.0f, 0.0f};
     play::PadSettings cfg;
     cfg.gyro_scale = 0.5;
     hid::SixAxisSample s;
     play::map_sensors(accel, gyro, cfg, &s);
-    CHECK(approx(s.gyro[0], -0.5, 1e-4));
+    CHECK(approx(s.gyro[0], 0.5, 1e-4));
     CHECK(!s.at_rest);
 
     // 0.1 rad/s is 0.0159 rev/s: moving. With gyro_scale 0 the same input is at rest.

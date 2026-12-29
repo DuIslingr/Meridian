@@ -34,6 +34,7 @@ bool client_size(int* w, int* h);             // client size in screen coordinat
 // Input polling for the boot host, whose input code is written against Win32 (win_compat's GetAsyncKeyState and
 // friends). Pumps SDL once and answers from SDL's own state; "vk" is a Windows VK_ code.
 bool key_down(int vk);
+int key_scancode(int vk);                      // the SDL_Scancode of a VK_ code (Shift, Ctrl and Alt: the left one); 0 = none
 bool cursor_client_pos(int* x, int* y);       // pointer in client coordinates; false without a window
 bool set_window_size(int w, int h);           // windowed size in screen coordinates
 bool minimized();

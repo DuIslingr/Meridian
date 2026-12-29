@@ -222,12 +222,12 @@ NXTEST(sticks_and_triggers) {
 NXTEST(gyro_reaches_the_six_axis_sample) {
     CHECK(setup());
     release_all();
-    const float accel[3] = {0.0f, 0.0f, 9.80665f};               // lying still, face up
+    const float accel[3] = {0.0f, 9.80665f, 0.0f};               // lying still, face up: SDL's y is up
     const float gyro[3] = {6.2831853f, 0.0f, 0.0f};              // one turn per second around SDL's x axis
     SDL_SendJoystickVirtualSensorData(g_pad.joy, SDL_SENSOR_ACCEL, SDL_GetTicksNS(), accel, 3);
     SDL_SendJoystickVirtualSensorData(g_pad.joy, SDL_SENSOR_GYRO, SDL_GetTicksNS(), gyro, 3);
     hid::InputSnapshot s = sample();
-    CHECK(std::fabs(s.npad[0].six_axis.gyro[0] + 1.0f) < 0.02f);   // -1 revolution per second (smo-recomp's axis mapping)
+    CHECK(std::fabs(s.npad[0].six_axis.gyro[0] - 1.0f) < 0.02f);   // one revolution per second
     CHECK(std::fabs(s.npad[0].six_axis.accel[2] + 1.0f) < 0.02f);  // 1 G pointing down at rest
     CHECK(!s.npad[0].six_axis.at_rest);
     const float still[3] = {0, 0, 0};

@@ -26,7 +26,9 @@
 
 #include "nxrt/frame_limiter.h"
 #include "nxrt/gfx.h"
+#include "nxrt/input_source.h"
 #include "nxrt/overlay.h"
+#include "nxrt/platform.h"
 
 namespace nxrt::play {
 
@@ -67,8 +69,15 @@ bool overlay_wants_cursor();                // true while any overlay needs a fr
 
 // The binding engine's contribution at `now_ns`: Switch buttons plus stick deflection in -1..1. Play mode installs its
 // own input source (PlaySource) that already merges this, but a game whose own source replaces it (the host's LiveInput
-// does, on purpose) gets nothing from the keyboard unless it asks for this. False when play mode is not running.
+// does, on purpose) gets nothing from the keyboard unless it asks for this. False when play mode is not running. now_ns: FrameLimiter::now_ns().
 bool binding_output(uint64_t now_ns, uint64_t* buttons, float* lx, float* ly, float* rx, float* ry);
+// For such a source's own keyboard layout: true when the player bound this key or mouse button (a VK_ code), so what the source would do with
+// it gives way to binding_output().
+bool key_is_bound(int vk);
+// The Switch buttons of a pad as the settings page maps them ([pad] label_abxy and trigger_threshold, [padmap]).
+uint64_t live_pad_buttons(const platform::GamepadRaw& raw);
+// The pad's motion sensors as the settings page wants them ([pad] gyro, gyro_scale); false for a pad without any.
+bool live_pad_motion(uint32_t pad_id, hid::SixAxisSample* out);
 // Activation edge counter for a play::Act slot (static_cast<int>(Act::...)), for game-side custom actions bound in F1.
 uint64_t act_activations(int act);
 
