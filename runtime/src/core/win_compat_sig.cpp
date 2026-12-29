@@ -24,6 +24,7 @@
 #include <signal.h>
 #include <pthread.h>
 #include <asm/prctl.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -47,14 +48,24 @@ LPTOP_LEVEL_EXCEPTION_FILTER g_filter = nullptr;
 // SA_ONSTACK matters for stack-overflow faults (the handler cannot run on the stack that just overflowed).
 // The stack MUST be per-thread: sigaltstack is per-thread state, and racing threads fault at the same time
 // (the write-watch stress tests prove it) - one shared buffer makes the concurrent handlers trample each other.
-// The buffer is allocated from normal code only (install runs from nxrt_seh_push / AddVectoredExceptionHandler,
-// never from inside the handler), and is released when the thread exits.
-constexpr size_t kAltStackSize = 128 * 1024;
-unsigned char* altstack_mem() {
-    static thread_local std::vector<unsigned char> buf(kAltStackSize);
-    return buf.data();
-}
-thread_local bool tls_altstack_set = false;
+// It is mapped from normal code only (install runs at a thread's start and from nxrt_seh_push / AddVectoredExceptionHandler, never from
+// inside the handler), with a guard page below it, and is switched off before it is given back when the thread exits.
+constexpr size_t kAltStackSize = 128 * 1024, kAltGuard = 4096;
+struct AltStack {
+    unsigned char* map = nullptr;
+    bool tried = false;
+    ~AltStack() {
+        if (!map) return;
+        stack_t cur {};
+        if (sigaltstack(nullptr, &cur) == 0 && cur.ss_sp == map + kAltGuard) {
+            stack_t off {};
+            off.ss_flags = SS_DISABLE;
+            sigaltstack(&off, nullptr);
+        }
+        munmap(map, kAltGuard + kAltStackSize);
+    }
+};
+thread_local AltStack tls_altstack;
 
 void on_signal(int sig, siginfo_t* si, void* uc_);   // defined below; needed by the sigaction wiring
 
@@ -74,12 +85,21 @@ void install_actions_once() {
 
 void install_signals_for_thread() {
     install_actions_once();
-    if (tls_altstack_set) return;
-    tls_altstack_set = true;
+    if (tls_altstack.tried) return;
+    tls_altstack.tried = true;
     stack_t ss {};
-    ss.ss_sp = altstack_mem();
+    if (sigaltstack(nullptr, &ss) == 0 && !(ss.ss_flags & SS_DISABLE) && ss.ss_size >= kAltStackSize) return;   // a library gave it one that will do
+    void* m = mmap(nullptr, kAltGuard + kAltStackSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return;
+    mprotect(m, kAltGuard, PROT_NONE);
+    ss = {};
+    ss.ss_sp = static_cast<unsigned char*>(m) + kAltGuard;
     ss.ss_size = kAltStackSize;
-    sigaltstack(&ss, nullptr);
+    if (sigaltstack(&ss, nullptr) != 0) {
+        munmap(m, kAltGuard + kAltStackSize);
+        return;
+    }
+    tls_altstack.map = static_cast<unsigned char*>(m);
 }
 
 // ---- NX_TRY frame stack (per thread) ------------------------------------------------------------------------------------
@@ -384,11 +404,15 @@ void probe_stack_bounds() {
 // The fault address and rsp must both take part: without the rsp proximity check any wild pointer landing in the
 // kernel's stack guard gap (~1 MiB below the main stack) would mislabel a plain access violation.
 bool fault_is_stack_overflow(const siginfo_t* si, uint64_t rsp) {
-    // Created-thread stacks never move, so the bounds cache; the main stack's vma GROWS DOWN, and glibc reports
-    // the current vma base, so the main thread re-probes at every fault.
-    if (!tls_stack.probed || pthread_equal(pthread_self(), g_main_pthread)) probe_stack_bounds();
-    if (!tls_stack.base) return false;
     const uint64_t a = reinterpret_cast<uint64_t>(reinterpret_cast<uintptr_t>(si->si_addr));
+    constexpr uint64_t kNear = 1ull << 20;
+    if (fiber_guard_hit(a)) return true;
+    // Created-thread stacks never move, so the bounds cache; the main stack's vma GROWS DOWN, and glibc reports
+    // the current vma base, so the main thread probes again, but only for a fault near its stack pointer: glibc reads /proc/self/maps for
+    // it, too slow for every write-watch fault.
+    const bool near_sp = a <= rsp ? rsp - a <= kNear : a - rsp <= kNear;
+    if (pthread_equal(pthread_self(), g_main_pthread) ? near_sp : !tls_stack.probed) probe_stack_bounds();
+    if (!tls_stack.base) return false;
     if (tls_stack.guard && a >= tls_stack.base && a < tls_stack.base + tls_stack.guard) return true;  // guard page
     // Main thread: below the vma is unmapped; a recursion falls off within one or two frames of the base. rsp == a
     // is the usual case (the push faults after decrementing rsp), so the comparison must be inclusive.
@@ -578,7 +602,7 @@ using namespace wc;
 // ============================================================================
 // public entry points
 // ============================================================================
-void install_signals_for_thread_pub() { install_signals_for_thread(); }
+void wc::install_signals_for_thread_pub() { install_signals_for_thread(); }
 
 PVOID AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER fn) {
     if (!fn) return nullptr;
@@ -618,6 +642,8 @@ void RaiseException(DWORD code, DWORD flags, DWORD n_args, const ULONG_PTR* args
     NX_CONTEXT64 ctx {};
     ctx.ContextFlags = CONTEXT_FULL;
     ctx.Rip = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+    ctx.Rbp = *static_cast<const uint64_t*>(__builtin_frame_address(0));         // the caller's frame: reports walk on from there
+    ctx.Rsp = reinterpret_cast<uint64_t>(__builtin_frame_address(0)) + 16;
     dispatch_synthetic(rec, ctx);
 }
 

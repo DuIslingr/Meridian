@@ -345,6 +345,28 @@ NXTEST_CHILD(crash_stackoverflow) {
     return crash_test_recurse(0);
 }
 
+// The same on a game thread, which installs nothing itself, and on a fiber.
+NXTEST_CHILD(crash_stackoverflow_thread) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    nxrt::crash_install(o);
+    HANDLE h = CreateThread(nullptr, 1 << 20, [](void*) -> DWORD { return static_cast<DWORD>(crash_test_recurse(0)); }, nullptr, 0, nullptr);
+    WaitForSingleObject(h, INFINITE);
+    return 3;
+}
+
+NXTEST_CHILD(crash_stackoverflow_fiber) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    nxrt::crash_install(o);
+    ConvertThreadToFiber(nullptr);
+    void* f = CreateFiber(0, [](void*) { crash_test_recurse(0); }, nullptr);
+    SwitchToFiber(f);
+    return 3;
+}
+
 NXTEST(child_access_violation_terminates_with_report) {
     const std::string report = temp_file("nxr");
     const std::string log = temp_file("nxl");
@@ -453,14 +475,16 @@ NXTEST(child_guest_trap_terminates_and_logs) {
 }
 
 NXTEST(child_stack_overflow_terminates_with_report) {
-    const std::string report = temp_file("nxr");
-    const std::string log = temp_file("nxl");
-    DWORD code = 0;
-    CHECK_MSG(run_child("crash_stackoverflow", report, log, code), "child did not finish within 30 s");
-    CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
-    const std::string text = read_file(report);
-    CHECK_MSG(has(text, "EXCEPTION 0xC00000FD"), "stack overflow header missing");
-    CHECK_MSG(has(text, "host call stack"), "host call stack missing");
-    remove_temp(report);
-    remove_temp(log);
+    for (const char* mode : {"crash_stackoverflow", "crash_stackoverflow_thread", "crash_stackoverflow_fiber"}) {
+        const std::string report = temp_file("nxr");
+        const std::string log = temp_file("nxl");
+        DWORD code = 0;
+        CHECK_MSG(run_child(mode, report, log, code), "child did not finish within 30 s");
+        CHECK_MSG(code == static_cast<DWORD>(kChildExitCode), mode);
+        const std::string text = read_file(report);
+        CHECK_MSG(has(text, "EXCEPTION 0xC00000FD"), std::string("stack overflow header missing: ") + mode);
+        CHECK_MSG(has(text, "host call stack"), "host call stack missing");
+        remove_temp(report);
+        remove_temp(log);
+    }
 }

@@ -63,7 +63,11 @@ struct WaitCore {
     void* named_sem = nullptr;   // semaphore: sem_t* behind a named object (cross-process, sem_open); null = local count
     std::string sem_posix;       // semaphore: the sem_open name, when this handle created it (so close can sem_unlink)
     bool sem_owner = false;      // semaphore: true when this process made the name
-    uint32_t owner_tid = 0;      // mutex owner (abandonment semantics), 0 = free
+    uint32_t owner_tid = 0;      // mutex owner, 0 = free (or another process's, for a named one)
+    uint32_t depth = 0;          // mutex: how often the owner took it
+    int lock_fd = -1;            // named mutex: its lock file. Byte 0 is held shared while the object exists, byte 1 by the owning process
+    int refs = 1;                // named mutex: open handles in this process (one object per name)
+    std::string mutex_name;
     // timers
     long long due_100ns = 0;     // absolute monotonic deadline (100 ns units), 0 = not armed
     long long period_100ns = 0;
@@ -116,6 +120,8 @@ int file_obj_fd(void* h);
 // CloseHandle dispatch arms for handles owned by other TUs; true when handled.
 bool close_section_obj(void* h);   // win_compat_mem.cpp
 bool close_fiber_obj(void* h);     // win_compat_fiber.cpp
+void install_signals_for_thread_pub();   // win_compat_sig.cpp: the calling thread's fault handler and its stack
+bool fiber_guard_hit(uint64_t addr);   // the guard page below the running fiber's stack; safe in the fault handler
 bool close_snapshot_obj(void* h);  // win_compat_sysinfo.cpp
 // Write-watch interception (win_compat_mem.cpp), called from the signal layer before the VEH chain: a write to an
 // armed (PROT_READ) write-watch page releases the page and records it dirty. true = the fault is resolved.

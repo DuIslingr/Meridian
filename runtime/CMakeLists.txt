@@ -35,6 +35,8 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
     # native Linux toolchain: keep the noise like the clang-cl build's; #pragma comment(lib) and the Windows headers
     # reaching the compat shim produce otherwise noisy pragmas and attributes.
     add_compile_options(-Wall -Wno-unknown-pragmas -Wno-attributes -Wno-unused-parameter -Wno-missing-field-initializers)
+    # Crash, freeze and sampler reports walk the frame pointers (src/diag/stackwalk.cpp); without them they hold one address.
+    add_compile_options(-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer)
 endif()
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
 

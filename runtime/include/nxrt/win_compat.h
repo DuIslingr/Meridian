@@ -153,6 +153,7 @@ struct SYSTEMTIME {
 #define ERROR_NOT_ENOUGH_MEMORY       8L
 #define ERROR_COMMITMENT_LIMIT 1455
 #define ERROR_INVALID_PARAMETER       87L
+#define ERROR_NOT_OWNER               288L
 #define ERROR_HANDLE_EOF              38L
 #define ERROR_MORE_DATA               234L
 #define ERROR_ALREADY_EXISTS          183L
@@ -166,6 +167,14 @@ struct SYSTEMTIME {
 #define ERROR_NOT_FOUND               1168L
 #define ERROR_FILE_EXISTS             80L
 #define ERROR_DISK_FULL               112L
+#define ERROR_HANDLE_DISK_FULL        39L
+#define ERROR_DISK_QUOTA_EXCEEDED     1295L
+#define ERROR_FILE_TOO_LARGE          223L
+#define ERROR_WRITE_PROTECT           19L
+#define ERROR_WRITE_FAULT             29L
+#define ERROR_READ_FAULT              30L
+#define ERROR_NOACCESS                998L
+#define ERROR_IO_DEVICE               1117L
 #define ERROR_BAD_PATHNAME            161L
 #define ERROR_PRIVILEGE_NOT_HELD      131L
 #define ERROR_INSTALL_UNREACHABLE     1271L

@@ -40,7 +40,119 @@ LONG CALLBACK count_a(EXCEPTION_POINTERS* ep) { if (ours(ep)) ++g_a; return EXCE
 LONG CALLBACK count_b(EXCEPTION_POINTERS* ep) { if (ours(ep)) ++g_b; return EXCEPTION_CONTINUE_SEARCH; }
 LONG CALLBACK count_c(EXCEPTION_POINTERS* ep) { if (!ours(ep)) return EXCEPTION_CONTINUE_SEARCH; ++g_c; return EXCEPTION_CONTINUE_EXECUTION; }
 
+
+// This program again, in a child mode; ended when it goes out of scope.
+struct Child {
+    PROCESS_INFORMATION pi{};
+    explicit Child(const char* mode) {
+        char exe[MAX_PATH * 4] = {};
+        GetModuleFileNameA(nullptr, exe, sizeof exe);
+        std::string cmd = std::string("\"") + exe + "\" --child " + mode;
+        STARTUPINFOA si{};
+        si.cb = sizeof si;
+        CreateProcessA(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+    }
+    ~Child() {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+};
+constexpr const char* kMutex = "Local\\nxrt_test_mutex";
+
 }  // namespace
+
+// A named mutex holds other processes off, counts how often its owner took it, and is free again when its owner dies.
+NXTEST_CHILD(hold_named_mutex) {
+    HANDLE m = CreateMutexA(nullptr, FALSE, kMutex);
+    if (!m || WaitForSingleObject(m, 10000) != WAIT_OBJECT_0) return 2;
+    Sleep(60000);
+    return 0;
+}
+
+NXTEST(named_mutex_across_processes) {
+    HANDLE m = CreateMutexA(nullptr, TRUE, kMutex);
+    CHECK_EQ(GetLastError(), static_cast<DWORD>(ERROR_SUCCESS));
+    HANDLE same = CreateMutexA(nullptr, FALSE, kMutex);
+    CHECK_EQ(GetLastError(), static_cast<DWORD>(ERROR_ALREADY_EXISTS));
+    CHECK_EQ(WaitForSingleObject(same, 0), WAIT_OBJECT_0);        // the owner again: no wait for itself
+    std::atomic<DWORD> waited{99}, released{99}, why{0};
+    const auto other = [&] {
+        struct A { std::atomic<DWORD>*w, *r, *y; HANDLE m; } a{&waited, &released, &why, m};
+        HANDLE t = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+            A* a = static_cast<A*>(p);
+            *a->w = WaitForSingleObject(a->m, 0);
+            *a->r = ReleaseMutex(a->m);
+            *a->y = GetLastError();
+            return 0;
+        }, &a, 0, nullptr);
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    };
+    other();
+    CHECK_EQ(waited.load(), static_cast<DWORD>(WAIT_TIMEOUT));
+    CHECK_EQ(released.load(), 0u);                                // not its to release
+    CHECK_EQ(why.load(), static_cast<DWORD>(ERROR_NOT_OWNER));
+    CHECK(ReleaseMutex(m));
+    other();
+    CHECK_EQ(waited.load(), static_cast<DWORD>(WAIT_TIMEOUT));    // taken twice, released once
+    CHECK(ReleaseMutex(m));
+    CHECK(!ReleaseMutex(m));
+    CloseHandle(same);
+    {
+        Child c("hold_named_mutex");
+        bool held = false;
+        for (int i = 0; i < 500 && !held; ++i) {
+            held = WaitForSingleObject(m, 0) == WAIT_TIMEOUT;
+            if (!held) { ReleaseMutex(m); Sleep(10); }
+        }
+        CHECK_MSG(held, "the other process has it");
+        CHECK_EQ(WaitForSingleObject(m, 50), static_cast<DWORD>(WAIT_TIMEOUT));
+        CloseHandle(m);
+        m = CreateMutexA(nullptr, TRUE, kMutex);
+        CHECK_EQ(GetLastError(), static_cast<DWORD>(ERROR_ALREADY_EXISTS));
+        CHECK_EQ(WaitForSingleObject(m, 0), static_cast<DWORD>(WAIT_TIMEOUT));     // "initial owner" counts for the maker only
+    }
+    const DWORD r = WaitForSingleObject(m, 5000);
+    CHECK(r == WAIT_OBJECT_0 || r == WAIT_ABANDONED);
+    CHECK(ReleaseMutex(m));
+    CloseHandle(m);
+}
+
+#ifndef _WIN32
+NXTEST(file_errors_have_their_own_codes) {
+    DWORD n = 0;
+    HANDLE full = CreateFileA("/dev/full", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    REQUIRE(full != INVALID_HANDLE_VALUE);
+    CHECK(!WriteFile(full, "abc", 3, &n, nullptr));
+    CHECK_EQ(GetLastError(), static_cast<DWORD>(ERROR_DISK_FULL));
+    CloseHandle(full);
+    const auto p = temp_file("nxrt_err_file", 100);
+    HANDLE ro = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    REQUIRE(ro != INVALID_HANDLE_VALUE);
+    CHECK(!WriteFile(ro, "abc", 3, &n, nullptr));
+    CHECK_EQ(GetLastError(), static_cast<DWORD>(ERROR_ACCESS_DENIED));
+    CloseHandle(ro);
+    std::filesystem::remove(p);
+}
+
+NXTEST(fibers_have_room_for_deep_calls) {
+    static bool done;
+    done = false;
+    REQUIRE(ConvertThreadToFiber(nullptr));
+    void* f = CreateFiber(0, [](void*) {
+        volatile char big[8 << 20];               // far past the 1 MiB fibers had
+        for (size_t i = 0; i < sizeof big; i += 4096) big[i] = 1;
+        done = big[0] == 1;
+        SwitchToFiber(nullptr);
+    }, nullptr);
+    REQUIRE(f != nullptr);
+    SwitchToFiber(f);
+    CHECK(done);
+    DeleteFiber(f);
+}
+#endif
 
 NXTEST(commit_over_pages_that_are_partly_committed) {
     uint8_t* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, 16 * kPg, MEM_RESERVE, PAGE_READWRITE));

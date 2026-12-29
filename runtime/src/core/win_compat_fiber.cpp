@@ -16,24 +16,40 @@
 #include <ucontext.h>
 
 #include <sched.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 using namespace wc;
 
 namespace {
 
-constexpr SIZE_T kDefaultFiberStack = 1ull << 20;   // CreateFiber(0): match the 1 MiB a Windows exe reserves
+constexpr SIZE_T kDefaultFiberStack = 64ull << 20;  // CreateFiber(0): what the game programs reserve on Windows (cmake/NxrtGame.cmake)
 
 struct FiberObj {
     ucontext_t ctx {};
-    void* stack = nullptr;          // owned unless this is the thread root (a converted thread)
-    SIZE_T stack_size = 0;
+    void* stack = nullptr;          // owned mapping, a guard page first; null for the thread root (a converted thread)
+    SIZE_T stack_size = 0;          // without the guard page
     void* param = nullptr;          // GetFiberData
     PFIBER_START_ROUTINE fn = nullptr;
     bool root = false;              // a converted host thread, never freed while the thread lives
     bool started = false;
     bool dead = false;
 };
+
+constexpr SIZE_T kGuard = 4096;
+
+// Translated code needs far more stack than the console's fibers did, and running off the end has to be a fault, not a write into somebody
+// else's memory. Only the pages used cost memory.
+void* map_stack(SIZE_T size) {
+    void* m = mmap(nullptr, kGuard + size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+    if (m == MAP_FAILED) return nullptr;
+    mprotect(m, kGuard, PROT_NONE);
+    return m;
+}
+void free_stack(FiberObj* f) {
+    if (f->stack) munmap(f->stack, kGuard + f->stack_size);
+    f->stack = nullptr;
+}
 
 thread_local FiberObj* t_current = nullptr;   // the fiber running on this host thread (nullptr: not fiber-aware yet)
 thread_local FiberObj* t_root = nullptr;      // the thread's root fiber (SwitchToFiber(nullptr) target)
@@ -87,15 +103,16 @@ HANDLE CreateFiberEx(SIZE_T stack_commit, SIZE_T stack_reserve, DWORD flags, PFI
     SIZE_T size = stack_reserve ? stack_reserve : stack_commit ? stack_commit : kDefaultFiberStack;
     if (size < 64 * 1024) size = 64 * 1024;
     auto* f = new FiberObj();
-    f->stack = std::malloc(size);
+    size = (size + kGuard - 1) & ~static_cast<SIZE_T>(kGuard - 1);
+    f->stack = map_stack(size);
     if (!f->stack) { delete f; set_errno_win(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     f->stack_size = size;
     f->param = arg;
     f->fn = fn;
     (void)flags;
     getcontext(&f->ctx);
-    f->ctx.uc_stack.ss_sp = f->stack;
-    f->ctx.uc_stack.ss_size = (int)size;
+    f->ctx.uc_stack.ss_sp = static_cast<char*>(f->stack) + kGuard;
+    f->ctx.uc_stack.ss_size = size;
     f->ctx.uc_link = nullptr;   // the trampoline parks the fiber instead of returning
     const uintptr_t p = reinterpret_cast<uintptr_t>(f);
     makecontext(&f->ctx, (void (*)())fiber_thunk, 2, (unsigned)p, (unsigned)(p >> 32));
@@ -127,7 +144,7 @@ void DeleteFiber(HANDLE fiber) {
     if (!f || f->root || f == t_current) { set_errno_win(ERROR_INVALID_PARAMETER); return; }
     // Only unstarted or parked fibers reach here (FinalizeFiber checks started itself); the parked trampoline never
     // touches its stack again, so freeing it is safe.
-    if (f->stack) std::free(f->stack);
+    free_stack(f);
     delete f;
     set_errno_win(ERROR_SUCCESS);
 }
@@ -140,12 +157,18 @@ HANDLE GetFiberData() {
     return t_current ? t_current->param : nullptr;
 }
 
+// The guard page of the running fiber (asked by the fault handler).
+bool wc::fiber_guard_hit(uint64_t addr) {
+    const FiberObj* f = t_current;
+    return f && f->stack && addr - reinterpret_cast<uintptr_t>(f->stack) < kGuard;
+}
+
 bool wc::close_fiber_obj(void* h) {
     FiberObj* f = Untag<FiberObj>(h, kHdFiber);
     if (!f) return false;
     if (f == t_current) return false;   // CloseHandle on the running fiber: Windows also fails this
     if (f == t_root) return false;      // the root keeps the thread's context; it dies with the thread
-    if (f->stack) std::free(f->stack);
+    free_stack(f);
     delete f;
     return true;
 }

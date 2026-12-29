@@ -18,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -211,6 +212,30 @@ long long now_100ns_mono() { return now_ns_mono() / 100; }
 // State changes notify the waiters' condition variable (callers hold the wait lock).
 static void notify_all_locked() { ws().cv.notify_all(); }
 
+// A lock on one byte of a named mutex's file, held by the open file (so by this process, and given back when it ends). F_UNLCK gives it back.
+static bool lock_byte(int fd, off_t byte, short type, bool wait) {
+    struct flock fl {};
+    fl.l_type = type;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = byte;
+    fl.l_len = 1;
+    int r;
+    do r = fcntl(fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &fl);
+    while (r == -1 && errno == EINTR);
+    return r == 0;
+}
+// Whether this thread could take the mutex now: it is free here and in other processes, or its own already.
+static bool mutex_free_locked(WaitCore* w) {
+    if (w->owner_tid != 0) return w->owner_tid == GetCurrentThreadId();
+    if (w->lock_fd < 0) return true;
+    struct flock fl {};
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 1;
+    fl.l_len = 1;
+    return fcntl(w->lock_fd, F_OFD_GETLK, &fl) != 0 || fl.l_type == F_UNLCK;
+}
+
 bool wc::wait_core_satisfy_locked(WaitCore* w) {
     switch (w->kind) {
     case kHdEvent:
@@ -223,8 +248,10 @@ bool wc::wait_core_satisfy_locked(WaitCore* w) {
         --w->count;
         return true;
     case kHdMutex:
-        if (w->owner_tid != 0) return false;
+        if (!mutex_free_locked(w)) return false;
+        if (w->owner_tid == 0 && w->lock_fd >= 0 && !lock_byte(w->lock_fd, 1, F_WRLCK, false)) return false;
         w->owner_tid = GetCurrentThreadId();
+        ++w->depth;
         return true;
     case kHdTimer:
         if (!w->next_due.empty() && w->next_due.front() <= now_100ns_mono()) {
@@ -276,8 +303,9 @@ std::chrono::steady_clock::time_point earliest_wake(const HANDLE* hs, DWORD n) {
     using clock = std::chrono::steady_clock;
     clock::time_point best = clock::time_point::max();
     for (DWORD i = 0; i < n; ++i) {
-        // Another process ends, or posts a semaphore both have open, without anybody here to notify: look again every 10 ms.
-        if (KindOf(hs[i]) == kHdProcess || (KindOf(hs[i]) == kHdSemaphore && ((WaitCore*)UntagPtr(hs[i]))->named_sem)) {
+        // Another process ends, or posts a semaphore or releases a mutex both have open, without anybody here to notify: look again every 10 ms.
+        if (KindOf(hs[i]) == kHdProcess || (KindOf(hs[i]) == kHdSemaphore && ((WaitCore*)UntagPtr(hs[i]))->named_sem) ||
+            (KindOf(hs[i]) == kHdMutex && ((WaitCore*)UntagPtr(hs[i]))->lock_fd >= 0)) {
             best = std::min(best, clock::now() + std::chrono::milliseconds(10));
             continue;
         }
@@ -346,7 +374,7 @@ DWORD wc::wait_all(const HANDLE* hs, DWORD n, DWORD ms) {
             switch (w->kind) {
             case kHdEvent: ok = w->signaled; break;
             case kHdSemaphore: ok = named_sem_available(w) || w->count > 0; break;
-            case kHdMutex: ok = w->owner_tid == 0; break;
+            case kHdMutex: ok = mutex_free_locked(w); break;
             case kHdTimer: ok = !w->next_due.empty() && w->next_due.front() <= now_100ns_mono(); break;
             default: ok = false; break;
             }
@@ -409,22 +437,64 @@ DWORD WaitForMultipleObjects(DWORD n, const HANDLE* hs, BOOL all, DWORD ms) {
 }
 
 // ============================================================================
-// mutexes (Win32 named mutexes: nxrt uses them as cross-module flags; same-process semantics are enough)
+// mutexes. A named one is shared by every process of the user: the save lock (services/fs_volume.cpp) and the processor slots
+// (kernel/sched.cpp) are for several games side by side. It is a lock file, which the system gives back when a process dies, and one object
+// per name in this process, since locks of two openings of one file would keep each other out.
 // ============================================================================
-static HANDLE create_mutex(bool initial) {
-    HANDLE h = alloc_core(kHdMutex);
+static std::map<std::string, WaitCore*>& named_mutexes() {      // guarded by the wait lock
+    static auto* m = new std::map<std::string, WaitCore*>();    // never destroyed: handles are closed by static destructors too
+    return *m;
+}
+static std::string named_file(const char* name);
+static HANDLE create_mutex(bool initial, const std::string& name) {
     std::lock_guard<std::mutex> lk(ws().m);
-    Untag<WaitCore>(h, kHdMutex)->owner_tid = initial ? GetCurrentThreadId() : 0;
+    if (!name.empty()) {
+        const auto it = named_mutexes().find(name);
+        if (it != named_mutexes().end()) {
+            ++it->second->refs;
+            set_errno_win(ERROR_ALREADY_EXISTS);
+            return Tag(it->second, kHdMutex);
+        }
+    }
+    HANDLE h = alloc_core(kHdMutex);
+    WaitCore* w = Untag<WaitCore>(h, kHdMutex);
+    bool exists = false;
+    if (!name.empty()) {
+        w->mutex_name = name;
+        named_mutexes()[name] = w;
+        const std::string file = named_file(name.c_str());
+        w->lock_fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (w->lock_fd < 0) {     // goes on as a lock of this process alone
+            static bool told = false;
+            if (!told) fprintf(stderr, "nxrt: cannot open the lock file %s (%s): other running games are not seen\n", file.c_str(), strerror(errno));
+            told = true;
+        } else {
+            exists = !lock_byte(w->lock_fd, 0, F_WRLCK, false);
+            lock_byte(w->lock_fd, 0, F_RDLCK, true);
+        }
+    }
+    if (initial && !exists) wait_core_satisfy_locked(w);
+    set_errno_win(exists ? ERROR_ALREADY_EXISTS : ERROR_SUCCESS);
     return h;
 }
-HANDLE CreateMutexW(void*, BOOL initial, const wchar_t*) { return create_mutex(initial); }
-HANDLE CreateMutexA(void*, BOOL initial, const char*) { return create_mutex(initial); }
+// The last handle in this process: the file stays (removing it would let two processes lock two files of one name).
+static bool close_mutex_locked(WaitCore* w) {
+    if (w->mutex_name.empty()) return true;
+    if (--w->refs > 0) return false;
+    named_mutexes().erase(w->mutex_name);
+    if (w->lock_fd >= 0) ::close(w->lock_fd);
+    return true;
+}
+HANDLE CreateMutexW(void*, BOOL initial, const wchar_t* name) { return create_mutex(initial, name ? utf16ish_to_utf8_path(name) : std::string()); }
+HANDLE CreateMutexA(void*, BOOL initial, const char* name) { return create_mutex(initial, name ? name : ""); }
 BOOL ReleaseMutex(HANDLE h) {
     WaitCore* w = Untag<WaitCore>(h, kHdMutex);
     if (!w) { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
     std::lock_guard<std::mutex> lk(ws().m);
-    if (w->owner_tid == 0) { set_errno_win(ERROR_ACCESS_DENIED); return FALSE; }
+    if (w->owner_tid != GetCurrentThreadId()) { set_errno_win(ERROR_NOT_OWNER); return FALSE; }
+    if (--w->depth > 0) return TRUE;
     w->owner_tid = 0;
+    if (w->lock_fd >= 0) lock_byte(w->lock_fd, 1, F_UNLCK, false);
     notify_all_locked();
     return TRUE;
 }
@@ -454,6 +524,15 @@ std::string posix_sem_name(const char* name) {
     snprintf(out, sizeof out, "/nxrt_%s_%08llx", keep.c_str(), (unsigned long long)(h & 0xFFFFFFFFull));
     return out;
 }
+
+}  // namespace
+// The lock file of a named mutex: in the user's own runtime folder, else in /tmp with the user's number in its name.
+static std::string named_file(const char* name) {
+    const char* dir = getenv("XDG_RUNTIME_DIR");
+    if (dir && *dir == '/' && access(dir, W_OK) == 0) return std::string(dir) + posix_sem_name(name) + ".lock";
+    return "/tmp" + posix_sem_name(name) + "_" + std::to_string(getuid()) + ".lock";
+}
+namespace {
 
 bool named_sem_available(WaitCore* w) {
     if (!w->named_sem) return false;
@@ -763,6 +842,7 @@ void* thread_trampoline(void* p) {
         std::lock_guard<std::mutex> lk(g_threads_mtx);
         g_threads[a.self->tid] = a.self;
     }
+    install_signals_for_thread_pub();                   // a stack of its own for the fault handler: a thread out of stack still gets a report
     SetEvent(a.self->born_ev);                          // CreateThread returns only once the tid is known
     if (a.self->created_suspended)
         WaitForSingleObject(a.self->resume_ev, INFINITE);
@@ -2356,6 +2436,19 @@ HANDLE CreateFileW(const wchar_t* name, DWORD access, DWORD share, void*, DWORD 
 HANDLE CreateFileA(const char* name, DWORD access, DWORD share, void*, DWORD disp, DWORD flags, HANDLE) {
     return open_path(name ? name : "", access, share, disp, flags);
 }
+// The Windows error for a read or write the system refused. `other`: what none of the known causes gives.
+static DWORD file_error(int e, DWORD other) {
+    switch (e) {
+    case ENOSPC: return ERROR_DISK_FULL;
+    case EDQUOT: return ERROR_DISK_QUOTA_EXCEEDED;
+    case EFBIG: return ERROR_FILE_TOO_LARGE;
+    case EACCES: case EPERM: case EBADF: return ERROR_ACCESS_DENIED;     // EBADF: a descriptor not opened for this; a closed one never gets here
+    case EROFS: return ERROR_WRITE_PROTECT;
+    case EFAULT: return ERROR_NOACCESS;
+    case EIO: return ERROR_IO_DEVICE;
+    default: return other;
+    }
+}
 BOOL ReadFile(HANDLE h, void* buf, DWORD size, DWORD* read_out, OVERLAPPED* ov) {
     FileObj* f = Untag<FileObj>(h, kHdFile);
     if (!f || f->fd < 0) { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
@@ -2382,7 +2475,16 @@ BOOL ReadFile(HANDLE h, void* buf, DWORD size, DWORD* read_out, OVERLAPPED* ov) 
     } while (n == -1 && errno == EINTR);
     DWORD got = n > 0 ? (DWORD)n : 0;
     if (read_out) *read_out = got;
-    if (n < 0) { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
+    // A positioned read goes on after a part (network and FUSE folders give parts): on Windows a file read is short only at the end.
+    while (ov && n > 0 && got < size) {
+        const off64_t off = (off64_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset) + got;
+        const ssize_t more = ::pread64(f->fd, (char*)buf + got, size - got, off);
+        if (more == -1 && errno == EINTR) continue;
+        if (more <= 0) break;                    // the end, or an error the next read of that place reports
+        got += (DWORD)more;
+        if (read_out) *read_out = got;
+    }
+    if (n < 0) { set_errno_win(file_error(errno, ERROR_READ_FAULT)); return FALSE; }
     if (n == 0 && size > 0) { set_errno_win(ERROR_HANDLE_EOF); return FALSE; }   // Wine reports EOF this way
     return TRUE;
 }
@@ -2402,8 +2504,9 @@ BOOL WriteFile(HANDLE h, const void* buf, DWORD size, DWORD* written, OVERLAPPED
         }
         if (n == -1) {
             if (errno == EINTR) continue;
+            const int e = errno;
             if (written) *written = total;
-            set_errno_win(ERROR_DISK_FULL);
+            set_errno_win(file_error(e, ERROR_WRITE_FAULT));
             return FALSE;
         }
         total += (DWORD)n;
@@ -2584,7 +2687,7 @@ BOOL SetEndOfFile(HANDLE h) {
     if (!f || f->fd < 0) { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
     off_t pos = lseek(f->fd, 0, SEEK_CUR);
     if (pos == (off_t)-1) { set_errno_win(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (ftruncate(f->fd, pos) != 0) { set_errno_win(ERROR_ACCESS_DENIED); return FALSE; }
+    if (ftruncate(f->fd, pos) != 0) { set_errno_win(file_error(errno, ERROR_ACCESS_DENIED)); return FALSE; }
     return TRUE;
 }
 BOOL DeviceIoControl(HANDLE h, DWORD ioctl_code, void*, DWORD, void*, DWORD, DWORD* bytes_returned, void*) {
@@ -2602,7 +2705,7 @@ BOOL DeviceIoControl(HANDLE h, DWORD ioctl_code, void*, DWORD, void*, DWORD, DWO
 BOOL FlushFileBuffers(HANDLE h) {
     FileObj* f = Untag<FileObj>(h, kHdFile);
     if (!f || f->fd < 0) { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
-    if (fdatasync(f->fd) != 0 && errno != EINVAL) { set_errno_win(ERROR_ACCESS_DENIED); return FALSE; }
+    if (fdatasync(f->fd) != 0 && errno != EINVAL) { set_errno_win(file_error(errno, ERROR_ACCESS_DENIED)); return FALSE; }
     return TRUE;
 }
 DWORD GetFileType(HANDLE h) {
@@ -2789,6 +2892,7 @@ BOOL CloseHandle(HANDLE h) {
         WaitCore* w = (WaitCore*)UntagPtr(h);
         {
             std::lock_guard<std::mutex> lk(ws().m);
+            if (w->kind == kHdMutex && !close_mutex_locked(w)) return TRUE;
             close_named_sem(w);
         }
         delete w;
