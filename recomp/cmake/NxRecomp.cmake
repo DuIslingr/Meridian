@@ -46,6 +46,7 @@ option(NX_USE_LAUNCHER "wrap lifted-code compiles in cmake/nx_cc_launcher.py (ti
 file(GLOB NX_LIFTER_SOURCES CONFIGURE_DEPENDS
      "${NXRECOMP_ROOT}/nxrecomp/*.py" "${NXRECOMP_ROOT}/nxrecomp/lift/*.py" "${NXRECOMP_ROOT}/nxrecomp/lift/tier2/*.py"
      "${NXRECOMP_ROOT}/include/nxrecomp/*.h")
+set(NX_LIFTER_SOURCES "${NX_LIFTER_SOURCES}" CACHE INTERNAL "")      # a port calls nxrecomp_add_module from a folder above this one
 
 # How lifted code is compiled, for the processor `cpu` (-march).
 function(nxrecomp_compile_options target cpu)
