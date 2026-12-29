@@ -37,6 +37,7 @@ constexpr uint64_t kTotalMemoryAvailable = 0xCD500000ull;       // chosen value:
 constexpr uint64_t kGoldenRatio64 = 0x9E3779B97F4A7C15ull;      // used to separate the four RandomEntropy subtypes
 constexpr uint64_t kDefaultProcessId = 0x51;                    // chosen value (config [process] pid)
 constexpr uint32_t kInfoThreadTickCountOld = 0xF0000002u;       // ThreadTickCount id on firmware 1.0.0-12.1.0 (Switchbrew)
+constexpr uint64_t kThreadLimit = 0x200;                        // ThreadCountMax (nxrt choice)
 constexpr uint32_t kInfoThreadTickCount = 25;                   // ThreadTickCount id on firmware 12.1.0+ (Switchbrew table)
 constexpr uint64_t kProcessStateStarted = 2;                    // Switchbrew ProcessState 2 = Started (not debugged)
 constexpr uint64_t kSubAllCores = 0xFFFFFFFFFFFFFFFFull;        // ThreadTickCount sub-argument: the total over all cores (Switchbrew)
@@ -66,6 +67,8 @@ uint64_t svc_fixed_memory() {
     return n;
 }
 namespace {
+// Guest threads started and not yet exited; never below 1 (the calling thread).
+uint64_t threads_now() { return std::max<uint64_t>(kernel::thread_count_running(), 1); }
 uint64_t used_memory() { return svc_current_heap_size() + svc_fixed_memory() + svc_physical_memory(); }
 
 // UserExceptionContextAddress: one committed kernel page, made on first use and again only if it has been unmapped.
@@ -130,6 +133,10 @@ uint32_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint64_t& out) {
         case 21: out = svc_total_memory(); return kernel::kOk;             // TotalNonSystemMemorySize (same as 6)
         case 22: out = used_memory(); return kernel::kOk;                     // UsedNonSystemMemorySize (same as 7)
         case 23: out = 1; return kernel::kOk;                                 // IsApplication
+        case 24:                                                              // FreeThreadCount: nn::os stops the program when this one fails
+            if (sub != 0) return kInvalidCombination;
+            out = kThreadLimit - std::min(threads_now(), kThreadLimit);
+            return kernel::kOk;
         case kInfoThreadTickCountOld:
         case kInfoThreadTickCount: {
             // ThreadTickCount(thread handle or pseudo handle of the calling thread, core): the CPU time the thread has used, in ticks.
@@ -165,7 +172,7 @@ uint32_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint64_t& out) {
         case 37: case 38: out = 0; return kernel::kOk;                       // ShadowStackRegionAddress / Size: none
         default:
             NXLOG_W("svc", "svcGetInfo: unknown type %u sub %llu", type, static_cast<unsigned long long>(sub));
-            return kInvalidCombination;
+            return kernel::kInvalidEnum;                       // how a program finds out that the kernel does not have a type
     }
 }
 
@@ -200,7 +207,7 @@ uint32_t get_system_info(uint32_t type, uint64_t sub, uint64_t& out) {
             if (sub == 0 || sub == 1) { out = kDefaultProcessId; return kernel::kOk; }
             return kInvalidCombination;
         default:
-            return kInvalidCombination;
+            return kernel::kInvalidEnum;
     }
 }
 
@@ -215,7 +222,7 @@ void system_info_get(::Ctx* c) {
 bool resource_limit(uint64_t which, uint64_t& v) {
     switch (which) {
         case 0: v = svc_total_memory(); return true;      // the same memory GetInfo TotalMemorySize reports (per platform, [memory])
-        case 1: v = 0x200; return true;                   // nxrt choice
+        case 1: v = kThreadLimit; return true;
         case 2: v = 0x600; return true;                   // nxrt choice
         case 3: v = 0x80; return true;                    // nxrt choice
         case 4: v = 0x80; return true;                    // nxrt choice
@@ -225,9 +232,8 @@ bool resource_limit(uint64_t which, uint64_t& v) {
 
 bool resource_current(uint64_t which, uint64_t& v) {
     switch (which) {
-        case 0: v = svc_current_heap_size(); return true;
-        // ThreadCountMax current: guest threads started and not yet exited; never below 1 (the calling thread).
-        case 1: v = kernel::thread_count_running(); if (v < 1) v = 1; return true;
+        case 0: v = used_memory(); return true;           // one account for all of it, the same GetInfo UsedMemorySize reports
+        case 1: v = threads_now(); return true;
         case 2: case 3: case 4: v = 0; return true;
         default: return false;
     }
@@ -238,21 +244,21 @@ void resource_limit_value(::Ctx* c) {
     uint64_t v = 0;
     bool ok = resource_limit(reg(c, 2), v);
     reg(c, 1) = ok ? v : 0;
-    svc_ret(c, ok ? kernel::kOk : kInvalidCombination);
+    svc_ret(c, ok ? kernel::kOk : kernel::kInvalidEnum);
 }
 
 void resource_current_value(::Ctx* c) {
     uint64_t v = 0;
     bool ok = resource_current(reg(c, 2), v);
     reg(c, 1) = ok ? v : 0;
-    svc_ret(c, ok ? kernel::kOk : kInvalidCombination);
+    svc_ret(c, ok ? kernel::kOk : kernel::kInvalidEnum);
 }
 
 void resource_peak_value(::Ctx* c) {
     uint64_t v = 0;
     bool ok = resource_current(reg(c, 2), v);
     reg(c, 1) = ok ? v : 0;
-    svc_ret(c, ok ? kernel::kOk : kInvalidCombination);
+    svc_ret(c, ok ? kernel::kOk : kernel::kInvalidEnum);
 }
 
 // GetProcessId(process handle): only the pseudo handle of the current process is accepted (no other process objects exist yet).

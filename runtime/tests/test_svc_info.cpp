@@ -46,7 +46,7 @@ constexpr uint64_t kPseudoThread = 0xFFFF8000;
 constexpr uint64_t kBogusHandle = 0x12345;
 constexpr uint32_t kInfoThreadTickCountOld = 0xF0000002u;
 constexpr uint32_t kInfoThreadTickCount = 25;
-constexpr uint64_t kInvalidCombination = 0xE801;
+constexpr uint64_t kInvalidCombination = 0xE801, kInvalidEnum = 0xF001;
 constexpr uint64_t kInvalidHandle = 0xE401;
 constexpr uint64_t kGolden = 0x9E3779B97F4A7C15ull;
 constexpr uint64_t kAllCores = 0xFFFFFFFFFFFFFFFFull;
@@ -233,10 +233,17 @@ NXTEST(info_thread_tick_count_invalid_handle_any_sub) {
 
 NXTEST(info_unknown_type) {
     Result r = call(kSvcGetInfo, 99);
-    CHECK_EQ(r.rc, kInvalidCombination);
+    CHECK_EQ(r.rc, kInvalidEnum);
     CHECK_EQ(r.x1, 0u);
     r = call(kSvcGetInfo, 0x1234);
-    CHECK_EQ(r.rc, kInvalidCombination);
+    CHECK_EQ(r.rc, kInvalidEnum);
+}
+
+NXTEST(info_free_thread_count) {
+    Result r = call(kSvcGetInfo, 24);
+    CHECK_EQ(r.rc, 0u);
+    CHECK_EQ(r.x1, call(kSvcLimitValue, 0x1234, 1).x1 - call(kSvcCurrentValue, 0x1234, 1).x1);
+    CHECK_EQ(call(kSvcGetInfo, 24, 0, 1).rc, kInvalidCombination);
 }
 
 // GetSystemInfo
@@ -270,7 +277,7 @@ NXTEST(system_info_used_physical_memory_and_pid_range) {
 
 NXTEST(system_info_unknown_type) {
     Result r = call(kSvcGetSystemInfo, 7, 0, 0);
-    CHECK_EQ(r.rc, kInvalidCombination);
+    CHECK_EQ(r.rc, kInvalidEnum);
     CHECK_EQ(r.x1, 0u);
 }
 
@@ -284,17 +291,17 @@ NXTEST(resource_limit_values) {
     CHECK_EQ(call(kSvcLimitValue, 0x1234, 2).x1, 0x600u);   // EventCountMax
     CHECK_EQ(call(kSvcLimitValue, 0x1234, 3).x1, 0x80u);    // TransferMemoryCountMax
     CHECK_EQ(call(kSvcLimitValue, 0x1234, 4).x1, 0x80u);    // SessionCountMax
-    CHECK_EQ(call(kSvcLimitValue, 0x1234, 5).rc, kInvalidCombination);
+    CHECK_EQ(call(kSvcLimitValue, 0x1234, 5).rc, kInvalidEnum);
 }
 
 NXTEST(resource_current_values) {
     Result r = call(kSvcCurrentValue, 0x1234, 0);
     CHECK_EQ(r.rc, 0u);
-    CHECK_EQ(r.x1, nxrt::svc_current_heap_size());
+    CHECK_EQ(r.x1, call(kSvcGetInfo, 7).x1);     // heap, images and main stack: what GetInfo calls used
     // Thread count: started, not yet exited guest threads, at least 1. No guest thread runs in this group, so it is 1.
     CHECK_EQ(call(kSvcCurrentValue, 0x1234, 1).x1, 1u);
     CHECK_EQ(call(kSvcCurrentValue, 0x1234, 2).x1, 0u);
-    CHECK_EQ(call(kSvcCurrentValue, 0x1234, 5).rc, kInvalidCombination);
+    CHECK_EQ(call(kSvcCurrentValue, 0x1234, 5).rc, kInvalidEnum);
 }
 
 NXTEST(resource_current_thread_count_at_least_one) {
@@ -308,9 +315,9 @@ NXTEST(resource_peak_values) {
     // Peak is not tracked yet: it equals the current value for each resource.
     Result r = call(kSvcPeakValue, 0x1234, 0);
     CHECK_EQ(r.rc, 0u);
-    CHECK_EQ(r.x1, nxrt::svc_current_heap_size());
+    CHECK_EQ(r.x1, call(kSvcGetInfo, 7).x1);     // heap, images and main stack: what GetInfo calls used
     CHECK_EQ(call(kSvcPeakValue, 0x1234, 1).x1, 1u);
-    CHECK_EQ(call(kSvcPeakValue, 0x1234, 6).rc, kInvalidCombination);
+    CHECK_EQ(call(kSvcPeakValue, 0x1234, 6).rc, kInvalidEnum);
 }
 
 // Process and thread ids and process info

@@ -555,7 +555,9 @@ NXTEST(wait_process_wide_key_timeout) {
     CHECK_MSG(slept_at_least(el, 30.0), "the timeout returned before 30 ms");
     CHECK_MSG(el < 2000.0, "the timeout took far longer than 30 ms");
     CHECK_EQ(load_word(&m.word), 0u);     // released by the call
-    CHECK_EQ(load_word(&c.key), 0u);      // no waiter left: the has-waiters word is back to 0
+    CHECK_EQ(load_word(&c.key), 1u);      // a timeout leaves the has-waiters word alone (mesosphere)
+    CHECK_EQ(ks::signal_process_wide_key(addr_of(&c.key), 1), ks::kOk);
+    CHECK_EQ(load_word(&c.key), 0u);      // the next signal finds nobody and clears it
     // Through the SDK wrapper: the timed-out waiter takes the mutex back, so the caller holds it again.
     mutex_lock(m);
     const auto t1 = Clock::now();
@@ -566,8 +568,32 @@ NXTEST(wait_process_wide_key_timeout) {
     CHECK_EQ(load_word(&m.word), me);     // re-locked by the SDK path
     mutex_unlock(m);
     CHECK_EQ(load_word(&m.word), 0u);
-    CHECK_EQ(load_word(&c.key), 0u);
     CHECK_EQ(g_guest_errors.load(), 0);
+    end();
+}
+
+// A signal ends the wait while its thread still holds the mutex; that thread may free the object with the key before it lets the mutex go.
+// The waiter whose time runs out in the mutex queue must not write to the key's place any more.
+NXTEST(wait_process_wide_key_timeout_after_the_signal_leaves_the_key) {
+    begin();
+    GMutex m;
+    GCond c;
+    std::atomic<uint32_t> rc{99};
+    std::atomic<bool> waiting{false};
+    const uint32_t th = guest_spawn(44, 0, [&] {
+        mutex_lock(m);
+        waiting = true;
+        rc = ks::wait_process_wide_key(addr_of(&m.word), addr_of(&c.key), my_tag(), 300 * kMs);
+    });
+    CHECK(wait_until([&] { return waiting.load() && load_word(&c.key) == 1u; }));
+    mutex_lock(m);
+    CHECK_EQ(ks::signal_process_wide_key(addr_of(&c.key), 1), ks::kOk);
+    std::atomic_ref<uint32_t>(c.key).store(0xCAFEu);        // the memory is something else's now
+    CHECK(wait_until([&] { return rc.load() != 99u; }));
+    CHECK_EQ(rc.load(), ks::kTimedOut);
+    CHECK_EQ(load_word(&c.key), 0xCAFEu);
+    mutex_unlock(m);
+    join_guest("wait_process_wide_key_timeout_after_the_signal_leaves_the_key", th);
     end();
 }
 
@@ -810,8 +836,7 @@ NXTEST(signal_to_address_increment_if_equal) {
 }
 
 // ---- 14: SignalToAddress type 2 (SignalAndModifyBasedOnWaitingThreadCountIfEqual) ---------------------------------------
-// The rules below are the ones kernel_sync.cpp implements (Switchbrew names the call but does not spell the rules out, and no
-// primary source for them could be fetched). The test pins the implementation's table.
+// The rules are mesosphere's (KAddressArbiter::SignalAndModifyByWaitingCountIfEqual; its value - 2 was corrected to value - 1 in 2022).
 
 NXTEST(signal_to_address_modify_by_waiting_count) {
     begin();
@@ -819,7 +844,7 @@ NXTEST(signal_to_address_modify_by_waiting_count) {
     type2_scenario(0, 10, -1, 11, 0);    // no waiters, count <= 0: value + 1
     type2_scenario(1, 10, 1, 9, 1);      // 1 waiter <= count 1: value - 1, wakes it
     type2_scenario(2, 10, 1, 10, 1);     // 2 waiters > count 1: value unchanged, wakes one
-    type2_scenario(2, 10, -1, 8, 2);     // count <= 0 with waiters: value - 2, wakes all
+    type2_scenario(2, 10, -1, 9, 2);     // count <= 0 with waiters: value - 1, wakes all
     end();
 }
 
@@ -1031,6 +1056,27 @@ NXTEST(cancel_pending_then_normal_wait) {
     CHECK_MSG(second_ms.load() >= 99, "the second wait returned before its 100 ms timeout");
     CHECK_EQ(ks::cancel_synchronization(0xDEADu), ks::kInvalidHandle);   // not a handle at all
     CHECK_EQ(ks::cancel_synchronization(evh), ks::kInvalidHandle);       // an event is not a thread
+    end();
+}
+
+// A signalled object and a poll come before a pending cancel, which then waits for the next real wait.
+NXTEST(cancel_pending_stays_when_the_wait_does_not_block) {
+    begin();
+    std::shared_ptr<ks::KEvent> on, off;
+    const uint32_t hon = new_event(on, true), hoff = new_event(off, false);
+    std::atomic<uint32_t> a{99}, b{99}, c{99};
+    const uint32_t th = guest_create(44, 0, [&] {
+        int32_t idx = -1;
+        a = ks::wait_synchronization(&hon, 1, -1, &idx);
+        b = ks::wait_synchronization(&hoff, 1, 0, &idx);
+        c = ks::wait_synchronization(&hoff, 1, -1, &idx);
+    });
+    CHECK_EQ(ks::cancel_synchronization(th), ks::kOk);
+    CHECK_EQ(ks::thread_start(th), ks::kOk);
+    join_guest("cancel_pending_stays_when_the_wait_does_not_block", th);
+    CHECK_EQ(a.load(), ks::kOk);
+    CHECK_EQ(b.load(), ks::kTimedOut);
+    CHECK_EQ(c.load(), ks::kCancelled);
     end();
 }
 

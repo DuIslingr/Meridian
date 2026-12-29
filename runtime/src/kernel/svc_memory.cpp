@@ -79,7 +79,7 @@ std::vector<MapRec> g_maps;
 // Ranges given the PermissionLocked attribute (SetMemoryAttribute, 16.0.0+): start -> size. The SDK's rtld locks each module's
 // RELRO after making it read-only; the kernel then refuses SetMemoryPermission there and QueryMemory reports the attribute.
 std::map<uint64_t, uint64_t> g_perm_locked;
-constexpr uint32_t kAttrUncached = 0x08, kAttrPermissionLocked = 0x10;   // svc::MemoryAttribute bits
+constexpr uint32_t kAttrLocked = 0x01, kAttrUncached = 0x08, kAttrPermissionLocked = 0x10;   // svc::MemoryAttribute bits
 bool overlaps_perm_locked(uint64_t addr, uint64_t size) {   // call with g_mu held
     auto it = g_perm_locked.upper_bound(addr);
     if (it != g_perm_locked.begin()) {
@@ -293,6 +293,40 @@ void fail(::Ctx* c, const char* what, uint32_t rc, uint64_t a, uint64_t b, uint6
     svc_ret(c, rc);
 }
 
+// MapPhysicalMemory's books.
+std::map<uint64_t, uint16_t> g_phys;   // granule base -> mask of the physical pages mapped in it (bit n = page n of the granule)
+constexpr uint64_t kGranule = mem::kAllocGranularity;
+constexpr uint64_t kGranulePages = kGranule / mem::kPage;
+static_assert(kGranulePages == 16, "the page mask of a granule is 16 bits");
+
+uint16_t page_bits(uint64_t g, uint64_t lo, uint64_t hi) {   // the pages of granule g inside [lo, hi)
+    const uint64_t a = lo > g ? lo : g, e = hi < g + kGranule ? hi : g + kGranule;
+    if (a >= e) return 0;
+    const uint64_t first = (a - g) / mem::kPage, n = (e - a) / mem::kPage;
+    return static_cast<uint16_t>(((1u << n) - 1u) << first);
+}
+
+// Whether all of [addr, addr+size) came from MapPhysicalMemory. g_mu held.
+bool in_physical(uint64_t addr, uint64_t size) {
+    const uint64_t end = addr + size;
+    if (!size || end < addr) return false;
+    for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
+        auto it = g_phys.find(g);
+        if (it == g_phys.end() || page_bits(g, addr, end) & ~it->second) return false;
+    }
+    return true;
+}
+
+// Whether [addr, addr+size) is heap that nothing uses: read-write, not the source of a mapping. g_mu held.
+bool plain_heap(uint64_t addr, uint64_t size) {
+    for (uint64_t a = addr; a < addr + size;) {
+        const mem::VmInfo v = mem::vm_query(a);
+        if (v.state != mem::kMemHeap || v.perm != kPermRW) return false;
+        a = v.addr + v.size;
+    }
+    return true;
+}
+
 // ---- SetHeapSize (0x01) ------------------------------------------------------------------------------------------------------
 void set_heap_size(::Ctx* c) {
     const uint64_t size = reg(c, 1);
@@ -325,6 +359,10 @@ void set_heap_size(::Ctx* c) {
     const uint64_t old = g_heap_cur;
     if (size > old && !mem::heap_commit(old, size - old)) {
         fail(c, "SetHeapSize (commit)", kernel::kOutOfMemory, size, old, 0);
+        return;
+    }
+    if (size < old && !plain_heap(mem::kHeapBase + size, old - size)) {   // a thread's stack mapped from there would be copied back into nothing
+        fail(c, "SetHeapSize (the part to give back is in use)", kernel::kInvalidMemoryState, size, old, 0);
         return;
     }
     if (size < old && !mem::heap_decommit(size, old - size)) {
@@ -360,13 +398,16 @@ void set_memory_permission(::Ctx* c) {
         return;
     }
     std::lock_guard lk(g_mu);
-    const bool inside = in_heap(addr, size, heap_now()) || in_stack(addr, size) || all_code_data(addr, size);
+    const bool physical = in_physical(addr, size);
+    const bool inside = physical || in_heap(addr, size, heap_now()) || in_stack(addr, size) || all_code_data(addr, size);
     if (!inside || !mem::is_mapped(addr, size) || overlaps_perm_locked(addr, size)) {
         fail(c, "SetMemoryPermission", kernel::kInvalidMemoryState, addr, size, perm);
         return;
     }
     const mem::Prot p = perm == 0 ? mem::Prot::None : (perm == kPermR ? mem::Prot::R : mem::Prot::RW);
-    if (!mem::protect(addr, size, p)) {
+    // MapPhysicalMemory's pages keep their host protection: the graphics driver has imported these pools, and memory it imported must not
+    // change protection (map_memory). The game's own view of the map changes.
+    if (!physical && !mem::protect(addr, size, p)) {
         fail(c, "SetMemoryPermission (protect)", kernel::kInvalidMemoryState, addr, size, perm);
         return;
     }
@@ -490,13 +531,14 @@ void unmap_memory(::Ctx* c) {
         const bool suffix = size <= r.size && dst + size == r.dst + r.size && src + size == r.src + r.size;
         if (!prefix && !suffix) continue;
         // A source with less than read-write (SetMemoryPermission before the map) must be made writable before the copy back.
-        if (r.src_perm != kPermRW && !mem::protect(src, size, mem::Prot::RW)) {
+        const bool guarded = r.src_perm != kPermRW && !in_physical(src, size);   // MapPhysicalMemory's pages are read-write on the host always
+        if (guarded && !mem::protect(src, size, mem::Prot::RW)) {
             fail(c, "UnmapMemory (protect source)", kernel::kInvalidMemoryState, dst, src, size);
             return;
         }
         std::memcpy(reinterpret_cast<void*>(src), reinterpret_cast<const void*>(dst), size);
         if (!mem::decommit(dst, size)) NXLOG_E(kTag, "UnmapMemory: decommit(%llx, %llx) failed", U(dst), U(size));
-        if (r.src_perm != kPermRW) {   // the copy back needed it writable; the source had less (SetMemoryPermission before the map)
+        if (guarded) {   // the copy back needed it writable; the source had less (SetMemoryPermission before the map)
             const mem::Prot back = r.src_perm == 0 ? mem::Prot::None : (r.src_perm == kPermR ? mem::Prot::R : mem::Prot::RW);
             if (back != mem::Prot::RW && !mem::protect(src, size, back)) NXLOG_E(kTag, "UnmapMemory: protect(%llx, %llx) failed", U(src), U(size));
         }
@@ -535,16 +577,32 @@ void query_memory(::Ctx* c) {
         fail(c, "QueryMemory", kernel::kInvalidAddress, out, addr, 0);
         return;
     }
-    const mem::VmInfo vi = mem::vm_query(addr);
     MemoryInfo info{};
+    mem::VmInfo vi;
+    {
+        std::lock_guard lk(g_mu);
+        vi = mem::vm_query(addr);
+        // An attribute covers a range of its own: the answer ends where the attribute does.
+        auto cut = [&](uint64_t at, uint64_t size, uint32_t attr) {
+            uint64_t lo = vi.addr, hi = vi.addr + vi.size;
+            if (at >= hi || at + size <= lo) return;
+            if (addr < at) hi = at;
+            else if (addr >= at + size) lo = at + size;
+            else {
+                lo = std::max(lo, at), hi = std::min(hi, at + size);
+                info.attribute |= attr;
+            }
+            vi.addr = lo, vi.size = hi - lo;
+        };
+        if (vi.state != mem::kMemFree && vi.state != mem::kMemInaccessible) {
+            for (const auto& [at, size] : g_perm_locked) cut(at, size, kAttrPermissionLocked);
+            for (const MapRec& r : g_maps) cut(r.src, r.size, kAttrLocked);     // the source of MapMemory
+        }
+    }
     info.base_address = vi.addr;
     info.size = vi.size;
     info.type = vi.state;
     info.permission = vi.perm;
-    {
-        std::lock_guard lk(g_mu);
-        if (vi.state != mem::kMemFree && overlaps_perm_locked(vi.addr, vi.size)) info.attribute |= kAttrPermissionLocked;
-    }
     std::memcpy(reinterpret_cast<void*>(out), &info, sizeof info);
     reg(c, 1) = 0;
     NXLOG_D(kTag, "QueryMemory(%llx) -> base %llx size %llx type %u perm %u", U(addr), U(vi.addr), U(vi.size), vi.state,
@@ -743,11 +801,10 @@ void unmap_transfer_memory(::Ctx* c) {
 
 // ---- MapPhysicalMemory (0x2C) / UnmapPhysicalMemory (0x2D) -------------------------------------------------------------------
 // Page granular, as on the console (mesosphere KPageTable::MapPhysicalMemory / UnmapPhysicalMemory): map backs only the pages of the
-// range that are not mapped yet (a fully mapped range succeeds), unmap releases only the mapped pages; every other page of the range must
-// be free. nn::os's virtual address memory manager (VAMM) depends on it: it maps and unmaps sub-ranges of the regions it reserved.
+// range that are not mapped yet (a fully mapped range succeeds), unmap releases only the mapped pages, and every other page
+// of its range must be free. nn::os's virtual address memory manager (VAMM) depends on it: it maps and unmaps sub-ranges of the regions it reserved.
 // Host side: one reservation per 64 KiB granule, its mapped pages in a 16-bit mask; pages are committed and decommitted individually
 // (fresh pages read as zero, like the kernel's cleared pages) and the granule is released when its last page goes.
-std::map<uint64_t, uint16_t> g_phys;   // granule base -> mask of the physical pages mapped in it (bit n = page n of the granule)
 // The pages set in g_phys, kept up to date by map and unmap. The limit check used to add them up over the whole map on every call: with
 // XC2 NS2's ~2.5 GiB of mesh pools that is ~40k granules, ~1 ms per call, and the game maps a new pool in ~70 calls on its main thread
 // (a ~70 ms frame mid-game, 2026-11-20).
@@ -764,16 +821,6 @@ uint64_t physical_limit() {
     // 1.6 GB mapping fail and the game abort in ThreadManagerImplByHorizon::GetThreadAvailableCoreMask (HANDOVER 90).
     return svc_total_memory();
 }
-constexpr uint64_t kGranule = mem::kAllocGranularity;
-constexpr uint64_t kGranulePages = kGranule / mem::kPage;
-static_assert(kGranulePages == 16, "the page mask of a granule is 16 bits");
-
-uint16_t page_bits(uint64_t g, uint64_t lo, uint64_t hi) {   // the pages of granule g inside [lo, hi)
-    const uint64_t a = lo > g ? lo : g, e = hi < g + kGranule ? hi : g + kGranule;
-    if (a >= e) return 0;
-    const uint64_t first = (a - g) / mem::kPage, n = (e - a) / mem::kPage;
-    return static_cast<uint16_t>(((1u << n) - 1u) << first);
-}
 bool granule_free(uint64_t g) {   // nothing of the host's (or another window's) in the granule
     MEMORY_BASIC_INFORMATION mi{};
     if (!VirtualQuery(reinterpret_cast<void*>(g), &mi, sizeof mi)) return false;
@@ -783,6 +830,32 @@ GaugeHook gauge_physical_bytes("mem.physical_bytes", [] {   // MapPhysicalMemory
     std::lock_guard lk(g_mu);
     return static_cast<int64_t>(g_phys_pages * mem::kPage);
 });
+
+// Unmaps those of `pages` that are mapped in the granule g. g_mu held.
+void drop_physical(uint64_t g, uint16_t pages, bool defer) {
+    auto it = g_phys.find(g);
+    if (it == g_phys.end()) return;
+    const uint16_t drop = static_cast<uint16_t>(pages & it->second);
+    if (!drop) return;
+    mem::ww::forget(g, kGranule, false);   // armed pages read-write again and counted written before they go away
+    it->second = static_cast<uint16_t>(it->second & ~drop);
+    g_phys_pages -= static_cast<uint64_t>(std::popcount(drop));
+    // Free in the map first, then on the host: a renderer thread that asks the map in between must not be sent to pages that are gone.
+    for (uint64_t i = 0; i < kGranulePages; ++i) {
+        uint64_t n = 0;
+        while (i + n < kGranulePages && (drop & (1u << (i + n)))) ++n;
+        if (n) mem::vm_set(g + i * mem::kPage, n * mem::kPage, mem::kMemFree, 0);
+        i += n;
+    }
+    if (it->second == 0) {
+        if (defer) release_later(g);   // the host reservation goes on the release thread
+        else VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
+        g_phys.erase(it);
+        return;
+    }
+    for (uint64_t i = 0; i < kGranulePages; ++i)
+        if (drop & (1u << i)) VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
+}
 
 void map_physical_memory(::Ctx* c) {
     const uint64_t addr = reg(c, 0), size = reg(c, 1);
@@ -801,62 +874,56 @@ void map_physical_memory(::Ctx* c) {
         fail(c, "MapPhysicalMemory (outside the map region)", kernel::kInvalidMemoryState, addr, size, 0);
         return;
     }
-    // check first (nothing changes on a refusal): each page is mapped physical memory already, or free
+    // What has to be mapped: the free pages of the range. A page that holds anything counts as mapped already, as on the console.
+    std::vector<std::pair<uint64_t, uint16_t>> todo;
+    uint64_t want_bytes = 0;
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
         const uint16_t want = page_bits(g, addr, end);
         auto it = g_phys.find(g);
-        const uint16_t add = static_cast<uint16_t>(want & ~(it == g_phys.end() ? 0 : it->second));
-        if (!add) continue;
-        bool ok = it != g_phys.end() || granule_free(g);
-        uint64_t busy_page = g;
-        for (uint64_t i = 0; ok && i < kGranulePages; ++i) {
-            const uint64_t page = g + i * mem::kPage;
-            if ((add & (1u << i)) && mem::vm_query(page).state != mem::kMemFree) {
-                busy_page = page;
-                ok = false;
-            }
+        uint16_t add = static_cast<uint16_t>(want & ~(it == g_phys.end() ? 0 : it->second));
+        for (uint64_t i = 0; i < kGranulePages; ++i) {
+            if (!(add & (1u << i))) continue;
+            const mem::VmInfo there = mem::vm_query(g + i * mem::kPage);
+            if (there.state == mem::kMemFree) continue;
+            add = static_cast<uint16_t>(add & ~(1u << i));
+            NXLOG_D(kTag, "MapPhysicalMemory: %llx is held by a %s block %llx+%llx (asked %llx+%llx)", U(g + i * mem::kPage),
+                    mem_state_name(there.state), U(there.addr), U(there.size), U(addr), U(size));
         }
-        if (!ok) {
-            // Name what is in the way. "range holds other memory" alone cannot tell our own earlier VAMM setup from a
-            // mapping the guest really made there: the title runs the allocator setup twice, 60 GiB each (HANDOVER
-            // 90.5c/90.8), and on 2026-11-19 11:00 the title died at 5.4 s on 0x22d5800000 before the first frame.
-            const bool host_busy = it == g_phys.end() && !granule_free(g);
-            if (host_busy) {
-                MEMORY_BASIC_INFORMATION mbi{};
-                if (VirtualQuery(reinterpret_cast<const void*>(busy_page), &mbi, sizeof mbi) == sizeof mbi) {
-                    NXLOG_W(kTag,
-                            "MapPhysicalMemory: %llx is not host-free (asked %llx+%llx; host block %p+%llx alloc %p state 0x%lx protect 0x%lx type 0x%lx)",
-                            U(busy_page), U(addr), U(size), mbi.BaseAddress, static_cast<unsigned long long>(mbi.RegionSize),
-                            mbi.AllocationBase, static_cast<unsigned long>(mbi.State), static_cast<unsigned long>(mbi.Protect),
-                            static_cast<unsigned long>(mbi.Type));
-                } else {
-                    NXLOG_W(kTag, "MapPhysicalMemory: %llx is not host-free (asked %llx+%llx)", U(busy_page), U(addr), U(size));
-                }
+        if (!add) continue;
+        if (it == g_phys.end() && !granule_free(g)) {
+            // Something of the host's (a driver, a library) lies in the game's region, which a console cannot have. nn::os hands "out of
+            // memory" on to the game and stops the program on most other answers. Name what is in the way.
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<const void*>(g), &mbi, sizeof mbi) == sizeof mbi) {
+                NXLOG_W(kTag,
+                        "MapPhysicalMemory: %llx is not host-free (asked %llx+%llx; host block %p+%llx alloc %p state 0x%lx protect 0x%lx type 0x%lx)",
+                        U(g), U(addr), U(size), mbi.BaseAddress, static_cast<unsigned long long>(mbi.RegionSize),
+                        mbi.AllocationBase, static_cast<unsigned long>(mbi.State), static_cast<unsigned long>(mbi.Protect),
+                        static_cast<unsigned long>(mbi.Type));
             } else {
-                const mem::VmInfo why = mem::vm_query(busy_page);
-                NXLOG_W(kTag, "MapPhysicalMemory: %llx is held by a %s block %llx+%llx (asked %llx+%llx)", U(busy_page),
-                        mem_state_name(why.state), U(why.addr), U(why.size), U(addr), U(size));
+                NXLOG_W(kTag, "MapPhysicalMemory: %llx is not host-free (asked %llx+%llx)", U(g), U(addr), U(size));
             }
-            fail(c, "MapPhysicalMemory (range holds other memory)", kernel::kInvalidMemoryState, addr, size, 0);
+            fail(c, "MapPhysicalMemory (the host has something there)", kernel::kOutOfMemory, addr, size, 0);
             return;
         }
+        todo.emplace_back(g, add);
+        want_bytes += static_cast<uint64_t>(std::popcount(add)) * mem::kPage;
     }
     if (const uint64_t lim = physical_limit()) {
         // One limit for all of it, as on the console: heap, images and main stack take from the same pool.
         const uint64_t mapped = heap_now() + svc_fixed_memory() + g_phys_pages * mem::kPage;
-        uint64_t want_bytes = 0;
-        for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
-            auto it = g_phys.find(g);
-            const uint16_t add = static_cast<uint16_t>(page_bits(g, addr, end) & ~(it == g_phys.end() ? 0 : it->second));
-            want_bytes += static_cast<uint64_t>(std::popcount(add)) * mem::kPage;
-        }
         if (mapped + want_bytes > lim) {
             fail(c, "MapPhysicalMemory (no memory left in the pool)", kernel::kOutOfMemory, addr, size, 0);
             return;
         }
     }
-    for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
-        const uint16_t want = page_bits(g, addr, end);
+    // The host refused in the middle: what this call mapped goes again.
+    auto undo = [&](size_t done) {
+        for (size_t k = 0; k < done; ++k) drop_physical(todo[k].first, todo[k].second, false);
+        svc_ret(c, kernel::kOutOfMemory);
+    };
+    for (size_t k = 0; k < todo.size(); ++k) {
+        const auto [g, add] = todo[k];
         auto it = g_phys.find(g);
         if (it == g_phys.end()) {
             // MEM_WRITE_WATCH: the write tracker reads which pages the CPU wrote (GetWriteWatch) instead of making them read-only; a
@@ -877,13 +944,11 @@ void map_physical_memory(::Ctx* c) {
 #endif
             if (VirtualAlloc(reinterpret_cast<void*>(g), static_cast<SIZE_T>(kGranule), MEM_RESERVE | (reserve_ww ? MEM_WRITE_WATCH : 0u), PAGE_READWRITE) != reinterpret_cast<void*>(g)) {
                 NXLOG_E(kTag, "MapPhysicalMemory: reserving %llx failed, error %lu", U(g), static_cast<unsigned long>(GetLastError()));
-                svc_ret(c, kernel::kOutOfMemory);
-                return;
+                return undo(k);
             }
             it = g_phys.emplace(g, uint16_t{0}).first;
         }
-        const uint16_t add = static_cast<uint16_t>(want & ~it->second);
-        if (add) mem::ww::forget(g, kGranule, false);   // tracked copies of these pages (nvn pool mirrors) are stale from here
+        mem::ww::forget(g, kGranule, false);   // tracked copies of these pages (nvn pool mirrors) are stale from here
         for (uint64_t i = 0; i < kGranulePages; ++i) {
             if (!(add & (1u << i))) continue;
             uint64_t n = 1;   // a run of pages committed at once
@@ -891,14 +956,19 @@ void map_physical_memory(::Ctx* c) {
             const uint64_t a = g + i * mem::kPage;
             if (!VirtualAlloc(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n * mem::kPage), MEM_COMMIT, PAGE_READWRITE)) {
                 NXLOG_E(kTag, "MapPhysicalMemory: committing %llx failed, error %lu", U(a), static_cast<unsigned long>(GetLastError()));
-                svc_ret(c, kernel::kOutOfMemory);
-                return;
+                if (!it->second) {   // nothing of this granule is mapped yet: its reservation goes too
+                    VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
+                    g_phys.erase(it);
+                    return undo(k);
+                }
+                return undo(k + 1);
             }
-            mem::vm_set(a, n * mem::kPage, mem::kMemAlias, kPermRW);
+            const uint16_t run = static_cast<uint16_t>(((1u << n) - 1u) << i);
+            it->second = static_cast<uint16_t>(it->second | run);
+            g_phys_pages += n;
+            mem::vm_set(a, n * mem::kPage, mem::kMemHeap, kPermRW);   // the console's type for it is the heap's (Normal)
             i += n - 1;
         }
-        it->second = static_cast<uint16_t>(it->second | add);
-        g_phys_pages += static_cast<uint64_t>(std::popcount(add));
     }
     NXLOG_D(kTag, "MapPhysicalMemory(addr %llx, size %llx)", U(addr), U(size));
     svc_ret(c, kernel::kOk);
@@ -935,26 +1005,7 @@ void unmap_physical_memory(::Ctx* c) {
     constexpr uint64_t kDeferGranules = 64;
     const bool defer = ((end + kGranule - 1) / kGranule) - (addr / kGranule) >= kDeferGranules;
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
-        auto it = g_phys.find(g);
-        if (it == g_phys.end()) continue;
-        const uint16_t drop = static_cast<uint16_t>(page_bits(g, addr, end) & it->second);
-        if (!drop) continue;
-        mem::ww::forget(g, kGranule, false);   // armed pages read-write again and counted written before they go away
-        it->second = static_cast<uint16_t>(it->second & ~drop);
-        g_phys_pages -= static_cast<uint64_t>(std::popcount(drop));
-        // Free in the map first, then on the host: a renderer thread that asks the map in between must not be sent to pages that are gone.
-        if (it->second == 0) {
-            mem::vm_set(g, kGranule, mem::kMemFree, 0);   // the granule's other pages were free already
-            if (defer) release_later(g);   // the host reservation goes on the release thread
-            else VirtualFree(reinterpret_cast<void*>(g), 0, MEM_RELEASE);
-            g_phys.erase(it);
-            continue;
-        }
-        for (uint64_t i = 0; i < kGranulePages; ++i)
-            if (drop & (1u << i)) {
-                mem::vm_set(g + i * mem::kPage, mem::kPage, mem::kMemFree, 0);
-                VirtualFree(reinterpret_cast<void*>(g + i * mem::kPage), static_cast<SIZE_T>(mem::kPage), MEM_DECOMMIT);
-            }
+        drop_physical(g, page_bits(g, addr, end), defer);
     }
     NXLOG_D(kTag, "UnmapPhysicalMemory(addr %llx, size %llx)", U(addr), U(size));
     svc_ret(c, kernel::kOk);

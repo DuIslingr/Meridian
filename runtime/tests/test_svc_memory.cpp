@@ -31,7 +31,7 @@ namespace kernel = nxrt::kernel;
 constexpr uint64_t kPg = 0x1000;
 constexpr uint64_t kMiB = 0x100000;
 constexpr uint32_t kRcCa01 = 0xCA01, kRcCc01 = 0xCC01, kRcD001 = 0xD001, kRcD401 = 0xD401, kRcD801 = 0xD801, kRcE401 = 0xE401;
-constexpr uint32_t kTypeFree = 0x00, kTypeHeap = 0x05, kTypeStack = 0x0B, kTypeTransfer = 0x0D, kTypeAlias = 0x0E;
+constexpr uint32_t kTypeFree = 0x00, kTypeHeap = 0x05, kTypeStack = 0x0B, kTypeTransfer = 0x0D;
 
 // Output of the SVC: w0 result and x1.
 struct Call {
@@ -159,6 +159,38 @@ NXTEST(set_heap_size_shrink_makes_tail_inaccessible) {
     // Growing again commits the tail afresh.
     CHECK_EQ(svc(0x01, 0, 4 * kMiB).rc, 0u);
     CHECK_EQ(touch(mem::kHeapBase + 3 * kMiB, true), 1);
+    CHECK_EQ(svc(0x01, 0, 6 * kMiB).rc, 0u);
+    CHECK_EQ(*word_at(mem::kHeapBase + 5 * kMiB), 0u);     // the old contents are gone, as on the console
+    teardown();
+}
+
+// The part to give back must be plain heap: a thread's stack mapped from there would be copied back into pages that are gone.
+NXTEST(set_heap_size_shrink_refuses_a_tail_in_use) {
+    setup();
+    CHECK_EQ(svc(0x01, 0, 4 * kMiB).rc, 0u);
+    const uint64_t src = mem::kHeapBase + 3 * kMiB, dst = mem::kStackBase + 0x10000;
+    CHECK_EQ(svc(0x04, dst, src, 2 * kPg).rc, 0u);
+    CHECK_EQ(query(src).attr, 1u);                         // Locked, for these two pages only
+    CHECK_EQ(query(src).size, 2 * kPg);
+    CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, kRcD401);
+    CHECK_EQ(nxrt::svc_current_heap_size(), 4 * kMiB);
+    CHECK_EQ(svc(0x05, dst, src, 2 * kPg).rc, 0u);
+    CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
+    teardown();
+}
+
+// Equal neighbours are one block: one query finds the end of the heap.
+NXTEST(query_memory_joins_equal_neighbours) {
+    setup();
+    CHECK_EQ(svc(0x01, 0, 2 * kMiB).rc, 0u);
+    CHECK_EQ(svc(0x01, 0, 6 * kMiB).rc, 0u);
+    CHECK_EQ(query(mem::kHeapBase).size, 6 * kMiB);
+    CHECK_EQ(svc(0x02, mem::kHeapBase + kMiB, kPg, 1).rc, 0u);
+    CHECK_EQ(query(mem::kHeapBase).size, kMiB);
+    CHECK_EQ(query(mem::kHeapBase + kMiB).size, kPg);
+    CHECK_EQ(svc(0x02, mem::kHeapBase + kMiB, kPg, 3).rc, 0u);
+    CHECK_EQ(query(mem::kHeapBase + 5 * kMiB).base, mem::kHeapBase);
+    CHECK_EQ(query(mem::kHeapBase).size, 6 * kMiB);
     teardown();
 }
 
@@ -451,7 +483,7 @@ NXTEST(map_physical_memory_commit_write_unmap) {
     CHECK_EQ(*word_at(addr), 0x5A5Au);
     CHECK_EQ(*word_at(addr + kPg), 0xA5A5u);
     MemInfo mi = query(addr);
-    CHECK_EQ(mi.type, kTypeAlias);
+    CHECK_EQ(mi.type, kTypeHeap);                   // Normal, like the heap (mesosphere)
     CHECK_EQ(mi.size, 0x2000ull);
 
     CHECK_EQ(svc(0x2C, addr, 0x2000).rc, 0u);       // a fully mapped range maps again as a no-op (mesosphere; nn::os VAMM relies on it)
@@ -477,6 +509,43 @@ NXTEST(map_physical_memory_large_unmap_maps_again) {
     CHECK_EQ(svc(0x2C, addr, size).rc, 0u);         // mapped again: the deferred releases are done first
     CHECK_EQ(*word_at(addr + size - kPg), 0u);      // fresh pages read as zero
     CHECK_EQ(svc(0x2D, addr, size).rc, 0u);
+    teardown();
+}
+
+// nn::os sets permissions on memory from its address manager and stops the program when that fails.
+NXTEST(map_physical_memory_can_be_reprotected) {
+    setup();
+    const uint64_t addr = mem::kAliasBase + 0x40000;
+    CHECK_EQ(svc(0x2C, addr, 0x14000).rc, 0u);
+    CHECK_EQ(svc(0x02, addr + 0x10000, kPg, 0).rc, 0u);
+    CHECK_EQ(query(addr + 0x10000).perm, 0u);
+    CHECK_EQ(query(addr + 0x10000).size, kPg);
+    CHECK_EQ(query(addr).size, 0x10000ull);
+    CHECK_EQ(touch(addr + 0x10000, true), 1);       // the host's pages stay as they are: a driver may have imported them
+    CHECK_EQ(svc(0x02, addr + 0x10000, 0x5000, 1).rc, kRcD401);   // one page past the end
+    CHECK_EQ(svc(0x2D, addr, 0x14000).rc, 0u);
+    CHECK_EQ(query(addr).type, kTypeFree);
+    CHECK_EQ(svc(0x02, addr, kPg, 1).rc, kRcD401);
+    teardown();
+}
+
+// A page that holds something else counts as mapped; what the host has put there is "out of memory", which nn::os hands on to the game.
+NXTEST(map_physical_memory_around_other_memory) {
+    setup();
+    const uint64_t addr = mem::kAliasBase + 0x40000;
+    const uint32_t h = static_cast<uint32_t>(svc(0x50, 0, 0x1000, 3, 3).x1);
+    REQUIRE(h);
+    CHECK_EQ(svc(0x2C, addr, 0x2000).rc, 0u);
+    CHECK_EQ(svc(0x13, h, addr + 0x10000, 0x1000, 3).rc, 0u);
+    CHECK_EQ(svc(0x2C, addr, 0x11000).rc, 0u);      // the free pages in front of the shared memory are mapped, the shared page stays
+    CHECK_EQ(query(addr).size, 0x10000ull);
+    CHECK_EQ(query(addr + 0x10000).type, 6u);
+    CHECK_EQ(svc(0x2D, addr, 0x10000).rc, 0u);
+    void* p = VirtualAlloc(reinterpret_cast<void*>(addr + 0x100000), 0x10000, MEM_RESERVE, PAGE_READWRITE);
+    REQUIRE(p);
+    CHECK_EQ(svc(0x2C, addr + 0xF0000, 0x20000).rc, kRcD001);
+    CHECK_EQ(query(addr + 0xF0000).type, kTypeFree);
+    VirtualFree(p, 0, MEM_RELEASE);
     teardown();
 }
 

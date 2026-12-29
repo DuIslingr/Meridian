@@ -221,7 +221,7 @@ void svc_set_thread_core_mask(::Ctx* c) {      // w0 handle, w1 ideal core (0..3
         ideal = t->ideal_core;
     } else if (ideal != -2 && (ideal < -1 || ideal > std::max(7, app_core_count() - 1))) {              // -1 = IdealCoreDontCare: only the mask matters
         return fail(kInvalidCoreId);
-    } else if (!mask) {
+    } else if (!mask && ideal != -2) {                   // -2, the process's default core, brings its own mask: the caller's is not looked at
         return fail(kInvalidCombination);
     }
     if (!thread_set_core_mask(*t, ideal, mask)) return fail(kInvalidCombination);

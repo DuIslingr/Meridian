@@ -283,10 +283,13 @@ int app_core_count() {
 
 bool thread_set_core_mask(KThread& t, int ideal, uint64_t mask) {
     const int n = app_core_count();
+    if (ideal == -2) {                                 // IdealCoreUseProcessValue: the process's default core and nothing else
+        ideal = std::clamp(services::profile().main_thread_core, 0, n - 1);
+        mask = 1ull << ideal;
+    }
     uint64_t usable = mask & ((1ull << n) - 1);
     if (n == 3 && (mask & 8)) usable |= 4;   // Switch 1: the system core maps onto core 2
     if (!usable) return false;
-    if (ideal == -2) ideal = 0;
     if (ideal == -1) {                                 // IdealCoreDontCare: the first core of the mask
         ideal = 0;
         for (int k = 0; k < n; k++)

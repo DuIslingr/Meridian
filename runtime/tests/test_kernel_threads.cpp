@@ -32,6 +32,7 @@
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
 #include "nxrt/runtime.h"
+#include "nxrt/services.h"
 #include "nxrt/svc.h"
 #include "test_framework.h"
 NXTEST_GROUP(kernel_threads)
@@ -490,6 +491,23 @@ NXTEST(priority_and_core_mask_svcs) {
     svc_rc(&m3, 0x0E);
     CHECK_EQ(m3.x[1], 1ull);
     CHECK_EQ(m3.x[2], 3ull);
+
+    nxrt::config_set("title", "main_thread_core", "2");
+    nxrt::services::profile_reload();
+    for (const uint64_t mask : {0ull, 7ull}) {               // ideal -2: the process's default core, whatever the mask says
+        ::Ctx def{};
+        def.x[0] = h;
+        def.x[1] = 0xFFFFFFFEull;
+        def.x[2] = mask;
+        CHECK_EQ(svc_rc(&def, 0x0F), k::kOk);
+        ::Ctx m4{};
+        m4.x[2] = h;
+        svc_rc(&m4, 0x0E);
+        CHECK_EQ(m4.x[1], 2ull);
+        CHECK_EQ(m4.x[2], 4ull);
+    }
+    nxrt::config_set("title", "main_thread_core", "0");
+    nxrt::services::profile_reload();
 
     ::Ctx bad{};
     bad.x[0] = 0xDEADull;

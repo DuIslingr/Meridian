@@ -942,6 +942,8 @@ bool heap_commit(uint64_t offset, uint64_t size) {
                         static_cast<unsigned long>(GetLastError()));
                 return false;
             }
+            // Memory the game gets is zero, also where it had given it back before. In place: other views and a driver's import see these pages.
+            std::memset(reinterpret_cast<void*>(kHeapBase + p * kPage), 0, static_cast<size_t>((q - p) * kPage));
             p = q;
         }
     }
@@ -1289,7 +1291,25 @@ void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
         if (b.addr < addr) g_vm.emplace(b.addr, VmInfo{b.addr, addr - b.addr, b.state, b.perm});
         if (b.addr + b.size > end) g_vm.emplace(end, VmInfo{end, b.addr + b.size - end, b.state, b.perm});
     }
-    if (state != kMemFree) g_vm.emplace(addr, VmInfo{addr, size, state, perm});
+    if (state == kMemFree) return;
+    VmInfo n{addr, size, state, perm};
+    if (state == kMemHeap || state == kMemCodeData) {
+        // Equal neighbours are one block, as on the console: a program may look for the end of its heap with a single query. Stacks and
+        // shared memory stay as they were mapped.
+        auto same = [&](const VmInfo& b) { return b.state == state && b.perm == perm; };
+        auto next = g_vm.find(end);
+        if (next != g_vm.end() && same(next->second)) {
+            n.size += next->second.size;
+            g_vm.erase(next);
+        }
+        auto prev = g_vm.lower_bound(addr);
+        if (prev != g_vm.begin() && (--prev, prev->second.addr + prev->second.size == addr) && same(prev->second)) {
+            n.addr = prev->second.addr;
+            n.size += prev->second.size;
+            g_vm.erase(prev);
+        }
+    }
+    g_vm.emplace(n.addr, n);
 }
 
 VmInfo vm_query(uint64_t addr) {

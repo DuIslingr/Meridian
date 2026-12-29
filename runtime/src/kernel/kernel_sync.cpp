@@ -452,8 +452,8 @@ uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64
         // the mutex (the SDK re-locks it itself: TimedWait -> InternalCriticalSection::Enter).
         remove_from(g_cv_waiters, &me);
         remove_from(g_mutex_waiters, &me);
-        bool others = std::any_of(g_cv_waiters.begin(), g_cv_waiters.end(), [&](KThread* t) { return t->wait_key == key; });
-        if (!others) store32(key, 0);
+        // The key word is left alone, as on the console: only a signal clears it. A signal may have ended this wait already, and its thread
+        // may have freed the object the word was in. A 1 left behind costs one signal that finds nobody.
         return kTimedOut;
     }
     return me.wait_result;
@@ -608,7 +608,7 @@ uint32_t signal_to_address(uint64_t addr, uint32_t type, int32_t value, int32_t 
         case 2: {  // SignalAndModifyByWaitingCountIfEqual
             int32_t updated;
             if (count <= 0)
-                updated = waiters ? value - 2 : value + 1;
+                updated = waiters ? value - 1 : value + 1;
             else if (waiters)
                 updated = waiters <= count ? value - 1 : value;
             else
@@ -663,10 +663,6 @@ uint32_t wait_synchronization(const uint32_t* handles, int32_t count, int64_t ti
         ~Leave() { remove_from(g_sync_waiters, t); }
     } leave{&me};
     for (;;) {
-        if (me.cancel_sync) {
-            me.cancel_sync = false;
-            return kCancelled;
-        }
         int i = ready();
         if (i >= 0) {
             if (index_out) *index_out = i;
@@ -678,6 +674,10 @@ uint32_t wait_synchronization(const uint32_t* handles, int32_t count, int64_t ti
             return kOk;
         }
         if (timeout_ns == 0) return kTimedOut;
+        if (me.cancel_sync) {   // after the signals and the poll, which leave a cancel for the next wait (the console's order)
+            me.cancel_sync = false;
+            return kCancelled;
+        }
         int64_t rem = -1;
         if (timeout_ns > 0) {
             rem = until - now_ns();
