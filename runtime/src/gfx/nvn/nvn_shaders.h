@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -380,7 +381,8 @@ private:
     };
     void pack_open();                                                  // open(), lock_ held
     bool pack_read(const std::string& hash, std::string& out);         // any thread, no lock
-    bool read_spv(const std::string& hash, std::string& out);          // the pack, else <dir>/<hash>.spv
+    bool read_spv(const std::string& hash, std::string& out);          // a replacement, else the pack, else <dir>/<hash>.spv
+    void read_replacements();
     void pack_prefetch();                                              // own thread
     void preload_done();                                               // the last preload worker as it ends
     void pack_build(size_t missing);                                   // own thread
@@ -410,6 +412,7 @@ private:
 
     mutable std::mutex lock_;
     std::string dir_;
+    std::map<std::string, std::string> replacements_;                  // by hash; filled in open(), then read-only
     bool open_ = false;
     std::unordered_set<std::string> converted_;                             // translated in this run (lock_)
     std::mutex keep_mu_;                                                    // one writer of results.tsv

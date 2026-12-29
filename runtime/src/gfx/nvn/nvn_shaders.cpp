@@ -1206,7 +1206,34 @@ bool ShaderCache::pack_read(const std::string& hash, std::string& out) {
     return true;
 }
 
+// [nvn] shader_replacements: a folder of <hash>.spv files that stand in for the cache's own. Read whole when the cache opens (it is meant for a
+// few shaders a port changed); the pack and the cache's files stay as they are, so emptying the setting gives the originals back.
+void ShaderCache::read_replacements() {
+    const std::string dir = nxrt::config_get_str("nvn", "shader_replacements", "");
+    if (dir.empty()) return;
+    std::error_code ec;
+    size_t refused = 0;
+    for (std::filesystem::directory_iterator it(std::filesystem::u8path(dir), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().stem().string();
+        if (it->path().extension() != ".spv" || !lines_.count(name)) continue;
+        std::string bytes;
+        uint32_t magic = 0;
+        if (read_file(dir + "/" + name + ".spv", bytes) && bytes.size() >= 20 && bytes.size() % 4 == 0) std::memcpy(&magic, bytes.data(), 4);
+        if (magic != 0x07230203u) {
+            ++refused;
+            continue;
+        }
+        replacements_.emplace(name, std::move(bytes));
+    }
+    if (ec) NXLOG_W("nvn", "shader_replacements: cannot read %s: %s", dir.c_str(), ec.message().c_str());
+    NXLOG_I("nvn", "shader_replacements: %zu shaders from %s, %zu files refused", replacements_.size(), dir.c_str(), refused);
+}
+
 bool ShaderCache::read_spv(const std::string& hash, std::string& out) {
+    if (const auto r = replacements_.find(hash); r != replacements_.end()) {
+        out = r->second;
+        return true;
+    }
     if (pack_read(hash, out)) {
         pre_from_pack_.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -1391,6 +1418,7 @@ bool ShaderCache::open(const std::string& dir) {
     dir_ = dir;
     open_ = true;
     NXLOG_I("nvn", "shader cache %s: %zu records", dir.c_str(), lines_.size());
+    read_replacements();
     pack_open();
     start_preload();
     return true;

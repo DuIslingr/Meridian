@@ -414,6 +414,53 @@ NXTEST(converter_fills_an_empty_cache) {
     fs::remove_all(dir.parent_path(), ec);
 }
 
+// [nvn] shader_replacements: a file there stands in for the cache's own; broken ones and shaders the cache does not know are left out.
+NXTEST(replacements_come_first) {
+    const fs::path root = fs::temp_directory_path() / "nxrt_test_replacements", dir = root / "spirv", other = root / "other";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    CHECK(ShaderCache::create_empty(dir.string()));
+    fs::create_directories(other);
+    // the smallest compute shader: the number is its local size
+    auto shader = [](uint32_t x) {
+        const uint32_t w[] = {0x07230203, 0x00010300, 0, 5, 0, (2u << 16) | 17, 1, (3u << 16) | 14, 0, 1, (5u << 16) | 15, 5, 3, 0x6e69616d, 0,
+                              (6u << 16) | 16, 3, 17, x, 1, 1, (2u << 16) | 19, 1, (3u << 16) | 33, 2, 1, (5u << 16) | 54, 1, 3, 0, 2,
+                              (2u << 16) | 248, 4, (1u << 16) | 253, (1u << 16) | 56};
+        return std::string(reinterpret_cast<const char*>(w), sizeof w);
+    };
+    const char* names[] = {"00000000000000a1", "00000000000000a2", "00000000000000a3"};
+    std::string tsv;
+    CHECK(read_file(dir / "results.tsv", tsv));
+    const size_t columns = split(split(tsv, '\n')[0], '\t').size();
+    std::ofstream list(dir / "results.tsv", std::ios::binary | std::ios::app);
+    for (const char* n : names) {
+        list << n << std::string(columns - 1, '\t') << "\n";
+        std::ofstream(dir / (std::string(n) + ".spv"), std::ios::binary) << shader(8);
+    }
+    list.close();
+    std::ofstream(other / "00000000000000a1.spv", std::ios::binary) << shader(16);
+    std::ofstream(other / "00000000000000a2.spv", std::ios::binary) << "not a shader, but 32 bytes long.";
+    std::ofstream(other / "00000000000000ff.spv", std::ios::binary) << shader(16);
+    nxrt::config_set("nvn", "shader_order", "");
+    auto sizes = [&](const std::string& from) {
+        nxrt::config_set("nvn", "shader_replacements", from.c_str());
+        ShaderCache c;
+        CHECK(c.open(dir.string()));
+        std::vector<uint32_t> r;
+        for (const char* n : names) {
+            const ShaderInfo* s = c.load_stub(n);
+            r.push_back(s ? s->refl.local_size[0] : 0);
+        }
+        return r;
+    };
+    CHECK(sizes("") == (std::vector<uint32_t>{8, 8, 8}));
+    CHECK(sizes(other.string()) == (std::vector<uint32_t>{16, 8, 8}));
+    CHECK(sizes((root / "not there").string()) == (std::vector<uint32_t>{8, 8, 8}));
+    nxrt::config_set("nvn", "shader_replacements", "");
+    nxrt::config_set("nvn", "shader_order", "shader_order.txt");
+    fs::remove_all(root, ec);
+}
+
 NXTEST(preload_pack_round_trip) {
     if (!shader_cache().is_open()) {
         nxtest::skip("shader cache not open (no results.tsv in the configured or default folder)");
