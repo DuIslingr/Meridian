@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Controls tab: mouse sensitivity (horizontal, vertical, the alternate body's camera; mpr: morph ball), mouse inversion and the wheel, and the button icon style.
-// The sensitivity sliders count tenths of the Source scale (1 = 0.1, 100 = 10.0). A slider only writes its value when the player
-// moved it, so a value in the settings file with more digits than the slider can show stays as it is.
+// The sensitivity sliders count tenths of the Source scale (1 = 0.1, 100 = 10.0). A slider left where it started writes
+// the value it was loaded with, so a value in the settings file with more digits than the slider can show stays as it is.
 #include <algorithm>
 #include <cmath>
 #include <memory>
@@ -79,8 +79,7 @@ public:
         f.slider(
             L"Free lock edge margin", 0, 40, [](const Settings& s) { return margin_pos(s.aim.free_lock_margin); },
             [this](Settings& s, int pct) {
-                if (pct == margin0_) return;   // only a value the player moved is written
-                s.aim.free_lock_margin = pct / 100.0;
+                s.aim.free_lock_margin = pct == margin0_ ? margin_ : pct / 100.0;   // where the slider started: the exact value read
             },
             margin_text);
         f.checkbox(
@@ -91,13 +90,13 @@ public:
         yaw_ = f.slider(
             L"Horizontal sensitivity", kMin, kMax, [](const Settings& s) { return slider_pos(s.mouse.yaw_rad); },
             [this](Settings& s, int pos) {
-                if (pos != yaw0_) s.mouse.yaw_rad = rad_per_count(pos / 10.0);
+                s.mouse.yaw_rad = pos == yaw0_ ? yaw_rad_ : rad_per_count(pos / 10.0);
             },
             sens_text, [this]() { follow(yaw_, pitch_); });
         pitch_ = f.slider(
             L"Vertical sensitivity", kMin, kMax, [](const Settings& s) { return slider_pos(s.mouse.pitch_rad); },
             [this](Settings& s, int pos) {
-                if (pos != pitch0_) s.mouse.pitch_rad = rad_per_count(pos / 10.0);
+                s.mouse.pitch_rad = pos == pitch0_ ? pitch_rad_ : rad_per_count(pos / 10.0);
             },
             sens_text, [this]() { follow(pitch_, yaw_); });
         f.checkbox(
@@ -115,9 +114,8 @@ public:
         alt_slider_ = f.slider(
             vocab_label(&nxrt::play::GameVocabulary::label_alt_camera, L"Alternate camera", &g_alt_camera_label), kMin, kMax, [](const Settings& s) { return slider_pos(s.mouse.alt_yaw_rad); },
             [this](Settings& s, int pos) {
-                if (pos == alt0_) return;
-                s.mouse.alt_yaw_rad = rad_per_count(pos / 10.0);
-                s.mouse.alt_pitch_rad = s.mouse.alt_yaw_rad;
+                s.mouse.alt_yaw_rad = pos == alt0_ ? alt_yaw_rad_ : rad_per_count(pos / 10.0);
+                s.mouse.alt_pitch_rad = pos == alt0_ ? alt_pitch_rad_ : s.mouse.alt_yaw_rad;
             },
             sens_text);
         f.checkbox(
@@ -153,6 +151,11 @@ public:
         alt0_ = slider_pos(s.mouse.alt_yaw_rad);
         alt_on_ = s.mouse.alt_camera;
         margin0_ = margin_pos(s.aim.free_lock_margin);
+        yaw_rad_ = s.mouse.yaw_rad;
+        pitch_rad_ = s.mouse.pitch_rad;
+        alt_yaw_rad_ = s.mouse.alt_yaw_rad;
+        alt_pitch_rad_ = s.mouse.alt_pitch_rad;
+        margin_ = s.aim.free_lock_margin;
         linked_ = same_steps(s);
         Page::load(s);
         if (alt_slider_) EnableWindow(alt_slider_, alt_on_);
@@ -171,6 +174,7 @@ private:
 
     HWND yaw_ = nullptr, pitch_ = nullptr;
     int yaw0_ = 0, pitch0_ = 0, alt0_ = 0, margin0_ = 0;   // slider positions as loaded
+    double yaw_rad_ = 0, pitch_rad_ = 0, alt_yaw_rad_ = 0, alt_pitch_rad_ = 0, margin_ = 0;   // and the exact values behind them
     HWND alt_slider_ = nullptr;                            // the ball camera speed, greyed out while the camera is off
     bool alt_on_ = true;
     bool linked_ = false;                      // the "same for both" box (not saved)

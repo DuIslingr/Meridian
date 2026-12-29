@@ -146,6 +146,7 @@ public:
         frames_accepted_.fetch_add(take, std::memory_order_relaxed);
         if (take < frames) frames_dropped_.fetch_add(frames - take, std::memory_order_relaxed);
         const uint32_t q_after = q_before + take;
+        last_q_ = q_after;   // what the device plays until the next write shows, also when it plays all of it
         update_bounds(q_after);
         return take;
     }

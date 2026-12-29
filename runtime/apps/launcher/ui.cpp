@@ -387,12 +387,24 @@ LRESULT CALLBACK capture_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (lp & (1 << 30)) return 0;   // auto-repeat
+            if (wp == VK_CONTROL && !(HIWORD(lp) & KF_EXTENDED)) {
+                // AltGr arrives as a left Ctrl made by Windows, with the right Alt behind it at the same time: take the Alt
+                MSG next;
+                if (PeekMessageW(&next, hwnd, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) && (next.message == WM_KEYDOWN || next.message == WM_SYSKEYDOWN) &&
+                    next.wParam == VK_MENU && (HIWORD(next.lParam) & KF_EXTENDED) && next.time == static_cast<DWORD>(GetMessageTime()))
+                    return 0;
+            }
             const int sc = sdl_scancode_from_key_message(wp, lp);
             if (sc != 0) take(InKind::Key, sc);
             return 0;
         }
         case WM_KEYUP:
         case WM_SYSKEYUP:
+            if (wp == VK_SNAPSHOT) {   // Print Screen often sends no key-down
+                const int sc = sdl_scancode_from_key_message(wp, lp);
+                if (sc != 0) take(InKind::Key, sc);
+            }
+            return 0;
         case WM_CHAR:
         case WM_SYSCHAR:
             return 0;

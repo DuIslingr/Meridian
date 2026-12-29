@@ -229,7 +229,8 @@ struct G {
     Settings settings;
     Settings pending;
     bool have_pending = false;
-    uint64_t saves = 0;                      // under mu: writes of applied settings, and the last one's error (the menu shows it)
+    uint64_t requests = 0, pending_no = 0;   // under mu: the settings page's requests, and the number of the pending one
+    uint64_t saves = 0;                      // under mu: the last request written, and that write's error (the menu shows it)
     std::string save_error;
     bool dirty = false;                  // settings changed in the game (Alt+Enter): written at stop
     std::string path;
@@ -1149,6 +1150,7 @@ void apply_pending_settings(uint64_t now) {
     std::unique_lock<std::mutex> lk(st.mu);
     if (!st.have_pending) return;
     Settings s = st.pending;
+    const uint64_t number = st.pending_no;
     st.have_pending = false;
     const std::string old_mode = st.settings.display.window_mode;
     const int old_monitor = st.settings.display.monitor;
@@ -1196,7 +1198,7 @@ void apply_pending_settings(uint64_t now) {
     if (!saved) NXLOG_W(kTag, "cannot save %s: %s", st.path.c_str(), err.c_str());
     else NXLOG_I(kTag, "settings applied and saved to %s", st.path.c_str());
     lk.lock();
-    st.saves++;
+    st.saves = number;
     st.save_error = saved ? "" : err.empty() ? st.path : err;
 }
 
@@ -1523,7 +1525,7 @@ class Host : public UiHost {
 public:
     Settings settings() const override { G& st = g(); std::lock_guard<std::mutex> lk(st.mu); return st.have_pending ? st.pending : st.settings; }
     Settings factory() const override { return default_settings(); }
-    void apply(const Settings& s) override { G& st = g(); std::lock_guard<std::mutex> lk(st.mu); st.pending = s; st.have_pending = true; }
+    void apply(const Settings& s) override { G& st = g(); std::lock_guard<std::mutex> lk(st.mu); st.pending = s; st.have_pending = true; st.pending_no = ++st.requests; }
     LiveStatus status() const override {
         G& st = g();
         LiveStatus s;
@@ -1571,6 +1573,7 @@ public:
         s.input_calls = st.pi_calls.load();
         {
             std::lock_guard<std::mutex> lk(st.mu);
+            s.requests = st.requests;
             s.saves = st.saves;
             s.save_error = st.save_error;
         }

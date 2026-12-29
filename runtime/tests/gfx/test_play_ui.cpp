@@ -20,6 +20,7 @@
 #include "imgui_internal.h"
 #include "nxrt/input_source.h"
 #include "play/play_save_state.h"
+#include "play/play_selftest.h"
 #include "play/play_ui.h"
 
 NXTEST_GROUP(play_ui)
@@ -330,6 +331,19 @@ NXTEST(save_state_follows_the_write) {
     CHECK(s.error == "disk full");
 }
 
+// Request 5 of someone else was waiting when the page asked for 6: the write of 5 is not the page's.
+NXTEST(save_state_waits_for_its_own_request) {
+    play::SaveState s;
+    s.changed();
+    s.asked(5);
+    s.poll(5, "");
+    CHECK(s.phase == play::SaveState::Phase::Saving);
+    s.poll(4, "disk full");
+    CHECK(s.phase == play::SaveState::Phase::Saving);
+    s.poll(6, "");
+    CHECK(s.phase == play::SaveState::Phase::Clean);
+}
+
 NXTEST(save_state_a_change_while_saving_stays_unsaved) {
     play::SaveState s;
     s.changed();
@@ -337,4 +351,29 @@ NXTEST(save_state_a_change_while_saving_stays_unsaved) {
     s.changed();
     s.poll(1, "");
     CHECK(s.needs_save());
+}
+
+NXTEST(selftest_script_refuses_a_number_that_is_none) {
+    play::SelfTest t;
+    std::string err;
+    CHECK(t.parse("wait:5,cap:0,measure:0.5,expect_fps:60:0.03,expect_late:1.5,expect_cap:59.94,size:640x360,pass", &err));
+    for (const char* bad : {"wait", "wait:x", "cap:6O", "measure:", "expect_fps:60", "expect_fps:60:3%", "expect_late:nan", "expect_cap:inf"}) {
+        err.clear();
+        CHECK_MSG(!t.parse(bad, &err), bad);
+        CHECK(!err.empty());
+    }
+}
+
+NXTEST(selftest_is_active_until_its_last_measure_is_done) {
+    play::SelfTest t;
+    std::string err;
+    CHECK(!t.active());
+    REQUIRE(t.parse("measure:0.001", &err));
+    CHECK(t.active());
+    t.tick(nullptr, nullptr, nullptr);     // starts it
+    CHECK(t.active());
+    const uint64_t end = nxrt::FrameLimiter::now_ns() + 2000000;
+    while (nxrt::FrameLimiter::now_ns() < end) {}
+    t.tick(nullptr, nullptr, nullptr);
+    CHECK(!t.active());
 }

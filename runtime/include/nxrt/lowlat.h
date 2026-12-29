@@ -14,6 +14,7 @@
 // simulation to present however many frames the render thread lags. All calls are no-ops when the mode is off or the GPU has neither
 // extension, and every entry point is safe to call from any thread.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -21,6 +22,10 @@
 #include "nxrt/gfx.h"
 
 namespace nxrt::extras {
+
+// The id of the next simulated frame. A present without a simulation (menus, loading) takes an id of its own; each of the `in_flight` frames before
+// this one takes at least one more. Starting after all of them, the frame is presented under the id it was simulated with.
+inline uint64_t next_sim_id(uint64_t last_sim, uint64_t last_present, uint64_t in_flight) { return std::max(last_sim, last_present + in_flight) + 1; }
 
 class LowLatency {
 public:

@@ -36,8 +36,18 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
     };
 
     bool window = false;
+    // Declared before the device: it goes last, on every way out.
+    struct PlatformEnd {
+        bool up = false;
+        const bool& window;
+        ~PlatformEnd() {
+            if (window) platform::destroy_window();
+            if (up) platform::shutdown();
+        }
+    } platform_end{false, window};
     if (!d.headless) {
         if (!platform::init()) return fail("platform init failed");
+        platform_end.up = true;
         platform::WindowDesc wd;
         wd.title = "nxrt graphics shell";
         wd.width = static_cast<int>(d.width);
@@ -55,7 +65,6 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
         std::string err;
         auto dev = Device::create(dd, &err);
         if (!dev) {
-            if (window) { platform::destroy_window(); platform::shutdown(); }
             return fail("device: " + err);
         }
         res.gpu_name = dev->gpu().name;
@@ -69,15 +78,14 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
         if (!rend) {
             rend.reset();
             dev.reset();
-            if (window) { platform::destroy_window(); platform::shutdown(); }
             return fail("renderer: " + err);
         }
-        auto scene = TestScene::create(*dev, rend->format(), &err);
+        VkFormat scene_format = rend->format();
+        auto scene = TestScene::create(*dev, scene_format, &err);
         if (!scene) {
             scene.reset();
             rend.reset();
             dev.reset();
-            if (window) { platform::destroy_window(); platform::shutdown(); }
             return fail("scene: " + err);
         }
         FrameLimiter limiter;
@@ -95,11 +103,22 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
             overlay->install_on_renderer();
         }
 
-        DWORD old_class = 0;
-        int old_prio = 0;
+        struct PriorityEnd {
+            DWORD old_class = 0;
+            int old_prio = 0;
+            bool raised = false;
+            void restore() {
+                if (!raised) return;
+                raised = false;
+                SetThreadPriority(GetCurrentThread(), old_prio);
+                SetPriorityClass(GetCurrentProcess(), old_class);
+            }
+            ~PriorityEnd() { restore(); }
+        } priority;
         if (d.boost_priority) {
-            old_class = GetPriorityClass(GetCurrentProcess());
-            old_prio = GetThreadPriority(GetCurrentThread());
+            priority.old_class = GetPriorityClass(GetCurrentProcess());
+            priority.old_prio = GetThreadPriority(GetCurrentThread());
+            priority.raised = true;
             SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         }
@@ -138,6 +157,12 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
             }
             if (d.screenshot_frame >= 0 && rendered == static_cast<uint64_t>(d.screenshot_frame) && !d.screenshot_path.empty())
                 rend->request_screenshot(d.screenshot_path);
+            if (fi.format != scene_format) {            // HDR switched on or off: the pipeline belongs to one format
+                rend->wait_idle();
+                scene_format = fi.format;
+                scene = TestScene::create(*dev, scene_format, &err);
+                if (!scene) return fail("scene: " + err);
+            }
             scene->record(fi);
             rend->end_frame();
             ++rendered;
@@ -152,10 +177,7 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
         const uint64_t t1 = FrameLimiter::now_ns();
         rend->wait_idle();
 
-        if (d.boost_priority) {
-            SetThreadPriority(GetCurrentThread(), old_prio);
-            SetPriorityClass(GetCurrentProcess(), old_class);
-        }
+        priority.restore();
         res.frames = rendered;
         res.input_to_submit_mean_ms = lat_n ? lat_sum / static_cast<double>(lat_n) : 0;
         res.input_to_submit_max_ms = lat_max;
@@ -168,10 +190,6 @@ SceneRunResult run_scene(const SceneRunDesc& desc) {
         rend.reset();
         res.memory_end = dev->memory_stats();
         dev.reset();
-    }
-    if (window) {
-        platform::destroy_window();
-        platform::shutdown();
     }
     res.ok = true;
     return res;

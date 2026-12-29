@@ -60,7 +60,7 @@ public:
     void shutdown();
     bool initialised() const { return dev_ != nullptr; }
 
-    // Records into cb, outside any render pass: dst_view must be in COLOR_ATTACHMENT_OPTIMAL. Returns the encode mode used (for logs and tests).
+    // Records into cb, outside any render pass: dst_view must be in COLOR_ATTACHMENT_OPTIMAL. Returns the encode mode used; -1: nothing was drawn.
     int record(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, const OutputParams& p);
 
     // Counters for the log and the tests.
@@ -80,7 +80,7 @@ private:
         float scn[4] = {};               // upscaled: the picture in OutputParams::src (and its copy before the UI) in UV
     };
     VkPipeline encode_pipeline(VkFormat fmt);
-    void encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, const EncodeInput& in, const OutputParams& p, int mode);
+    bool encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, const EncodeInput& in, const OutputParams& p, int mode);
 
     gfx::Device* dev_ = nullptr;
     VkSampler linear_ = VK_NULL_HANDLE, nearest_ = VK_NULL_HANDLE;

@@ -382,6 +382,15 @@ struct Renderer::Impl {
         targets.clear();
     }
 
+    // A requested picture that cannot be taken: nobody may wait for it, and the next request starts clean.
+    void cancel_capture() {
+        if (!cap_path.empty()) g_png_writes.fetch_sub(1);
+        cap_path.clear();
+        cap_out = nullptr;
+        cap_w = cap_h = nullptr;
+        cap_pending.store(false, std::memory_order_release);
+    }
+
     bool create_semaphore(VkSemaphore* s) {
         VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         const bool ok = vkCreateSemaphore(vk(), &si, nullptr, s) == VK_SUCCESS;
@@ -620,9 +629,13 @@ struct Renderer::Impl {
         if (latency) latency->swapchain_created(swapchain);
         apply_hdr_metadata();
         uint32_t count = 0;
-        vkGetSwapchainImagesKHR(vk(), swapchain, &count, nullptr);
-        std::vector<VkImage> imgs(count);
-        vkGetSwapchainImagesKHR(vk(), swapchain, &count, imgs.data());
+        r = vkGetSwapchainImagesKHR(vk(), swapchain, &count, nullptr);
+        std::vector<VkImage> imgs(r == VK_SUCCESS ? count : 0);
+        if (!imgs.empty()) r = vkGetSwapchainImagesKHR(vk(), swapchain, &count, imgs.data());
+        if (r != VK_SUCCESS || imgs.empty()) {
+            create_error = "no swapchain images (" + std::to_string(static_cast<int>(r)) + ")";
+            return false;
+        }
         for (VkImage im : imgs) {
             Target t;
             t.image = im;
@@ -633,8 +646,8 @@ struct Renderer::Impl {
             vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             if (vkCreateImageView(vk(), &vi, nullptr, &t.view) != VK_SUCCESS) { create_error = "no view of a swapchain image"; return false; }
             vk_gauge_image_views().add(1);
-            if (!create_semaphore(&t.render_done)) { create_error = "no semaphore for a swapchain image"; return false; }
-            targets.push_back(t);
+            targets.push_back(t);   // first, so that destroy_targets frees the view when the semaphore fails
+            if (!create_semaphore(&targets.back().render_done)) { create_error = "no semaphore for a swapchain image"; return false; }
         }
         dirty = false;
         st.swapchain_creates++;
@@ -893,13 +906,17 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     s.info.has_scene_vp = false;
 
     const bool capturing = s.cap_pending.load(std::memory_order_acquire) && (s.headless || s.capture_supported);
+    if (!s.headless && !s.capture_supported && s.cap_pending.load(std::memory_order_acquire)) {
+        NXLOG_E(kTag, "no screenshot: this surface does not let its images be copied");
+        s.cancel_capture();
+    }
     Buffer cap;
     const uint32_t w = s.extent.width, h = s.extent.height;
     const uint32_t bpp = s.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u;
     if (capturing) {
         if (s.dev->create_buffer(static_cast<VkDeviceSize>(w) * h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUse::Readback, &cap, "screenshot") != VK_SUCCESS) {
             NXLOG_E(kTag, "screenshot buffer allocation failed");
-            if (!s.cap_path.empty()) g_png_writes.fetch_sub(1);
+            s.cancel_capture();
         }
     }
     if (cap) {
@@ -1075,6 +1092,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
                 s.dirty = true;
                 s.st.out_of_date++;
             } else if (pr != VK_SUCCESS) {
+                s.dirty = true;   // the image was not presented: only a new swapchain gives it back
                 s.dev->note_device_lost(pr, "Renderer::end_frame(vkQueuePresentKHR)");
                 NXLOG_E(kTag, "vkQueuePresentKHR failed (%d)", static_cast<int>(pr));
             }
@@ -1103,13 +1121,16 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             const VkResult wr = vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, 2000000000ull);
             if (wr == VK_SUCCESS) break;
             if (wr == VK_TIMEOUT && !s.dev->device_lost()) continue;
+            if ((wr == VK_ERROR_OUT_OF_HOST_MEMORY || wr == VK_ERROR_OUT_OF_DEVICE_MEMORY) && !s.dev->device_lost()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));   // the wait failed, not the copy: it still writes the buffer
+                continue;
+            }
             s.dev->note_device_lost(wr, "Renderer::end_frame(capture vkWaitForFences)");
             cap_ok = false;
         }
         if (!cap_ok) {
             s.dev->destroy_buffer(cap);
-            if (!s.cap_path.empty()) g_png_writes.fetch_sub(1);
-            s.cap_pending.store(false, std::memory_order_relaxed);
+            s.cancel_capture();
             return;
         }
         std::vector<uint8_t> raw(static_cast<size_t>(w) * h * bpp);

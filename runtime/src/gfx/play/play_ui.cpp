@@ -331,9 +331,10 @@ void apply_now(UiHost& host, Page& p) {
     stop_rebind(host, p);
     p.edit.fps = host.settings().fps;
     sanitize(p.edit);
-    p.save.asked(host.status().saves);
     p.notice.clear();
     host.apply(p.edit);
+    const uint64_t number = host.status().requests;
+    p.save.asked(number ? number - 1 : 0);
 }
 
 void revert_to_saved(UiHost& host, Page& p) {

@@ -78,8 +78,21 @@ void Engine::set_settings(const Settings& s, uint64_t now) {
     std::map<InputId, std::vector<std::array<int, 3>>> before;
     for (auto& kv : in_)
         if (kv.second.held) before[kv.first] = effective_sig(ctx_, kv.first);
+    // A binding that stays keeps its state: a toggle that is on is not switched off by a change of something else.
+    const std::vector<Binding> old = std::move(st_.bindings);
+    std::vector<BindRt> old_rt = std::move(rt_);
+    std::vector<bool> taken(old.size(), false);
     st_ = s;
     rt_.assign(st_.bindings.size(), BindRt{});
+    for (size_t n = 0; n < st_.bindings.size(); ++n) {
+        const Binding& b = st_.bindings[n];
+        for (size_t o = 0; o < old.size() && o < old_rt.size(); ++o) {
+            if (taken[o] || !(old[o].in == b.in) || old[o].ctx != b.ctx || old[o].act != b.act || old[o].trig != b.trig || old[o].ms != b.ms) continue;
+            taken[o] = true;
+            rt_[n] = old_rt[o];
+            break;
+        }
+    }
     for (auto& kv : before)
         if (effective_sig(ctx_, kv.first) != kv.second) in_[kv.first].consumed = true;
     rebuild();

@@ -567,6 +567,49 @@ NXTEST(what_is_in_front_is_known_in_the_middle_of_a_frame) {
     }
 }
 
+// The same for two lists that lie over each other: the one in front is clicked, whatever part of the frame has been drawn.
+NXTEST(the_list_in_front_is_clicked_in_the_middle_of_a_frame) {
+    Screen whole;
+    whole.add(1, 0);
+    for (uint64_t list = 0; list < 2; ++list) {
+        whole.add(100 + 100 * list, 1);
+        for (uint64_t i = 0; i < 3; ++i) {
+            const float y = 0.5f + 0.08f * static_cast<float>(i);
+            Part& row = whole.add(101 + 100 * list + i, 100 + 100 * list); row.selectable = true; row.selected = i == 1;
+            row.box = {0.3f, y, 0.7f, y + 0.07f};
+        }
+    }
+    for (size_t done = 0; done <= whole.v.size(); ++done) {
+        Screen s = whole;
+        for (size_t i = 0; i < s.v.size(); ++i) {
+            Part& p = s.v[i];
+            p.frame = 1;
+            if (i < done) { p.order0 = p.order; p.frame0 = 1; p.order += 100; p.frame = 2; }
+        }
+        CHECK_EQ(s.click(0.5f, 0.69f).entry.row, uint64_t{203});
+    }
+}
+
+NXTEST(a_confirm_forgets_the_entry_clicked_before) {
+    Screen s = covered_menu(false);
+    MenuPointer m;
+    MenuPointer::In in;
+    in.ours = in.inside = true; in.ms = 1000; in.x = 0.5f; in.y = 0.69f;
+    m.poll(in, s.v);
+    in.ms += 16; in.left = true;
+    CHECK(m.poll(in, s.v).event == MenuPointer::Event::ClickElsewhere);   // the menu does not answer yet
+    in.ms += 16; in.left = false;
+    m.poll(in, s.v);
+    in.ms += 16; in.left = true; in.y = 0.61f;
+    CHECK(m.poll(in, s.v).event == MenuPointer::Event::ClickSelected);
+    in.left = false;
+    for (int i = 0; i < 60; ++i) {
+        in.ms += 16;
+        const auto o = m.poll(in, s.v);
+        CHECK(o.dy == 0 && o.event == MenuPointer::Event::None);
+    }
+}
+
 NXTEST(a_menu_that_follows_the_stick_behind_a_tint_is_still_a_menu) {
     Screen s = covered_menu(true);
     MenuPointer m;

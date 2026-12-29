@@ -840,7 +840,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     std::copy(tf.mv_offset, tf.mv_offset + 2, prep.mv_offset);
 
     if (u == Upscaler::Fsr3 || u == Upscaler::Dlss) {
-        const bool sdk_reset = p.reset != 0 || !n.sdk_valid || n.sdk_in.width != in_img.width || n.sdk_in.height != in_img.height ||
+        static const NetGpu* last_sdk_net = nullptr;   // the upscaler is one for all networks: its history is that of the one before
+        const bool sdk_reset = p.reset != 0 || !n.sdk_valid || last_sdk_net != &n || n.sdk_in.width != in_img.width || n.sdk_in.height != in_img.height ||
                                n.sdk_out.width != out_img.width || n.sdk_out.height != out_img.height;
         float jitter[2] = {tf.jitter[0], tf.jitter[1]};
         extras::TaauPrepFrame sdk_prep = prep;
@@ -848,6 +849,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         if (run_sdk(f, u, n, *e, sdk_prep, in_img, out_img, jitter, sdk_reset, frame_ms)) {
             blit_out(f, n.sdk[3].img, out, ro);
             n.sdk_valid = true;
+            last_sdk_net = &n;
             n.sdk_in = in_img;
             n.sdk_out = out_img;
             n.resets += sdk_reset ? 1 : 0;

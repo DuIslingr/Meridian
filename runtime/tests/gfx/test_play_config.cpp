@@ -185,6 +185,8 @@ NXTEST(parse_act_is_lenient) {
     CHECK(a == Act::MoveForward);
     CHECK(parse_act("Dpad-Up", &a));
     CHECK(a == Act::DpadUp);
+    CHECK(parse_act("move back", &a));
+    CHECK(a == Act::MoveBack);
     CHECK(parse_act("  btn-zl ", &a));
     CHECK(a == Act::BtnZL);
     CHECK(!parse_act("nope", &a));
@@ -475,6 +477,9 @@ NXTEST(binding_keys_equals_and_semicolon) {
     REQUIRE_MSG(parse_settings(text, &s, &err), err);
     CHECK(act_at(s, eq_name, Ctx::Menu) == Act::Confirm);
     CHECK(act_at(s, semi_name, Ctx::Menu) == Act::Back);
+    Settings noted;
+    REQUIRE_MSG(parse_settings(std::string("[bindings.menu]\n") + semi_name + " = back ; the way out\n; an = ordinary comment\n", &noted, &err), err);
+    CHECK(act_at(noted, semi_name, Ctx::Menu) == Act::Back);
 }
 
 NXTEST(inline_comments_and_case) {

@@ -747,9 +747,11 @@ bool parse_onto(const std::string& text, Settings* s, std::string* err, std::vec
             // before the last '=' parses as an input is kept.
             bool binding_line = false;
             if (sec == Sec::Bindings) {
-                const size_t eq = line.rfind('=');
+                const std::string bare = strip_inline_comment(line);   // "; = jump ; note": the note is not part of the binding
+                const size_t eq = bare.rfind('=');
                 InputId probe;
-                binding_line = eq != kNpos && parse_input(trim(line.substr(0, eq)), &probe);
+                binding_line = eq != kNpos && parse_input(trim(bare.substr(0, eq)), &probe);
+                if (binding_line) line = bare;
             }
             if (!binding_line) continue;
         } else {

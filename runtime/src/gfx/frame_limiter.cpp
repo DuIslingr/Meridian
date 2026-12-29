@@ -52,6 +52,7 @@ struct FrameLimiter::Impl {
     uint64_t late_ring[kRing] = {};          // lateness (ns) of the frames that waited
     std::size_t late_n = 0, late_pos = 0;
     uint64_t overran_frames = 0;             // frames that did not have to wait
+    uint64_t waited_frames = 0;              // and those that did (late_ring keeps only the last ones)
     uint64_t last_wait = 0, last_late = 0;
 
     // Updated by coarse_wait_timer from any thread that paces on this limiter (main + render thread).
@@ -210,6 +211,7 @@ uint64_t FrameLimiter::begin_frame_nohook() {
                 s.late_ring[s.late_pos] = s.last_late;
                 s.late_pos = (s.late_pos + 1) % kRing;
                 if (s.late_n < kRing) ++s.late_n;
+                ++s.waited_frames;
             } else {
                 ++s.overran_frames;
             }
@@ -228,17 +230,18 @@ void FrameLimiter::reset_schedule() {
 FrameLimiter::Stats FrameLimiter::stats() const {
     Stats st;
     std::vector<double> ms, late;
-    uint64_t overran = 0;
+    uint64_t overran = 0, waited = 0;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
         ms.reserve(impl_->ring_n);
         for (std::size_t i = 0; i < impl_->ring_n; ++i) ms.push_back(static_cast<double>(impl_->ring[i]) * 1e-6);
         for (std::size_t i = 0; i < impl_->late_n; ++i) late.push_back(static_cast<double>(impl_->late_ring[i]) * 1e-6);
         overran = impl_->overran_frames;
+        waited = impl_->waited_frames;
     }
-    st.waited = late.size();
+    st.waited = waited;
     st.overran = overran;
-    st.overran_fraction = (late.size() + overran) ? static_cast<double>(overran) / static_cast<double>(late.size() + overran) : 0.0;
+    st.overran_fraction = (waited + overran) ? static_cast<double>(overran) / static_cast<double>(waited + overran) : 0.0;
     if (!late.empty()) {
         std::sort(late.begin(), late.end());
         st.late_max_ms = late.back();
@@ -296,6 +299,7 @@ void FrameLimiter::reset_stats() {
     impl_->late_n = 0;
     impl_->late_pos = 0;
     impl_->overran_frames = 0;
+    impl_->waited_frames = 0;
     impl_->has_prev = false;  // the interval spanning the reset is not measured
 }
 

@@ -80,6 +80,7 @@ struct Ffx {
     VkExtent2D extent = {}, fg_display = {}, fg_max = {};
     bool fg_inverted = true;
     uint64_t frame_id = 1;
+    std::atomic<uint64_t> reset_id{0};   // the frame that starts a new scene: fg_dispatch (present thread) resets the interpolation there
     bool logged = false;
     // [dlss] frame_gen_dump_every: a real frame, the generated one after it and the next real one, read back from the present callback
     struct Slot {
@@ -372,6 +373,7 @@ void dump_tick(Ffx& f, VkExtent2D bb, VkFormat fmt) {
 
 ffxReturnCode_t fg_dispatch(ffxDispatchDescFrameGeneration* params, void* ctx) {
     step("first interpolation dispatch (present thread)");
+    if (params->frameID == g().reset_id.load()) params->reset = true;
     const ffxReturnCode_t r = g().dispatch(static_cast<ffxContext*>(ctx), &params->header);
     step("first interpolation dispatch done");
     return r;
@@ -505,8 +507,9 @@ void ffx_fg_install(gfx::Device& dev, uint32_t extra_queues) {
     NXLOG_I(kTag, "FSR 3 frame generation: amd_fidelityfx_vk.dll loaded, swapchain calls go through it (3 extra queues in family %u)", fam);
 }
 
-bool ffx_fg_frame(VkCommandBuffer cb, const FfxFgFrame& fr) {
+bool ffx_fg_frame(VkCommandBuffer cb, const FfxFgFrame& fr, bool* generating) {
     Ffx& f = g();
+    *generating = false;
     if (!f.sc_ctx) return false;
     const bool gen = fr.enable && fr.inputs && fr.depth && fr.motion && ensure_fg_context(fr);
     if (!f.fg_ctx) {
@@ -533,7 +536,9 @@ bool ffx_fg_frame(VkCommandBuffer cb, const FfxFgFrame& fr) {
         f.logged = true;
         NXLOG_E(kTag, "FSR 3 frame generation: configure failed (%u)", r);
     }
+    *generating = gen && r == FFX_API_RETURN_OK;
     if (gen) {
+        if (fr.reset) f.reset_id.store(f.frame_id);
         ffxDispatchDescFrameGenerationPrepareCameraInfo cam = {};
         cam.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
         cam.cameraUp[1] = 1.0f;
@@ -563,6 +568,7 @@ bool ffx_fg_frame(VkCommandBuffer cb, const FfxFgFrame& fr) {
             f.logged = true;
             NXLOG_E(kTag, "FSR 3 frame generation: prepare failed (%u)", r);
         }
+        if (r != FFX_API_RETURN_OK) *generating = false;
     }
     dump_tick(f, fr.bb, f.format);
     ++f.frame_id;

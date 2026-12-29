@@ -30,8 +30,8 @@ struct FfxFgFrame {
     float frame_ms = 16.7f;
 };
 // Render thread, before the present (cb: the present's command buffer, recording): configure and, with inputs, the prepare dispatch.
-// False: FSR 3 frame generation is not running (no FFX swapchain).
-bool ffx_fg_frame(VkCommandBuffer cb, const FfxFgFrame& f);
+// False: FSR 3 frame generation is not running (no FFX swapchain). *generating: a frame is generated for this present.
+bool ffx_fg_frame(VkCommandBuffer cb, const FfxFgFrame& f, bool* generating);
 uint64_t ffx_fg_present_count();   // presents of the FFX swapchain so far (generated ones included)
 
 }  // namespace nxrt::extras

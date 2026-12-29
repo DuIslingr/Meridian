@@ -100,7 +100,7 @@ private:
     std::vector<Change> apply(const std::vector<Entry>& entries, LoadReport* report) const;
     bool read_changes();
     bool save(std::string* err);
-    void keep_previous() const;
+    bool keep_previous(std::string* err) const;
     void moved() { gen_.fetch_add(1, std::memory_order_acq_rel); }
 
     const Row* rows_;
@@ -118,6 +118,7 @@ private:
     std::filesystem::file_time_type seen_time_{};
     uintmax_t seen_size_ = 0;
     double next_poll_ = 0;
+    bool unsaved_ = false;          // the last write failed: a change to the same value tries again
     std::atomic<uint64_t> gen_{1};
     std::atomic<bool> ready_{false};
 };

@@ -276,8 +276,8 @@ Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in) {
     Pair& p = s.pair[s.cur];
     s.cur ^= 1u;
     const bool fresh = !p.depth.image || p.depth.extent.width != in.size.width || p.depth.extent.height != in.size.height;
+    if (fresh) p.init = false;   // before the images: one can be made and the other not
     if (!ensure(s, p.depth, in.size, VK_FORMAT_R32_SFLOAT, "framegen depth") || !ensure(s, p.motion, in.size, VK_FORMAT_R16G16_SFLOAT, "framegen motion")) return nullptr;
-    if (fresh) p.init = false;
     VkImageMemoryBarrier2 ib[2] = {};
     for (int i = 0; i < 2; ++i) {
         ib[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -317,6 +317,7 @@ void set_mode(State& s, bool on) {
         NXLOG_E(kTag, "slDLSSGSetOptions failed (%d): frame generation off", static_cast<int>(r));
         s.fg = false;
         s.on = false;
+        publish_hud_state(false, false);
         return;
     }
     if (on != s.on) NXLOG_I(kTag, "frame generation %s at frame %u", on ? "on" : "off", s.index);
@@ -523,12 +524,13 @@ void ffx_present_begin(State& s, VkCommandBuffer cb, VkExtent2D backbuffer, cons
     f.hudless = s.ffx_hudless;
     f.bb = backbuffer;
     std::copy(rect, rect + 4, f.rect);
-    if (!ffx_fg_frame(cb, f)) {
+    bool on = false;
+    if (!ffx_fg_frame(cb, f, &on)) {
         publish_hud_state(false, false);
         return;
     }
-    if (f.enable != s.on) NXLOG_I(kTag, "FSR 3 frame generation %s at frame %u", f.enable ? "on" : "off", s.index);
-    s.on = f.enable;
+    if (on != s.on) NXLOG_I(kTag, "FSR 3 frame generation %s at frame %u", on ? "on" : "off", s.index);
+    s.on = on;
     publish_hud_state(true, s.on);
 }
 }  // namespace

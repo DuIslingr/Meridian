@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +25,9 @@ constexpr Uint64 kFullscreenWaitMs = 2000;
 // All SDL state lives in this file. Everything runs on the thread that created the window.
 bool g_inited = false;
 bool g_quit = false;
+// The mouse as the last pump left it (pump_events, window thread), for the threads that only ask for it.
+std::atomic<uint32_t> g_mouse_buttons{0};
+std::atomic<int> g_mouse_x{0}, g_mouse_y{0};   // relative to the window
 SDL_Window* g_window = nullptr;
 char g_title[192] = {};   // the last title set on the window (window_title()); the overlay's title note reads it back
 
@@ -509,8 +513,7 @@ bool key_down(int vk) {
     const bool* keys = SDL_GetKeyboardState(nullptr);
     if (!keys) return false;
     if (vk == 0x01 || vk == 0x02) {   // VK_LBUTTON, VK_RBUTTON
-        float x = 0.f, y = 0.f;
-        return (SDL_GetMouseState(&x, &y) & (vk == 0x01 ? SDL_BUTTON_LMASK : SDL_BUTTON_RMASK)) != 0;
+        return (g_mouse_buttons.load(std::memory_order_relaxed) & (vk == 0x01 ? SDL_BUTTON_LMASK : SDL_BUTTON_RMASK)) != 0;
     }
     if (vk == 0x10) return keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];   // either side, as on Windows
     if (vk == 0x11) return keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL];
@@ -522,10 +525,8 @@ bool key_down(int vk) {
 
 bool cursor_client_pos(int* x, int* y) {
     if (!g_window) return false;
-    float mx = 0.f, my = 0.f;
-    SDL_GetMouseState(&mx, &my);   // already relative to the window
-    if (x) *x = static_cast<int>(mx);
-    if (y) *y = static_cast<int>(my);
+    if (x) *x = g_mouse_x.load(std::memory_order_relaxed);
+    if (y) *y = g_mouse_y.load(std::memory_order_relaxed);
     return true;
 }
 
@@ -709,6 +710,10 @@ int pump_events(bool wait, int timeout_ms) {
         translate(ev);
         have = SDL_PollEvent(&ev);
     }
+    float mx = 0.f, my = 0.f;
+    g_mouse_buttons.store(SDL_GetMouseState(&mx, &my), std::memory_order_relaxed);
+    g_mouse_x.store(static_cast<int>(mx), std::memory_order_relaxed);
+    g_mouse_y.store(static_cast<int>(my), std::memory_order_relaxed);
     return handled;
 }
 

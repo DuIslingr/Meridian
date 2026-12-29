@@ -44,12 +44,15 @@ struct Part {
     uint32_t order0 = 0, frame0 = 0;   // the same of the frame before: a look in the middle of a frame finds parts of both
 };
 
-// Whether a is drawn in front of b. False when no frame has both.
-inline bool in_front(const Part& a, const Part& b) {
+// Whether a is drawn in front of b (parts, entries or lists). False when no frame has both.
+template <class A, class B> bool in_front(const A& a, const B& b) {
     if (a.frame == b.frame) return a.order > b.order;
     if (a.frame0 && a.frame0 == b.frame) return a.order0 > b.order;
     if (b.frame0 && b.frame0 == a.frame) return a.order > b.order0;
     return false;
+}
+template <class A, class B> void take_order(A& to, const B& from) {
+    to.order = from.order; to.frame = from.frame; to.order0 = from.order0; to.frame0 = from.frame0;
 }
 
 struct Entry {
@@ -57,7 +60,7 @@ struct Entry {
     uint64_t row = 0;           // the entry under the pointer
     uint64_t selected_row = 0;  // the entry the game has selected in that group
     Box box, selected_box;
-    uint32_t order = 0;
+    uint32_t order = 0, frame = 0, order0 = 0, frame0 = 0;   // as in Part
     bool covered = false;       // something that fills the picture is drawn in front of it
     bool found() const { return row != 0; }
     bool selected() const { return row && row == selected_row; }
@@ -74,7 +77,7 @@ struct Arrows {
 struct List {
     uint64_t group = 0, row = 0;   // row: the entry under the pointer
     Box box;                       // all entries
-    uint32_t order = 0;
+    uint32_t order = 0, frame = 0, order0 = 0, frame0 = 0;   // as in Part
     bool covered = false;
     bool found() const { return group != 0; }
 };
@@ -144,7 +147,7 @@ public:
                 two |= apart(box_[v[0]], box_[i]);
                 sel |= p_[i].selected;
                 l.box.add(box_[i]);
-                l.order = std::max(l.order, p_[i].order);
+                if (i == v[0] || in_front(p_[i], l)) take_order(l, p_[i]);
             }
             if (!two || sel) continue;
             l.group = p_[g].id;
@@ -221,11 +224,11 @@ public:
             if (is_arrows(e.group)) return;
             auto& [l, first] = all[e.group];
             if (!l.found()) first = e.box;
+            if (!l.found() || in_front(e, l)) take_order(l, e);
             l.group = e.group;
             l.box.add(e.box);
-            l.order = std::max(l.order, e.order);
             l.covered = e.covered;
-            if (apart(first, e.box) && (!best.found() || l.order >= best.order || l.group == best.group)) best = l;
+            if (apart(first, e.box) && (!best.found() || !in_front(best, l) || l.group == best.group)) best = l;
         });
         if (best.found()) best = all[best.group].first;
         return best;
@@ -239,7 +242,7 @@ public:
                 const Box& b = box_[i];
                 if (!b.holds(x, y)) continue;
                 const float dx = (x - b.cx()) / b.w(), dy = (y - b.cy()) / b.h(), d = dx * dx + dy * dy;
-                if (best.found() && (best.group == idle_[k].group ? d >= best_d : idle_[k].order <= best.order)) continue;
+                if (best.found() && (best.group == idle_[k].group ? d >= best_d : !in_front(idle_[k], best))) continue;
                 best = idle_[k];
                 best.row = p_[i].id;
                 best_d = d;
@@ -350,7 +353,7 @@ private:
     Entry make(int g, int row, int sel) const {
         Entry e;
         e.group = p_[g].id; e.row = p_[row].id; e.selected_row = p_[sel].id;
-        e.box = box_[row]; e.selected_box = box_[sel]; e.order = p_[row].order;
+        e.box = box_[row]; e.selected_box = box_[sel]; take_order(e, p_[row]);
         e.covered = covered_[row] && covered_[sel];
         return e;
     }
@@ -375,7 +378,7 @@ template <class Skip> Entry find_entry(const PartTree& tree, float x, float y, S
         const float dx = (x - e.box.cx()) / e.box.w(), dy = (y - e.box.cy()) / e.box.h();
         const float d = dx * dx + dy * dy;
         const bool same = best.found() && best.group == e.group;
-        const bool better = !best.found() ? true : same ? (d < best_d - 1e-6f || (best.row == e.row && travel(e) < travel(best))) : e.order > best.order;
+        const bool better = !best.found() ? true : same ? (d < best_d - 1e-6f || (best.row == e.row && travel(e) < travel(best))) : in_front(e, best);
         if (better) { best = e; best_d = d; }
     });
     return best;
@@ -571,8 +574,8 @@ private:
         return true;
     }
     void reset() { armed_ = pending_ = cross_ = held_a_ = false; hold_dx_ = 0; hold_buttons_ = 0; b_until_ = 0; stay_group_ = 0; left_ = right_ = true; a_until_ = 0; state_ = Rest::Idle; live_group_ = 0; }
-    // What a confirm opens is not steered by a mouse that rests: armed again with its next move.
-    void confirm(uint64_t ms) { held_a_ = left_; a_until_ = ms + kTapMs; live_group_ = 0; armed_ = false; }
+    // What a confirm opens is not steered by a mouse that rests: armed again with its next move. An entry clicked before is forgotten.
+    void confirm(uint64_t ms) { held_a_ = left_; a_until_ = ms + kTapMs; live_group_ = 0; armed_ = pending_ = false; state_ = Rest::Idle; }
     // An entry was clicked: for a moment pointing at the others of its list does nothing, the click may be opening something.
     void settle(const Entry& e, const List& list, uint64_t ms) {
         stay_group_ = e.group;

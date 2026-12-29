@@ -52,17 +52,17 @@ struct LowLatency::Impl {
     std::atomic<uint64_t> last_present_ns{0};  // when the last present started: the in-flight wait is skipped while nothing is being presented
     uint64_t present_id = 0;                  // id of the present in progress (render thread)
     uint64_t present_sim = 0;                 // simulation id shown by the present in progress (0: none)
-    uint64_t last_present_id = 0;
+    uint64_t last_present_id = 0;             // guarded by mu
     bool submit_marked = false;               // RENDERSUBMIT_START was set for the frame in progress
 
     // measurement
     std::atomic<uint64_t> input_ns_for[64] = {};   // id % 64 -> time of INPUT_SAMPLE
     std::atomic<uint64_t> frames{0};
-    double sleep_ms_avg = 0, in2present_ema = 0, in2gpu_ema = 0, sim2present_ema = 0;
+    std::atomic<double> sleep_ms_avg{0}, in2present_ema{0}, in2gpu_ema{0}, sim2present_ema{0};   // read by stats() on another thread
     std::atomic<uint64_t> reports{0};
     uint64_t last_report_us = 0, last_log_ns = 0;
     uint64_t report_seen_id = 0;
-    bool have_ema = false, have_gpu_ema = false;
+    std::atomic<bool> have_ema{false}, have_gpu_ema{false};
 
     void set_mode_locked() {
         if (!swapchain) return;
@@ -291,7 +291,12 @@ void LowLatency::wait_in_flight() {
 void LowLatency::sim_begin() {
     if (!impl_->running()) return;
     Impl& s = *impl_;
-    const uint64_t id = s.sim_id.fetch_add(1) + 1;
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        id = next_sim_id(s.sim_id.load(), s.last_present_id, s.pending.size());
+        s.sim_id.store(id);
+    }
     const uint64_t t0 = FrameLimiter::now_ns();
     if (s.ab_period_s > 0 && t0 >= s.ab_next_ns) {       // A/B test mode: flip the mode, forget the averages
         std::lock_guard<std::mutex> ql(s.dev->queue_mutex());
@@ -394,21 +399,21 @@ void LowLatency::submit_begin() {
 uint64_t LowLatency::present_begin() {
     if (!impl_->running()) return 0;
     Impl& s = *impl_;
-    uint64_t sim = 0;                            // the simulation id this present shows; 0 = a present with no simulation behind it (menus, loading)
+    uint64_t sim = 0, id = 0;                    // sim: the simulation id this present shows; 0 = a present with no simulation behind it (menus, loading)
     {
         std::lock_guard<std::mutex> lk(s.mu);
         if (!s.pending.empty()) {
             sim = s.pending.front();
             s.pending.pop_front();
         }
+        // The id for VkPresentIdKHR and the Reflex markers must increase; the probe marks use the simulation id (or 0), so a present without a
+        // simulation does not shift every later frame's id.
+        id = std::max(sim, s.last_present_id + 1);
+        s.last_present_id = id;
     }
     s.cv.notify_all();
-    // The id for VkPresentIdKHR and the Reflex markers must increase; the probe marks use the simulation id (or 0), so a present without a
-    // simulation does not shift every later frame's id.
-    const uint64_t id = std::max(sim, s.last_present_id + 1);
     s.present_id = id;
     s.present_sim = sim;
-    s.last_present_id = id;
     s.last_present_ns.store(FrameLimiter::now_ns(), std::memory_order_relaxed);
     ft::mark("lat.present", static_cast<uint32_t>(sim));
     s.marker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, id);
@@ -426,7 +431,7 @@ void LowLatency::present_end() {
     const uint64_t id = s.present_id;
     s.marker(VK_LATENCY_MARKER_PRESENT_END_NV, id);
     ft::mark("lat.present_end", static_cast<uint32_t>(s.present_sim));
-    const uint64_t in_ns = s.input_ns_for[id % 64].load(std::memory_order_relaxed);
+    const uint64_t in_ns = s.present_sim ? s.input_ns_for[s.present_sim % 64].load(std::memory_order_relaxed) : 0;
     if (in_ns) {
         const double d = ms_since(in_ns);
         if (d >= 0 && d < 2000) {
@@ -439,7 +444,7 @@ void LowLatency::present_end() {
         if (n - s.last_log_ns > 1000000000ull) {
             s.last_log_ns = n;
             NXLOG_I(kTag, "%s: state %s since %.1f s: input->present %.2f ms, sleep %.2f ms, input->gpu end %.2f ms, sim->present %.2f ms (%llu driver reports)", backend_name(),
-                    s.live_on ? "on" : "off", s.ab_since_ns ? static_cast<double>(n - s.ab_since_ns) * 1e-9 : 0.0, s.in2present_ema, s.sleep_ms_avg, s.in2gpu_ema, s.sim2present_ema,
+                    s.live_on ? "on" : "off", s.ab_since_ns ? static_cast<double>(n - s.ab_since_ns) * 1e-9 : 0.0, s.in2present_ema.load(), s.sleep_ms_avg.load(), s.in2gpu_ema.load(), s.sim2present_ema.load(),
                     static_cast<unsigned long long>(s.reports.load()));
         }
     }

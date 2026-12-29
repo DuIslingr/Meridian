@@ -2,12 +2,9 @@
 // What a game adds to the settings menu (nxrt/game.h Info::play_defaults): its factory settings and its own rows. Public, because a game's
 // source is compiled on the player's machine against runtime/include alone.
 #pragma once
+#include "nxrt/play_vocabulary.h"
 
 namespace nxrt::play {
-
-struct GameDefaultAddition;   // src/gfx/play/play_types.h
-struct GameDefaultChange;
-struct GameVocabulary;
 
 // A live boolean nxrt.ini toggle contributed by the title layer to the F1 Gameplay / Extras tab.
 struct GameToggle {
@@ -69,8 +66,8 @@ struct GameDefaults {
     int defaults_rev = 0;                            // the [meta] defaults_rev this build writes; bump it together with a new addition
     const GameDefaultAddition* additions = nullptr;
     unsigned addition_count = 0;
-    const GameVocabulary* vocabulary = nullptr;      // the names of the action and context slots (below)
-    const struct GameDefaultChange* changes = nullptr;
+    const GameVocabulary* vocabulary = nullptr;      // the names of the action and context slots (nxrt/play_vocabulary.h)
+    const GameDefaultChange* changes = nullptr;
     unsigned change_count = 0;
     const GameToggle* toggles = nullptr;             // title-registered live toggles for F1 Gameplay / Extras tab
     unsigned toggle_count = 0;

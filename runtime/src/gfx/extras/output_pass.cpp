@@ -195,10 +195,10 @@ VkPipeline OutputPass::encode_pipeline(VkFormat fmt) {
     return p;
 }
 
-void OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, const EncodeInput& in, const OutputParams& p,
+bool OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, const EncodeInput& in, const OutputParams& p,
                         int mode) {
     VkPipeline pipe = encode_pipeline(dst_format);
-    if (!pipe) return;
+    if (!pipe) return false;
     const int32_t* crop_in = in.crop;
     const bool keep_aspect = p.keep_aspect;
     const float* pic = p.picture ? p.pic : nullptr;
@@ -297,6 +297,7 @@ void OutputPass::encode(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_f
     vkCmdPushConstants(cb, enc_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRendering(cb);
+    return true;
 }
 
 int OutputPass::record(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_format, VkExtent2D dst_extent, const OutputParams& p) {
@@ -339,16 +340,14 @@ int OutputPass::record(VkCommandBuffer cb, VkImageView dst_view, VkFormat dst_fo
             in.upscaled = true;
             in.scn[2] = static_cast<float>(cw / sw);
             in.scn[3] = static_cast<float>(ch / sh);
-            encode(cb, dst_view, dst_format, dst_extent, in, p, mode);
-            return mode;
+            return encode(cb, dst_view, dst_format, dst_extent, in, p, mode) ? mode : -1;
         }
     }
     EncodeInput in;
     in.view = p.src;
     in.extent = p.src_extent;
     in.crop = p.crop;
-    encode(cb, dst_view, dst_format, dst_extent, in, p, mode);
-    return mode;
+    return encode(cb, dst_view, dst_format, dst_extent, in, p, mode) ? mode : -1;
 }
 
 }  // namespace nxrt::extras

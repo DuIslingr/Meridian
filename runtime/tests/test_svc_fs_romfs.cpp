@@ -877,6 +877,19 @@ NXTEST(romfs_mods_with_names_in_another_case) {
     CHECK(nxrt::host_path_any_case(t.root / "ROMFS" / "none") == t.root / "ROMFS" / "none");
 }
 
+#ifndef _WIN32
+// Two folders whose names differ only in case (a mod unpacked over another): the file is found whichever has it.
+NXTEST(host_path_any_case_looks_in_every_folder_of_the_name) {
+    TempTree t;
+    std::error_code ec;
+    for (const char* dir : {"Model", "model", "MODEL"}) std::filesystem::create_directories(t.root / dir, ec);
+    { std::ofstream(t.root / "Model" / "a.dat", std::ios::binary) << "a"; }
+    { std::ofstream(t.root / "model" / "b.dat", std::ios::binary) << "b"; }
+    { std::ofstream(t.root / "MODEL" / "c.dat", std::ios::binary) << "c"; }
+    for (const char* name : {"A.dat", "B.dat", "C.dat"}) CHECK(std::filesystem::exists(nxrt::host_path_any_case(t.root / "mODEL" / name), ec));
+}
+#endif
+
 NXTEST(romfs_mods_m4_option_layers_and_pending_rebuild) {
     TempTree t;
     const auto rom = t.root / "romfs";

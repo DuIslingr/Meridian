@@ -33,8 +33,8 @@ namespace nxrt::host {
 namespace {
 bool down(int vk) { return (::GetAsyncKeyState(vk) & 0x8000) != 0; }
 // A hotkey is polled now and then, so a quick tap can fall between two polls. The low bit is set when the key went down since the previous call and
-// is cleared by it, which catches that tap.
-bool tapped(int vk) { return (::GetAsyncKeyState(vk) & 0x0001) != 0; }
+// is cleared by it, which catches that tap. Both bits from one call: a second call would find the low one cleared by the first.
+bool hit(int vk) { return (::GetAsyncKeyState(vk) & 0x8001) != 0; }
 }  // namespace
 
 void LiveInput::poll(hid::InputSnapshot& out) {
@@ -156,7 +156,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         // and the capture is one slot, so at 60 fps only every tenth frame of a burst survives; raw frames come out in order
         // and consecutive, which is what a flicker that alternates per frame needs.
         static const bool shot_raw = std::getenv("NXRT_SHOT_RAW") != nullptr;
-        const bool f12 = down(VK_F12) || tapped(VK_F12);
+        const bool f12 = hit(VK_F12);
         if (f12 && !f12_was_down) {
             f12_left = shot_burst;
             shot_raw_have = false;
@@ -182,7 +182,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             if (--f12_left == 0) NXLOG_I("input", "F12: %u screenshots written", shots);
         }
         // F9 or Ctrl+F11: trace the next presented frame (plain F11 is fullscreen toggle in play mode).
-        const bool trace_key = (down(VK_F9) || tapped(VK_F9)) || (down(VK_CONTROL) && (down(VK_F11) || tapped(VK_F11)));
+        const bool trace_key = hit(VK_F9) || (down(VK_CONTROL) && hit(VK_F11));
         if (trace_key && !f11_was_down) {
             static const int trace_span = [] {
                 const char* s = std::getenv("NXRT_TRACE_SPAN");

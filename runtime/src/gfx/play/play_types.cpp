@@ -30,11 +30,11 @@ std::string upper(std::string s) {
     return s;
 }
 
-// Names compare without case, and '-' counts as '_' ("double-tap", "dpad-up").
+// Names compare without case, and '-' and ' ' count as '_' ("double-tap", "dpad up").
 std::string name_key(const std::string& s) {
     std::string r = lower(trim(s));
     for (char& c : r) {
-        if (c == '-') c = '_';
+        if (c == '-' || c == ' ') c = '_';
     }
     return r;
 }

@@ -10,11 +10,13 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 #include "nxrt/log.h"
@@ -61,6 +63,12 @@ std::vector<std::string> split(const std::string& s, char sep) {
 
 }  // namespace
 
+static bool is_number(const std::string& s) {
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    return !s.empty() && *end == 0 && std::isfinite(v);
+}
+
 bool SelfTest::parse(const std::string& script, std::string* err) {
     steps_.clear();
     next_ = 0;
@@ -76,6 +84,13 @@ bool SelfTest::parse(const std::string& script, std::string* err) {
         for (const char* v : kVerbs) known |= s.verb == v;
         if (!known) {
             if (err) *err = "unknown selftest step '" + tok + "'";
+            return false;
+        }
+        // a number that does not parse would read as 0, and an expectation against 0 can pass
+        static const char* kNumbers[] = {"wait", "cap", "measure", "expect_fps", "expect_late", "expect_cap"};
+        const bool number = std::any_of(std::begin(kNumbers), std::end(kNumbers), [&](const char* v) { return s.verb == v; });
+        if ((number && !is_number(s.a)) || (s.verb == "expect_fps" && !is_number(s.b))) {
+            if (err) *err = "bad number in selftest step '" + tok + "'";
             return false;
         }
         steps_.push_back(s);
@@ -142,7 +157,7 @@ void SelfTest::tick(gfx::Renderer* renderer, FrameLimiter* limiter, SelfTestHost
         e.quit.timestamp = SDL_GetTicksNS();
         SDL_PushEvent(&e);
         wait_ = 600;     // the pump turns it into the process exit; if that does not happen the script goes on and fails below
-        if (next_ >= steps_.size()) steps_.push_back({"fail_close", "", ""});
+        steps_.insert(steps_.begin() + static_cast<ptrdiff_t>(next_), {"fail_close", "", ""});   // `s` is gone after this
     } else if (s.verb == "fail_close") {
         fail("the window close did not end the process");
     } else if (s.verb == "cap") {

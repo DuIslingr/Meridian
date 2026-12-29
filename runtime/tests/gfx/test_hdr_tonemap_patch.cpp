@@ -93,7 +93,44 @@ bool shader_present() {
     return fs::is_regular_file(kTonemapPath, ec);
 }
 
+// A made-up module with the pieces the patch looks for (no game data), in one function or with the curve in a function of its own.
+std::vector<uint32_t> made_up(bool curve_apart) {
+    std::vector<uint32_t> w = {0x07230203u, 0x00010300u, 0, 60, 0};
+    auto op = [&](uint32_t code, std::vector<uint32_t> a) { w.push_back((static_cast<uint32_t>(a.size() + 1) << 16) | code); w.insert(w.end(), a.begin(), a.end()); };
+    const uint32_t half = 0x3f000000u, one = 0x3f800000u;
+    op(17, {1});                                                                // OpCapability Shader
+    op(11, {1, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0});                      // OpExtInstImport "GLSL.std.450"
+    op(14, {0, 1});                                                             // OpMemoryModel Logical GLSL450
+    op(15, {4, 20, 0x6e69616du, 0, 14});                                        // OpEntryPoint Fragment %20 "main" %14
+    op(16, {20, 7});                                                            // OpExecutionMode OriginUpperLeft
+    op(71, {14, 30, 0}); op(71, {9, 34, 0}); op(71, {9, 33, 0});                // Location, DescriptorSet, Binding
+    op(19, {2}); op(33, {3, 2}); op(22, {4, 32}); op(23, {5, 4, 3}); op(23, {12, 4, 4});   // void, void(), float, vec3, vec4
+    op(25, {6, 4, 2, 0, 0, 0, 1, 0}); op(27, {7, 6}); op(32, {8, 0, 7}); op(59, {8, 9, 0});   // the 3D texture
+    op(43, {4, 10, one}); op(43, {4, 11, half}); op(44, {5, 15, 10, 10, 10});
+    op(32, {13, 3, 5}); op(59, {13, 14, 3});                                    // the output
+    auto curve = [&] {
+        for (uint32_t c = 0; c < 3; ++c) op(133, {4, 30 + c, 11, 11});          // y
+        for (uint32_t c = 0; c < 3; ++c) op(12, {4, 33 + c, 1, 50, 30 + c, 11, 11});   // Fma(y, s, b)
+        op(80, {5, 36, 33, 34, 35}); op(61, {7, 37, 9}); op(87, {12, 38, 37, 36});
+    };
+    if (curve_apart) { op(54, {2, 50, 0, 3}); op(248, {51}); curve(); op(253, {}); op(56, {}); }
+    op(54, {2, 20, 0, 3}); op(248, {21});
+    if (!curve_apart) curve();
+    op(61, {7, 39, 9}); op(87, {12, 40, 39, 15}); op(79, {5, 41, 40, 40, 0, 1, 2}); op(62, {14, 41});
+    op(253, {}); op(56, {});
+    return w;
+}
+
 }  // namespace
+
+NXTEST(made_up_shader_is_patched_only_when_the_curve_is_known_at_the_store) {
+    std::vector<uint32_t> out;
+    const std::vector<uint32_t> in = made_up(false);
+    REQUIRE(census(in).ok);
+    CHECK(hdr::spirv_hdr_tonemap(in, out));
+    CHECK_EQ(census(out).fmax, 3u);
+    CHECK(!hdr::spirv_hdr_tonemap(made_up(true), out));   // the store would use values of another function
+}
 
 // ---- case 1: the real shader is patched into a well-formed module ------------------------------------------------------------------------
 

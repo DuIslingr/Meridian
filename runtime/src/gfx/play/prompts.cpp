@@ -62,13 +62,14 @@ bool IconPack::load_memory(std::vector<uint8_t> bytes) {
     data_.clear();
     index_.clear();
     err_.clear();
+    w_ = h_ = 0;
     if (bytes.size() < 24 || std::memcmp(bytes.data(), "MPIP", 4) != 0) { err_ = "not an icon pack (bad magic)"; return false; }
     if (get_u32(bytes.data() + 4) != 1) { err_ = "unsupported icon pack version"; return false; }
     const uint32_t count = get_u32(bytes.data() + 8);
-    w_ = get_u32(bytes.data() + 12);
-    h_ = get_u32(bytes.data() + 16);
-    const uint64_t px = static_cast<uint64_t>(w_) * h_ * 4;
-    if (w_ == 0 || h_ == 0 || w_ > 256 || h_ > 256) { err_ = "bad icon size"; return false; }
+    const uint32_t w = get_u32(bytes.data() + 12), h = get_u32(bytes.data() + 16);
+    const uint64_t px = static_cast<uint64_t>(w) * h * 4;
+    std::vector<Entry> index;   // taken over only when every entry is good: find() reads through it
+    if (w == 0 || h == 0 || w > 256 || h > 256) { err_ = "bad icon size"; return false; }
     if (24 + static_cast<uint64_t>(count) * 48 > bytes.size()) { err_ = "directory is cut off"; return false; }
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* e = bytes.data() + 24 + static_cast<size_t>(i) * 48;
@@ -77,10 +78,13 @@ bool IconPack::load_memory(std::vector<uint8_t> bytes) {
         en.off = get_u32(e + 40);
         const uint32_t size = get_u32(e + 44);
         if (size != px || static_cast<uint64_t>(en.off) + size > bytes.size()) { err_ = "entry '" + en.name + "' is out of range"; return false; }
-        index_.push_back(std::move(en));
+        index.push_back(std::move(en));
     }
-    std::sort(index_.begin(), index_.end(), [](const Entry& a, const Entry& b) { return a.name < b.name; });
+    std::sort(index.begin(), index.end(), [](const Entry& a, const Entry& b) { return a.name < b.name; });
+    index_ = std::move(index);
     data_ = std::move(bytes);
+    w_ = w;
+    h_ = h;
     return true;
 }
 

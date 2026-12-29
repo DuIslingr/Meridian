@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
         auto arg = [&](const char* name) { return !std::strcmp(argv[i], name) && i + 1 < argc; };
         if (!std::strcmp(argv[i], "--headless")) d.headless = true;
         else if (arg("--frames")) d.frames = static_cast<uint32_t>(std::atoi(argv[++i]));
-        else if (arg("--fps")) { ++i; if (!std::strcmp(argv[i], "vrr")) want_vrr_cap = true; else d.target_fps = std::atof(argv[i]); }
+        else if (arg("--fps")) { ++i; want_vrr_cap = !std::strcmp(argv[i], "vrr"); if (!want_vrr_cap) d.target_fps = std::atof(argv[i]); }
         else if (arg("--present-mode")) { if (!nxrt::gfx::parse_present_mode(argv[++i], &d.present_mode)) { std::fprintf(stderr, "bad present mode\n"); return 2; } }
         else if (arg("--size")) { unsigned w = 0, h = 0; if (std::sscanf(argv[++i], "%ux%u", &w, &h) == 2) { d.width = w; d.height = h; } }
         else if (arg("--screenshot")) d.screenshot_path = argv[++i];

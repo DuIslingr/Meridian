@@ -252,7 +252,8 @@ void present_on_render_thread(Window* w, int index, bool again) {
             prm.pic[1] = pic.saturation;
             prm.pic[2] = pic.black;
             prm.pic[3] = pic.gamma;
-            op->record(fi.cmd, to, rend->format(), fi.extent, prm);
+            if (op->record(fi.cmd, to, rend->format(), fi.extent, prm) < 0 && !hs.scene_hdr && hs.output == extras::OutputKind::Sdr8)
+                pp->record(fi.cmd, to, fi.extent, from, VkExtent2D{e.width, e.height}, crop, keep_aspect());   // plain rather than nothing
         } else {
             pp->record(fi.cmd, to, fi.extent, from, VkExtent2D{e.width, e.height}, crop, keep_aspect());
         }

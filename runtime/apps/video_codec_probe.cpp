@@ -128,17 +128,19 @@ bool parse(Webm& m, size_t max_frames) {
         uint64_t id, size;
         if (!vint(b, o, id, true) || !vint(b, o, size, false)) break;
         const size_t body = o;
+        const bool whole = size <= b.size() - body;   // only the start of a large file is read: its last element can be cut off
         switch (id) {
         case 0x18538067: case 0x1F43B675: case 0x1654AE6B: case 0xE0: case 0xA0:   // Segment, Cluster, Tracks, Video, BlockGroup: enter
             continue;
         case 0xAE:   // TrackEntry: enter, the track is taken at its end (below) - entries are small, so parse its children here
         {
+            if (!whole) { o = b.size(); continue; }
             cur_track = 0; cur_codec.clear(); cur_w = cur_h = 0; cur_config.clear();
             const size_t end = body + size;
             size_t q = body;
             while (q < end) {
                 uint64_t cid, cs;
-                if (!vint(b, q, cid, true) || !vint(b, q, cs, false)) break;
+                if (!vint(b, q, cid, true) || !vint(b, q, cs, false) || q > end || cs > end - q) break;
                 const size_t cbody = q;
                 if (cid == 0xD7) cur_track = uint_be(&b[q], cs);
                 else if (cid == 0x86) cur_codec.assign(reinterpret_cast<const char*>(&b[q]), cs);
@@ -147,7 +149,7 @@ bool parse(Webm& m, size_t max_frames) {
                     size_t vq = cbody, vend = cbody + cs;
                     while (vq < vend) {
                         uint64_t vid, vs;
-                        if (!vint(b, vq, vid, true) || !vint(b, vq, vs, false)) break;
+                        if (!vint(b, vq, vid, true) || !vint(b, vq, vs, false) || vq > vend || vs > vend - vq) break;
                         if (vid == 0xB0) cur_w = static_cast<uint32_t>(uint_be(&b[vq], vs));
                         else if (vid == 0xBA) cur_h = static_cast<uint32_t>(uint_be(&b[vq], vs));
                         vq += vs;
@@ -155,17 +157,18 @@ bool parse(Webm& m, size_t max_frames) {
                 }
                 q = cbody + cs;
             }
-            if (!m.video_track && (cur_codec.rfind("V_VP", 0) == 0 || cur_codec == "V_AV1")) {
+            if (!m.video_track && (cur_codec == "V_VP9" || cur_codec == "V_AV1")) {
                 m.video_track = cur_track; m.codec = cur_codec; m.w = cur_w; m.h = cur_h; m.config = cur_config;
             }
             o = end;
             continue;
         }
-        case 0xE7: cluster_ms = static_cast<int64_t>(uint_be(&b[body], size)); break;   // Cluster Timecode (ms at the default scale)
+        case 0xE7: if (whole) cluster_ms = static_cast<int64_t>(uint_be(&b[body], size)); break;   // Cluster Timecode (ms at the default scale)
         case 0xA3: case 0xA1: {   // SimpleBlock, Block
+            if (!whole) { o = b.size(); continue; }
             size_t q = body;
             uint64_t track;
-            if (!vint(b, q, track, false)) return false;
+            if (!vint(b, q, track, false) || q + 3 > body + size) return false;
             const int16_t rel = static_cast<int16_t>((b[q] << 8) | b[q + 1]);
             const uint8_t flags = b[q + 2];
             q += 3;
@@ -224,7 +227,8 @@ bool write_png(const std::string& path, const std::vector<uint8_t>& rgb, uint32_
     chunk(out, "IEND", {});
     std::ofstream f(path, std::ios::binary);
     f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
-    return static_cast<bool>(f);
+    f.close();
+    return !f.fail();
 }
 uint8_t clamp8(int v) { return static_cast<uint8_t>(v < 0 ? 0 : v > 255 ? 255 : v); }
 
@@ -249,11 +253,10 @@ int main(int argc, char** argv) {
         m.bytes.resize(n);
         f.read(reinterpret_cast<char*>(m.bytes.data()), static_cast<std::streamsize>(n));
     }
-    if (!parse(m, want + 16)) { std::fprintf(stderr, "no VP8/VP9/AV1 video track found\n"); return 5; }
+    if (!parse(m, want + 16)) { std::fprintf(stderr, "no VP9/AV1 video track found\n"); return 5; }
     std::printf("%s: track %llu %s %ux%u, %zu packets read, %zu bytes of codec configuration\n", argv[1], (unsigned long long)m.video_track,
                 m.codec.c_str(), m.w, m.h, m.video.size(), m.config.size());
     const bool av1 = m.codec == "V_AV1";
-    if (!av1 && m.codec != "V_VP9") { std::fprintf(stderr, "only VP9 and AV1 are driven here\n"); return 5; }
     if (!m.w || !m.h) { std::fprintf(stderr, "the track has no pixel size\n"); return 5; }
 
     // the player's setup: a preference for the size, one image pool per output buffer, the decoder, the buffers registered
@@ -295,7 +298,7 @@ int main(int argc, char** argv) {
 
     // pitch-linear NV12 destination with the stride a 256-byte aligned surface would have
     const uint32_t w = m.w, h = m.h, stride = (w + 255) & ~255u;
-    std::vector<uint8_t> ybuf(size_t(stride) * h), uvbuf(size_t(stride) * (h / 2));
+    std::vector<uint8_t> ybuf(size_t(stride) * h), uvbuf(size_t(stride) * ((h + 1) / 2));
     size_t got = 0;
     bool written = false;
     for (size_t k = 0; k < m.video.size() && !written; k++) {

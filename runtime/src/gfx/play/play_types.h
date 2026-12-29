@@ -8,10 +8,11 @@
 //   context  where the player is: in play, in the alternate body (the morph ball), on the map, in a menu, inspecting (the scan visor).
 //            `all` is a layer under every context.
 // The action and context slots are generic; the registered game names them and gives their factory outputs and the launcher's labels
-// (GameVocabulary below; Metroid Prime Remastered: games/mpr/mpr_vocabulary.cpp). Without a game the slots keep generic names.
+// (GameVocabulary, nxrt/play_vocabulary.h; Metroid Prime Remastered: games/mpr/mpr_vocabulary.cpp). Without a game the slots keep generic names.
 //   trigger  how an input turns into an action: press (while held), tap (a short pulse after a quick release), hold (after a delay,
 //            while held), toggle (each press flips it), doubletap (a second quick press, while held).
 // A binding says "in this context, this input drives this action with this trigger".
+// The slots and the tables a game fills in (Ctx, Act, GameVocabulary, GameDefaultAddition ...) are in nxrt/play_vocabulary.h.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -26,9 +27,6 @@
 namespace nxrt::play {
 
 // ---- contexts ----------------------------------------------------------------------------------------------------------------
-// Play: the game in play. Alt: in play in the alternate body (a second control scheme). Inspect: in play with an inspect mode on.
-enum class Ctx : uint8_t { All = 0, Play, Alt, Map, Menu, Inspect, kCount };
-constexpr int kCtxCount = static_cast<int>(Ctx::kCount);
 const char* ctx_name(Ctx c);                           // the game's names (mpr: "all" "gameplay" "morph" "map" "menu" "scan"); generic: "all" "play" "alt" "map" "menu" "inspect"
 bool parse_ctx(const std::string& s, Ctx* out);        // case-insensitive
 inline bool ctx_in_play(Ctx c) { return c == Ctx::Play || c == Ctx::Alt || c == Ctx::Inspect; }
@@ -39,31 +37,6 @@ const char* trig_name(Trig t);                         // "press" "tap" "hold" "
 bool parse_trig(const std::string& s, Trig* out);      // case-insensitive; also accepts "double_tap"
 
 // ---- actions -----------------------------------------------------------------------------------------------------------------
-enum class Act : uint8_t {
-    None = 0,
-    // left stick
-    MoveForward, MoveBack, MoveLeft, MoveRight,
-    // right stick (keyboard look; the mouse does not use these)
-    LookUp, LookDown, LookLeft, LookRight,
-    // game actions (mpr: fire, lock on, missile, jump, morph ball, free look, map, pause, confirm, back)
-    Primary, Target, Secondary, Jump, AltForm, LookHold, Map, Pause, Confirm, Back,
-    DpadUp, DpadDown, DpadLeft, DpadRight,
-    SetA1, SetA2, SetA3, SetA4,            // select one of four in the cycled set (mpr: the beams power, wave, ice, plasma)
-    SetB1, SetB2, SetB3, SetB4,            // select one of four in a second set (mpr: the visors combat, scan, thermal, x-ray)
-    SetANext, SetAPrev,                    // cycle set A (the mouse wheel)
-    // raw Switch buttons, for anything the table above does not cover
-    BtnA, BtnB, BtnX, BtnY, BtnL, BtnR, BtnZL, BtnZR, BtnPlus, BtnMinus, BtnLStick, BtnRStick,
-    // a game-side switch with no Switch output (pkp: the Joy-Con 2 mouse mode, toggled by each activation)
-    MouseMode,
-    kCount
-};
-constexpr int kActCount = static_cast<int>(Act::kCount);
-
-struct ActInfo {
-    Act act;
-    const char* name;           // the name used in the settings file: "move_forward" "btn_zl"; the game's for its slots (mpr: "fire" "beam_1")
-    const char* default_out;    // the default [switch] entry in output syntax (see parse_output): "ZR", "X+UP", "LS_UP" ... "" = none
-};
 const ActInfo& act_info(Act a);                         // the registered game's row (GameVocabulary::acts), else the generic one
 bool parse_act(const std::string& name, Act* out);     // case-insensitive, '-' and '_' equal
 
@@ -314,48 +287,8 @@ struct Settings {
 Settings default_settings();
 const char* default_settings_text();
 
-// A factory binding that a later revision of the defaults added: a controls.ini that has [bindings.*] sections and a defaults_rev below
-// `rev` gets it (only where the input is still unbound in that context, so the user's own choice wins).
-struct GameDefaultAddition {
-    int rev;
-    Ctx ctx;
-    const char* input;
-    Act act;
-};
-// A factory setting that a later revision changed: a controls.ini below `rev` that still has the old factory value `from` takes `to` once
-// (a value the player picked themselves stays).
-struct GameDefaultChange {
-    int rev;
-    const char* section;   // "aim"
-    const char* key;       // "lock_mode"
-    const char* from;
-    const char* to;
-};
-struct GameVocabulary;
 const GameDefaults* game_defaults();                 // the registered game's, or nullptr
 
-// The game's words for the generic slots (Info::play_defaults->vocabulary). Every part is optional: a null table keeps the generic names.
-struct GameActLabel {
-    Act act;
-    const char* label;          // the launcher's row label (UTF-8): "Fire", "Power beam"
-    const char* group;          // the launcher's group (UTF-8): "Combat", "Beams"
-};
-struct GameVocabulary {
-    const ActInfo* acts = nullptr;                   // kActCount rows in enum order: the file names and factory outputs of every action
-    const char* const* ctx_names = nullptr;          // kCtxCount names in enum order
-    const GameActLabel* labels = nullptr;            // the launcher's Keyboard rows, in display order
-    unsigned label_count = 0;
-    // settings-file keys and launcher labels of the alternate-body and cycle settings (nullptr: the generic key)
-    const char* key_alt_yaw = nullptr;               // [mouse] (mpr: "morph_yaw"; generic "alt_yaw")
-    const char* key_alt_pitch = nullptr;             // [mouse] (mpr: "morph_pitch"; generic "alt_pitch")
-    const char* key_wheel_cycles = nullptr;          // [mouse] (mpr: "wheel_beams"; generic "wheel_cycles")
-    const char* key_alt_orbit = nullptr;             // [pad]   (mpr: "ball_orbit"; generic "alt_orbit")
-    const char* key_alt_camera = nullptr;            // [mouse] on/off (mpr: "ball_camera"; generic "alt_camera")
-    const char* key_alt_sens = nullptr;              // [mouse] one sensitivity for both directions, Source scale (mpr: "ball_sensitivity"; generic "alt_sensitivity")
-    const char* label_alt_camera = nullptr;          // launcher slider (mpr: "Morph ball camera")
-    const char* label_wheel_cycles = nullptr;        // launcher check box (mpr: "Mouse wheel changes the beam")
-    const char* label_alt_camera_on = nullptr;       // launcher check box (mpr: "Mouse and right stick turn the morph ball camera")
-};
 const GameVocabulary* game_vocabulary();             // the registered game's, or nullptr
 // The settings-file keys of the alternate-body and cycle settings: the game's, else the generic ones.
 const char* key_alt_yaw();

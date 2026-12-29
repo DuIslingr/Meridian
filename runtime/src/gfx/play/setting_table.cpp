@@ -290,6 +290,7 @@ bool Table::read_changes() {
         seen_time_ = {};
         seen_size_ = 0;
     }
+    unsaved_ = false;   // the file is what is in force
     if (now == changes_) return false;
     changes_ = std::move(now);
     return true;
@@ -312,6 +313,7 @@ bool Table::poll(double now_s) {
 }
 
 bool Table::save(std::string* err) {
+    unsaved_ = true;   // until it is written
     std::string s = note_;
     size_t shown = 0;
     for (size_t g = 0; g < group_count_; ++g) {
@@ -345,14 +347,16 @@ bool Table::save(std::string* err) {
     seen_time_ = fs::last_write_time(p, ec);
     seen_size_ = fs::file_size(p, ec);
     error_.clear();
+    unsaved_ = false;
     return true;
 }
 
 // What is in use now goes to previous.txt before all of it is replaced.
-void Table::keep_previous() const {
+bool Table::keep_previous(std::string* err) const {
     std::error_code ec;
-    if (std::any_of(changes_.begin(), changes_.end(), [](const Change& c) { return c.on; }))
-        fs::copy_file(folder_ / kChanges, folder_ / "previous.txt", fs::copy_options::overwrite_existing, ec);
+    if (std::none_of(changes_.begin(), changes_.end(), [](const Change& c) { return c.on; }) || !fs::exists(folder_ / kChanges, ec)) return true;
+    fs::copy_file(folder_ / kChanges, folder_ / "previous.txt", fs::copy_options::overwrite_existing, ec);
+    return !ec || fail(err, "previous.txt cannot be written: " + ec.message());
 }
 
 bool Table::set(size_t i, const Value& v, std::string* err) {
@@ -366,21 +370,21 @@ bool Table::set(size_t i, const Value& v, std::string* err) {
         if (r.kind == Kind::Switch || r.kind == Kind::Whole) x = std::round(x);
         c.v[static_cast<size_t>(k)] = std::clamp(x, r.lo, r.hi) + 0.0f;   // never -0
     }
-    if (changes_[i] == c) return true;
+    if (changes_[i] == c && !unsaved_) return true;
     changes_[i] = c;
     moved();
     return save(err);
 }
 bool Table::reset(size_t i, std::string* err) {
     std::lock_guard lk(mu_);
-    if (!changes_[i].on) return true;
+    if (!changes_[i].on && !unsaved_) return true;
     changes_[i] = {};
     moved();
     return save(err);
 }
 bool Table::reset_all(std::string* err) {
     std::lock_guard lk(mu_);
-    keep_previous();
+    if (!keep_previous(err)) return false;
     changes_.assign(count_, {});
     moved();
     return save(err);
@@ -409,7 +413,7 @@ bool Table::load(const std::string& file, LoadReport* report, std::string* err) 
     *report = {};
     std::vector<Change> now = apply(entries, report);
     if (entries.empty() || report->unknown == static_cast<int>(entries.size())) return fail(err, "there are no settings of this game in it");
-    keep_previous();
+    if (!keep_previous(err)) return false;
     changes_ = std::move(now);
     moved();
     return save(err);

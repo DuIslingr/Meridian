@@ -385,6 +385,10 @@ bool App::store_and_save(bool quiet) {
         std::filesystem::path bak = path;
         bak += L".bak";
         std::filesystem::copy_file(path, bak, std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) {   // without the copy the player's file would be lost
+            if (!quiet) message(hwnd_, L"The settings were not saved: controls.ini could not be copied to controls.ini.bak first.", MB_OK | MB_ICONWARNING);
+            return false;
+        }
     }
     std::string err;
     if (!save_settings(narrow(path.wstring()), cur_, &err)) {
@@ -437,13 +441,19 @@ void App::choose_folder() {
         if (SUCCEEDED(dlg->GetResult(&item))) {
             PWSTR path = nullptr;
             if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                if (dirty_) store_and_save(true);   // the changes belong to the folder they were made in
+                if (dirty_ && !store_and_save(false)) {   // the changes belong to the folder they were made in: stay there when they cannot be saved
+                    CoTaskMemFree(path);
+                    item->Release();
+                    dlg->Release();
+                    return;
+                }
                 load_game_dir(path);
                 if (!game_dir_pinned_) {
                     LauncherConfig cfg;
                     cfg.game_dir = game_dir_;
                     std::wstring err;
-                    save_launcher_config(launcher_config_path(), cfg, &err);
+                    if (!save_launcher_config(launcher_config_path(), cfg, &err))
+                        message(hwnd_, L"The chosen folder could not be remembered for the next start:\n\n" + err, MB_OK | MB_ICONWARNING);
                 }
                 CoTaskMemFree(path);
             }

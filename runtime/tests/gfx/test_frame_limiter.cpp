@@ -13,10 +13,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <thread>
 #include <vector>
 
 #include "nxrt/frame_limiter.h"
+#include "nxrt/lowlat.h"
 
 NXTEST_GROUP(gfx_limiter)
 
@@ -268,4 +270,29 @@ NXTEST(nohook_still_paces_at_target_rate) {
     // 6 starts at 10 ms period span 5 intervals (50 ms); the bound is 4 periods minus 2 ms = 38 ms.
     std::printf("    6 begin_frame_nohook calls at 100 fps: first to last start %.3f ms\n", ns_to_ms(static_cast<double>(last - first)));
     CHECK_MSG(last - first >= 38000000ull, "begin_frame_nohook did not pace: 6 starts at 100 fps spanned less than 38 ms");
+}
+
+// The low latency frame ids (lowlat.h): every frame is simulated once, `depth` frames later presented; a present without a simulation takes
+// an id of its own. A frame must be presented under the id it was simulated with, else the driver sees two half frames.
+NXTEST(low_latency_ids_match_again_after_a_present_without_a_simulation) {
+    for (const size_t depth : {size_t(0), size_t(1), size_t(2)}) {
+        uint64_t sim = 0, present = 0;
+        std::deque<uint64_t> pending;
+        int off = 0;
+        for (int frame = 0; frame < 40; ++frame) {
+            const uint64_t before = sim;
+            sim = nxrt::extras::next_sim_id(sim, present, pending.size());
+            CHECK(sim > before);
+            if (frame < 10) CHECK_EQ(sim, before + 1);   // nothing skipped while every present has its frame
+            pending.push_back(sim);
+            while (pending.size() > depth) {
+                const uint64_t id = std::max(pending.front(), present + 1);
+                if (frame > 20) off += id != pending.front();
+                pending.pop_front();
+                present = id;
+            }
+            if (frame == 15) present += 3;               // three presents of a menu
+        }
+        CHECK_EQ(off, 0);
+    }
 }

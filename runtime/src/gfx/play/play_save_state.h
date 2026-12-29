@@ -11,15 +11,15 @@ struct SaveState {
     enum class Phase { Clean, Dirty, Saving, Failed };
     Phase phase = Phase::Clean;
     bool saved_once = false;      // a save finished since the menu was first opened
-    uint64_t wait_from = 0;       // the host's save counter when the save was asked for
+    uint64_t wait_from = 0;       // the save is done when the host's counter is above this
     std::string error;            // Failed: why
 
     void changed() { phase = Phase::Dirty; }
     void reverted() { phase = Phase::Clean; saved_once = false; }
     void asked(uint64_t host_saves) { phase = Phase::Saving; wait_from = host_saves; }
-    // Every frame: `host_saves` counts the finished writes, `host_error` is the last one's error ("" when it was written).
+    // Every frame: `host_saves` is the number of the last finished write (an earlier request's does not count), `host_error` is the last one's error ("" when it was written).
     void poll(uint64_t host_saves, const std::string& host_error) {
-        if (phase != Phase::Saving || host_saves == wait_from) return;
+        if (phase != Phase::Saving || host_saves <= wait_from) return;
         error = host_error;
         phase = host_error.empty() ? Phase::Clean : Phase::Failed;
         if (host_error.empty()) saved_once = true;

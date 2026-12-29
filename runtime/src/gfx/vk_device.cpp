@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 
@@ -1138,9 +1139,11 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpi.queueFamilyIndex = queue_family_;
-    if (vkCreateCommandPool(device_, &cpi, nullptr, &impl_->once_pool) == VK_SUCCESS) vk_gauge_command_pools().add(1);
+    if (vkCreateCommandPool(device_, &cpi, nullptr, &impl_->once_pool) != VK_SUCCESS) return fail("vkCreateCommandPool failed");
+    vk_gauge_command_pools().add(1);
     VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (vkCreateFence(device_, &fci, nullptr, &impl_->once_fence) == VK_SUCCESS) vk_gauge_fences().add(1);
+    if (vkCreateFence(device_, &fci, nullptr, &impl_->once_fence) != VK_SUCCESS) return fail("vkCreateFence failed");
+    vk_gauge_fences().add(1);
 
     NXLOG_I(kTag, "device ready: %s, queue family %u, validation %s, %s", props_.deviceName, queue_family_, validation_ ? "on" : "off",
             headless ? "headless" : "window surface");
@@ -1269,6 +1272,7 @@ bool image_trace_enabled() {
 }
 
 void image_trace_note(VkImage image, const char* name, VkFormat format, VkExtent3D extent, bool alive) {
+    if (!image_trace_enabled()) return;   // an entry for every image ever made, without a lock
     const uint64_t h = reinterpret_cast<uint64_t>(image);
     if (!h) return;
     ImageTrace& e = g_image_trace[h];
@@ -1520,9 +1524,17 @@ bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
     vk_gauge_command_buffers().add(1);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
-    fn(cmd);
-    vkEndCommandBuffer(cmd);
+    VkResult rr = vkBeginCommandBuffer(cmd, &bi);
+    if (rr == VK_SUCCESS) {
+        fn(cmd);
+        rr = vkEndCommandBuffer(cmd);
+    }
+    if (rr != VK_SUCCESS) {
+        note_device_lost(rr, "Device::submit_once(recording)");
+        vkFreeCommandBuffers(device_, impl_->once_pool, 1, &cmd);
+        vk_gauge_command_buffers().sub(1);
+        return false;
+    }
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
@@ -1538,6 +1550,10 @@ bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
             const VkResult wr = vkWaitForFences(device_, 1, &impl_->once_fence, VK_TRUE, 2000000000ull);
             if (wr == VK_SUCCESS) break;
             if (wr == VK_TIMEOUT && !device_lost()) continue;
+            if (out_of_memory(wr) && !device_lost()) {   // the wait failed, not the work: it still uses the command buffer and the fence
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
             note_device_lost(wr, "Device::submit_once(vkWaitForFences)");
             ok = false;
             break;

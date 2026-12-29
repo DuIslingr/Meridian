@@ -204,6 +204,7 @@ struct NgxRuntimeState {
     NVSDK_NGX_Parameter* cap_params = nullptr;
     NVSDK_NGX_Parameter* eval_params = nullptr;
     NgxFeatureSlot slots[6] = {};   // indexed by NVSDK_NGX_PerfQuality_Value (0..5)
+    const NgxFeatureSlot* last_slot = nullptr;   // the feature of the last evaluation: the others' histories are older
     bool failed = false;
 };
 
@@ -254,6 +255,7 @@ public:
         // for this frame without disabling DLSS permanently.
         if (f.render.width < slot.min_w || f.render.height < slot.min_h ||
             f.render.width > slot.max_w || f.render.height > slot.max_h) {
+            s.last_slot = nullptr;
             return false;
         }
 
@@ -276,7 +278,7 @@ public:
         ep.InJitterOffsetX = f.jitter_px[0];
         ep.InJitterOffsetY = f.jitter_px[1];
         ep.InRenderSubrectDimensions = {f.render.width, f.render.height};
-        ep.InReset = f.reset ? 1 : 0;
+        ep.InReset = f.reset || &slot != s.last_slot ? 1 : 0;   // back at a mode used before: its history would show as ghosts
         ep.InMVScaleX = f.mv_scale[0];
         ep.InMVScaleY = f.mv_scale[1];
         ep.InPreExposure = 1.0f;
@@ -289,6 +291,7 @@ public:
             s.failed = true;
             return false;
         }
+        s.last_slot = &slot;
         return true;
     }
 
@@ -472,7 +475,7 @@ void streamline_shutdown() {
         NVSDK_NGX_VULKAN_DestroyParameters(s.cap_params);
         s.cap_params = nullptr;
     }
-    if (s.started && s.vk_dev) {
+    if (s.vk_dev) {   // set by a successful Init, also when a later step failed
         NVSDK_NGX_VULKAN_Shutdown1(s.vk_dev);
         s.started = false;
         s.vk_dev = VK_NULL_HANDLE;
@@ -762,7 +765,7 @@ public:
         c.cameraFar = f.far_z;
         c.cameraFOV = f.fov_y;
         c.cameraAspectRatio = f.aspect;
-        c.depthInverted = sl::Boolean::eTrue;
+        c.depthInverted = f.depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         c.cameraMotionIncluded = sl::Boolean::eTrue;
         c.motionVectors3D = sl::Boolean::eFalse;
         c.reset = f.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;

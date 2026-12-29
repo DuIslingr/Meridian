@@ -32,7 +32,8 @@ const Bit kBits[] = {{"A", nxrt::hid::btn(nxrt::hid::kBtnA)},     {"B", nxrt::hi
                      {"L", nxrt::hid::btn(nxrt::hid::kBtnL)},     {"R", nxrt::hid::btn(nxrt::hid::kBtnR)},
                      {"ZL", nxrt::hid::btn(nxrt::hid::kBtnZL)},   {"ZR", nxrt::hid::btn(nxrt::hid::kBtnZR)},
                      {"DPD", nxrt::hid::btn(nxrt::hid::kBtnDown)}, {"DPU", nxrt::hid::btn(nxrt::hid::kBtnUp)},
-                     {"DPL", nxrt::hid::btn(nxrt::hid::kBtnLeft)}, {"DPR", nxrt::hid::btn(nxrt::hid::kBtnRight)}};
+                     {"DPL", nxrt::hid::btn(nxrt::hid::kBtnLeft)}, {"DPR", nxrt::hid::btn(nxrt::hid::kBtnRight)},
+                     {"LSTICK", nxrt::hid::btn(nxrt::hid::kBtnStickL)}, {"RSTICK", nxrt::hid::btn(nxrt::hid::kBtnStickR)}};
 struct Rec {
     std::mutex mu;
     FILE *f = nullptr;
@@ -70,9 +71,7 @@ void route_record(const nxrt::hid::InputSnapshot &s) {
         r.t0 = std::chrono::steady_clock::now();
         r.f = std::fopen(path, "wb");
         if (r.f) std::fprintf(r.f, "# nx route v1, recorded by NX_ROUTE_OUT; play it with NX_ROUTE\n");
-        r.btn = buttons;
-        r.lx = lx; r.ly = ly; r.rx = rx; r.ry = ry;
-        return;
+        // What is held already is written below, against the nothing-held state a replay starts from.
     }
     if (!r.f) return;
     const long long ms = route::ms_since(route::g_route_t0);

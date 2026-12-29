@@ -90,19 +90,19 @@ public:
         f.slider(
             L"Left dead zone", 0, 50, [](const Settings& s) { return position_of(s.pad.stick_deadzone, 0, 50); },
             [this](Settings& s, int v) {
-                if (v != deadzone_pos_) s.pad.stick_deadzone = v / 100.0;   // the slider does not show every digit: keep the file's value
+                s.pad.stick_deadzone = v == deadzone_pos_ ? deadzone_ : v / 100.0;   // the slider does not show every digit: keep the file's value
             },
             [](int v) { return std::to_wstring(v) + L"%"; });
         f.slider(
             L"Right dead zone", 0, 50, [](const Settings& s) { return position_of(s.pad.right_deadzone, 0, 50); },
             [this](Settings& s, int v) {
-                if (v != right_deadzone_pos_) s.pad.right_deadzone = v / 100.0;
+                s.pad.right_deadzone = v == right_deadzone_pos_ ? right_deadzone_ : v / 100.0;
             },
             [](int v) { return std::to_wstring(v) + L"%"; });
         f.slider(
             L"Trigger point", 5, 100, [](const Settings& s) { return position_of(s.pad.trigger_threshold, 5, 100); },
             [this](Settings& s, int v) {
-                if (v != trigger_pos_) s.pad.trigger_threshold = v / 100.0;
+                s.pad.trigger_threshold = v == trigger_pos_ ? trigger_ : v / 100.0;
             },
             [](int v) { return std::to_wstring(v) + L"%"; });
         f.checkbox(
@@ -111,7 +111,7 @@ public:
         f.slider(
             L"Look sensitivity", 25, 300, [](const Settings& s) { return position_of(s.pad.look_sens, 25, 300); },
             [this](Settings& s, int v) {
-                if (v != look_pos_) s.pad.look_sens = v / 100.0;
+                s.pad.look_sens = v == look_pos_ ? look_ : v / 100.0;
             },
             [](int v) { return std::to_wstring(v) + L"%"; });
         f.checkbox(L"Rumble", [](const Settings& s) { return s.pad.rumble; }, [](Settings& s, bool v) { s.pad.rumble = v; });
@@ -119,7 +119,7 @@ public:
         f.slider(
             L"Rumble strength", 0, 200, [](const Settings& s) { return position_of(s.pad.rumble_scale, 0, 200); },
             [this](Settings& s, int v) {
-                if (v != rumble_pos_) s.pad.rumble_scale = v / 100.0;
+                s.pad.rumble_scale = v == rumble_pos_ ? rumble_ : v / 100.0;
             },
             [](int v) { return std::to_wstring(v) + L"%"; });
         f.combo(
@@ -149,6 +149,11 @@ public:
         trigger_pos_ = position_of(s.pad.trigger_threshold, 5, 100);
         look_pos_ = position_of(s.pad.look_sens, 25, 300);
         rumble_pos_ = position_of(s.pad.rumble_scale, 0, 200);
+        deadzone_ = s.pad.stick_deadzone;
+        right_deadzone_ = s.pad.right_deadzone;
+        trigger_ = s.pad.trigger_threshold;
+        look_ = s.pad.look_sens;
+        rumble_ = s.pad.rumble_scale;
         for (int i = 0; i < kPadSrcCount; ++i) custom_[i] = s.pad.remap[i];
         Page::load(s);
     }
@@ -175,6 +180,7 @@ private:
     int trigger_pos_ = 35;
     int look_pos_ = 100;
     int rumble_pos_ = 100;
+    double deadzone_ = 0.10, right_deadzone_ = 0.10, trigger_ = 0.35, look_ = 1.0, rumble_ = 1.0;   // those values, with every digit
     uint64_t custom_[kPadSrcCount] = {};   // the value of each button when the page opened; written back while Custom is selected
     HWND combos_[kPadSrcCount] = {};
     int reset_id_ = 0;

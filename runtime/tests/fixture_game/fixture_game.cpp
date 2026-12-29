@@ -11,6 +11,8 @@
 #include "nxrt/play_defaults.h"
 const nxrt::play::GamePlay& fixture_play();
 const nxrt::play::GameDefaults& fixture_play_defaults();   // fixture_play.cpp
+// A port has only runtime/include: the types of its table must be complete with this header alone.
+static_assert(sizeof(nxrt::play::GameDefaultAddition) && sizeof(nxrt::play::GameDefaultChange) && sizeof(nxrt::play::GameVocabulary));
 #endif
 
 namespace {

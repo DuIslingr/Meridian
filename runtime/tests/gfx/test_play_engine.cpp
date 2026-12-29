@@ -400,6 +400,23 @@ NXTEST(set_settings_keeps_unrelated_held_key_when_bindings_shift) {
     e.key(SDL_SCANCODE_W, false, ms(1300));
 }
 
+NXTEST(set_settings_leaves_a_toggle_that_is_on_alone) {
+    Engine e(settings_from("[bindings.all]\nSpace = jump toggle\nMouse1 = fire\n"));
+    to_gameplay(e);
+    e.key(SDL_SCANCODE_SPACE, true, ms(1100));
+    e.key(SDL_SCANCODE_SPACE, false, ms(1200));
+    CHECK(has(e.output(ms(1250)), hid::kBtnB));
+    e.set_settings(settings_from("[bindings.all]\nQ = lock_on\nSpace = jump toggle\nMouse1 = fire\n"), ms(1300));
+    CHECK(has(e.output(ms(1350)), hid::kBtnB));
+    e.key(SDL_SCANCODE_SPACE, true, ms(1400));    // and it still goes off with the next press
+    e.key(SDL_SCANCODE_SPACE, false, ms(1500));
+    CHECK(!has(e.output(ms(1550)), hid::kBtnB));
+    e.key(SDL_SCANCODE_SPACE, true, ms(1600));
+    e.key(SDL_SCANCODE_SPACE, false, ms(1700));
+    e.set_settings(settings_from("[bindings.all]\nMouse1 = fire\n"), ms(1800));   // the binding is gone, and what it held
+    CHECK(!has(e.output(ms(1850)), hid::kBtnB));
+}
+
 NXTEST(activations_count_edges) {
     Engine e(settings_from("[bindings.all]\nMouse1 = fire\nF = missile tap\n"));
     to_gameplay(e);

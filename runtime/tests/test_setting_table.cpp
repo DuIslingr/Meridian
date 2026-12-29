@@ -162,6 +162,41 @@ NXTEST(changes_are_kept_and_undone) {
     CHECK_EQ(rep.changed, 4);
 }
 
+NXTEST(a_failed_write_is_tried_again_with_the_same_value) {
+    Folder d;
+    Table t = make();
+    t.start(kGame, d.p);
+    fs::create_directories(d.p / "changes.tmp");       // in the way of the file that is written first
+    CHECK(!t.set(1, {2.5f}));
+    CHECK(!t.set(1, {2.5f}));                           // still not on disk
+    std::error_code ec;
+    fs::remove(d.p / "changes.tmp", ec);
+    CHECK(t.set(1, {2.5f}));
+    CHECK(d.get("changes.txt").find("float = 2.5 ") != std::string::npos);
+}
+
+NXTEST(nothing_is_replaced_when_previous_txt_cannot_be_written) {
+    Folder d;
+    Table t = make();
+    t.start(kGame, d.p);
+    CHECK(t.set(1, {2.5f}));
+    d.put("other.txt", "tonescale float = 3\n");
+    fs::create_directories(d.p / "previous.txt");
+    std::string err;
+    CHECK(!t.reset_all(&err));
+    CHECK(err.find("previous.txt") != std::string::npos);
+    CHECK(t.change(1).on && t.change(1).v[0] == 2.5f);
+    LoadReport rep;
+    CHECK(!t.load("other.txt", &rep, &err));
+    CHECK(t.change(1).v[0] == 2.5f);
+    std::error_code ec;
+    fs::remove(d.p / "previous.txt", ec);
+    CHECK(t.load("other.txt", &rep, &err));
+    CHECK(t.change(1).v[0] == 3.0f);
+    CHECK(t.reset_all(&err));
+    CHECK_EQ(t.change_count(), 0);
+}
+
 NXTEST(loads_only_what_differs) {
     Folder d;
     d.put("all.json", "{\"tonemap\": 1, \"tonescale\": 3, \"itemOutlineColor\": [1, 0.5, 0], \"0x30ec7f91\": 7, \"red_sclX\": 1280, \"dof\": 0}");

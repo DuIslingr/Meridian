@@ -49,7 +49,7 @@ struct SelfTestHost {
 class SelfTest {
 public:
     bool parse(const std::string& script, std::string* err);
-    bool active() const { return !steps_.empty() && next_ < steps_.size(); }
+    bool active() const { return measuring_ || next_ < steps_.size(); }   // a measure at the end still logs its result
     // One call per frame boundary. Returns false when the script has ended the process (it does not return in that case).
     void tick(gfx::Renderer* renderer, FrameLimiter* limiter, SelfTestHost* host);
 

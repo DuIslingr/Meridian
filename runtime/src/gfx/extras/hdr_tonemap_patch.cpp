@@ -88,10 +88,12 @@ bool spirv_hdr_tonemap(const std::vector<uint32_t>& in, std::vector<uint32_t>& o
     const Inst* cc = get(s3[0].coord);
     if (!cc || cc->op != kOpCompositeConstruct || cc->len != 6) return false;
     uint32_t y[3];
+    size_t fma_pos[3];
     for (int c = 0; c < 3; ++c) {
         const Inst* f = get(in[cc->pos + 3 + c]);
         if (!f || f->op != kOpExtInst || in[f->pos + 3] != glsl || in[f->pos + 4] != kGlslFma || f->len != 8) return false;
         y[c] = in[f->pos + 5];
+        fma_pos[c] = f->pos;
     }
 
     // the graded colour: Shuffle(sample B) -> vec3 -> Store
@@ -105,6 +107,14 @@ bool spirv_hdr_tonemap(const std::vector<uint32_t>& in, std::vector<uint32_t>& o
     for (size_t k = 0; k < insts.size(); ++k)
         if (insts[k].op == kOpStore && insts[k].pos > shuf->pos && in[insts[k].pos + 2] == v3_id) { store = &insts[k]; break; }
     if (!store) return false;
+    // the y values are used again at the store: they have to be known there, so the Fma before it and in the same function
+    const auto function_of = [&](size_t pos) {
+        size_t n = 0;
+        for (const Inst& i : insts) n += i.op == kOpFunction && i.pos <= pos;
+        return n;
+    };
+    for (const size_t p : fma_pos)
+        if (p > store->pos || function_of(p) != function_of(store->pos)) return false;
 
     // build the new module
     out.clear();

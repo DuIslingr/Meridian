@@ -267,6 +267,11 @@ NXTEST(pack_reader_finds_entries_and_rejects_bad_files) {
     CHECK(!bad.load_memory(v));
     CHECK(!bad.load_memory(std::vector<uint8_t>(10, 0)));
     CHECK(!bad.load_file("no/such/file.pak"));
+    v = make_pack({{"a", 1}, {"b", 2}});
+    v[24 + 48 + 44] ^= 1;                     // the second entry has a wrong size: the first is not kept without its pixels
+    CHECK(!bad.load_memory(v));
+    CHECK(bad.find("a") == nullptr);
+    CHECK_EQ(bad.size(), size_t(0));
 }
 
 NXTEST(the_shipped_pack_has_every_icon_every_style_can_ask_for) {

@@ -23,6 +23,7 @@
 #include <cwchar>
 #include <cwctype>
 
+#include <malloc.h>
 #include <sys/types.h>
 
 // MSVC calling-convention decorations that survive in vendored headers (the NVML/ADL typedefs in gfx/overlay.cpp);
@@ -611,6 +612,7 @@ void FlushInstructionCache(HANDLE proc, const void* addr, SIZE_T size);
 // size to be a multiple of the alignment, which matches how these buffers are sized (0x1000 bytes, 16-byte aligned).
 inline void* _aligned_malloc(SIZE_T size, SIZE_T alignment) {
     if (alignment == 0) alignment = 1;
+    if (size > static_cast<SIZE_T>(-1) - (alignment - 1)) return nullptr;
     SIZE_T aligned = (size + alignment - 1) & ~(alignment - 1);
     void* p = nullptr;
     if (posix_memalign(&p, alignment < sizeof(void*) ? sizeof(void*) : alignment, aligned ? aligned : alignment) != 0)
@@ -621,7 +623,8 @@ inline void _aligned_free(void* p) { free(p); }
 inline void* _aligned_realloc(void* p, SIZE_T size, SIZE_T alignment) {
     void* n = _aligned_malloc(size, alignment);
     if (!n || !p) return n;
-    memcpy(n, p, size);
+    const SIZE_T had = malloc_usable_size(p);
+    memcpy(n, p, size < had ? size : had);
     free(p);
     return n;
 }
