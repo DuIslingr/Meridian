@@ -278,6 +278,8 @@ NVNboolean nvnQueueInitialize(NVNqueue* queue, const NVNqueueBuilder* builder) {
     if (!queue) return 0;
     const QueueBuilderInfo info = builder ? decode(builder) : QueueBuilderInfo{};
     auto* q = new be::Queue();
+    static std::atomic<uint64_t> next_id{1};
+    q->id = next_id++;
     q->device = be::host_of<be::Device>(info.device);
     q->flags = info.flags;
     q->command_memory = info.command_memory;
@@ -288,8 +290,10 @@ NVNboolean nvnQueueInitialize(NVNqueue* queue, const NVNqueueBuilder* builder) {
 }
 
 void nvnQueueFinalize(NVNqueue* queue) {
-    if (!be::host_of<be::Queue>(queue)) return;
+    const be::Queue* q = be::host_of<be::Queue>(queue);
+    if (!q) return;
     be::gpu::finish();
+    be::gpu::queue_gone(q->id);
     be::unbind_guest(queue);
 }
 
@@ -339,7 +343,7 @@ void nvnQueueSubmitCommands(NVNqueue* queue, int count, const NVNcommandHandle* 
             else note_unknown_handle(handles[i], count);
         }
     }
-    const uint64_t serial = be::gpu::submit(lists);
+    const uint64_t serial = be::gpu::submit(lists, be::host_of<be::Queue>(queue)->id);
     be::host_of<be::Queue>(queue)->last_serial.store(serial);
     for (const auto& l : lists) arm_fences(*l, serial);
     t_gprof.submit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(GuestNvnProf::clk::now() - t0).count();

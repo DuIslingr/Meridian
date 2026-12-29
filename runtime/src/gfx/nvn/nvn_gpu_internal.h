@@ -441,7 +441,8 @@ TexStats tex_stats();
 // ---- replay (nvn_replay.cpp) ----------------------------------------------------------------------------------------------
 // Called by nvn_gpu.cpp inside a submission: begin_submit resets per-submit tracking, replay_lists interprets the lists in
 // order (state persists across lists and submissions), end_submit ends the open render pass and emits the closing barrier.
-void replay_begin_submit(Frame& f);
+void replay_begin_submit(Frame& f, uint64_t queue = 0);
+void replay_queue_gone(uint64_t queue);
 void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists);
 void replay_end_submit(Frame& f);
 void replay_abort_submit();     // after a recording threw (its command buffer is discarded)

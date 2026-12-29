@@ -361,6 +361,7 @@ struct Queue : Obj {
     Device* device = nullptr;
     int flags = 0;
     size_t command_memory = 0, compute_memory = 0, control_memory = 0;
+    uint64_t id = 0;                        // 1, 2, ...: the replay keeps one bound state per queue
     std::atomic<uint64_t> last_serial{0};   // the serial of this queue's last submission (NVN2 fence syncs)
 };
 

@@ -931,6 +931,18 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_gpl = has_dext(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_dext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                        add_ext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, &agpl);
     if (x_gpl) dev_exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+    // [nvn] wide_depth_range, for a game that sets depth ranges outside 0..1 (some with 16 and 24-bit depth do). Off by default: with the extension a
+    // depth beyond 0..1 stays as it is in a float target, where the console cuts it (depthClampZeroOne has no effect then).
+    features_.depth_range_unrestricted_known = has_dext(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+    features_.depth_range_unrestricted = features_.depth_range_unrestricted_known && nxrt::config_get_bool("nvn", "wide_depth_range", false);
+    if (features_.depth_range_unrestricted) dev_exts.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+    {   // cards before Vega: only wave64, and no conservative rasterization (as Ryujinx and Eden found; both leave the cube flag off there)
+        VkPhysicalDeviceVulkan13Properties p13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p13};
+        vkGetPhysicalDeviceProperties2(physical_, &p2);
+        features_.cube_arrays_break_mips = p2.properties.vendorID == 0x1002 && p13.minSubgroupSize == 64 &&
+                                           !has_dext(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+    }
     // display extras: HDR metadata and the latency extensions (low_latency2 needs present_id; neither is used unless the settings ask)
     const bool x_hdrmd = !headless && has_dext(VK_EXT_HDR_METADATA_EXTENSION_NAME);
     if (x_hdrmd) dev_exts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
@@ -1050,6 +1062,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.vertex_input_dynamic_state = x_vids && avids.vertexInputDynamicState;
     features_.dynamic_rendering_unused_attachments = x_drua && adrua.dynamicRenderingUnusedAttachments;
     features_.transform_feedback = x_tfb && atfb.transformFeedback;
+    features_.multi_draw_indirect = avail.features.multiDrawIndirect;
     features_.index_type_uint8 = x_u8 && au8.indexTypeUint8;
     if (features_.transform_feedback) {   // transformFeedbackQueries is a property: the primitive counters of indirect draws under feedback need it
         VkPhysicalDeviceTransformFeedbackPropertiesEXT tfp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT};

@@ -359,7 +359,8 @@ Shape shape_of(const Texture& t) {
     s.layers = std::max<uint32_t>(1, t.layers);
     // a square 2D array of 6n layers may be sampled as cubes (Fortune's Weave's environment compute shaders do): cube-compatible too
     s.cube = target_is_cube(b.target) ||
-             (b.target == NVN_TEXTURE_TARGET_2D_ARRAY && s.layers >= 6 && s.layers % 6 == 0 && s.base.width == s.base.height && b.samples <= 1);
+             (b.target == NVN_TEXTURE_TARGET_2D_ARRAY && s.layers >= 6 && s.layers % 6 == 0 && s.base.width == s.base.height && b.samples <= 1 &&
+              !(s.levels > 1 && device().features().cube_arrays_break_mips));
     if (target_is_multisample(b.target) || b.samples > 1) {
         s.samples = static_cast<uint32_t>(vk_sample_count(b.samples));
         s.levels = 1;

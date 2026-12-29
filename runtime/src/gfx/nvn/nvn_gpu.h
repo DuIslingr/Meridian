@@ -20,7 +20,10 @@ bool debug_labels();
 // ---- submission --------------------------------------------------------------------------------------------------------
 // Replays the lists on the render thread, in order, and returns when the commands are recorded into Vulkan (not when the GPU
 // has run them). Returns the serial of the submission: the GPU timeline value that is reached when it has completed.
-uint64_t submit(const std::vector<Ref<CmdList>>& lists);
+// `queue`: whose bound state the commands work on (Queue::id; every queue has its own, as on the console). 0: that of the submission before.
+uint64_t submit(const std::vector<Ref<CmdList>>& lists, uint64_t queue = 0);
+// The queue is finalized: its state goes (after its work, i.e. after finish()).
+void queue_gone(uint64_t queue);
 // Submits whatever is pending (nothing is pending in this design: submit() always submits) and returns the last serial.
 uint64_t flush();
 // Waits until every submission so far has completed on the GPU and its write-backs are visible to the CPU.

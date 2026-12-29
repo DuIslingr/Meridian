@@ -13,6 +13,7 @@ RESOURCES = {
     'add.comp': 'sb[c0+0xc4]=s1b0 sb[c0+0xc8]=s1b1',
     'image_load.frag': 'imgTexture2D[c2:72]=s3b0',
     'store.vert': 'sb[c0+0x44]=s1b0',
+    'base.vert': 'sb[c0+0x44]=s1b0',
     'image_store.frag': 'cb3=s0b22 imgTexture2D[c2:72]=s3b0',
 }
 

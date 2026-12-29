@@ -407,3 +407,46 @@ NXTEST(texture_without_memory_gets_its_image_later) {
     CHECK_EQ(wrong_texels(run(app, tex, 0, red), want), size_t(0));
     check_validation(app);
 }
+
+// A colour clear covers every slice of a volume target, whether the depth target beside it has one layer or not, and whichever channels it names.
+NXTEST(clears_reach_every_slice_of_a_volume) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    auto obj = std::make_unique<NVNtexture>();
+    std::memset(obj.get(), 0, sizeof(NVNtexture));
+    NVNtextureBuilder b;
+    api.nvnTextureBuilderSetDevice(&b, app.device.get());
+    api.nvnTextureBuilderSetDefaults(&b);
+    api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_3D);
+    api.nvnTextureBuilderSetSize3D(&b, kW, kH, 4);
+    api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+    const size_t off = app.pool_main->take(api.nvnTextureBuilderGetStorageSize(&b), api.nvnTextureBuilderGetStorageAlignment(&b));
+    api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), static_cast<ptrdiff_t>(off));
+    REQUIRE(api.nvnTextureInitialize(obj.get(), &b));
+    auto depth = app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH);
+    for (const bool with_depth : {true, false})
+        for (int slice = 0; slice < 4; ++slice) {
+            const App::Buf out = app.make_buffer(kW * kH * 4);
+            auto cb = app.make_cmdbuf();
+            NVNcommandBuffer* c = cb->obj.get();
+            api.nvnCommandBufferBeginRecording(c);
+            NVNtexture* targets[] = {obj.get()};
+            api.nvnCommandBufferSetRenderTargets(c, 1, targets, nullptr, with_depth ? depth->obj.get() : nullptr, nullptr);
+            api.nvnCommandBufferSetViewport(c, 0, 0, kW, kH);
+            api.nvnCommandBufferSetScissor(c, 0, 0, kW, kH);
+            api.nvnCommandBufferClearColor(c, 0, kRed, NVN_CLEAR_COLOR_MASK_RGBA);
+            api.nvnCommandBufferSetScissor(c, kPart.xoffset, kPart.yoffset, kPart.width, kPart.height);
+            api.nvnCommandBufferClearColor(c, 0, kBlue, NVN_CLEAR_COLOR_MASK_RGBA);
+            api.nvnCommandBufferClearColor(c, 0, kWhite, 0x2);
+            api.nvnCommandBufferBarrier(c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+            const NVNcopyRegion all{0, 0, slice, kW, kH, 1};
+            api.nvnCommandBufferCopyTextureToBuffer(c, obj.get(), nullptr, &all, out.address, NVN_COPY_FLAGS_NONE);
+            app.end_and_submit(*cb);
+            app.finish();
+            std::vector<uint32_t> px(kW * kH);
+            std::memcpy(px.data(), out.ptr, px.size() * 4);
+            CHECK_EQ(wrong_texels(px, [](int x, int y) { return inside(kPart, x, y) ? kBluePx | 0xff00u : kRedPx; }), size_t(0));
+        }
+    check_validation(app);
+}

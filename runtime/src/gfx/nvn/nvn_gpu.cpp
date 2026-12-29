@@ -441,7 +441,7 @@ bool create_slot(Slot& s) {
     if (vkAllocateCommandBuffers(d.device(), &ai, &s.cb) != VK_SUCCESS) return false;
     vk_gauge_command_buffers().add(1);
     const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     if (d.create_buffer(kSlotUploadBytes, usage, gfx::MemoryUse::Upload, &s.upload, "nvn upload") != VK_SUCCESS) return false;
     return true;
 }
@@ -762,7 +762,7 @@ UploadAlloc Frame::upload(VkDeviceSize size, VkDeviceSize align) {
         } else {
             g_staging_overflows.fetch_add(1, std::memory_order_relaxed);
             const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+                                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
             if (g->dev->create_buffer(kUploadBytes, usage, gfx::MemoryUse::Upload, &chunk, "nvn upload chunk") != VK_SUCCESS) {
                 NXLOG_E(kTag, "upload chunk of %llu bytes failed", static_cast<unsigned long long>(kUploadBytes));
                 return {};
@@ -1516,7 +1516,7 @@ bool async_submit() {
     return on;
 }
 
-uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
+uint64_t submit(const std::vector<Ref<CmdList>>& lists, uint64_t queue) {
     if (!g) return ++g_idle_serial;
     if (g->dev->device_lost()) return g->reserved.fetch_add(1) + 1;
     NXFT("submit");
@@ -1526,12 +1526,16 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     std::unique_lock<std::mutex> cap_lk(cap_order, std::defer_lock);
     std::shared_ptr<void> cap;
     if (mirror_capture_on()) { cap_lk.lock(); cap = mirror_capture_take(); }
-    return queue_submit([lists, cap](Frame& f) {
+    return queue_submit([lists, cap, queue](Frame& f) {
         mirror_capture_set(cap);
-        replay_begin_submit(f);
+        replay_begin_submit(f, queue);
         replay_lists(f, lists);
         replay_end_submit(f);
     }, !async_submit(), false);
+}
+
+void queue_gone(uint64_t queue) {
+    if (g) run_on_render_thread([queue] { replay_queue_gone(queue); });
 }
 
 uint64_t flush() { return g ? g->reserved.load() : g_idle_serial.load(); }
@@ -1632,7 +1636,14 @@ bool wait_serial(uint64_t serial, uint64_t timeout_ns) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = &g->timeline;
     wi.pValues = &serial;
-    const VkResult r = vkWaitSemaphores(g->dev->device(), &wi, timeout_ns);
+    // A second at a time: after a device loss that another thread met, a driver may never signal the semaphore.
+    VkResult r = VK_TIMEOUT;
+    for (uint64_t left = timeout_ns; r == VK_TIMEOUT && left;) {
+        const uint64_t slice = std::min<uint64_t>(left, 1000000000ull);
+        r = vkWaitSemaphores(g->dev->device(), &wi, slice);
+        if (left != UINT64_MAX) left -= slice;
+        if (r == VK_TIMEOUT && g->dev->device_lost()) return true;      // as at the top: nothing is waited for any more
+    }
     if (r == VK_ERROR_DEVICE_LOST) g->dev->note_device_lost(r, "nvn wait_serial(vkWaitSemaphores)");
     read_completed();
     const auto tw1 = std::chrono::steady_clock::now();

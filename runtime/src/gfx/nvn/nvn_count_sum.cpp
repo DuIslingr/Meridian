@@ -21,7 +21,7 @@ bool init() {
     if (g_tried) return g_pipe != VK_NULL_HANDLE;
     g_tried = true;
     const VkDevice d = vkdev();
-    if (device().create_buffer((kCountSumMax + 1) * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    if (device().create_buffer((kCountSumMax + 1 + kCountSumQueues) * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                gfx::MemoryUse::GpuOnly, &g_buf, "nvn sample count") != VK_SUCCESS)
         return false;
     const VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -73,6 +73,22 @@ bool count_sum_add(Frame& f, VkQueryPool pool, const std::vector<uint32_t>& quer
     vkCmdDispatch(f.cb, 1, 1, 1);
     memory_barrier(f.cb);
     return true;
+}
+
+void count_sum_swap(Frame& f, int out, int in) {
+    if (!g_buf || (out < 0 && in < 0)) return;
+    const auto place = [](int q) { return static_cast<VkDeviceSize>(kCountSumMax + 1 + static_cast<uint32_t>(q)) * 8; };
+    memory_barrier(f.cb);
+    if (out >= 0) {
+        const VkBufferCopy c = {0, place(out), 8};
+        vkCmdCopyBuffer(f.cb, g_buf.buffer, g_buf.buffer, 1, &c);
+        memory_barrier(f.cb);
+    }
+    if (in >= 0) {
+        const VkBufferCopy c = {place(in), 0, 8};
+        vkCmdCopyBuffer(f.cb, g_buf.buffer, g_buf.buffer, 1, &c);
+        memory_barrier(f.cb);
+    }
 }
 
 VkBuffer count_sum_buffer() { return g_buf.buffer; }

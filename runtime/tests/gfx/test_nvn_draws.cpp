@@ -5,6 +5,7 @@
 #include <cstring>
 #include <functional>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "nvn_app.h"
@@ -1029,4 +1030,250 @@ NXTEST(an_overwritten_object_names_nothing) {
     s.app.api.nvnProgramFinalize(&copy);                 // released the foreign pointer before
     for (unsigned char c : junk) CHECK_EQ(c, 0xdd);
     CHECK(nxrt::nvn::be::host_of<nxrt::nvn::be::Program>(p.get()) != nullptr);
+}
+
+// Every queue has its own bound state: what one binds, or leaves unbound, does not reach another's draws. A queue starts with every channel written.
+NXTEST(each_queue_has_its_own_state) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto second = std::make_unique<NVNqueue>();
+    std::memset(second.get(), 0, sizeof(NVNqueue));
+    NVNqueueBuilder qb;
+    api.nvnQueueBuilderSetDevice(&qb, s.app.device.get());
+    api.nvnQueueBuilderSetDefaults(&qb);
+    REQUIRE(api.nvnQueueInitialize(second.get(), &qb));
+    const auto submit = [&](NVNqueue* q) {
+        NVNcommandHandle h = api.nvnCommandBufferEndRecording(s.c);
+        api.nvnQueueSubmitCommands(q, 1, &h);
+        api.nvnQueueFinish(q);
+    };
+    auto a = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH), b = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    s.begin();
+    set_target(s.app, s.c, a->obj.get(), nullptr, kW, kH);
+    s.color(0, 1, 0, 1);
+    submit(s.app.queue.get());
+    std::vector<std::unique_ptr<App::CmdBuf>> held;
+    held.push_back(std::move(s.cb));
+    // the second one: no channel mask of its own, another target and colour, and in the end nothing is drawn any more
+    s.cb = s.app.make_cmdbuf();
+    s.c = s.cb->obj.get();
+    api.nvnCommandBufferBeginRecording(s.c);
+    api.nvnCommandBufferBindProgram(s.c, s.prog.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    NVNpolygonState ps;
+    api.nvnPolygonStateSetDefaults(&ps);
+    api.nvnPolygonStateSetCullFace(&ps, NVN_FACE_NONE);
+    api.nvnCommandBufferBindPolygonState(s.c, &ps);
+    set_target(s.app, s.c, b->obj.get(), nullptr, kW, kH);
+    s.color(0, 0, 1, 1);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    NVNchannelMaskState none;
+    api.nvnChannelMaskStateSetDefaults(&none);
+    api.nvnChannelMaskStateSetChannelMask(&none, 0, 0, 0, 0, 0);
+    api.nvnCommandBufferBindChannelMaskState(s.c, &none);
+    api.nvnCommandBufferSetRenderEnable(s.c, 0);
+    submit(second.get());
+    held.push_back(std::move(s.cb));
+    // the first one goes on where it was
+    s.cb = s.app.make_cmdbuf();
+    s.c = s.cb->obj.get();
+    api.nvnCommandBufferBeginRecording(s.c);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    CHECK_EQ(count_other(s.read(a->obj.get()), 0xff00ff00u), size_t(0));
+    held.push_back(std::move(s.cb));
+    api.nvnQueueFinalize(second.get());
+    s.begin();
+    CHECK_EQ(count_other(s.read(b->obj.get()), 0xffff0000u), size_t(0));
+    s.check_valid();
+}
+
+// gl_BaseVertex is 0 in a draw without indices, whatever its first vertex; draws of a multi-draw that the CPU converts keep their numbers.
+NXTEST(base_vertex_and_draw_number) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("base.vert", "flat_color.frag"));
+    if (!s.app.dev->features().shader_draw_parameters) { nxtest::skip("no shaderDrawParameters on this GPU"); return; }
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf out = s.app.make_buffer(4096), args = s.app.make_buffer(256), idx = s.app.make_buffer(64);
+    const auto run = [&](const std::function<void()>& draw) {
+        std::memset(out.ptr, 0xee, out.size);
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(0, 0, 0, 0);
+        api.nvnCommandBufferBindStorageBuffer(s.c, NVN_SHADER_STAGE_VERTEX, 0, out.address, out.size);
+        draw();
+        s.app.end_and_submit(*s.cb);
+        s.app.finish();
+    };
+    const auto check = [&](uint32_t vertex, uint32_t base, uint32_t draw_id, bool drawn = true) {
+        uint32_t w[4];
+        std::memcpy(w, out.ptr + vertex * 16, sizeof w);
+        if (!drawn) { CHECK_EQ(w[0], 0xeeeeeeeeu); return; }
+        CHECK_EQ(w[0], vertex);
+        CHECK_EQ(w[1], base);
+        CHECK_EQ(w[2], draw_id);
+    };
+    run([&] { api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 4, 3); });
+    check(3, 0, 0, false), check(4, 0, 0), check(6, 0, 0), check(7, 0, 0, false);
+    const uint32_t one[4] = {3, 1, 9, 0};
+    std::memcpy(args.ptr, one, sizeof one);
+    run([&] { api.nvnCommandBufferDrawArraysIndirect(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, args.address); });
+    check(8, 0, 0, false), check(9, 0, 0), check(11, 0, 0);
+    const uint16_t seq[4] = {0, 1, 2, 3};
+    std::memcpy(idx.ptr, seq, sizeof seq);
+    run([&] { api.nvnCommandBufferDrawElementsBaseVertex(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, idx.address, 5); });
+    check(5, 5, 0), check(7, 5, 0);
+    // three draws of a quad: the second has no instances
+    const uint32_t three[3][5] = {{4, 1, 0, 16, 0}, {4, 0, 0, 32, 0}, {4, 1, 0, 48, 0}}, count = 3;
+    std::memcpy(args.ptr, three, sizeof three);
+    std::memcpy(args.ptr + 128, &count, 4);
+    run([&] {
+        api.nvnCommandBufferMultiDrawElementsIndirectCount(s.c, NVN_DRAW_PRIMITIVE_QUADS, NVN_INDEX_TYPE_UNSIGNED_SHORT, idx.address, args.address, args.address + 128, 3, 20);
+    });
+    check(16, 16, 0), check(19, 16, 0), check(32, 0, 0, false), check(48, 48, 2), check(51, 48, 2);
+    s.check_valid();
+}
+
+// No instances: nothing is drawn and no primitive is counted.
+NXTEST(draws_without_instances) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf rep = s.app.make_buffer(64), idx = s.app.make_buffer(64);
+    const uint16_t seq[3] = {0, 1, 2};
+    std::memcpy(idx.ptr, seq, sizeof seq);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+    s.color(1, 1, 1, 1);
+    api.nvnCommandBufferResetCounter(s.c, NVN_COUNTER_TYPE_PRIMITIVES_GENERATED);
+    api.nvnCommandBufferDrawArraysInstanced(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3, 0, 0);
+    api.nvnCommandBufferDrawElementsInstanced(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 3, idx.address, 0, 0, 0);
+    api.nvnCommandBufferReportCounter(s.c, NVN_COUNTER_TYPE_PRIMITIVES_GENERATED, rep.address);
+    CHECK_EQ(count_other(s.read(t->obj.get()), 0u), size_t(0));
+    uint64_t n;
+    std::memcpy(&n, rep.ptr, 8);
+    CHECK_EQ(n, 0ull);
+    s.check_valid();
+}
+
+// An integer texture is never filtered, but the shader still gets the mip level it asks for.
+NXTEST(integer_textures_keep_their_mip_levels) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "lod.frag"));
+    auto& api = s.app.api;
+    auto src = s.app.make_texture_2d(NVN_FORMAT_R32UI, 8, 8, 0, 3);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_R32F, kW, kH);
+    REQUIRE(src && t);
+    const int smp = s.app.make_sampler([&](NVNsamplerBuilder& b) { api.nvnSamplerBuilderSetMinMagFilter(&b, NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR, NVN_MAG_FILTER_LINEAR); });
+    for (int level = 0; level < 3; ++level) {
+        s.begin();
+        for (int l = 0; l < 3; ++l) {
+            NVNtextureView v;
+            api.nvnTextureViewSetDefaults(&v);
+            api.nvnTextureViewSetLevels(&v, l, 1);
+            const float f = 1.0f + static_cast<float>(l);
+            uint32_t bits[4] = {};
+            std::memcpy(bits, &f, 4);
+            api.nvnCommandBufferClearTextureui(s.c, src->obj.get(), &v, nullptr, bits, NVN_CLEAR_COLOR_MASK_RGBA);
+        }
+        api.nvnCommandBufferBarrier(s.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(static_cast<float>(level), 0, 0, 0);
+        api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, s.app.texture_handle(src->id, smp));
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        float got;
+        std::memcpy(&got, s.read(t->obj.get()).data(), 4);
+        CHECK_EQ(got, 1.0f + static_cast<float>(level));
+    }
+    s.check_valid();
+}
+
+// Depth ranges as they are set: outside 0..1, and 0..0.
+NXTEST(depth_ranges_are_the_games) {
+    NEED_SYNTH();
+    Scene s;
+    nxrt::config_set("nvn", "wide_depth_range", "1");
+    const bool ok = s.init("screen.vert", "flat_color.frag");
+    nxrt::config_set("nvn", "wide_depth_range", "0");
+    REQUIRE(ok);
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH);
+    const bool wide = s.app.dev->features().depth_range_unrestricted;
+    for (const auto& [n, f, want] : {std::make_tuple(-0.5f, 1.0f, wide ? 0.25f : 0.5f), std::make_tuple(0.0f, 0.0f, 0.0f), std::make_tuple(0.0f, 1.0f, 0.5f)}) {
+        s.begin();
+        set_target(s.app, s.c, nullptr, t->obj.get(), kW, kH);
+        api.nvnCommandBufferClearDepthStencil(s.c, 0.375f, 1, 0, 0);
+        NVNdepthStencilState ds;
+        api.nvnDepthStencilStateSetDefaults(&ds);
+        api.nvnDepthStencilStateSetDepthTestEnable(&ds, 1);
+        api.nvnDepthStencilStateSetDepthWriteEnable(&ds, 1);
+        api.nvnDepthStencilStateSetDepthFunc(&ds, NVN_DEPTH_FUNC_ALWAYS);
+        api.nvnCommandBufferBindDepthStencilState(s.c, &ds);
+        api.nvnCommandBufferSetDepthRange(s.c, n, f);
+        s.color(0, 0, 0, 0);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const auto px = s.read(t->obj.get());
+        float got;
+        std::memcpy(&got, &px[4 * (kW * 5 + 7)], 4);
+        CHECK_MSG(got == want, "range " + std::to_string(n) + ".." + std::to_string(f) + ": " + std::to_string(got) + ", want " + std::to_string(want));
+    }
+    s.check_valid();
+}
+
+// A new sample mask alone is enough for the next draw.
+NXTEST(sample_mask_between_two_draws) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto ms = make_multisampled(s.app, 4);
+    REQUIRE(ms != nullptr);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    s.begin();
+    set_target(s.app, s.c, ms->obj.get(), nullptr, kW, kH);
+    NVNmultisampleState m;
+    api.nvnMultisampleStateSetDefaults(&m);
+    api.nvnMultisampleStateSetMultisampleEnable(&m, 1);
+    api.nvnMultisampleStateSetSamples(&m, 4);
+    api.nvnCommandBufferBindMultisampleState(s.c, &m);
+    api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+    s.color(1, 1, 1, 1);
+    api.nvnCommandBufferSetSampleMask(s.c, 0);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    api.nvnCommandBufferSetSampleMask(s.c, 0x3);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    api.nvnCommandBufferDownsample(s.c, ms->obj.get(), t->obj.get());
+    const int red = static_cast<int>(texel(s.read(t->obj.get()), kW / 2, kH / 2) & 0xff);
+    CHECK_MSG(std::abs(red - 0x80) <= 1, std::to_string(red) + ", want 128");
+    s.check_valid();
+}
+
+// A logic operation has no effect on float targets, and works on others.
+NXTEST(logic_operations_by_target) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    if (!s.app.dev->features().logic_op) { nxtest::skip("no logicOp on this GPU"); return; }
+    auto& api = s.app.api;
+    for (const bool is_float : {true, false}) {
+        auto t = s.app.make_texture_2d(is_float ? NVN_FORMAT_R32F : NVN_FORMAT_RGBA8, kW, kH);
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        const float white[4] = {1, 1, 1, 1};
+        api.nvnCommandBufferClearColor(s.c, 0, white, NVN_CLEAR_COLOR_MASK_RGBA);
+        NVNcolorState cs;
+        api.nvnColorStateSetDefaults(&cs);
+        api.nvnColorStateSetLogicOp(&cs, NVN_LOGIC_OP_XOR);
+        api.nvnCommandBufferBindColorState(s.c, &cs);
+        s.color(1, 0, 0, 0);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        CHECK_EQ(count_other(s.read(t->obj.get()), is_float ? 0x3f800000u : 0xffffff00u), size_t(0));
+    }
+    s.check_valid();
 }

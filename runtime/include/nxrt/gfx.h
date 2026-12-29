@@ -141,6 +141,10 @@ struct DeviceFeatures {
     bool full_screen_exclusive = false;       // VK_EXT_full_screen_exclusive (Windows): swapchains say exclusive mode is not allowed
     bool dynamic_rendering_unused_attachments = false;
     bool transform_feedback = false, transform_feedback_queries = false;   // VK_EXT_transform_feedback (the feedback queries: transformFeedbackQueries)
+    bool depth_range_unrestricted_known = false;   // the driver has it, enabled or not
+    bool depth_range_unrestricted = false;   // VK_EXT_depth_range_unrestricted: viewport depths outside 0..1
+    bool cube_arrays_break_mips = false;  // AMD cards before Vega: the small mip levels of a cube-compatible 2D array come out broken
+    bool multi_draw_indirect = false;     // more than one draw per indirect call (multiDrawIndirect)
     bool index_type_uint8 = false;        // VK_EXT/KHR_index_type_uint8 (8-bit index buffers, indexTypeUint8)
     bool debug_labels = false;            // VK_EXT_debug_utils is enabled on the instance (command buffer labels)
     bool occlusion_query = false, occlusion_query_precise = false, pipeline_statistics_query = false;

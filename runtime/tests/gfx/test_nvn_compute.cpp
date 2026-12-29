@@ -18,3 +18,10 @@ NXTEST(small_dispatches_need_no_copies) {
     REQUIRE(k.init());
     CHECK(barriers_per_small_dispatch(k) <= 2);      // the dispatch's own and the game's
 }
+
+NXTEST(a_cleared_counter_starts_again) {
+    if (!synth("add.comp")) { nxtest::skip("a shader cache of this machine is configured"); return; }
+    Compute k;
+    REQUIRE(k.init());
+    counts_after_a_clear(k);
+}

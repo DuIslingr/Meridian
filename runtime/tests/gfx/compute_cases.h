@@ -85,6 +85,31 @@ inline void compute_chain(Compute& k) {
     CHECK_EQ(k.app.validation().errors, 0ull);
 }
 
+// A counter the GPU counts up, clears and counts up again: the held result of the first count is not what the second one starts from.
+inline void counts_after_a_clear(Compute& k) {
+    constexpr size_t kLarge = 64 * 64;
+    for (const size_t words : {size_t{64}, kLarge}) {
+        const App::Buf a = k.words(kLarge), zero = k.words(kLarge);
+        const int groups = static_cast<int>(words / 64);
+        k.begin();
+        k.add(a.address, words * 4, a.address, words * 4, 100, groups);
+        k.run();                                                                    // a = i + 100, held in the copy
+        k.begin();
+        k.app.api.nvnCommandBufferClearBuffer(k.c, a.address, words * 4, 7);
+        k.app.api.nvnCommandBufferBarrier(k.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+        k.add(a.address, words * 4, a.address, words * 4, 1, groups);
+        k.app.api.nvnCommandBufferCopyBufferToBuffer(k.c, zero.address, a.address, 256, NVN_COPY_FLAGS_NONE);       // a[0, 64) = i
+        k.app.api.nvnCommandBufferBarrier(k.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+        k.add(a.address, words * 4, a.address, words * 4, 1000, groups);
+        k.run();
+        size_t wrong = 0;
+        for (uint32_t i = 0; i < words; ++i) wrong += k.get(a, i) != (i < 64 ? i + 1000 : 1008u);
+        CHECK_EQ(wrong, size_t{0});
+        if (wrong) std::printf("    %zu words: [0] %u, [last] %u\n", words, k.get(a, 0), k.get(a, words - 1));
+    }
+    CHECK_EQ(k.app.validation().errors, 0ull);
+}
+
 // Full barriers per dispatch of one workgroup whose input the CPU has just written.
 inline int64_t barriers_per_small_dispatch(Compute& k) {
     constexpr int kCount = 32;

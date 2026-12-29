@@ -1020,6 +1020,7 @@ inline void bit_set_range(std::vector<uint64_t>& v, uint64_t first, uint64_t las
 bool page_valid(const Mirror& m, uint64_t p) { return mem::ww::page_valid(m.ww, p); }
 void out_register(Mirror* m);
 bool new_servable(const Mirror& m, uint64_t first, uint64_t last);
+void out_written_over(uint64_t addr, uint64_t size);
 
 bool range_valid(const Mirror& m, uint64_t first, uint64_t count) { return mem::ww::all_valid(m.ww, first, count); }
 
@@ -3068,6 +3069,7 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
     const uint64_t off = gpu_address - reinterpret_cast<uint64_t>(pg->base);
     if (off >= pg->size) return false;
     const uint64_t first = off / kPageBytes, last = std::min<uint64_t>((off + size - 1) / kPageBytes, m.npages - 1);
+    out_written_over(gpu_address, std::min(size, pg->size - off));
     g_wr_calls[use % 6]++;
     g_wr_pages[use % 6] += static_cast<int64_t>(last - first + 1);
     // word by word (page by page this was ~3.5 % of the render thread: draws note their storage buffers, MiBs each; notes/rt.md)
@@ -3325,6 +3327,7 @@ struct OutEntry {
     bool guarded = false;               // its pages are guarded
     uint64_t serial = 0;                // the submission whose result the copy holds (0: only the one being recorded)
     uint64_t flushed = 0;               // a copy-back is recorded in this submission: the guard goes when it completes
+    bool over = false;                  // copied back, and then the GPU wrote these pages in the pool: the copy is behind it
 };
 
 std::mutex g_out_mu;                    // g_out, g_out_mirrors; never held while touching guest memory
@@ -3428,6 +3431,36 @@ void recompute_bounds() {
     g_out_n.store(g_out.size(), std::memory_order_release);
 }
 
+// Some entry may be copied back and still listed (flushed): only those can be written over in the pool (out_written_over).
+std::atomic<bool> g_out_flushed{false};
+
+// The GPU writes [addr, addr + size) of the pool: a result copied back there before is no longer what the copy holds.
+void out_written_over(uint64_t addr, uint64_t size) {
+    if (!g_out_flushed.load(std::memory_order_relaxed)) return;
+    const uint64_t lo = addr & ~(kPageBytes - 1), hi = (addr + size + kPageBytes - 1) & ~(kPageBytes - 1);
+    std::lock_guard<std::mutex> lk(g_out_mu);
+    bool any = false;
+    for (OutEntry& e : g_out) {
+        if (!e.flushed || e.pending) continue;
+        any = true;
+        if (e.over || !overlaps(e, lo, hi)) continue;
+        e.over = true;
+        ++g_out_gen;
+    }
+    if (!any) { g_out_flushed.store(false, std::memory_order_relaxed); return; }
+    for (Mirror* m : g_out_mirrors) {
+        const uint64_t base = reinterpret_cast<uint64_t>(m->pg->base), end = base + m->npages * kPageBytes;
+        if (hi <= base || lo >= end) continue;
+        const uint64_t first = (std::max(lo, base) - base) / kPageBytes, last = (std::min(hi, end) - 1 - base) / kPageBytes;
+        // a page that also has a live result stays newer in the copy: its flush comes before any reader of the pool
+        for (uint64_t p = first; p <= last; ++p) {
+            bool live = false;
+            for (const OutEntry& e : g_out) live |= e.m == m && e.first <= p && p <= e.last && (!e.flushed || e.pending);
+            if (!live) bits_set(m->gpu_new.get(), p, p, false);
+        }
+    }
+}
+
 void copy_barrier_in(VkCommandBuffer cb) { memory_barrier(cb); }   // the writes of the results (and anything earlier) before the copies
 
 void copy_barrier_host(VkCommandBuffer cb) {                         // the copies before everything after, the host's reads included
@@ -3501,6 +3534,7 @@ bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff,
     auto again = [&](OutEntry& e) {
         if (e.flushed && !e.pending) { ++g_out_gen; out_grew(e.addr, e.size); }   // live again (out_overlaps); a result written again changes nothing there
         e.pending = true;
+        e.over = false;
         e.mbuf = mbuf; e.moff = moff; e.hbuf = host.buffer; e.hoff = host.offset;
         if (m) bits_set(m->gpu_new.get(), e.first, e.last, true);        // a copy-back recorded earlier in this submission cleared them
         return true;
@@ -3537,8 +3571,9 @@ bool out_exact(uint64_t addr, VkDeviceSize size, VkBuffer* buf, VkDeviceSize* of
     if (!out_any()) return false;
     std::lock_guard<std::mutex> lk(g_out_mu);
     for (const OutEntry& e : g_out)
-        if (e.addr == addr && e.size == size && e.mbuf) {
-            // a copy-back recorded in this submission (flushed) leaves the copy as current as the pool: still the right place
+        if (e.addr == addr && e.size == size && e.mbuf && !e.over) {
+            // a copy-back recorded in this submission (flushed) leaves the copy as current as the pool: still the right place, until the GPU
+            // writes there in the pool (over)
             *buf = e.mbuf;
             *off = e.moff;
             return true;
@@ -3655,6 +3690,7 @@ uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why) {
             if (e.guarded) {                                // the CPU may still read old bytes until the copy has run: guarded until then;
                 e.pending = false;                          // the copy stays as current as the pool for it (gpu_new kept until retired)
                 e.flushed = cur;
+                g_out_flushed.store(true, std::memory_order_relaxed);
             } else {
                 rearm.emplace_back(e.addr, e.size);
                 gone.push_back(i);
@@ -3699,7 +3735,7 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial) {
         for (size_t i : eager) {
             OutEntry& e = g_out[i];
             e.pending = false;
-            if (e.guarded) { e.flushed = serial; e.serial = serial; }   // guarded from before: the guard goes when this submission is done
+            if (e.guarded) { e.flushed = serial; e.serial = serial; g_out_flushed.store(true, std::memory_order_relaxed); }   // guarded from before: the guard goes when this submission is done
             else { rearm.emplace_back(e.addr, e.size); gone.push_back(i); }
         }
         remove_entries(gone);
@@ -3719,7 +3755,7 @@ void out_retire() {
             OutEntry& e = g_out[i];
             if (!e.flushed || e.pending || e.flushed > done) continue;
             e.guarded = false;
-            rearm.emplace_back(e.addr, e.size);
+            if (!e.over) rearm.emplace_back(e.addr, e.size);
             gone.push_back(i);
         }
         remove_entries(gone);
