@@ -19,7 +19,7 @@ inline bool smooth_menu_blur(std::vector<uint32_t>& words) {
     enum : uint32_t {
         OpExtInstImportOp = 11, OpExtInstOp = 12, OpEntryPointOp = 15, OpTypeIntOp = 21, OpTypeFloatOp = 22, OpConstantOp = 43,
         OpConstantCompositeOp = 44, OpFunctionOp = 54, OpLoadOp = 61, OpAccessChainOp = 65, OpDecorateOp = 71,
-        OpCompositeConstructOp = 80, OpImageSampleOp = 87, OpFAddOp = 129, OpFMulOp = 133, OpVectorTimesScalarOp = 142, OpFwidthOp = 209, OpLabelOp = 248,
+        OpCompositeConstructOp = 80, OpImageSampleOp = 87, OpFAddOp = 129, OpFMulOp = 133, OpVectorTimesScalarOp = 142, OpSelectOp = 169, OpFwidthOp = 209, OpLabelOp = 248,
         ModelFragment = 4, DecorationBinding = 33, DecorationDescriptorSet = 34, GlslNClamp = 81, kCommonBinding = 22, kSizeRow = 3,
         kRows = 0x1f8,   // 3 to 8
     };
@@ -58,6 +58,7 @@ inline bool smooth_menu_blur(std::vector<uint32_t>& words) {
             if (e != element.end() && e->second == kSizeRow * 4) size_x = w[2];
             if (e != element.end() && e->second == kSizeRow * 4 + 1) size_y = w[2];
         } else if (op == OpCompositeConstructOp && len == 5) pair_type[w[2]] = w[1];
+        else if (op == OpSelectOp && len == 6 && pair_type.count(w[5]) && pair_type[w[5]] == w[1]) pair_type[w[2]] = w[1];   // the converter's guard: 0 for a NaN
         else if (op == OpImageSampleOp) {
             if (len != 5 && !(len == 6 && w[5] == 0)) return false;           // no offset, bias or the like
             if (!pair_type.count(w[4])) return false;

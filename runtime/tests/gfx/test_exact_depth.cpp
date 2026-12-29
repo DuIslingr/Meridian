@@ -216,5 +216,5 @@ NXTEST(every_vertex_shader_of_the_game_with_a_camera) {
     }
     std::printf("  exact_depth: %d of %d vertex shaders\n", hits, tried);
     CHECK_EQ(bad, 0);
-    CHECK(tried - hits < 60);                                // the rest have no camera: full-screen passes
+    CHECK((tried - hits) * 100 < tried);                     // the rest have no camera: full-screen passes
 }

@@ -93,6 +93,40 @@ NXTEST(every_point_becomes_the_mean_of_sixteen) {
     CHECK(w == once);
 }
 
+// The shader converter puts "a coordinate that is not a number becomes 0" in front of every sample: OpIsNan and OpSelect.
+NXTEST(knows_the_converters_guard) {
+    const std::vector<uint32_t> in = test_shader();
+    std::vector<uint32_t> g(in.begin(), in.begin() + 5);
+    uint32_t bound = in[3], flags = 0, zeros = 0, f32 = 0, vec2 = 0;
+    std::map<uint32_t, uint32_t> type_of;
+    bool in_code = false;
+    for (size_t i = 5; i < in.size(); i += in[i] >> 16) {
+        const uint32_t *w = &in[i], len = w[0] >> 16, op = w[0] & 0xffffu;
+        if (op == 22) f32 = w[1];
+        if (op == 23 && w[2] == f32 && w[3] == 2) vec2 = w[1];
+        if (op == 80) type_of[w[2]] = w[1];
+        if (op == 54 && !in_code) {
+            in_code = true;
+            const uint32_t flag = bound++;
+            flags = bound++;
+            zeros = bound++;
+            g.insert(g.end(), {(2u << 16) | 20, flag, (4u << 16) | 23, flags, flag, 2, (3u << 16) | 46, vec2, zeros});
+        }
+        if (op != 87) { g.insert(g.end(), w, w + len); continue; }
+        REQUIRE(type_of.count(w[4]) && type_of[w[4]] == vec2);
+        const uint32_t nan = bound++, kept = bound++;
+        g.insert(g.end(), {(4u << 16) | 156, flags, nan, w[4], (6u << 16) | 169, vec2, kept, nan, zeros, w[4]});
+        const size_t at = g.size();
+        g.insert(g.end(), w, w + len);
+        g[at + 4] = kept;
+    }
+    g[3] = bound;
+    CHECK(valid(g));
+    CHECK(nxrt::nvn::smooth_menu_blur(g));
+    CHECK_EQ(count(g, 87), 80);
+    CHECK(valid(g));
+}
+
 // Another stage, or one that reads a row more: not the pass this is for.
 NXTEST(leaves_other_shaders_alone) {
     std::vector<uint32_t> vertex = test_shader(), further = test_shader();
@@ -131,6 +165,7 @@ NXTEST(xc3_cache_counts) {
     for (const auto& ent : fs::directory_iterator(d, ec)) {
         if (ent.path().extension() != ".spv") continue;
         std::ifstream f(ent.path(), std::ios::binary | std::ios::ate);
+        if (!f || f.tellg() < 0) { ++bad; continue; }
         std::vector<uint32_t> w(static_cast<size_t>(f.tellg()) / 4);
         f.seekg(0);
         f.read(reinterpret_cast<char*>(w.data()), static_cast<std::streamsize>(w.size() * 4));
