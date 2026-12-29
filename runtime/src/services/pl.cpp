@@ -117,23 +117,12 @@ bool decode_bfttf(const std::vector<uint8_t>& raw, std::vector<uint8_t>& out) {
     return true;
 }
 
-std::filesystem::path exe_dir() {
-#ifdef _WIN32
-    char buf[MAX_PATH];
-    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return {};
-    return std::filesystem::path(buf).parent_path();
-#else
-    return {};
-#endif
-}
-
 // The DejaVu Sans fallback: the first existing candidate wins.
 std::vector<uint8_t> load_fallback(const std::filesystem::path& dir) {
     std::error_code ec;
     std::vector<std::filesystem::path> cands;
     if (!dir.empty()) cands.push_back(dir / "DejaVuSans.ttf");
-    const std::filesystem::path ex = exe_dir();
+    const std::filesystem::path ex = program_dir();
     if (!ex.empty()) cands.push_back(ex / "fonts" / "DejaVuSans.ttf");
     cands.push_back(std::filesystem::current_path(ec) / "assets" / "fonts" / "DejaVuSans.ttf");
     if (!ex.empty()) cands.push_back(ex / "DejaVuSans.ttf");

@@ -26,12 +26,21 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
 
 namespace nxrt {
 void hle_mark_fiber_switch(HleFn fn);   // dispatch.cpp
+
+// mrs xA, tpidrro_el0; ldr xA, [xA, #0x1f8]; ldr x0, [xA, #n]; ret: n, 0 for other code.
+uint32_t fiber_record_offset(const uint32_t code[4]) {
+    const uint32_t a = code[0] & 31;
+    if ((code[0] & ~31u) != 0xD53BD060 || code[1] != (0xF940FC00u | a << 5 | a) || (code[2] & 0xFFC003FF) != (0xF9400000u | a << 5) || code[3] != 0xD65F03C0) return 0;
+    return ((code[2] >> 10) & 0xFFF) * 8;
+}
+
 namespace {
 
 using FiberStart = void* (*)(void*);
@@ -51,6 +60,35 @@ struct HostFiber {
     bool started = false;
     bool done = false;
 };
+
+// ---- the SDK's own record ----
+// ThreadType (the thread's TLS + 0x1f8) keeps the current fiber, null on the thread's own context, and FiberType its state, entry and stack. A game
+// can have GetCurrentFiber built into its own code (Kirby Air Riders), and nn::os::GetCurrentStackInfo goes by it too: with an empty record it
+// takes the thread's stack, does not find the stack pointer in it and aborts. The replaced SDK functions tell where the record is.
+constexpr uint32_t kKnownCurrent = 0x70;       // sdk 6 to 22: with this place the FiberType fields are the ones below
+constexpr uint32_t kUnread = ~0u;
+std::atomic<uint32_t> g_current_at{kUnread};   // offset in ThreadType, 0: leave everything alone
+
+uint32_t current_at() {
+    uint32_t at = g_current_at.load(std::memory_order_relaxed);
+    if (at != kUnread) return at;
+    const uint64_t code = module_find_symbol("_ZN2nn2os15GetCurrentFiberEv");
+    at = code && mem::is_mapped(code, 16) ? fiber_record_offset(reinterpret_cast<const uint32_t*>(code)) : 0;
+    if (code && !at) NXLOG_W("fiber", "this SDK keeps its current fiber somewhere else: its record stays empty");
+    g_current_at.store(at, std::memory_order_relaxed);
+    return at;
+}
+
+// FiberType: +0x20 state (0 none, 1 ready, 2 running), +0x28 entry, +0x30 argument, +0x38 stack, +0x40 the same as mapped, +0x48 its size
+void record_state(uint64_t fiber, uint8_t state) {
+    if (current_at() == kKnownCurrent && mem::is_mapped(fiber, 0x50)) *reinterpret_cast<uint8_t*>(fiber + 0x20) = state;
+}
+void record_current(const Ctx* c, uint64_t fiber) {
+    if (current_at() != kKnownCurrent) return;
+    const uint64_t thread = *reinterpret_cast<const uint64_t*>(c->tpidrro + 0x1F8);
+    if (!thread || thread == c->tpidr || !mem::is_mapped(thread, kKnownCurrent + 8)) return;      // no ThreadType there yet (kernel/thread.cpp)
+    *reinterpret_cast<uint64_t*>(thread + kKnownCurrent) = fiber;
+}
 
 std::mutex g_lock;
 std::unordered_map<uint64_t, HostFiber*> g_by_guest;   // guest FiberType* -> host fiber
@@ -89,6 +127,9 @@ void switch_host(HostFiber* from, HostFiber* to) {
         from->catches.swap(catches);
         to->catches.swap(catches);
     }
+    if (from->ctx == &from->own) record_state(from->guest, 1);
+    if (to->ctx == &to->own) record_state(to->guest, 2);
+    record_current(to->ctx, to->ctx == &to->own ? to->guest : 0);
     kernel::set_active_ctx(to->ctx);
     ::SwitchToFiber(to->win);
     arrived(from);
@@ -199,6 +240,11 @@ void hle_initialize_fiber(Ctx* c) {
     }
     NXLOG_I("fiber", "InitializeFiber(0x%llx, entry 0x%llx, stack 0x%llx+0x%llx)", (unsigned long long)guest,
             (unsigned long long)fn, (unsigned long long)stack, (unsigned long long)size);
+    if (current_at() == kKnownCurrent && mem::is_mapped(guest, 0x50)) {
+        record_state(guest, 1);
+        const uint64_t record[] = {fn, arg, stack, stack, size};
+        std::memcpy(reinterpret_cast<void*>(guest + 0x28), record, sizeof record);
+    }
     c->x[0] = 0;
 }
 
@@ -208,6 +254,7 @@ void hle_finalize_fiber(Ctx* c) {
         std::lock_guard<std::mutex> lk(g_lock);
         retire_locked(c->x[0]);
     }
+    record_state(c->x[0], 0);
     c->x[0] = 0;
 }
 
@@ -236,10 +283,10 @@ void hle_switch_to_fiber(Ctx* c) {
     switch_host(cur, tgt);             // back here when a thread resumes this fiber, perhaps another thread than before
 }
 
-// nn::os::GetCurrentFiber()
+// nn::os::GetCurrentFiber(): null on the thread's own context, as SwitchToFiber(nullptr) goes back to it
 void hle_get_current_fiber(Ctx* c) {
     HostFiber* cur = current_or_convert(c);
-    c->x[0] = cur ? cur->guest : 0;
+    c->x[0] = cur && cur->ctx == &cur->own ? cur->guest : 0;
     static const bool trace = std::getenv("NXRT_FIBER_TRACE") != nullptr;
     if (trace) {
         static std::atomic<unsigned> n{0};
@@ -262,7 +309,10 @@ void fiber_thread_end() {
         if (other->caller == root) other->caller = nullptr;
 }
 
+void fiber_record_use(uint32_t offset) { g_current_at.store(offset, std::memory_order_relaxed); }   // the tests have no sdk
+
 void install_fiber_hle() {
+    g_current_at.store(kUnread, std::memory_order_relaxed);
     struct { const char* name; HleFn fn; } const items[] = {
         {"_ZN2nn2os15InitializeFiberEPNS0_9FiberTypeEPFS2_PvES3_S3_mi", hle_initialize_fiber},
         {"_ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE", hle_finalize_fiber},

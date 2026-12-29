@@ -78,7 +78,11 @@ NXTEST(api_version_follows_the_sdk) {
     const auto is = [](ApiVersion v, int major, int minor) { return v.major == major && v.minor == minor; };
     CHECK(is(api_version_for(6, "auto"), 53, 313));
     CHECK(is(api_version_for(10, ""), 53, 313));
-    CHECK(is(api_version_for(11, "auto"), 55, 15));
+    CHECK(is(api_version_for(11, "auto"), 53, 314));
+    CHECK(is(api_version_for(12, "auto"), 55, 15));
+    CHECK_EQ(gpu_code_minor_for(api_version_for(10, "auto")), 15);
+    CHECK_EQ(gpu_code_minor_for(api_version_for(11, "auto")), 16);
+    CHECK_EQ(gpu_code_minor_for(api_version_for(0, "auto")), 16);
     CHECK(is(api_version_for(20, "auto"), 55, 15));
     CHECK(is(api_version_for(0, "auto"), 55, 15));          // no name found
     CHECK(is(api_version_for(20, "53.207"), 53, 207));

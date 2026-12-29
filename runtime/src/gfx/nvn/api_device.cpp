@@ -165,6 +165,9 @@ void nvnDeviceGetInteger(const NVNdevice* device, NVNdeviceInfo info, int* out) 
         const ApiVersion& v = switch1_api_version();
         *out = info == NVN_DEVICE_INFO_API_MAJOR_VERSION ? v.major : v.minor;
         return;
+    } else if (info == NVN_DEVICE_INFO_GLSLC_MAX_SUPPORTED_GPU_CODE_MINOR_VERSION) {
+        *out = gpu_code_minor_for(switch1_api_version());
+        return;
     }
     *out = device_info_value(static_cast<int>(info));
 }

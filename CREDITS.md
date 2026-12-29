@@ -109,7 +109,7 @@ Authors: leitoga
 | [adriadam10/mkw-recomp](https://github.com/adriadam10/mkw-recomp) | MIT | b2cc2e7b9: failed command buffer recordings |
 | [jaigner-hub/metroid-prime-4-recomp](https://github.com/jaigner-hub/metroid-prime-4-recomp) | MIT | e6b5ba7c: pace and wording of swapchain retries |
 | [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | 5756970ce: saving a very large pipeline cache |
-| [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | MIT | 8dc6d0c59: Reflex timings on old NVIDIA drivers |
+| [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | all rights reserved (work after its import): facts only, nothing copied | 8dc6d0c59: Reflex timings on old NVIDIA drivers |
 | [sostenesfreitas/ocarina-recomp](https://github.com/sostenesfreitas/ocarina-recomp) | GPL-3.0-or-later | da26a8726: quarantine of pipelines that crash the driver's compiler |
 | [drakolordx7/switch2-recomp](https://github.com/drakolordx7/switch2-recomp) | GPL-3.0-or-later | 6918a9e05: a lost GPU reported to the game (as a setting) |
 | [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | a5a89cd3e, 2adc9521f: memory budget in the allocator, a nearly full small BAR heap is passed over |
@@ -124,7 +124,7 @@ Authors: leitoga
 | [valentderah/totk-pc-recomp](https://github.com/valentderah/totk-pc-recomp), by way of [Ivanprestef2/Monado-Reborn](https://github.com/Ivanprestef2/Monado-Reborn) 874d4e6e03 | MIT | recomp/flags.py: the condition flags of a lifted function in a local |
 | [fedebuonco/nxrt](https://github.com/fedebuonco/nxrt) | Unlicense | c41d913a27, f82b856258: 32-bit programs recognised; exception tables in other encodings or without a header |
 | [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) | GPL-3.0-or-later | ef897891d: held submissions go out before a present that waits or is left out |
-| [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | no licence: idea only | 815865fc9: the render thread sends its own batch before waiting for it |
+| [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | GPL-3.0 (added later): idea only | 815865fc9: the render thread sends its own batch before waiting for it |
 | [kuraeow/ultratears](https://github.com/kuraeow/ultratears) | GPL-3.0-or-later | edcb13d044: game barriers that order nothing in Vulkan |
 | [MorpheusCode117/xc3-ns2-recomp](https://github.com/MorpheusCode117/xc3-ns2-recomp) | GPL-3.0-or-later | 3732d6b25: storage images that are only read do not count as written |
 | [BluetufieBugado/SuperMarioWonderRecomp](https://github.com/BluetufieBugado/SuperMarioWonderRecomp) | MIT | 4a992630: zeros past the end of a vertex stream |
@@ -148,7 +148,7 @@ Authors: leitoga
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | c973b8fbd: a wait for a sync nothing fenced fails at once |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 0aae8f941, 75b49fbec: pipelines made one at a time (here a setting) |
 | [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | 403be1788, e5292c05b, 524d44d1e, a37f75813, cd7e69013, 065230218: what F2IP, PSETP, the w scale factors, doubles, IMAD.WIDE.X and TXD with a uniform handle do (shader converter, written anew) |
-| [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | idea only | fd585626b: integers become floats in the instruction's rounding (shader converter) |
+| [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | GPL-3.0 (added later): idea only | fd585626b: integers become floats in the instruction's rounding (shader converter) |
 | [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 548a3663e0: MEMBAR.CTA outside a compute shader (shader converter) |
 | [peiikai/LASRecomp](https://github.com/peiikai/LASRecomp) | MIT | f88df7be0: a thread that only yields sleeps a little at each yield (as a setting) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | b3153473: the floating-point mode of game threads put back when host code changed it |
@@ -159,7 +159,7 @@ Authors: leitoga
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | a823c7b9, dd07d8b5: sound goes on after the output device was unplugged |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | a002612e: the game hears of the window's focus (idea; as a setting) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | 18fe4256, b3c92714: the guest memory map and its last changes in the crash report (idea) |
-| [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | MIT | 13eb24e0a, 43a06b9fe, ef59ca18b, 8a65cef7b: sent signals, driver messages and the write tracking method in the log (idea) |
+| [tangerineturtle1/NX2navi](https://github.com/tangerineturtle1/NX2navi) | all rights reserved (work after its import): facts only, nothing copied | 13eb24e0a, 43a06b9fe, ef59ca18b, 8a65cef7b: sent signals, driver messages and the write tracking method in the log (idea) |
 | [drakolordx7/nxrecomp](https://github.com/drakolordx7/nxrecomp) | GPL-3.0 | cfb0710: a save commit and a save's .meta survive a power cut (idea) |
 | [OpenSmash-Ultimate/ssbu-recomp](https://github.com/OpenSmash-Ultimate/ssbu-recomp) | GPL-3.0 | 31cc0b08: files and folders of a dump and of mods are found in any upper and lower case on Linux (idea) |
 | [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) | GPL-3.0 | ea045cfa: the launcher says why a game ended badly (idea) |
@@ -182,6 +182,14 @@ Authors: leitoga
 | [ElKiro1311/smrpg-recompiled](https://github.com/ElKiro1311/smrpg-recompiled) | MIT | 56a16106da: discarded pixels go on as helpers for their neighbours |
 | [Zexyen/Affogato](https://github.com/Zexyen/Affogato) | GPL-3.0 | 7ec2ec37cc: the same |
 | [seedds/nxnative](https://github.com/seedds/nxnative) | MIT | 1ac400bc: early tests in shaders that cut pixels out; the control flow, dead code and depth register fixes of `tools/shader-converter/harness/translator`, exact sines, SETP with its own predicate, LEA.HI.SX32; e110976e: a vertex shader waits for the draws that read what it writes over; b9be94f7: new threads take over the floating-point mode; d1ef5d7b, 51438884, 8e06d235: samplers and stencil reads; 9215a6dd, 60730379: Monolith's memory regions use their mutex |
+| [Dittobyte/Recompia](https://github.com/Dittobyte/Recompia) | GPL-3.0-or-later | f0d10596, 210f32d8: a save with a part missing is not committed, Vulkan without broken layers; shared named locks, signal stacks, causes of failed reads and writes (ideas) |
+| [Dittobyte/Crest](https://github.com/Dittobyte/Crest) | GPL-3.0 | #121, #265: an unreadable settings file is not written back, a program file of another version is named; shared locks; numbers in sound updates that lie outside the tables (ideas) |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | `runtime/loader.c`, `fs.c`, `kernel/sync`, `docs/memory-accounting.md`, `gpu/nvn`: result numbers, the console's data archives and stand-ins for them, signals and memory sums, vertex stage, transform feedback, sample masks, compute limits, the NVN versions of the SDKs (facts and ideas, written anew) |
+| [shikosu/xc2-ns2-recomp-linux](https://github.com/shikosu/xc2-ns2-recomp-linux) | GPL-3.0-or-later | c220978: size of fiber stacks, frame pointers (ideas) |
+| [Puddz/Aionios-Native](https://github.com/Puddz/Aionios-Native) | GPL-3.0-or-later | storage buffers with bounds on Windows (idea, their measurements) |
+| [Duck912/kar-ns2-recomp](https://github.com/Duck912/kar-ns2-recomp) | GPL-3.0-or-later | dbfed22, 0d7aaeb, 0442d7c: the SDK's record of the current fiber; e671eb1: a film pool with one image per buffer |
+| [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | dcca1bb0, 216d0f8f: replaced sound effects live until the frame that uses them is done, pace without a sound device (ideas) |
+| yuzu's SDL driver | GPL-2.0-or-later | which axes of a pad's motion sensors are which on the console (facts) |
 
 ## Ideas, without code
 

@@ -566,9 +566,8 @@ LANGID locale_langid() {
     std::transform(lang.begin(), lang.end(), lang.begin(), (int (*)(int))tolower);
     std::transform(country.begin(), country.end(), country.begin(), (int (*)(int))toupper);
     if (lang == "en") {
-        if (country == "GB") return MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_UK);
         if (country == "CA") return MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_CAN);
-        return MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+        return MAKELANGID(LANG_ENGLISH, country.empty() || country == "US" ? SUBLANG_ENGLISH_US : SUBLANG_ENGLISH_UK);
     }
     if (lang == "es") {
         if (country.empty() || country == "ES") return MAKELANGID(LANG_SPANISH, SUBLANG_SPANISH_MODERN);
@@ -578,9 +577,14 @@ LANGID locale_langid() {
     if (lang == "pt") return MAKELANGID(LANG_PORTUGUESE, country == "BR" ? SUBLANG_PORTUGUESE_BRAZILIAN : SUBLANG_PORTUGUESE);
     if (lang == "ja") return MAKELANGID(LANG_JAPANESE, 1);
     if (lang == "de") return MAKELANGID(LANG_GERMAN, 1);
+    if (lang == "it") return MAKELANGID(LANG_ITALIAN, 1);
+    if (lang == "ko") return MAKELANGID(LANG_KOREAN, 1);
+    if (lang == "nl") return MAKELANGID(LANG_DUTCH, 1);
+    if (lang == "ru") return MAKELANGID(LANG_RUSSIAN, 1);
     if (lang == "zh") {
         if (country == "TW") return MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_TRADITIONAL);
         if (country == "HK") return MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_HONGKONG);
+        if (country == "MO") return MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_MACAU);
         return MAKELANGID(LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED);
     }
     return MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);

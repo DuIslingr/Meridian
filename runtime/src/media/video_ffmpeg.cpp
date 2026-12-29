@@ -256,6 +256,7 @@ enum AVPixelFormat pick_fmt(AVCodecContext*, const enum AVPixelFormat* fmts) {
 }  // namespace
 
 struct FfDec {
+    int damaged = 0;            // packets in a row it could not read
     AVCodecContext* ctx = nullptr;
     AVBufferRef* hw = nullptr;
     AVFrame* frame = nullptr;
@@ -311,16 +312,12 @@ FfDec* ffdec_create(int codec, std::string* why) {
 bool ffdec_prewarm() { return shared_device() != nullptr; }
 const char* ffdec_hw_name() { return backend_name(g_used_type); }
 
-bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::vector<FfDecPicture>* out) {
-    if (!d || d->failed || !out) return false;
-    if (av_new_packet(d->pkt, static_cast<int>(size)) < 0) return false;
-    std::memcpy(d->pkt->data, data, size);
-    d->pkt->pts = pts;
-    if (avcodec_send_packet(d->ctx, d->pkt) < 0) { av_packet_unref(d->pkt); d->failed = true; return false; }
-    av_packet_unref(d->pkt);
+// Every picture the decoder has ready, into `out`. False: it is of no use any more.
+static bool take_pictures(FfDec* d, int64_t pts, std::vector<FfDecPicture>* out) {
     for (;;) {
         const int r = avcodec_receive_frame(d->ctx, d->frame);
         if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
+        if (r == AVERROR_INVALIDDATA && ++d->damaged <= 30) continue;        // one picture is lost
         if (r < 0) { d->failed = true; return false; }
         AVFrame* f = d->frame;
         if (f->format == AV_PIX_FMT_D3D11 || f->format == AV_PIX_FMT_VULKAN || f->format == AV_PIX_FMT_CUDA) {
@@ -421,6 +418,31 @@ bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::
         av_frame_unref(d->frame);
         if (f == d->sw) av_frame_unref(d->sw);
     }
+    return true;
+}
+
+bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::vector<FfDecPicture>* out) {
+    if (!d || d->failed || !out) return false;
+    if (av_new_packet(d->pkt, static_cast<int>(size)) < 0) return false;
+    std::memcpy(d->pkt->data, data, size);
+    d->pkt->pts = pts;
+    int sent = avcodec_send_packet(d->ctx, d->pkt);
+    // EAGAIN: it wants its pictures taken first. Damaged data costs this packet only: the pictures after it, at the latest from the next key
+    // frame on, are fine. Anything else, or nothing but damaged packets, is the end of this decoder.
+    if (sent == AVERROR(EAGAIN)) {
+        if (!take_pictures(d, pts, out)) { av_packet_unref(d->pkt); return false; }
+        sent = avcodec_send_packet(d->ctx, d->pkt);
+    }
+    av_packet_unref(d->pkt);
+    if (sent == AVERROR_INVALIDDATA && ++d->damaged <= 30) {
+        if (d->damaged == 1) NXLOG_W(kTag, "a damaged packet (%zu bytes): left out", size);
+    } else if (sent < 0) {
+        d->failed = true;
+        return false;
+    } else {
+        d->damaged = 0;
+    }
+    if (!take_pictures(d, pts, out)) return false;
     ++s_calls;
     if (s_calls % 30 == 0) NXLOG_I(kTag, "packets %llu, pictures %llu", (unsigned long long)s_calls, (unsigned long long)s_pics);
     return true;

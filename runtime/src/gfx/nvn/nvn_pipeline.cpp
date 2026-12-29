@@ -1301,7 +1301,8 @@ const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state() {
 // light loops of the game's lighting compute shaders run past their 896-byte block), and without robust access those reads go anywhere.
 //
 // A vertex stream read past its end gives zero there too ([nvn] robust_vertex): the fetch hardware checks the bound size anyway. Storage buffers
-// ([nvn] robust_ssbo) are off: the check costs time in shaders that work on large buffers.
+// ([nvn] robust_ssbo) are left to the device-wide protection where that is on (Linux, gfx/vk_device.cpp) and have it here on Windows: without it one
+// stray read there is a lost device.
 const void* stage_robustness() {
     static const VkPipelineRobustnessCreateInfoEXT* const info = []() -> const VkPipelineRobustnessCreateInfoEXT* {
         static VkPipelineRobustnessCreateInfoEXT r = {VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT};
@@ -1313,7 +1314,11 @@ const void* stage_robustness() {
         };
         r.uniformBuffers = pick("robust_ubo", true);
         r.vertexInputs = pick("robust_vertex", true);
+#ifdef _WIN32
+        r.storageBuffers = pick("robust_ssbo", true);
+#else
         r.storageBuffers = pick("robust_ssbo", false);
+#endif
         r.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DEVICE_DEFAULT_EXT;
         return &r;
     }();

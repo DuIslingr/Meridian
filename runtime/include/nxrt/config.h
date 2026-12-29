@@ -8,6 +8,7 @@
 //   3. the default
 // Keys outside any section use the section name "" and the env name NXRT_<KEY>.
 #pragma once
+#include <filesystem>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -42,6 +43,8 @@ std::string config_env_name(const char* section, const char* key);
 // ---- writing the player's ini back (the F1 menu; diag/ini_merge.cpp) ----
 // The ini file config_load_file() was last given, read or not (empty: none; config_load_string() leaves it as it was).
 std::string config_file_path();
+// The folder of the program file, empty when the system does not say (diag/program_dir.cpp).
+std::filesystem::path program_dir();
 // Merges ini text without losing what a person wrote: `updates` is ini text whose keys replace the values of the same keys in `base` in
 // place (every occurrence; the line's indent and trailing comment stay), keys `base` lacks go after the last key of their section, sections
 // it lacks at the end. Comments, blank lines, key order and keys `updates` does not name are kept. A section listed in `replace_sections`

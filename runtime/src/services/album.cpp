@@ -51,13 +51,6 @@ constexpr size_t kEntrySize = 0x20;
 constexpr uint8_t kStorageSd = 1;       // CapsAlbumStorage_Sd
 constexpr uint8_t kContentScreenshot = 0;
 
-std::filesystem::path exe_dir() {
-    wchar_t buf[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return std::filesystem::current_path();
-    return std::filesystem::path(buf).parent_path();
-}
-
 #ifdef _WIN32
 template <typename T>
 void release(T*& p) {
@@ -71,7 +64,7 @@ void release(T*& p) {
 std::filesystem::path album_dir() {
     std::filesystem::path d = std::filesystem::u8path(config_get_str("album", "dir", "album"));
     if (d.empty()) d = "album";
-    return d.is_absolute() ? d : exe_dir() / d;
+    return d.is_absolute() ? d : program_dir() / d;
 }
 
 #ifdef _WIN32

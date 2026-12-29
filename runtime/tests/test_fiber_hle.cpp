@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
@@ -19,7 +20,11 @@
 #include "nxrt/svc.h"
 #include "test_framework.h"
 
-namespace nxrt { void install_fiber_hle(); }
+namespace nxrt {
+void install_fiber_hle();
+uint32_t fiber_record_offset(const uint32_t code[4]);
+void fiber_record_use(uint32_t offset);
+}
 
 NXTEST_GROUP(fiber_hle)
 
@@ -213,5 +218,90 @@ NXTEST(catch_frames_go_with_their_fiber) {
         CHECK_EQ(dep.d_back.load(), 2u);
         CHECK_EQ(dep.d_after.load(), 0u);
     }
+    k::kernel_reset();
+}
+
+// The SDK's own record of the current fiber, for a game that has nn::os::GetCurrentFiber built in, and for GetCurrentStackInfo.
+namespace {
+
+uint64_t kFiber3 = 0;       // guest memory: the record is written into it
+constexpr uint64_t kFiberEntry3 = 0x7100010060ull, kThreadE = 0x7100010070ull;
+
+struct Record {
+    uint64_t on_thread = 1, asked = 1, before = 1, in_fiber = 0, after = 1, placeholder = 0;
+    uint8_t ready = 9, running = 9, left = 9, gone = 9;
+    uint64_t made[5]{};
+} rec;
+
+uint8_t state3() { return *reinterpret_cast<uint8_t*>(kFiber3 + 0x20); }
+
+void fiber_body3(::Ctx* c) {
+    const uint64_t thread = *reinterpret_cast<uint64_t*>(c->tpidrro + 0x1F8);
+    rec.in_fiber = *reinterpret_cast<uint64_t*>(thread + 0x70);
+    rec.running = state3();
+    switch_to(c, 0);
+    c->x[0] = 0;
+}
+
+void thread_e(::Ctx* c) {
+    c->x[0] = kFiber3, c->x[1] = kFiberEntry3, c->x[2] = 5, c->x[3] = 0x7C00300000ull, c->x[4] = 0x10000, c->x[5] = 0;
+    hle(c, "_ZN2nn2os15InitializeFiberEPNS0_9FiberTypeEPFS2_PvES3_S3_mi");
+    rec.ready = state3();
+    std::memcpy(rec.made, reinterpret_cast<const void*>(kFiber3 + 0x28), sizeof rec.made);
+    // before the SDK has put its ThreadType there, the word holds the thread pointer: not ours to write behind
+    rec.placeholder = *reinterpret_cast<uint64_t*>(c->tpidrro + 0x1F8) == c->tpidr;
+    const uint64_t thread = mem::alloc_kernel(0x1000);
+    *reinterpret_cast<uint64_t*>(c->tpidrro + 0x1F8) = thread;
+    uint64_t& current = *reinterpret_cast<uint64_t*>(thread + 0x70);
+    rec.before = current;
+    hle(c, "_ZN2nn2os15GetCurrentFiberEv");
+    rec.asked = c->x[0];
+    switch_to(c, kFiber3);
+    rec.after = current;
+    rec.left = state3();
+    switch_to(c, kFiber3);              // it returns: finished
+    c->x[0] = kFiber3;
+    hle(c, "_ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE");
+    rec.gone = state3();
+}
+
+}  // namespace
+
+NXTEST(the_sdk_record_names_the_current_fiber) {
+    const uint32_t sdk[4] = {0xD53BD068, 0xF940FD08, 0xF9403900, 0xD65F03C0};           // the same in the sdk of a 2020, a 2025 and a Switch 2 game
+    CHECK_EQ(nxrt::fiber_record_offset(sdk), 0x70u);
+    const uint32_t other[4] = {0xD53BD068, 0xF940FD08, 0xF9403500, 0xD65F03C0}, strange[4] = {0xD53BD068, 0xF940FD28, 0xF9403900, 0xD65F03C0};
+    CHECK_EQ(nxrt::fiber_record_offset(other), 0x68u);
+    CHECK_EQ(nxrt::fiber_record_offset(strange), 0u);
+
+    k::kernel_reset();
+    nxrt::fn_clear();
+    nxrt::svc_init();
+    nxrt::modules_unload_all();
+    mem::shutdown();
+    mem::init();
+    nxrt::config_clear();
+    kFiber3 = mem::alloc_kernel(0x1000);
+    REQUIRE(kFiber3 != 0);
+    nxrt::install_fiber_hle();
+    nxrt::fiber_record_use(0x70);
+    nxrt::fn_register(kFiberEntry3, fiber_body3);
+    const uint32_t e = start(kThreadE, thread_e, 0x7C00100000ull);
+    REQUIRE(k::thread_join(e, 20000));
+
+    CHECK(rec.placeholder);
+    CHECK_EQ(rec.ready, 1);
+    CHECK_EQ(rec.made[0], kFiberEntry3);
+    CHECK_EQ(rec.made[1], 5u);
+    CHECK_EQ(rec.made[2], 0x7C00300000ull);
+    CHECK_EQ(rec.made[3], 0x7C00300000ull);
+    CHECK_EQ(rec.made[4], 0x10000u);
+    CHECK_EQ(rec.before, 0u);
+    CHECK_EQ(rec.asked, 0u);            // a thread's own context is no fiber
+    CHECK_EQ(rec.in_fiber, kFiber3);
+    CHECK_EQ(rec.running, 2);
+    CHECK_EQ(rec.after, 0u);
+    CHECK_EQ(rec.left, 1);
+    CHECK_EQ(rec.gone, 0);
     k::kernel_reset();
 }

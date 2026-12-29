@@ -276,6 +276,8 @@ struct Pool {
         return imgs[i];
     }
     uint32_t count() const { return static_cast<uint32_t>(imgs.size()); }
+    // The image of a decoder buffer. A player may make one pool with one image for every buffer (Kirby Air Riders), and reads image 0 of each.
+    uint32_t image_of(uint32_t buffer) const { return count() == 1 ? 0 : buffer; }
 };
 Pool* pool_of(uint64_t g) { return g && rd64(g + 8) == kPoolMarker ? reinterpret_cast<Pool*>(rd64(g)) : nullptr; }
 
@@ -545,7 +547,7 @@ bool assign(Decoder& d) {
         Picture p = std::move(d.ready.front());
         d.ready.pop_front();
         auto it = d.pools.find(index);
-        if (Pool* pool = it == d.pools.end() ? nullptr : pool_of(it->second)) place(*pool, index, p);
+        if (Pool* pool = it == d.pools.end() ? nullptr : pool_of(it->second)) place(*pool, pool->image_of(index), p);
         else note_error("decoder %u: buffer %u has no image pool", d.id, index);
         if (index < d.slot.size()) {
             Decoder::Slot& s = d.slot[index];
@@ -569,7 +571,7 @@ bool assign(Decoder& d) {
             if (k < 40) {
                 auto it2 = d.pools.find(index);
                 if (Pool* pool = it2 == d.pools.end() ? nullptr : pool_of(it2->second)) {
-                    const std::vector<uint8_t>& im = pool->img(index);
+                    const std::vector<uint8_t>& im = pool->img(pool->image_of(index));
                     uint64_t h = 1469598103934665603ull;
                     for (size_t i = 0; i + 64 < im.size(); i += 4096) h = (h ^ im[i]) * 1099511628211ull;
                     if (k < 40) NXLOG_I("vcodec", "fill %u: buffer %u gen %llu h %016llx", k, index, static_cast<unsigned long long>(d.slot[index].gen),

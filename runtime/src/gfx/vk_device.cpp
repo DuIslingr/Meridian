@@ -942,12 +942,13 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     // Device-wide robust buffer/image access, so an out-of-bounds read returns zeros instead of faulting the GPU. On by default
     // on Linux: without it the retail build lost the device (VK_ERROR_DEVICE_LOST, a shader reading an unmapped address) on
     // entering the field and leaving the menu, and with it ran without a fault (2026-11-25; Linux imports host memory at 4 KiB
-    // granularity, Windows at 64 KiB). NXRT_GFX_ROBUST=0/1 overrides either way.
-    static const bool force_robust = [] {
+    // granularity, Windows at 64 KiB). On Windows only for a driver without protection per pipeline (nvn_pipeline.cpp stage_robustness).
+    // NXRT_GFX_ROBUST=0/1 overrides either way.
+    const bool force_robust = [&] {
         const char* e = std::getenv("NXRT_GFX_ROBUST");
         if (e && *e) return *e == '1';
 #ifdef _WIN32
-        return false;
+        return !(x_prb && aprb.pipelineRobustness);
 #else
         return true;
 #endif

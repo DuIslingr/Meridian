@@ -14,7 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLACES = ['runtime/src', 'runtime/include', 'runtime/apps', 'recomp/nxrecomp', 'recomp/include', 'cmake', 'runtime/cmake']
 NAMES = re.compile(r'xeno(?!n)|(?<![a-z0-9])xc[123x](?![a-z]*[0-9a-f]{4})|xc[123x]ns|metroid|(?<![a-z])mpr(?![a-z])|mprrecomp|pokopia|(?<![a-z])pkp(?![a-z])|fefw|'
                    r'fire.?emblem|fortune.?s?.?weave|kirby|zelda|totk|(?<![a-z])botw|monolith|wismt|wimdo|(?<![a-z0-9])bf[23](?![a-z0-9])|avatar|glute|(?<![a-z])bust(?![a-z])|'
-                   r'0100[0-9a-f]{12}', re.I)
+                   r'0100(?!000000000)[0-9a-f]{12}', re.I)            # 0100000000000xxx: the console's own programs and data
 # Asking which game runs is the same fault without a name of our list: a fact about a game is a field of nxrt::game::Info or a setting.
 ASKS_ID = re.compile(r'str(?:n|case)?cmp\s*\(.*info\(\)\.id|info\(\)\.(?:id|program_id)\s*[!=]=\s*[^=]')
 ALLOWED = {

@@ -352,6 +352,16 @@ void sched_set_process_priority(bool interactive) {
             }
         }
     });
+#ifdef _WIN32
+    // Windows 11 slows a program down, and ignores its timer request, once its window is covered: a game's threads then wake 15 ms late.
+    static std::once_flag power_once;
+    std::call_once(power_once, [] {
+        struct { ULONG version, control, state; } p = {1, 0x1 | 0x4, 0};      // PROCESS_POWER_THROTTLING: execution speed, timer resolution; both off
+        using Fn = BOOL(WINAPI*)(HANDLE, int, void*, DWORD);
+        const auto fn = reinterpret_cast<Fn>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetProcessInformation"));
+        if (!fn || !fn(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &p, sizeof p)) NXLOG_I("sched", "this Windows has no switch for power throttling");
+    });
+#endif
     std::string v = config_get_str("sched", "priority_class", "auto");
     for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     DWORD cls = 0;

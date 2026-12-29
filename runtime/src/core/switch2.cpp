@@ -173,7 +173,7 @@ void vi_query_buffer_max_resolution(::Ctx* c) {
     c->x[0] = 0;
 }
 
-// nn::vi::QueryDisplayHdrStatus(bool* enabled, HdrOutputFormat*, uint16_t* peak, const Display*) for game::Info vi_hdr_status_sdr: HDR off,
+// nn::vi::QueryDisplayHdrStatus(bool* enabled, HdrOutputFormat*, uint16_t* peak, const Display*) (unless game::Info vi_hdr_status_sdr is off): HDR off,
 // format 0, peak 400. This is what an SDR display gives: the vi2 client (sdk 0x5EA700) maps the server's raw format 1 to HdrOutputFormat 0
 // and 2 to 1, and DefaultDisplay::QueryHdrStatus (sdk 0x5DD610) sets enabled = (format == 1); Eden-NS2's GetHdrStatus answers raw 1. Without
 // this the SDK path read the cache fields of a stand-in display (format 1, HDR off). Fortune's Weave (main 0x180D220 and its brightness

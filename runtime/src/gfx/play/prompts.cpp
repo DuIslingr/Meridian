@@ -33,17 +33,6 @@ constexpr const char* kTag = "prompts";
 
 uint32_t get_u32(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24); }
 
-std::filesystem::path exe_dir() {
-#ifdef _WIN32
-    char buf[MAX_PATH];
-    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return {};
-    return std::filesystem::path(buf).parent_path();
-#else
-    return {};
-#endif
-}
-
 bool read_file(const std::filesystem::path& p, std::vector<uint8_t>& out) {
     out.clear();
     std::ifstream f(p, std::ios::binary | std::ios::ate);
@@ -145,7 +134,7 @@ void load_pack_locked(State& s) {
     std::vector<std::filesystem::path> cands;
     const std::string dir = config_get_str("prompts", "dir", "");
     if (!dir.empty()) cands.push_back(std::filesystem::path(dir) / "prompt_icons.pak");
-    const std::filesystem::path ex = exe_dir();
+    const std::filesystem::path ex = program_dir();
     if (!ex.empty()) cands.push_back(ex / "prompts" / "prompt_icons.pak");
     std::error_code ec;
     cands.push_back(std::filesystem::current_path(ec) / "assets" / "prompts" / "prompt_icons.pak");
