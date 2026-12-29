@@ -53,6 +53,8 @@ const char* mem_state_name(uint32_t s) {
         case mem::kMemStatic: return "static";
         case mem::kMemCode: return "code";
         case mem::kMemCodeData: return "code-data";
+        case mem::kMemAliasCode: return "alias-code";
+        case mem::kMemAliasCodeData: return "alias-code-data";
         case mem::kMemHeap: return "heap";
         case mem::kMemShared: return "shared";
         case mem::kMemStack: return "stack";
@@ -107,11 +109,10 @@ bool in_heap(uint64_t addr, uint64_t size, uint64_t heap) { return within(addr, 
 // Every block of [addr, addr + size) is a module's .data/.bss (CodeData or AliasCodeData): states the kernel lets a process reprotect
 // (mesosphere: KMemoryState_FlagCanReprotect; the SDK's rtld makes each module's RELRO read-only with SetMemoryPermission).
 bool all_code_data(uint64_t addr, uint64_t size) {
-    constexpr uint32_t kMemAliasCodeData = 0x09;   // svc::MemoryState_AliasCodeData (not in mem::)
     if (addr + size < addr) return false;
     for (uint64_t a = addr, end = addr + size; a < end;) {
         const mem::VmInfo b = mem::vm_query(a);
-        if (b.state != mem::kMemCodeData && b.state != kMemAliasCodeData) return false;
+        if (b.state != mem::kMemCodeData && b.state != mem::kMemAliasCodeData) return false;
         a = b.addr + b.size;
     }
     return true;
@@ -1037,6 +1038,12 @@ void svc_memory_reset_for_tests() {
     g_maps.clear();
     g_perm_locked.clear();
     g_heap_cur = 0;
+}
+
+void svc_forget_permission_locks(uint64_t addr, uint64_t size) {
+    std::lock_guard lk(g_mu);
+    for (auto it = g_perm_locked.begin(); it != g_perm_locked.end();)
+        it = it->first < addr + size && it->first + it->second > addr ? g_perm_locked.erase(it) : std::next(it);
 }
 
 uint64_t svc_physical_memory() { return g_phys_pages.load(std::memory_order_relaxed) * mem::kPage; }

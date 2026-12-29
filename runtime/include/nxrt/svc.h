@@ -51,6 +51,7 @@ void svc_register_ipc_group();                             // svc_ipc.cpp: Conne
 
 // Current size set by svcSetHeapSize (0 before the first call); implemented by the memory group, read by the info group.
 uint64_t svc_current_heap_size();
+void svc_forget_permission_locks(uint64_t addr, uint64_t size);   // a module left this range: what the guest locked there is no more
 // Grows the guest heap view by `bytes` above the size the guest asked for and returns the address of that new range (0 on failure).
 // The extra pages are committed and the heap size the kernel reports (and svcMapMemory's "the source is heap memory" check) follows,
 // so a caller outside the kernel can hand the guest a memory block that lies above the guest allocator's heap but is still heap

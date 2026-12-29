@@ -37,7 +37,8 @@ void register_acc();         void acc_reset();         // acc.cpp         acc:u0
 void register_hid();         void hid_reset();         // hid.cpp         hid
 void register_pl();          void pl_reset();          // pl.cpp          pl:u (pl:s)
 void register_network();     void network_reset();     // network.cpp     nifm, bsd, ssl, nim, friend, prepo, pctl, bcat, ldn, nsd, ...
-void register_misc();        void misc_reset();        // misc.cpp        csrng, ldr:ro, mm:u, hwopus, aoc:u, caps, mii, irs, nfc, nfp, ...
+void register_misc();        void misc_reset();        // misc.cpp        csrng, mm:u, hwopus, aoc:u, caps, mii, irs, nfc, nfp, ...
+void register_ro();          void ro_reset();          // ro.cpp          ldr:ro
 void register_audio();       void audio_reset();       // audio.cpp       audren:u (calls the two below)
 void register_audio_out();   void audio_out_reset();   // audio_out.cpp   audout:u, audin:u
 std::shared_ptr<ipc::Service> audio_out_manager();   std::shared_ptr<ipc::Service> audio_in_manager();   // for aud:u (Switch 2)

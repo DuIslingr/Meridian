@@ -30,6 +30,7 @@ namespace {
 constexpr const char* kTag = "loader";
 std::recursive_mutex g_lock;
 std::vector<std::unique_ptr<Module>> g_modules;
+std::vector<std::unique_ptr<Module>> g_unloaded;      // NROs the game has unloaded: a report may still hold one, and it may load them again
 std::unordered_map<std::string, uint64_t> g_data;
 std::set<std::string> g_overrides;
 uint64_t g_next_base = 0;
@@ -77,6 +78,7 @@ struct LoaderAccess {
     static void load_static_symtab(Module& m, const uint8_t* d, size_t n, const elf::Ehdr& eh);
     static bool link(Module& m, bool guest_relinks = false);
     static void protect(Module& m);
+    static bool map_image(Module& m, const uint8_t* d, std::string* err);
     static bool has_relr(const Module& m) { return m.relr_ && m.relr_sz_; }
     static uint64_t resolve(Module& m, const std::vector<elf::Sym>& raw, uint32_t symidx, bool* is_weak_null);
 };
@@ -175,19 +177,28 @@ Module* LoaderAccess::create_and_map(const uint8_t* d, size_t n, const LoadOptio
     for (auto& other : g_modules)
         if (base < other->base() + other->size() && other->base() < base + m.size_) { fail(err, "module %s at 0x%llx overlaps %s", m.name_.c_str(), (unsigned long long)base, other->name().c_str()); return nullptr; }
 
-    if (!mem::reserve_fixed(base, align_up(m.size_, mem::kAllocGranularity), m.name_.c_str())) { fail(err, "cannot reserve 0x%llx bytes at 0x%llx for %s (range in use)", (unsigned long long)m.size_, (unsigned long long)base, m.name_.c_str()); return nullptr; }
-    if (!mem::commit(base, m.size_, mem::Prot::RW)) { mem::release_fixed(base); fail(err, "cannot commit the image of %s", m.name_.c_str()); return nullptr; }
-    // One zero page behind the image where its reservation has room: the SDK's exception report reads a few bytes past the end.
-    if (align_up(m.size_, mem::kAllocGranularity) >= m.size_ + mem::kPage) mem::commit(base + m.size_, mem::kPage, mem::Prot::R);
-    for (auto& s : m.segs_)
-        if (s.filesz) memcpy(reinterpret_cast<void*>(m.bias_ + s.vaddr), d + s.offset, s.filesz);   // bss and the segment tail are already zero
-
-    if (!parse_dynamic(m, d, n, err)) { mem::release_fixed(base); return nullptr; }
-    g_next_base = base + align_up(m.size_, mem::kAllocGranularity);
+    m.nro_ = opt.nro;
+    if (!opt.nro && !mem::reserve_fixed(base, align_up(m.size_, mem::kAllocGranularity), m.name_.c_str())) { fail(err, "cannot reserve 0x%llx bytes at 0x%llx for %s (range in use)", (unsigned long long)m.size_, (unsigned long long)base, m.name_.c_str()); return nullptr; }
+    if (!map_image(m, d, err) || !parse_dynamic(m, d, n, err)) {
+        if (opt.nro) mem::decommit(base, m.size_);
+        else mem::release_fixed(base);
+        return nullptr;
+    }
+    if (!opt.nro) g_next_base = base + align_up(m.size_, mem::kAllocGranularity);
     NXLOG_I(kTag, "mapped %s at 0x%llx (+0x%llx bytes, %zu segments, %zu symbols, entry 0x%llx)", m.name_.c_str(), (unsigned long long)base,
             (unsigned long long)m.size_, m.segs_.size(), m.symbols_.size(), (unsigned long long)m.entry_);
     g_modules.push_back(std::move(mod));
     return g_modules.back().get();
+}
+
+// The bytes of the image at its address, in memory that is reserved: writable, .bss and what follows a segment's bytes zero.
+bool LoaderAccess::map_image(Module& m, const uint8_t* d, std::string* err) {
+    if (!mem::commit(m.base_, m.size_, mem::Prot::RW)) return fail(err, "cannot commit the image of %s", m.name_.c_str());
+    // One zero page behind the image where its reservation has room: the SDK's exception report reads a few bytes past the end.
+    if (!m.nro_ && align_up(m.size_, mem::kAllocGranularity) >= m.size_ + mem::kPage) mem::commit(m.base_ + m.size_, mem::kPage, mem::Prot::R);
+    for (auto& s : m.segs_)
+        if (s.filesz) memcpy(reinterpret_cast<void*>(m.bias_ + s.vaddr), d + s.offset, s.filesz);
+    return true;
 }
 
 // A static ET_EXEC image has no dynamic section but usually keeps .symtab: take the defined symbols from it (names for backtraces,
@@ -544,7 +555,8 @@ void LoaderAccess::protect(Module& m) {
         mem::protect(addr, len, pr);
         // svcQueryMemory reports Horizon permission bits (R = 1, W = 2, X = 4), not the ELF ones (X = 1, W = 2, R = 4).
         const uint32_t hp = ((f & PF_R) ? 1u : 0u) | ((f & PF_W) ? 2u : 0u) | ((f & PF_X) ? 4u : 0u);
-        if (has[p]) mem::vm_set(addr, len, (f & PF_W) ? mem::kMemCodeData : mem::kMemCode, hp);
+        const uint32_t code = m.nro_ ? mem::kMemAliasCode : mem::kMemCode, data = m.nro_ ? mem::kMemAliasCodeData : mem::kMemCodeData;
+        if (has[p]) mem::vm_set(addr, len, (f & PF_W) ? data : code, hp);
         p = q;
     }
 }
@@ -554,6 +566,34 @@ void LoaderAccess::protect(Module& m) {
 Module* module_load_memory(const void* data, size_t size, const LoadOptions& opt, std::string* err) {
     std::lock_guard<std::recursive_mutex> lk(g_lock);
     return LoaderAccess::create_and_map(static_cast<const uint8_t*>(data), size, opt, err);
+}
+
+// The end of module_load_nro_memory (nso.cpp): `elf` is the file with the headers of an ELF in front.
+Module* module_load_nro_elf(const std::vector<uint8_t>& elf, const LoadOptions& opt, std::string* err) {
+    std::lock_guard<std::recursive_mutex> lk(g_lock);
+    for (auto it = g_unloaded.begin(); it != g_unloaded.end(); ++it) {
+        if ((*it)->base() != opt.base || (*it)->name() != opt.name) continue;
+        if (!LoaderAccess::map_image(**it, elf.data(), err)) { mem::decommit((*it)->base(), (*it)->size()); return nullptr; }
+        g_modules.push_back(std::move(*it));
+        g_unloaded.erase(it);
+        LoaderAccess::protect(*g_modules.back());
+        return g_modules.back().get();
+    }
+    Module* m = LoaderAccess::create_and_map(elf.data(), elf.size(), opt, err);
+    if (m) LoaderAccess::protect(*m);
+    return m;
+}
+
+bool module_unload_nro(Module* m) {
+    std::lock_guard<std::recursive_mutex> lk(g_lock);
+    for (auto it = g_modules.begin(); it != g_modules.end(); ++it) {
+        if (it->get() != m || !m->nro()) continue;
+        g_unloaded.push_back(std::move(*it));
+        g_modules.erase(it);
+        mem::vm_set(m->base(), m->size(), mem::kMemFree, 0);
+        return mem::decommit(m->base(), m->size());
+    }
+    return false;
 }
 
 Module* module_load_file(const char* path, const LoadOptions& opt_in, std::string* err) {
@@ -595,7 +635,7 @@ bool module_link_all() {
 bool module_protect_all() {
     std::lock_guard<std::recursive_mutex> lk(g_lock);
     for (auto& m : g_modules)
-        if (!m->linked()) LoaderAccess::protect(*m);
+        if (!m->linked() && !m->nro()) LoaderAccess::protect(*m);
     return true;
 }
 
@@ -722,8 +762,11 @@ const TlsInfo& module_tls_template() { return g_tls; }
 
 void modules_unload_all() {
     std::lock_guard<std::recursive_mutex> lk(g_lock);
-    for (auto& m : g_modules) mem::release_fixed(m->base());
+    for (auto& m : g_modules)
+        if (m->nro()) mem::decommit(m->base(), m->size());
+        else mem::release_fixed(m->base());
     g_modules.clear();
+    g_unloaded.clear();
     g_data.clear();
     g_overrides.clear();
     g_next_base = 0;

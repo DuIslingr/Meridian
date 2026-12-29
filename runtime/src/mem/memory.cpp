@@ -1214,6 +1214,8 @@ const char* state_name(uint32_t s) {
         case kMemStatic: return "static";
         case kMemCode: return "code";
         case kMemCodeData: return "code data";
+        case kMemAliasCode: return "loaded module's code";
+        case kMemAliasCodeData: return "loaded module's data";
         case kMemHeap: return "heap";
         case kMemShared: return "shared";
         case kMemStack: return "stack";

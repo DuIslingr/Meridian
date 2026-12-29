@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Builds small programs of our own as Switch modules, for tests that need no game.
 
-    python build_nso.py <out.nso> [--clang clang] [--lld ld.lld] <source.c|.cpp|.S>...
+    python build_nso.py <out> [--clang clang] [--lld ld.lld] [-I folder] <source.c|.cpp|.S>...
 
-Compiles freestanding AArch64 code with clang, links it with module.ld and writes the NSO (uncompressed segments, hashes filled in)."""
+Compiles freestanding AArch64 code with clang, links it with module.ld and writes an NSO (uncompressed segments, hashes filled in), or, when <out>
+ends in .nro, an NRO: a module that a program loads while it runs. EXPORT (horizon.h) makes a function or a variable visible to other modules; what
+an NRO uses and does not have is an import."""
 import argparse
 import hashlib
 import os
@@ -60,25 +62,43 @@ def nso(elf):
     return bytes(head) + body
 
 
+def nro(elf):
+    """The file is the memory image, in whole pages."""
+    segs, bss = segments(elf)
+    (_, text), (ro, consts), (data, values) = segs
+    end = (data + len(values) + 0xfff) & ~0xfff
+    out = bytearray(end)
+    for addr, body in segs:
+        out[addr:addr + len(body)] = body
+    out[0x10:0x14] = b'NRO0'
+    struct.pack_into('<I', out, 0x18, end)
+    struct.pack_into('<6I', out, 0x20, 0, ro, ro, data - ro, data, end - data)
+    struct.pack_into('<I', out, 0x38, max((data + len(values) + bss + 0xfff & ~0xfff) - end, 0))
+    out[0x40:0x60] = hashlib.sha256(out).digest()
+    return bytes(out)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('out')
     ap.add_argument('sources', nargs='+')
     ap.add_argument('--clang', default='clang')
     ap.add_argument('--lld', default='ld.lld')
+    ap.add_argument('-I', dest='include', action='append', default=[])
     a = ap.parse_args()
+    module = a.out.endswith('.nro')
     with tempfile.TemporaryDirectory() as tmp:
         objects = []
-        for i, src in enumerate([os.path.join(HERE, 'crt0.S')] + a.sources):
+        for i, src in enumerate([os.path.join(HERE, 'nro0.S' if module else 'crt0.S')] + a.sources):
             obj = os.path.join(tmp, '%d.o' % i)
             subprocess.run([a.clang, '--target=aarch64-none-elf', '-march=armv8-a+crypto+crc', '-O2', '-fPIC', '-ffreestanding', '-nostdlib', '-fno-stack-protector',
-                            '-fno-exceptions', '-funwind-tables', '-fvisibility=hidden', '-I', HERE, '-c', src, '-o', obj], check=True)
+                            '-fno-exceptions', '-funwind-tables', '-fvisibility=hidden', *('-I' + d for d in [HERE] + a.include), '-c', src, '-o', obj], check=True)
             objects.append(obj)
         elf = os.path.join(tmp, 'module.elf')
-        subprocess.run([a.lld, '-m', 'aarch64elf', '-pie', '-Bsymbolic', '--no-dynamic-linker', '--eh-frame-hdr', '--hash-style=both', '-z', 'max-page-size=4096',
+        subprocess.run([a.lld, '-m', 'aarch64elf', *(['-shared'] if module else ['-pie', '--export-dynamic']), '-Bsymbolic', '--no-dynamic-linker', '--eh-frame-hdr', '--hash-style=both', '-z', 'max-page-size=4096',
                         '-T', os.path.join(HERE, 'module.ld'), '-o', elf] + objects, check=True)
         with open(elf, 'rb') as f:
-            out = nso(f.read())
+            out = (nro if module else nso)(f.read())
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'wb') as f:
         f.write(out)

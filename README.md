@@ -102,7 +102,7 @@ game**, or lifted code, or converted shaders.
 | `cmake/NxrtGame.cmake` | `nxrt_add_game()`, which makes a port |
 | `addons` | formats of single developers |
 | `tools` | shader converter, `.nup` unpacker, texture and tiling tools, a small Switch toolchain for test programs |
-| `examples` | `hello`, a complete port of a test program |
+| `examples` | complete ports of test programs: `hello`, and `modules`, which loads code while it runs |
 
 Changes need a test that fails without them where that is possible, and a line in [CREDITS.md](CREDITS.md) when they come from another project.
 

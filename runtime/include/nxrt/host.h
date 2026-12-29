@@ -6,7 +6,8 @@
 // run() does what Horizon's loader does for a new process, with a window around it:
 //   1. registers the game's facts (nxrt/game.h), starts the runtime, reads the player's settings,
 //   2. opens the window, the Vulkan device and the NVN back end, and prepares the known shaders,
-//   3. maps the NSO files of the ExeFS where the recompiled code expects them and hands their function tables to the runtime,
+//   3. maps the NSO files of the ExeFS where the recompiled code expects them and hands their function tables to the runtime; keeps the places
+//      of the modules the game loads later (nxrt/ro.h) free,
 //   4. lets the game put its hooks in (Game::hooks), links the modules,
 //   5. turns the calling thread into the guest's main thread and enters the first module.
 // A port only fills in Game. nxrt_add_game() (cmake/NxrtGame.cmake) writes the module table and main() as well.
@@ -24,6 +25,7 @@
 
 #include "nxrt/input_source.h"
 #include "nxrt/menu_pointer.h"
+#include "nxrt/ro.h"
 
 namespace nxrt { class FrameLimiter; }
 namespace nxrt::gfx { class Renderer; }
@@ -60,6 +62,8 @@ struct Game {
     void (*register_game)() = nullptr;              // nxrt::game::set_current(...); called first. Required.
     const Module* modules = nullptr;                // Required, any order
     int module_count = 0;
+    const ro::Nro* nros = nullptr;                  // the modules it loads while it runs, if any
+    int nro_count = 0;
     const char* entry = "rtld";                     // the module the process starts in
     const char* log_file = nullptr;                 // default: <game id>.log
     const char* exefs = nullptr;                    // where the ExeFS is without --exefs; default: exefs

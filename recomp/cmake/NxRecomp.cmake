@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # nxrecomp_add_module(<target>
-#     INPUT <module file>          NSO or static ELF (see --kind)
+#     INPUT <module file>          NSO, NRO or static ELF (see --kind)
 #     NAME <module name>           default: main        (the generated descriptor is `nxmod_<NAME>`)
 #     [BASE <0x...>]               guest address the module is mapped at (default: by its name, nxrecomp/config.py)
 #     [INDEX <n>]                  NxModule.index / import-id module number: different for every module of a program
 #     [CONFIG <file.py>]           the game's lifter config (class Config, nxrecomp/config.py); most games need none
 #     [GAME <name>]                the same by name: games/<name>/config.py beside nxrecomp/, for a port that keeps it there
-#     [KIND nso|nx_elf|static_elf] default: guessed from the file's magic
+#     [KIND nso|nro|nx_elf|static_elf] default: guessed from the file's magic
 #     [SHARDS <n>]                 exactly n translation units c_000.cpp ... (default: by the size of the module)
 #     [JOBS <n>]                   lifter processes (default: all cores)
 #     [JOB_POOL <pool>]            Ninja job pool of the lift step (declared by the caller in the JOB_POOLS global property)

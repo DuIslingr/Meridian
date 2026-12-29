@@ -30,7 +30,6 @@ NXTEST_GROUP(svc_misc)
 using namespace nxrt;
 
 // Switchbrew Error_codes: ro module 22, description 1028 (NotLoaded) = (1028 << 9) | 22.
-static constexpr uint32_t kRoNotLoaded = 0x80816u;
 // Switchbrew Error_codes: Sf_Hipc module 11, description 1 (NotSupported) = (1 << 9) | 11.
 static constexpr uint32_t kNotSupported = 0x20Bu;
 
@@ -49,22 +48,6 @@ NXTEST(misc_csrng_generates_bytes) {
     for (uint8_t v : a) any = any || v != 0;
     CHECK(any);                                    // 32 zero bytes from a CSPRNG would be a 2^-256 event
     CHECK(std::memcmp(a, b, sizeof a) != 0);
-}
-
-NXTEST(misc_ro_refuses_loading) {
-    nxsvc::Env env;
-    nxsvc::Session s = nxsvc::connect("ldr:ro");
-    REQUIRE(s.valid());
-    // RegisterProcessHandle (cmd 4): PID-descriptor, a process handle, u64 reserved. Any valid handle will do: the service ignores it.
-    services::ServiceEvent ev;
-    const uint32_t h = ev.new_handle();
-    REQUIRE(h != 0);
-    nxsvc::Reply reg = s.call(4, nxsvc::Args().with_pid().hcopy(h).u64(0));
-    CHECK_EQ(reg.result, 0u);
-    // MapManualLoadModuleMemory (cmd 0): PID-descriptor, u64 reserved, 4 x u64 (nro, nro size, bss, bss size).
-    nxsvc::Reply map = s.call(0, nxsvc::Args().with_pid().u64(0).u64(0x1000).u64(0x1000).u64(0).u64(0));
-    CHECK_EQ(map.result, kRoNotLoaded);
-    kernel::handle_close(h);
 }
 
 NXTEST(misc_mm_request_keeps_rate) {

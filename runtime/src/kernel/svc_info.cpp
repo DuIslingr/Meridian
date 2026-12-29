@@ -61,7 +61,8 @@ uint64_t svc_total_memory() {
 // What the console charges a process for besides its heap: the program images and the main thread's stack (ScarletNX, memory-accounting.md).
 uint64_t svc_fixed_memory() {
     uint64_t n = kernel::main_stack_size();
-    for (Module* m : modules()) n += m->size();
+    for (Module* m : modules())
+        if (!m->nro()) n += m->size();                      // a module the game loads lies in its own heap on the console
     return n;
 }
 namespace {

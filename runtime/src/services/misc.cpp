@@ -72,7 +72,6 @@ using ipc::Service;
 
 // ---- result codes ---------------------------------------------------------------------------------------------------------------
 // ro NotLoaded (module 22, desc 1028 = 0x80816): Switchbrew Error_codes.
-constexpr uint32_t kRoNotLoaded = res(22, 1028);
 // Sf_Hipc NotSupported (module 11, desc 1 = 0x20B): Switchbrew Error_codes. Used where the real console's code is unknown.
 constexpr uint32_t kNotSupported = res(11, 1);
 // No device: ScarletNX misc.c NFP_DEVICE_NOT_FOUND / NFC_DEVICE_NOT_FOUND (modules 115 Nfp and 127 Nfc, names from Switchbrew). Not verified
@@ -163,20 +162,6 @@ std::shared_ptr<Service> make_csrng() {
             NXLOG_D("csrng", "GenerateRandomBytes: %llu bytes", static_cast<unsigned long long>(b.size));
             return 0;
         });
-    });
-}
-
-// ---- ldr:ro -----------------------------------------------------------------------------------------------------------------------
-// The title loads no NRO. RegisterProcessHandle (cmd 4) is what the SDK sends first (the "Initialize" of nn::ro); the module-loading
-// commands answer NotLoaded.
-std::shared_ptr<Service> make_ro() {
-    return make_iface("IRoInterface", [](Service& s) {
-        s.add_cmd(0, "MapManualLoadModuleMemory", refuse(kRoNotLoaded, "ro", "MapManualLoadModuleMemory"));
-        s.add_cmd(1, "UnmapManualLoadModuleMemory", refuse(kRoNotLoaded, "ro", "UnmapManualLoadModuleMemory"));
-        s.add_cmd(2, "RegisterModuleInfo", refuse(kRoNotLoaded, "ro", "RegisterModuleInfo"));
-        s.add_cmd(3, "UnregisterModuleInfo", refuse(kRoNotLoaded, "ro", "UnregisterModuleInfo"));
-        s.add_cmd(4, "RegisterProcessHandle", accept("ro", "RegisterProcessHandle"));
-        s.add_cmd(10, "RegisterModuleInfoWithUserProcessHandle", refuse(kRoNotLoaded, "ro", "RegisterModuleInfoWithUserProcessHandle"));
     });
 }
 
@@ -1448,7 +1433,6 @@ std::shared_ptr<ipc::Service> make_streamplay_user() {
 void register_misc() {
     add("stpl:u", [] { return make_streamplay_user(); });
     add("csrng", [] { return make_csrng(); });
-    add("ldr:ro", [] { return make_ro(); });
     add("mm:u", [] { return make_mm(); });
     add("hwopus", [] { return make_hwopus(); });
     add("aoc:u", [] { return make_aoc(); });

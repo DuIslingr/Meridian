@@ -89,11 +89,12 @@ def analyse(img):
     secondary = sorted(a for a in (bl | rel | tail) - set(starts) if containing(a) is not None)
     # the NSO header: word 0 is either `b <entry>` (rtld) or 0, word 1 the MOD0 offset; when word 0 is not a branch the
     # bytes up to the end of the MOD0 record (7 words) are data, and a relocated pointer to the module base (R at 0)
-    # is not a function. Only for an NSO (img.mod0 != 0).
+    # is not a function. An NRO has its own header (0x80 bytes) there too, and a linker may put MOD0 behind the code, where it says
+    # nothing about the start. Only for an NSO or NRO (img.mod0 != 0).
     nso = img.mod0 != 0
     header = []
     if nso and (img.u32(0) & 0xfc000000) != 0x14000000:
-        hdr_end = img.u32(4) + 0x1c
+        hdr_end = max(img.mod0 + 0x1c if img.mod0 + 0x1c <= te else ts + 8, ts + 0x80 if 'code_crc' in img.meta else 0)
         header = sorted(a for a in (bl | rel | tail) if a < hdr_end and a not in exact)
     allstarts = (set(starts) | bl | rel | tail) - set(secondary) - set(header)
     if nso and (img.u32(0) & 0xfc000000) == 0x14000000:      # the process can start here, whether or not anything refers to it

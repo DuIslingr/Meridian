@@ -2,9 +2,10 @@
 """A loaded guest module: the memory image the lifter reads, independent of where it came from.
 
 An `Image` holds the module's bytes as they sit in memory (offset 0 = the module's lowest address), the .text range,
-the dynamic-linking tables (symbols, relocations, PLT) when there are any, and the unwind-table location. Three loaders:
+the dynamic-linking tables (symbols, relocations, PLT) when there are any, and the unwind-table location. The loaders:
 
   Image.from_nso(bytes, base)       a Switch NSO (LZ4 segments, MOD0 header)          -- the game
+  Image.from_nro(bytes, base)       an NRO: a module the game loads while it runs    -- the game
   Image.from_nx_elf(path, base)     the ELF tools/extract's nso_to_elf writes         -- the game, via an ELF
   Image.from_static_elf(path)       an ordinary static (non-PIE) ELF64 AArch64        -- the end-to-end test programs
 
@@ -170,7 +171,18 @@ class Image:
     @classmethod
     def from_nso(cls, data, base, name='main'):
         from . import nso
-        info = nso.nso_info(data)
+        return cls._from_segments(nso.nso_info(data), base, name)
+
+    @classmethod
+    def from_nro(cls, data, base, name):
+        from . import nro
+        info = nro.nro_info(data)
+        img = cls._from_segments(info, base, name)
+        img.meta.update(code_crc=info['code_crc'], image_size=info['image_size'])
+        return img
+
+    @classmethod
+    def _from_segments(cls, info, base, name):
         (tv, text), (rv, ro), (dv, dat) = [(s['vaddr'], s['data']) for s in info['segments']]
         mem = bytearray(dv + len(dat))
         for v, r in ((tv, text), (rv, ro), (dv, dat)):
@@ -199,7 +211,7 @@ class Image:
         img.sym_off, img.str_off = img.dt[6], img.dt[5]
         img.nsym = struct.unpack_from('<I', mem, img.dt[4] + 4)[0] if 4 in img.dt else (img.str_off - img.sym_off) // 24
         img.eh_hdr = img.mod0 + eh_off
-        img.meta = {'build_id': info['build_id'], 'segments_sha_ok': all(s['sha_ok'] for s in info['segments']),
+        img.meta = {'build_id': info['build_id'], 'segments_sha_ok': all(s.get('sha_ok', True) for s in info['segments']),
                     'dynamic': dyn, 'dynstr_size': img.dt.get(10, 0)}
         return img
 

@@ -63,6 +63,7 @@ struct LoadOptions {
     uint64_t base = 0;              // load address; 0 = mem::kMainBase for the first module, then the next 64 KiB boundary after the previous one
     uint64_t max_image_size = 0x40000000ull;   // refuse images bigger than this (1 GiB)
     bool protect = true;            // apply segment protections after linking
+    bool nro = false;               // set by module_load_nro_memory
 };
 
 class Module {
@@ -88,6 +89,7 @@ public:
     // Of an NSO: its build id (64 lower-case hex digits) and where its .text ends, module-relative. Empty and 0 for others.
     const std::string& build_id() const { return build_id_; }
     uint64_t text_end() const { return text_end_; }
+    bool nro() const { return nro_; }                         // loaded by the game while it runs (module_load_nro_memory)
     void set_nso_identity(std::string id, uint64_t text_end) { build_id_ = std::move(id); text_end_ = text_end; }
     // Names the nearest preceding symbol: "name+0x10" or empty.
     std::string describe(uint64_t addr) const;
@@ -98,7 +100,7 @@ private:
     uint64_t text_end_ = 0;
     uint64_t base_ = 0, size_ = 0, entry_ = 0;
     uint64_t bias_ = 0;        // added to every ELF virtual address (ET_DYN: the load base; ET_EXEC: 0)
-    bool linked_ = false;
+    bool linked_ = false, nro_ = false;
     std::vector<ModuleSymbol> symbols_;
     std::vector<uint64_t> init_, fini_;
     TlsInfo tls_;
@@ -123,6 +125,12 @@ Module* module_load_memory(const void* data, size_t size, const LoadOptions& opt
 // (src/loader/nso.cpp). The module's addresses stay module relative, exactly as in the lifter's input.
 Module* module_load_nso_file(const char* path, const LoadOptions& opt = {}, std::string* err = nullptr);
 Module* module_load_nso_memory(const void* data, size_t size, const LoadOptions& opt = {}, std::string* err = nullptr);
+// An NRO, a module the game loads while it runs (ro.h). opt.base lies in a range the caller has reserved (mem::reserve_fixed) and keeps. The
+// module is left as the file has it, with the permissions the console's loader gives it: the game's own nn::ro relocates and links it.
+// module_unload_nro takes it out again and gives the memory back. The Module stays valid (a report may be reading it) and comes back when the
+// same module is loaded there again.
+Module* module_load_nro_memory(const void* data, size_t size, const LoadOptions& opt, std::string* err = nullptr);
+bool module_unload_nro(Module* m);
 // Phase 2: apply relocations of every module that is mapped but not yet linked, then protect segments. False when a module failed.
 // When the modules include an SDK 20-era "rtld" (Horizon's dynamic linker, built with DT_RELR; it relocates itself and every module
 // again at start-up from the image's values, adding to the slots), every relocated slot is put back to the image's value after the

@@ -429,6 +429,8 @@ def open_image(spec):
     k = spec['kind']
     if k == 'nso':
         return Image.from_nso(open(spec['path'], 'rb').read(), spec['base'], spec['name'])
+    if k == 'nro':
+        return Image.from_nro(open(spec['path'], 'rb').read(), spec['base'], spec['name'])
     if k == 'nx_elf':
         return Image.from_nx_elf(spec['path'], spec['base'], spec['name'])
     return Image.from_static_elf(spec['path'], spec['name'])
@@ -645,6 +647,11 @@ def write_module_files(env, outdir, all_funcs, resume, catchers):
     bid = (getattr(img, 'meta', None) or {}).get('build_id') or ''       # what the runtime compares the player's file with (host.h)
     m.append('extern const char nxmod_%s_build_id[];' % name)
     m.append('const char nxmod_%s_build_id[] = "%s";' % (name, bid))
+    if 'code_crc' in (getattr(img, 'meta', None) or {}):                 # an NRO: how the runtime knows the file the game loads (nxrt/ro.h)
+        m.append('extern const uint32_t nxmod_%s_code_crc;' % name)
+        m.append('const uint32_t nxmod_%s_code_crc = 0x%xu;' % (name, img.meta['code_crc']))
+        m.append('extern const uint64_t nxmod_%s_image_size;' % name)
+        m.append('const uint64_t nxmod_%s_image_size = 0x%xULL;' % (name, img.meta['image_size']))
     m.append('const NxModule nxmod_%s = { "%s", %du, 0x%xULL, 0x%xULL, fns, %d, syms, %d, resume, %d, %s };'
              % (name, img.name, env.module_index, env.base, env.text_hi, len(fns), nsym, len(resume), eh_name))
     m.append('}')

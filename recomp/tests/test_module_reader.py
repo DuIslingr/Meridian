@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from nxrecomp import eh, ehtables  # noqa: E402
+from nxrecomp import funcs, nro  # noqa: E402
 from nxrecomp.nso import nso_to_elf  # noqa: E402
 from nxrecomp.image import Image  # noqa: E402
 from nxrecomp.program import SITE_KINDS, dead_sites, make_env  # noqa: E402
@@ -166,6 +167,59 @@ class Reader(unittest.TestCase):
             spec = dict(kind='nso', path=files['main'], base=0x7100000000, name='main', game=files['config.py'], ends={}, jt={}, pads=[], catchers=[])
             self.assertEqual(make_env(spec).word(0x7100000000), 0xd503201f)
             self.assertEqual(make_env(dict(spec, patches=files['given.txt'])).word(0x7100000000), 0xd65f03c0)     # the command line's come first
+
+
+def nro_file(ident=1, code=0xd65f03c0, bss=0x1800):
+    """An NRO whose MOD0 lies behind its code, as some linkers put it. Its code: a function at 0x80 that calls one at 0x90."""
+    d = bytearray(0x3000)
+    struct.pack_into('<II', d, 0, 0, 0x1000)
+    struct.pack_into('<4sIII', d, 0x10, b'NRO0', 0, len(d), 0)
+    struct.pack_into('<6I', d, 0x20, 0, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000)
+    struct.pack_into('<I', d, 0x38, bss)
+    d[0x40:0x60] = bytes([ident]) * 32
+    struct.pack_into('<5I', d, 0x80, 0x94000004, code, 0xd65f03c0, 0xd503201f, 0xd65f03c0)
+    struct.pack_into('<4s6i', d, 0x1000, b'MOD0', 0x1000, 0x2000, 0x2000 + bss, 0x40, 0x40, 0)
+    hdr = 0x1040
+    struct.pack_into('<4BiI', d, hdr, 1, 0x1b, 0x03, 0x3b, 0x20, 0)
+    struct.pack_into('<QQQQQQQQ', d, 0x2000, 5, 0x1100, 6, 0x1100, 10, 1, 0, 0)
+    return bytes(d)
+
+
+class LoadedModules(unittest.TestCase):
+    def test_reading_one(self):
+        d = nro_file()
+        img = Image.from_nro(d + b'ASET and an icon', 0x7300000000, 'nro_a')
+        self.assertEqual((img.text, img.bss, img.mem), ((0, 0x1000), (0x3000, 0x1800), d))
+        self.assertEqual((img.meta['build_id'], img.meta['image_size']), ('01' * 32, 0x5000))
+        self.assertEqual(img.meta['code_crc'], Image.from_nro(d[:-1] + b'x', 0, 'a').meta['code_crc'])          # data does not count
+        self.assertNotEqual(img.meta['code_crc'], Image.from_nro(nro_file(code=0xd503201f), 0, 'a').meta['code_crc'])
+
+    def test_functions_before_a_mod0_behind_the_code_are_found(self):
+        self.assertIn(0x90, [r['start'] for r in funcs.analyse(Image.from_nro(nro_file(), 0x7300000000, 'nro_a'))[0]])
+
+    def test_damaged_ones_are_refused(self):
+        for at, value in ((0x18, 0x4000), (0x18, 0x2000), (0x28, 0x1800), (0x2c, 0x1001), (0x10, 0)):
+            d = bytearray(nro_file())
+            struct.pack_into('<I', d, at, value)
+            with self.assertRaises(ValueError, msg='%x at %x' % (value, at)):
+                nro.nro_info(bytes(d))
+
+    def test_every_module_gets_its_own_place(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, data in (('b/x.nro', nro_file(1)), ('a/x-1.nro', nro_file(2, bss=0x20000)), ('a/x_1.NRO', nro_file(3)), ('c/copy.nro', nro_file(1)),
+                               ('c/other.bin', b'')):
+                os.makedirs(os.path.join(d, os.path.dirname(name)), exist_ok=True)
+                with open(os.path.join(d, name), 'wb') as f:
+                    f.write(data)
+            notes = []
+            rows = nro.plan([d], 0x7300000000, 5, notes.append)
+            self.assertEqual([(n, a, i, os.path.relpath(p, d).replace(os.sep, '/')) for n, a, i, p in rows],
+                             [('nro_x_1', 0x7300000000, 5, 'a/x-1.nro'), ('nro_x_1_2', 0x7300040000, 6, 'a/x_1.NRO'), ('nro_x', 0x7300060000, 7, 'b/x.nro')])
+            self.assertEqual(notes, ['c/copy.nro is the same module as b/x.nro'])
+            with open(os.path.join(d, 'bad.nro'), 'wb') as f:
+                f.write(b'NRO0' * 64)
+            with self.assertRaisesRegex(ValueError, 'bad.nro'):
+                nro.plan([d], 0x7300000000, 5)
 
 
 class DeadSites(unittest.TestCase):

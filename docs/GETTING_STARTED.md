@@ -21,6 +21,20 @@ nxrt_add_game(my_port EXEFS "${EXEFS}" SOURCES port.cpp SITES "${CMAKE_CURRENT_S
 build, which takes a while for a full game. `LIBRARIES <dir>` uses modules an earlier build lifted. All options are at the top of
 `cmake/NxrtGame.cmake`.
 
+### Modules the game loads while it runs
+
+Some games keep a part of their code in `.nro` files and load it when they need it. That code has to be translated beforehand too:
+
+```cmake
+nxrt_add_game(my_port EXEFS "${EXEFS}" NROS "${ROMFS}" SOURCES port.cpp)
+```
+
+`NROS` takes files, and folders that are searched for them, such as the game's extracted RomFS. Nothing else is needed: the runtime finds the
+translation when the game loads the file. A game that loads a module the port was built without says so in the log, with the module's name. When
+the module is inside one of the game's own archives, start the game with `NXRT_RO_SAVE_UNKNOWN=<folder>`: it is written there, and the folder can
+be added to `NROS`. Sites and lifter settings work as for the other modules, under the name `nro_<file name>`. A port with its own `main()` calls
+`nxrt::ro::declare(kGameNros, kGameNroCount)` after it has mapped the other modules. `examples/modules` is a small program that does all this.
+
 ## The port's own file
 
 `examples/hello/port.cpp` is the smallest one. It defines `nxrt_game()`, which fills in an `nxrt::host::Game` (`runtime/include/nxrt/host.h`):

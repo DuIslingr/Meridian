@@ -323,6 +323,7 @@ int run(int argc, char** argv, const Game& game) {
         if (!config_has("process", "program_id")) config_set("process", "program_id", id);
     }
     load_modules(game, args.exefs);
+    if (std::string why; !ro::declare(game.nros, static_cast<size_t>(game.nro_count), &why)) die("%s", why.c_str());
     if (game.hooks) game.hooks(g_ctx);
     read_code_ahead();
     // Games reach NVN through nvnBootstrapLoader alone, which their sdk exports: the host's takes its place.

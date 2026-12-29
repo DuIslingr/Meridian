@@ -16,6 +16,8 @@ namespace nxrt::mem {
 constexpr uint64_t kMainBase = 0x7100000000ull;     // main module image (the game): its lifted address, identity mapped
 constexpr uint64_t kRemoteBase = 0x7200000000ull;   // Switch 2 remote region (svcGetInfo 29/30): reserved address space
 constexpr uint64_t kRemoteSize = 0x100000000ull;   // 4 GiB
+constexpr uint64_t kNroBase = 0x7300000000ull;      // modules the game loads while it runs (ro.h): recomp/nxrecomp/nro.py gives each its place
+constexpr uint64_t kNroSize = 0x100000000ull;      // 4 GiB
 constexpr uint64_t kHleBase = 0x7400000000ull;      // placeholder addresses for host functions (never mapped): see dispatch.h
 constexpr uint64_t kHleSize = 0x1000000ull;         // 16 bytes per thunk
 constexpr uint64_t kSdkBase = 0x7500000000ull;      // sdk / subsdk modules sit at their own bases from here on
@@ -99,7 +101,7 @@ bool heap_offset_of(uint64_t addr, uint64_t* offset);
 // ---- Horizon-style memory map for svcQueryMemory --------------------------------------------------------------------
 enum MemState : uint32_t {
     kMemFree = 0x00, kMemIo = 0x01, kMemStatic = 0x02, kMemCode = 0x03, kMemCodeData = 0x04, kMemHeap = 0x05,
-    kMemShared = 0x06, kMemStack = 0x0B, kMemThreadLocal = 0x0C, kMemTransfer = 0x0D, kMemAlias = 0x0E,
+    kMemShared = 0x06, kMemAliasCode = 0x08, kMemAliasCodeData = 0x09, kMemStack = 0x0B, kMemThreadLocal = 0x0C, kMemTransfer = 0x0D, kMemAlias = 0x0E,
     kMemInaccessible = 0x10,
 };
 struct VmInfo {

@@ -64,6 +64,7 @@ void register_all() {
     register_pl();
     register_network();
     register_misc();
+    register_ro();
     register_audio();
     register_vi_nv();
 }
@@ -81,6 +82,7 @@ void reset_all() {
     pl_reset();
     network_reset();
     misc_reset();
+    ro_reset();
     audio_reset();
     vi_nv_reset();
 }

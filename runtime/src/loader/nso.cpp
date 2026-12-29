@@ -76,46 +76,13 @@ bool lz4_block_decode(const uint8_t* src, size_t n, uint8_t* dst, size_t dst_siz
     return op == dst_size;
 }
 
-}  // namespace
+struct Seg { uint32_t file_off, mem_off, dsize, csize; };
 
-Module* module_load_nso_memory(const void* data, size_t size, const LoadOptions& opt, std::string* err) {
-    const uint8_t* d = static_cast<const uint8_t*>(data);
-    if (size < 0x100 || std::memcmp(d, "NSO0", 4) != 0) { fail(err, "not an NSO image (no NSO0 magic)"); return nullptr; }
-    const uint32_t flags = rd<uint32_t>(d + 0x0C);
-    struct Seg { uint32_t file_off, mem_off, dsize, csize; };
-    Seg seg[3];
-    for (int i = 0; i < 3; i++) {
-        seg[i].file_off = rd<uint32_t>(d + 0x10 + 0x10 * i);
-        seg[i].mem_off = rd<uint32_t>(d + 0x14 + 0x10 * i);
-        seg[i].dsize = rd<uint32_t>(d + 0x18 + 0x10 * i);
-        seg[i].csize = rd<uint32_t>(d + 0x60 + 4 * i);
-    }
-    const uint32_t bss = rd<uint32_t>(d + 0x3C);
-    uint64_t image_end = 0;
-    for (int i = 0; i < 3; i++) {
-        const bool lz4 = (flags >> i) & 1;
-        const uint64_t stored = lz4 ? seg[i].csize : seg[i].dsize;
-        if (seg[i].file_off > size || stored > size - seg[i].file_off) { fail(err, "NSO segment %d is outside the file", i); return nullptr; }
-        if (i && seg[i].mem_off < seg[i - 1].mem_off + seg[i - 1].dsize) { fail(err, "NSO segments overlap in memory"); return nullptr; }
-        image_end = static_cast<uint64_t>(seg[i].mem_off) + seg[i].dsize;
-    }
-    if (image_end + bss > opt.max_image_size) { fail(err, "NSO image span 0x%llx exceeds the limit", static_cast<unsigned long long>(image_end + bss)); return nullptr; }
-
-    // The synthetic ELF: [headers: 0x1000][memory image 0 .. image_end)
-    std::vector<uint8_t> elf(static_cast<size_t>(kHeaderPad + image_end), 0);
-    uint8_t* img = elf.data() + kHeaderPad;
-    for (int i = 0; i < 3; i++) {
-        const bool lz4 = (flags >> i) & 1;
-        if (lz4) {
-            if (!lz4_block_decode(d + seg[i].file_off, seg[i].csize, img + seg[i].mem_off, seg[i].dsize)) {
-                fail(err, "NSO segment %d: LZ4 stream is corrupt (compressed 0x%x, expected 0x%x bytes)", i, seg[i].csize, seg[i].dsize);
-                return nullptr;
-            }
-        } else {
-            std::memcpy(img + seg[i].mem_off, d + seg[i].file_off, seg[i].dsize);
-        }
-    }
-
+// Writes the headers in front of a module's memory image: `elf` is [kHeaderPad bytes][image: code, read-only data, data]. Returns where the
+// image's .dynamic is, 0 when it has none.
+uint64_t write_headers(std::vector<uint8_t>& elf, const Seg (&seg)[3], uint32_t bss, const char* name) {
+    const uint8_t* img = elf.data() + kHeaderPad;
+    const uint64_t image_end = elf.size() - kHeaderPad;
     // MOD0: text +4 holds its offset; the header gives the dynamic section relative to itself.
     uint64_t dyn_vaddr = 0, dyn_size = 0;
     if (seg[0].dsize >= 8) {
@@ -129,7 +96,7 @@ Module* module_load_nso_memory(const void* data, size_t size, const LoadOptions&
             }
         }
     }
-    if (!dyn_vaddr) NXLOG_W(kTag, "NSO %s has no MOD0 / dynamic section: loaded without relocations or symbols", opt.name.c_str());
+    if (!dyn_vaddr) NXLOG_W(kTag, "%s has no MOD0 / dynamic section: loaded without relocations or symbols", name);
 
     elf::Ehdr eh{};
     std::memcpy(eh.ident, "\x7f" "ELF", 4);
@@ -166,15 +133,87 @@ Module* module_load_nso_memory(const void* data, size_t size, const LoadOptions&
     eh.phnum = static_cast<uint16_t>(n);
     std::memcpy(elf.data(), &eh, sizeof eh);
     std::memcpy(elf.data() + sizeof eh, ph, sizeof(elf::Phdr) * n);
+    return dyn_vaddr;
+}
+
+std::string hex_id(const uint8_t* id) {
+    char text[65]{};
+    for (int i = 0; i < 32; ++i) std::snprintf(text + i * 2, 3, "%02x", id[i]);
+    return text;
+}
+
+}  // namespace
+
+Module* module_load_nso_memory(const void* data, size_t size, const LoadOptions& opt, std::string* err) {
+    const uint8_t* d = static_cast<const uint8_t*>(data);
+    if (size < 0x100 || std::memcmp(d, "NSO0", 4) != 0) { fail(err, "not an NSO image (no NSO0 magic)"); return nullptr; }
+    const uint32_t flags = rd<uint32_t>(d + 0x0C);
+    Seg seg[3];
+    for (int i = 0; i < 3; i++) {
+        seg[i].file_off = rd<uint32_t>(d + 0x10 + 0x10 * i);
+        seg[i].mem_off = rd<uint32_t>(d + 0x14 + 0x10 * i);
+        seg[i].dsize = rd<uint32_t>(d + 0x18 + 0x10 * i);
+        seg[i].csize = rd<uint32_t>(d + 0x60 + 4 * i);
+    }
+    const uint32_t bss = rd<uint32_t>(d + 0x3C);
+    uint64_t image_end = 0;
+    for (int i = 0; i < 3; i++) {
+        const bool lz4 = (flags >> i) & 1;
+        const uint64_t stored = lz4 ? seg[i].csize : seg[i].dsize;
+        if (seg[i].file_off > size || stored > size - seg[i].file_off) { fail(err, "NSO segment %d is outside the file", i); return nullptr; }
+        if (i && seg[i].mem_off < seg[i - 1].mem_off + seg[i - 1].dsize) { fail(err, "NSO segments overlap in memory"); return nullptr; }
+        image_end = static_cast<uint64_t>(seg[i].mem_off) + seg[i].dsize;
+    }
+    if (image_end + bss > opt.max_image_size) { fail(err, "NSO image span 0x%llx exceeds the limit", static_cast<unsigned long long>(image_end + bss)); return nullptr; }
+
+    // The synthetic ELF: [headers: 0x1000][memory image 0 .. image_end)
+    std::vector<uint8_t> elf(static_cast<size_t>(kHeaderPad + image_end), 0);
+    uint8_t* img = elf.data() + kHeaderPad;
+    for (int i = 0; i < 3; i++) {
+        const bool lz4 = (flags >> i) & 1;
+        if (lz4) {
+            if (!lz4_block_decode(d + seg[i].file_off, seg[i].csize, img + seg[i].mem_off, seg[i].dsize)) {
+                fail(err, "NSO segment %d: LZ4 stream is corrupt (compressed 0x%x, expected 0x%x bytes)", i, seg[i].csize, seg[i].dsize);
+                return nullptr;
+            }
+        } else {
+            std::memcpy(img + seg[i].mem_off, d + seg[i].file_off, seg[i].dsize);
+        }
+    }
+
+    const uint64_t dyn_vaddr = write_headers(elf, seg, bss, opt.name.c_str());
     NXLOG_I(kTag, "NSO %s: text 0x%x ro 0x%x data 0x%x bss 0x%x, flags 0x%x, dynamic at 0x%llx", opt.name.c_str(), seg[0].dsize, seg[1].dsize, seg[2].dsize, bss, flags,
             static_cast<unsigned long long>(dyn_vaddr));
-    char bid[65]{};
-    for (int i = 0; i < 32; ++i) std::snprintf(bid + i * 2, 3, "%02x", d[0x40 + i]);
+    const std::string bid = hex_id(d + 0x40);
     if (opt.name == "main") {
-        nxrt::cheats::register_main_nso(bid, static_cast<uint64_t>(seg[0].mem_off) + seg[0].dsize);
+        nxrt::cheats::register_main_nso(bid.c_str(), static_cast<uint64_t>(seg[0].mem_off) + seg[0].dsize);
     }
     Module* m = module_load_memory(elf.data(), elf.size(), opt, err);
     if (m) m->set_nso_identity(bid, static_cast<uint64_t>(seg[0].mem_off) + seg[0].dsize);
+    return m;
+}
+
+Module* module_load_nro_elf(const std::vector<uint8_t>& elf, const LoadOptions& opt, std::string* err);   // module.cpp
+
+Module* module_load_nro_memory(const void* data, size_t size, const LoadOptions& opt_in, std::string* err) {
+    const uint8_t* d = static_cast<const uint8_t*>(data);
+    if (size < 0x80 || std::memcmp(d + 0x10, "NRO0", 4) != 0) { fail(err, "not an NRO (no NRO0 magic)"); return nullptr; }
+    Seg seg[3];
+    uint64_t at = 0;
+    for (int i = 0; i < 3; i++) {                                // the file is the memory image: its parts follow each other in whole pages
+        seg[i].file_off = seg[i].mem_off = rd<uint32_t>(d + 0x20 + 8 * i);
+        seg[i].dsize = seg[i].csize = rd<uint32_t>(d + 0x24 + 8 * i);
+        if (seg[i].mem_off != at || (at | seg[i].dsize) & 0xFFF) { fail(err, "NRO part %d is not where it has to be", i); return nullptr; }
+        at += seg[i].dsize;
+    }
+    if (at != size) { fail(err, "NRO parts are 0x%llx bytes of 0x%zx", static_cast<unsigned long long>(at), size); return nullptr; }
+    std::vector<uint8_t> elf(static_cast<size_t>(kHeaderPad) + size, 0);
+    std::memcpy(elf.data() + kHeaderPad, d, size);
+    write_headers(elf, seg, rd<uint32_t>(d + 0x38), opt_in.name.c_str());
+    LoadOptions opt = opt_in;
+    opt.nro = true;
+    Module* m = module_load_nro_elf(elf, opt, err);
+    if (m) m->set_nso_identity(hex_id(d + 0x40), seg[0].dsize);
     return m;
 }
 
