@@ -685,6 +685,125 @@ NXTEST(large_block_keeps_the_bytes_of_its_submission) {
 
 }  // namespace capture
 
+namespace imported {
+NXTEST_GROUP(gfx_nvn_pool_merge)
+
+#ifndef _WIN32
+// A pool the GPU writes itself ([nvn] pool_unshared = 0; Windows and NVIDIA): of a binding of 64 KB the GPU changes one word a submission, and
+// the game writes to the rest meanwhile. Its words stay in its memory, and arrive in the copies, also when each submission starts before the one
+// before it is done.
+NXTEST(an_imported_pool_keeps_the_words_of_the_game) {
+    setenv("NXRT_NVN_MIRROR_CAPTURE", "1", 1);
+    setenv("NXRT_NVN_POOL_UNSHARED", "0", 1);
+    setenv("NXRT_NVN_POOL_IMPORT_GRANULE_MB", "8", 1);
+    setenv("NXRT_NVN_POOL_IMPORT_CHUNK_MB", "8", 1);
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    constexpr uint64_t kGranule = 64 * 1024, kBytes = 32 * MiB;
+    auto* mem = reinterpret_cast<uint8_t*>(nxrt::mem::alias_base() + 0x50000000ull);
+    bool mapped = r.dev->features().external_memory_host && gpu::mirror_capture_on() && gpu::mirror_enabled() && !gpu::pools_unshared();
+    for (uint64_t o = 0; mapped && o < kBytes; o += kGranule)
+        mapped = VirtualAlloc(mem + o, kGranule, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == mem + o &&
+                 VirtualAlloc(mem + o, kGranule, MEM_COMMIT, PAGE_READWRITE);
+    if (!mapped) {
+        teardown(r);
+        nxtest::skip("needs host imports and mirror_capture from the start of the process");
+        return;
+    }
+    std::memset(mem, 0x11, kBytes);
+    Ref<MemoryPool> p(new MemoryPool());
+    p->base = mem;
+    p->gpu_base = reinterpret_cast<uint64_t>(mem);
+    p->size = kBytes;
+    p->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    pool_register(p.get());
+    gpu::prefetch_pool(p.get());
+    nxrt::gfx::Buffer slow, seen;
+    CHECK(r.dev->create_buffer(512 * MiB, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::GpuOnly, &slow, "slow") == VK_SUCCESS);
+    // The binding is in two chunks of the copies (the second from their overlap) and starts and ends inside a word.
+    constexpr uint64_t at = 8 * MiB - 32768 + 2, n = 65536;
+    CHECK(r.dev->create_buffer(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::Readback, &seen, "seen") == VK_SUCCESS);
+    const auto word = [&](uint32_t i) { return reinterpret_cast<volatile uint32_t*>(mem + at + 2) + i; };
+    const auto submit = [&](int busy, const std::function<void(gpu::Frame&)>& draws) {
+        const auto cap = gpu::mirror_capture_take();
+        return gpu::submit_frame_for_test([&, cap, busy](gpu::Frame& f) {
+            gpu::mirror_capture_set(cap);
+            gpu::mirror_begin_submit(f, true);
+            for (int k = 0; k < busy; ++k) {
+                vkCmdFillBuffer(f.cb, slow.buffer, 0, VK_WHOLE_SIZE, static_cast<uint32_t>(k));
+                gpu::memory_barrier(f.cb);
+            }
+            draws(f);
+            gpu::memory_barrier(f.cb);
+            gpu::mirror_capture_end(f.cb);
+            gpu::mirror_end_submit();
+        });
+    };
+    const auto start = [&](uint32_t i, uint32_t v) {
+        return submit(12, [&, i, v](gpu::Frame& f) {
+            const gpu::BufRef b = gpu::mirror_capture_bind(p->gpu_base + at, n, true, false);
+            CHECK(b.ok && b.snapped);
+            if (b.ok) vkCmdFillBuffer(f.cb, b.buffer, b.offset + 2 + i * 4, 4, v);
+        });
+    };
+    const auto look = [&](uint64_t from, uint64_t bytes) {
+        const uint64_t s = submit(0, [&](gpu::Frame& f) {
+            const gpu::BufRef b = gpu::mirror_capture_bind(p->gpu_base + from, bytes, false, false);
+            CHECK(b.ok && b.snapped);
+            const VkBufferCopy c{b.offset, 0, bytes};
+            if (b.ok) vkCmdCopyBuffer(f.cb, b.buffer, seen.buffer, 1, &c);
+        });
+        CHECK(gpu::wait_serial(s, 5000000000ull));
+        return static_cast<const uint8_t*>(seen.mapped);
+    };
+    CHECK(gpu::wait_serial(start(0, 0x99999999u), 5000000000ull));          // the pages are tracked
+    CHECK_EQ(*word(0), 0x99999999u);
+    for (uint32_t round = 0; round < 3; ++round) {
+        const uint32_t v = 0xA0000000u + round * 256;
+        uint64_t s = 0;
+        for (uint32_t k = 0; k < 4; ++k) {                                   // each starts while the one before still runs
+            s = start(5 + k, v + k);
+            gpu::serial_done(s);
+            *word(1000 + k) = 0xB0000000u + round * 16 + k;
+            *word(9000) = 0xC0000000u + round * 16 + k;                      // the same word again and again
+        }
+        CHECK(!gpu::serial_done(s));
+        const uint8_t* q = look(at + 2, 40000);                              // the copies, with the last one still running when it was captured
+        uint32_t got = 0;
+        for (uint32_t k = 0; k < 4; ++k) {
+            std::memcpy(&got, q + (5 + k) * 4, 4);
+            CHECK_EQ(got, v + k);
+            std::memcpy(&got, q + (1000 + k) * 4, 4);
+            CHECK_EQ(got, 0xB0000000u + round * 16 + k);
+            CHECK_EQ(*word(5 + k), v + k);
+            CHECK_EQ(*word(1000 + k), 0xB0000000u + round * 16 + k);
+        }
+        std::memcpy(&got, q + 9000 * 4, 4);
+        CHECK_EQ(got, 0xC0000000u + round * 16 + 3);
+        CHECK_EQ(*word(9000), 0xC0000000u + round * 16 + 3);
+        CHECK_EQ(*word(12), 0x11111111u);
+        q = look(8 * MiB, 8192);                                             // the same bytes from the second chunk
+        std::memcpy(&got, q + (9000 * 4 - 32768 + 4), 4);
+        CHECK_EQ(got, 0xC0000000u + round * 16 + 3);
+    }
+    CHECK(mem[at - 1] == 0x11 && mem[at + n] == 0x11 && mem[at] == 0x11 && mem[at + n - 1] == 0x11);
+    gpu::finish();
+    r.dev->destroy_buffer(slow);
+    r.dev->destroy_buffer(seen);
+    pool_unregister(p.get());
+    p->dead.store(true);
+    p = Ref<MemoryPool>();
+    gpu::finish();
+    gpu::run_on_render_thread([] { gpu::flush_deferred_destroys(); });
+    for (uint64_t o2 = 0; o2 < kBytes; o2 += kGranule) CHECK(VirtualFree(mem + o2, 0, MEM_RELEASE));
+    teardown(r);
+}
+#endif
+}  // namespace imported
+
 namespace unshared {
 NXTEST_GROUP(gfx_nvn_pool_unshared)
 

@@ -145,7 +145,7 @@ endif()
     endforeach()
     list(REMOVE_DUPLICATES NXRT_GFX_GROUPS)
     if(WIN32)
-        list(REMOVE_ITEM NXRT_GFX_GROUPS gfx_nvn_pool_capture gfx_nvn_pool_unshared)   # tests of the Linux way to import pools
+        list(REMOVE_ITEM NXRT_GFX_GROUPS gfx_nvn_pool_capture gfx_nvn_pool_merge gfx_nvn_pool_unshared)   # tests of the Linux way to import pools
     endif()
     foreach(g ${NXRT_GFX_GROUPS})
         add_test(NAME ${g} COMMAND nxrt_gfx_tests ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")

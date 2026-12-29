@@ -33,6 +33,7 @@
 #include "nxrt/write_watch.h"
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_merge.h"
 #include "nvn_bind_plan.h"
 #include "nvn_guest_read.h"
 #include "nvn_mirror_cap.h"
@@ -1754,6 +1755,18 @@ struct CapBefore { const Mirror* m; VkBuffer src; uint64_t lo, hi; const uint8_t
 std::vector<CapBefore> g_cap_before;         // render thread: of the submission being recorded
 std::vector<WbArena*> g_cap_before_mem;
 uint64_t g_cap_before_at = 0;
+// The same for a pool the GPU writes itself (imported): its "before" stays on the GPU, which puts only the words it changed into the pool. Kept
+// until the submission has run: the game's words a capture has to leave out meanwhile go into the copies by it (cap_patch).
+constexpr uint64_t kWasBytes = 4ull << 20;
+struct WasArena { gfx::Buffer buf; uint64_t at = 0; };
+struct CapWas { const Mirror* m; VkBuffer src; uint64_t lo, hi, serial, off; std::shared_ptr<WasArena> mem; };      // whole words
+std::vector<CapWas> g_cap_was;               // render thread: in serial order
+std::vector<WasArena*> g_was_free;
+std::shared_ptr<WasArena> g_was_cur;         // the one being filled, of submission g_was_serial
+uint64_t g_was_serial = 0;
+int64_t g_cap_merged = 0, g_cap_patches = 0;
+struct CapLeft { Mirror* m; VkBuffer buf; uint64_t buf_size, src, lo, hi, done; };
+std::vector<CapLeft> g_cap_left;             // render thread: captured bytes of which cap_put left some out
 bool wb_merge_on() {
     static const bool on = config_get_bool("nvn", "writeback_merge", true);
     return on;
@@ -1774,6 +1787,27 @@ WbArena* wb_arena(uint64_t bytes) {
         return nullptr;
     }
     return a;
+}
+
+std::shared_ptr<WasArena> was_arena(uint64_t bytes) {
+    WasArena* a = nullptr;
+    if (bytes <= kWasBytes && !g_was_free.empty()) {
+        a = g_was_free.back();
+        g_was_free.pop_back();
+        a->at = 0;
+    } else {
+        a = new WasArena;
+        if (device().create_buffer(std::max(bytes, kWasBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::GpuOnly, &a->buf,
+                                   "nvn before a write") != VK_SUCCESS) {
+            delete a;
+            return nullptr;
+        }
+    }
+    return {a, [](WasArena* x) {
+                if (x->buf.size == kWasBytes && g_was_free.size() < 16) { g_was_free.push_back(x); return; }
+                device().destroy_buffer(x->buf);
+                delete x;
+            }};
 }
 
 // Memory the game has given back (it may, once it saw its fence) must not fault here. On Linux the kernel copies: no write fault, which the
@@ -1894,10 +1928,36 @@ void wb_note_left_out(Mirror& m, uint64_t lo, uint64_t hi, const std::vector<std
 
 // Render thread, before the commands that write pool range [lo, hi) through copy `src` (byte 0 is pool offset src_lo), whose pages are current in it.
 void cap_take_before(Mirror* m, VkBuffer src, uint64_t src_lo, uint64_t src_hi, uint64_t lo, uint64_t hi) {
-    if (!m->unshared || !src || !g_cur_frame || !wb_merge_on()) return;
+    if (!src || !g_cur_frame || !wb_merge_on()) return;
     hi = std::min(hi, src_hi);
     static std::vector<std::pair<uint64_t, uint64_t>> have, parts;
     have.clear();
+    if (!m->unshared) {
+        const uint64_t ser = current_serial();
+        lo = (lo + 3) & ~uint64_t{3};            // the bytes of a word at the ends go back as they are
+        hi &= ~uint64_t{3};
+        for (size_t i = g_cap_was.size(); i-- > 0 && g_cap_was[i].serial == ser;)
+            if (const CapWas& b = g_cap_was[i]; b.m == m && b.src == src && b.lo < hi && lo < b.hi) have.emplace_back(b.lo, b.hi);
+        std::sort(have.begin(), have.end());
+        if (lo >= hi) return;
+        ranges_without(lo, hi, have, parts);
+        if (parts.empty()) return;
+        VkCommandBuffer pc = g_cur_frame->prologue();
+        if (!pc) return;
+        memory_barrier(pc);
+        for (const auto& [a, e] : parts) {
+            if (g_was_serial != ser) g_was_cur.reset();
+            if (!g_was_cur || g_was_cur->at + (e - a) > g_was_cur->buf.size) g_was_cur = was_arena(e - a);
+            g_was_serial = ser;
+            if (!g_was_cur) break;               // no memory: this range is put back whole
+            const VkBufferCopy c{a - src_lo, g_was_cur->at, e - a};
+            vkCmdCopyBuffer(pc, src, g_was_cur->buf.buffer, 1, &c);
+            g_cap_was.push_back({m, src, a, e, ser, g_was_cur->at, g_was_cur});
+            g_was_cur->at += e - a;
+        }
+        memory_barrier(pc);
+        return;
+    }
     for (const CapBefore& b : g_cap_before)      // written before in this submission: the first look counts
         if (b.m == m && b.src == src && b.lo < hi && lo < b.hi) have.emplace_back(b.lo, b.hi);
     std::sort(have.begin(), have.end());
@@ -1960,9 +2020,9 @@ void cap_log() {
     if (now - last < std::chrono::seconds(10)) return;
     last = now;
     NXLOG_I(kTag, "mirror_capture, last 10 s: binds %lld (writes %lld); first-use copies %lld KiB; CPU writes captured %lld KiB, in-flight GPU bytes left out %lld KiB; "
-            "written back %lld KiB in %lld ranges (vb-subpage %lld KiB); GPU writes to the pool itself %lld; LIVE reads (escapes): no pool %lld, >64 MiB %lld, no mirror %lld, no chunk %lld, untracked %lld, no frame %lld, no upload %lld",
+            "written back %lld KiB in %lld ranges (vb-subpage %lld KiB, %lld KiB only where the GPU changed it; %lld KiB looked through for the game's words); GPU writes to the pool itself %lld; LIVE reads (escapes): no pool %lld, >64 MiB %lld, no mirror %lld, no chunk %lld, untracked %lld, no frame %lld, no upload %lld",
             (long long)g_cap_binds, (long long)g_cap_wbinds, (long long)(g_cap_first >> 10), (long long)(g_cap_poll >> 10), (long long)(g_cap_excl >> 10),
-            (long long)(g_cap_wbb >> 10), (long long)g_cap_wbn, (long long)(g_cap_vb_subpage_wb >> 10), (long long)g_cap_pool_writes, (long long)g_cap_esc[0], (long long)g_cap_esc[1], (long long)g_cap_esc[2], (long long)g_cap_esc[3],
+            (long long)(g_cap_wbb >> 10), (long long)g_cap_wbn, (long long)(g_cap_vb_subpage_wb >> 10), (long long)(g_cap_merged >> 10), (long long)(g_cap_patches >> 10), (long long)g_cap_pool_writes, (long long)g_cap_esc[0], (long long)g_cap_esc[1], (long long)g_cap_esc[2], (long long)g_cap_esc[3],
             (long long)g_cap_esc[4], (long long)g_cap_esc[5], (long long)g_cap_esc[6]);
     if (g_shape_notes || g_shape_hits)
         NXLOG_I(kTag, "mirror_capture shapes ([nvn] shape_vs): %lld blends written back, %zu meshes; the CPU wrote to their pages %lld times", (long long)g_shape_notes,
@@ -1996,6 +2056,7 @@ void cap_log() {
     g_cap_apply_ns = g_cap_ensure_ns = 0;
     g_cap_again = 0;
     g_cap_pool_writes = 0;
+    g_cap_merged = g_cap_patches = 0;
     g_cap_binds = g_cap_wbinds = g_cap_first = g_cap_poll = g_cap_excl = g_cap_wbb = g_cap_wbn = g_cap_vb_subpage_wb = 0;
     for (int64_t& e : g_cap_esc) e = 0;
 }
@@ -2003,6 +2064,7 @@ void cap_log() {
 // Render thread: pages [first, last] of m current in the copy. Pages not tracked yet are armed first (a CPU write from then on is seen by
 // the next poll), then read now and copied in the part's prologue, which runs before every command of the part.
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last);
+void cap_patch(VkCommandBuffer cb);
 
 // The pool ranges of m in [lo, hi) that submissions after `done` write in the copies, sorted.
 void cap_excl_for(const Mirror* m, uint64_t done, uint64_t lo, uint64_t hi, std::vector<std::pair<uint64_t, uint64_t>>& excl) {
@@ -2010,6 +2072,50 @@ void cap_excl_for(const Mirror* m, uint64_t done, uint64_t lo, uint64_t hi, std:
     for (const CapWrite& w : g_cap_wr)
         if (w.m == m && w.serial > done && w.lo < hi && lo < w.hi) excl.emplace_back(w.lo, w.hi);
     std::sort(excl.begin(), excl.end());
+}
+
+// What cap_put and cap_ensure_slow left out of g_cap_left's bytes, because a submission that is still running writes there: a word that submission
+// did not change is the game's to write, and its new value goes into the copies after all. Records into cb, in front of the submission.
+void cap_patch(VkCommandBuffer cb) {
+    if (g_cap_left.empty()) return;
+    static std::vector<CapLeft> left;
+    left.swap(g_cap_left);
+    g_cap_left.clear();
+    if (!wb_merge_on() || !g_cur_frame) return;
+    struct Job { const CapLeft* l; const CapWas* w; VkBuffer dst; uint64_t d_lo, d_size, a, e; };
+    static std::vector<Job> jobs[2];             // the copy the submission wrote comes last: it brings `before` up to date too
+    static std::vector<std::pair<uint64_t, uint64_t>> done, parts;
+    for (auto& j : jobs) j.clear();
+    const uint64_t cur = current_serial();
+    for (const CapLeft& l : left) {
+        done.clear();
+        for (size_t i = g_cap_was.size(); i-- > 0 && g_cap_was[i].serial == cur;)     // written by this submission too: its "before" is taken already
+            if (g_cap_was[i].m == l.m) done.emplace_back(g_cap_was[i].lo, g_cap_was[i].hi);
+        std::sort(done.begin(), done.end());
+        for (const CapWas& w : g_cap_was) {      // the first submission that writes a word has its value from before all of them
+            if (w.m != l.m || w.serial <= l.done || w.serial >= cur || w.lo >= l.hi || l.lo >= w.hi) continue;
+            const uint64_t lo = std::max(w.lo, l.lo), hi = std::min(w.hi, l.hi);
+            ranges_without(lo, hi, done, parts);
+            for (const auto& [a, e] : parts)
+                for_each_copy(*l.m, a, e, [&, a = a, e = e](VkBuffer dst, uint64_t d_lo, uint64_t d_hi) {
+                    jobs[dst == w.src].push_back({&l, &w, dst, d_lo, d_hi - d_lo, std::max(a, d_lo), std::min(e, d_hi)});
+                });
+            done.emplace_back(lo, hi);
+            std::sort(done.begin(), done.end());
+        }
+    }
+    for (int k = 0; k < 2; ++k) {
+        if (jobs[k].empty()) continue;
+        memory_barrier(cb);
+        for (const Job& j : jobs[k]) {
+            if (j.a >= j.e) continue;
+            const bool ok = merge_words(*g_cur_frame, cb, k ? Merge::UntouchedBoth : Merge::Untouched, {j.l->buf, j.l->buf_size, j.l->src + (j.a - j.l->lo)},
+                                        {j.w->mem->buf.buffer, j.w->mem->buf.size, j.w->off + (j.a - j.w->lo)}, {j.dst, j.d_size, j.a - j.d_lo}, j.e - j.a);
+            if (ok && k) g_cap_patches += static_cast<int64_t>(j.e - j.a);
+            defer_destroy([keep = j.w->mem] { (void)keep; });
+        }
+        memory_barrier(cb);
+    }
 }
 
 bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
@@ -2054,6 +2160,7 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         if (const uint64_t left = ranges_without(copy_lo, copy_hi, excl, parts)) {
             g_cap_excl += static_cast<int64_t>(left);
             wb_note_left_out(m, copy_lo, copy_hi, excl);
+            if (!m.unshared) g_cap_left.push_back({&m, u.buffer, 0, u.offset, copy_lo, copy_hi, completed_serial()});
         }
         for_each_copy(m, copy_lo, copy_hi, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
             for (const auto& part : parts) {
@@ -2075,6 +2182,7 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         }
         p = q;
     }
+    if (any_copied && g_cap_pc) cap_patch(g_cap_pc);
     if (any_copied && g_cap_pc) memory_barrier(g_cap_pc);         // one barrier covering all copied runs before the part's commands
     return true;
 }
@@ -2389,7 +2497,7 @@ CapArena* arena_get(uint64_t need) {
     }
     auto* a = new CapArena;
     const uint64_t size = std::max(need, kArenaBytes);
-    if (device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &a->buf, "nvn mirror capture") != VK_SUCCESS || !a->buf.mapped) {
+    if (device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gfx::MemoryUse::Upload, &a->buf, "nvn mirror capture") != VK_SUCCESS || !a->buf.mapped) {
         delete a;
         return nullptr;
     }
@@ -2503,14 +2611,15 @@ bool mirror_alive(const Mirror* m, uint64_t id) {
 }
 
 // Records the copy of pool bytes [lo, hi) of m, at src of buf, into its copy chunks, without the bytes of GPU writes recorded after `done`.
-void cap_put(VkCommandBuffer cb, bool& barrier, Mirror& m, VkBuffer buf, uint64_t src, uint64_t lo, uint64_t hi,
-             const std::vector<std::pair<uint64_t, uint64_t>>& excl) {
+void cap_put(VkCommandBuffer cb, bool& barrier, Mirror& m, VkBuffer buf, uint64_t buf_size, uint64_t src, uint64_t lo, uint64_t hi,
+             const std::vector<std::pair<uint64_t, uint64_t>>& excl, uint64_t done) {
     static std::vector<std::pair<uint64_t, uint64_t>> spans;
     static std::vector<VkBufferCopy> copies;
     if (!g_shapes.empty()) shape_check(m, lo, hi);
     if (const uint64_t left = ranges_without(lo, hi, excl, spans)) {
         g_cap_excl += static_cast<int64_t>(left);
         wb_note_left_out(m, lo, hi, excl);
+        if (!m.unshared) g_cap_left.push_back({&m, buf, buf_size, src, lo, hi, done});
     }
     if (spans.empty()) return;
     for_each_copy(m, lo, hi, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
@@ -2560,7 +2669,7 @@ void mirror_capture_begin(Frame& f) {
             UploadAlloc u = f.upload(x.bytes.size(), 16);
             if (!u) continue;
             std::memcpy(u.ptr, x.bytes.data(), x.bytes.size());
-            cap_put(cb, barrier, *x.m, u.buffer, u.offset, x.off, x.off + x.bytes.size(), none);
+            cap_put(cb, barrier, *x.m, u.buffer, 0, u.offset, x.off, x.off + x.bytes.size(), none, 0);
             g_wb_patched.fetch_add(static_cast<int64_t>(x.bytes.size()), std::memory_order_relaxed);
         }
         if (barrier) memory_barrier(cb);
@@ -2576,7 +2685,7 @@ void mirror_capture_begin(Frame& f) {
                 r.m->copied_at[static_cast<size_t>(p)] = cpu_stamp;
                 if (track_cpu_wr) r.m->set_cpu_wr(static_cast<size_t>(p), cpu_stamp);
             }
-            cap_put(cb, barrier, *r.m, r.a->buf.buffer, r.src, r.lo, r.hi, excl);
+            cap_put(cb, barrier, *r.m, r.a->buf.buffer, r.a->buf.size, r.src, r.lo, r.hi, excl, cap->done);
             g_cap_poll += static_cast<int64_t>(r.hi - r.lo);
         }
         for (const auto& l : cap->lost)
@@ -2636,10 +2745,12 @@ void mirror_capture_begin(Frame& f) {
                 if (track_cpu_wr) m.set_cpu_wr(pk, cpu_stamp);
             }
             g_cap_poll += static_cast<int64_t>(hi - lo);
-            cap_put(cb, barrier, m, u.buffer, u.offset, lo, hi, excl);
+            cap_put(cb, barrier, m, u.buffer, 0, u.offset, lo, hi, excl, done_now);
             i = j;
         }
     }
+    cap_patch(cb);
+    std::erase_if(g_cap_was, [done](const CapWas& w) { return w.serial <= done; });
     if (barrier) memory_barrier(cb);
     g_cap_apply_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -2668,6 +2779,7 @@ void mirror_capture_end(VkCommandBuffer cb) {
             if (w.m->unshared) need += ((w.hi - w.lo + 15) & ~uint64_t{15}) + 16;
         if (need) arena = wb_arena(need);   // null: imported and written by the GPU, as without pool_unshared
     }
+    static std::vector<std::pair<uint64_t, uint64_t>> merged, rest;
     struct Spread { VkBuffer src, dst; VkBufferCopy c; };
     static std::vector<Spread> spread;   // the same bytes for the other copies that hold them (chunks overlap, spans cover them)
     spread.clear();
@@ -2705,7 +2817,19 @@ void mirror_capture_end(VkCommandBuffer cb) {
                 cur_src = src;
                 cur_dst = c->buffer;
             }
-            wb_batch.push_back(VkBufferCopy{a - c_lo, a - c->off, e - a});
+            merged.clear();
+            for (size_t k = g_cap_was.size(); k-- > 0 && g_cap_was[k].serial == current_serial();) {      // the words the GPU changed
+                const CapWas& w = g_cap_was[k];
+                const uint64_t x = std::max(a, w.lo), y = std::min(e, w.hi);
+                if (w.m == m && w.src == src && x < y &&
+                    merge_words(*g_cur_frame, cb, Merge::Changed, {src, c_hi - c_lo, x - c_lo}, {w.mem->buf.buffer, w.mem->buf.size, w.off + (x - w.lo)}, {c->buffer, c->size, x - c->off}, y - x)) {
+                    merged.emplace_back(x, y);
+                    g_cap_merged += static_cast<int64_t>(y - x);
+                }
+            }
+            std::sort(merged.begin(), merged.end());
+            ranges_without(a, e, merged, rest);                                // and whole where nobody knows
+            for (const auto& [x, y] : rest) wb_batch.push_back(VkBufferCopy{x - c_lo, x - c->off, y - x});
             g_cap_wbb += static_cast<int64_t>(e - a);
             ++g_cap_wbn;
             a = e;
@@ -2789,6 +2913,15 @@ void wb_forget(Mirror* m) {
 }
 }  // namespace
 void wb_shutdown() {   // the device is idle
+    g_cap_left.clear();
+    g_cap_was.clear();
+    g_was_cur.reset();
+    for (WasArena* a : g_was_free) {
+        device().destroy_buffer(a->buf);
+        delete a;
+    }
+    g_was_free.clear();
+    merge_shutdown();
     std::lock_guard<std::mutex> lk(g_wb_mu);
     g_wb_patch.clear();
     g_cap_before.clear();
@@ -3287,6 +3420,8 @@ void mirror_destroy(PoolGpu* p) {
     out_unregister(m);
     std::erase_if(g_cap_nowb, [m](const CapWrite& w) { return w.m == m; });
     std::erase_if(g_cap_wr, [m](const CapWrite& w) { return w.m == m; });   // the address may be a new mirror's soon
+    std::erase_if(g_cap_was, [m](const CapWas& w) { return w.m == m; });
+    std::erase_if(g_cap_left, [m](const CapLeft& l) { return l.m == m; });
     std::erase_if(g_shapes, [m](const ShapeRange& s) { return s.m == m; });
     wb_forget(m);
     std::unique_lock<std::mutex> cap_lk(g_cap_mu);
