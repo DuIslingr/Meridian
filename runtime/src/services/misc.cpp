@@ -24,6 +24,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -90,7 +91,7 @@ constexpr uint32_t kAocNotConnected = res(110, 300);
 // Sizes
 constexpr uint64_t kCharInfoSize = 0x58;          // nn::mii::CharInfo (ScarletNX misc.swipc)
 constexpr uint64_t kAocBaseIdOffset = 0x1000;     // add-on content base id = application id + 0x1000
-constexpr uint64_t kIrsSharedMemorySize = 0x1000; // size of the IR sensor shared memory handed out by GetIrsensorSharedMemoryHandle
+constexpr uint64_t kIrsSharedMemorySize = 0x8000; // what the SDK maps (ScarletNX misc.c): size of the IR sensor shared memory handed out by GetIrsensorSharedMemoryHandle
 constexpr size_t kMmSlots = 16;                    // clock requests kept at once (ScarletNX misc.c keeps a fixed table too)
 
 // The console's hwopus work buffer sizes: libopus' decoder state, then the stream and frame buffers. The ExEx commands (8 and 9) leave the
@@ -133,6 +134,8 @@ struct MiscEvents {
     ServiceEvent aoc_list_changed;
     ServiceEvent aoc_purchased;
     ServiceEvent nfc_available, nfc_activate, nfc_deactivate;
+    std::mutex irs_mu;
+    std::optional<ServiceSharedMemory> irs;            // one block for the process
 };
 MiscEvents& events() {
     static MiscEvents e;
@@ -292,7 +295,7 @@ uint32_t opus_packet_samples(const uint8_t* p, size_t n, uint32_t rate) {
 // The console's sound processor decodes 24 streams at once and refuses more. A game that opens one per sound counts on the refusal
 // (Eden 00a1c392, GPL-3.0-or-later, has the codes too).
 constexpr int kOpusDecoders = 24;
-constexpr uint32_t kOpusTooMany = res(111, 385), kOpusBadRate = res(111, 1001), kOpusBadChannels = res(111, 1002);
+constexpr uint32_t kOpusTooMany = res(111, 385), kOpusBadRate = res(111, 1001), kOpusBadChannels = res(111, 1002), kOpusBadPacket = res(111, 17);
 std::atomic<int> g_opus_open{0};
 
 // 0 and the decoder in *made, or the result the game is refused with.
@@ -352,10 +355,11 @@ uint32_t make_hwopus_decoder(std::shared_ptr<Service>* made, uint32_t rate, uint
                 const uint8_t* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(in.addr));
                 const bool reset = has_reset && (req.arg<uint8_t>(0) != 0);
                 uint32_t consumed = 0, samples = 0;
+                [[maybe_unused]] bool bad = false;       // an answer of "nothing used, no error" keeps a game in its loop
                 bool decoded_real = false;
                 if (src && in.size >= 8) {
                     const uint32_t size = (uint32_t(src[0]) << 24) | (uint32_t(src[1]) << 16) | (uint32_t(src[2]) << 8) | src[3];
-                    if (size <= in.size - 8) {
+                    if (size && size <= in.size - 8) {
                         consumed = 8 + size;
 #if NXRT_HAVE_LIBOPUS
                         if (out.addr && out.size >= channels * 2 && (st->dec || st->ms_dec)) {
@@ -373,6 +377,7 @@ uint32_t make_hwopus_decoder(std::shared_ptr<Service>* made, uint32_t rate, uint
                                 samples = static_cast<uint32_t>(ret);
                                 decoded_real = true;
                             }
+                            bad = ret < 0;
                         }
 #endif
                         if (!decoded_real) {
@@ -380,7 +385,8 @@ uint32_t make_hwopus_decoder(std::shared_ptr<Service>* made, uint32_t rate, uint
                         }
                     }
                 }
-                if (!decoded_real && out.addr && out.size) {
+                if (!consumed || bad || !out.addr || out.size < channels * 2) return kOpusBadPacket;
+                if (!decoded_real) {
                     const uint64_t bytes = std::min<uint64_t>(out.size, uint64_t(samples) * channels * 2);
                     samples = static_cast<uint32_t>(bytes / (channels * 2));
                     std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), 0, static_cast<size_t>(out.size));
@@ -895,9 +901,11 @@ std::shared_ptr<Service> make_irs() {
         s.add_cmd(302, "ActivateIrsensor", accept("irs", "ActivateIrsensor"));
         s.add_cmd(303, "DeactivateIrsensor", accept("irs", "DeactivateIrsensor"));
         s.add_cmd(304, "GetIrsensorSharedMemoryHandle", [](Request&, Response& rsp) -> uint32_t {
-            services::ServiceSharedMemory sm(kIrsSharedMemorySize, "irs");
-            if (!sm.ok()) return kNotSupported;
-            rsp.out_copy.push_back(sm.new_handle());
+            std::lock_guard<std::mutex> lk(events().irs_mu);
+            auto& sm = events().irs;
+            if (!sm || !sm->ok() || !mem::is_mapped(sm->host(), kIrsSharedMemorySize)) sm.emplace(kIrsSharedMemorySize, "irs");
+            if (!sm->ok()) return kNotSupported;
+            rsp.out_copy.push_back(sm->new_handle());
             return 0;
         });
         s.add_cmd(305, "StopImageProcessor", accept("irs", "StopImageProcessor"));
@@ -920,29 +928,28 @@ std::shared_ptr<Service> make_irs() {
 }
 
 // ---- nfc:user, nfc:mf:u, nfp:user -------------------------------------------------------------------------------------------------
-// NFC is switched off: the state is NonInitialized, nothing is enabled, and there are no devices. Commands that need a device answer
+// nfc:user has no reader: the state follows Initialize and Finalize, nothing is enabled, and there are no devices. Commands that need a device answer
 // the no-device result.
 Handler nfc_no_device(const char* tag, const char* what) { return refuse(kNfcNoDevice, tag, what); }
 Handler nfp_no_device(const char* tag, const char* what) { return refuse(kNfpNoDevice, tag, what); }
 
 std::shared_ptr<Service> make_nfc_user() {
     return make_iface("nn::nfc::detail::IUser", [](Service& s) {
-        s.add_cmd(0, "InitializeOld", accept("nfc", "InitializeOld"));
-        s.add_cmd(1, "FinalizeOld", accept("nfc", "FinalizeOld"));
-        s.add_cmd(2, "GetStateOld", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint32_t>(0);   // NonInitialized
-            return 0;
-        });
+        auto state = std::make_shared<std::atomic<uint32_t>>(0);        // 0 not initialised, 1 initialised: games wait for it
+        const auto set = [state](uint32_t v) -> Handler {
+            return [state, v](Request&, Response&) -> uint32_t { return *state = v, 0; };
+        };
+        const Handler get = [state](Request&, Response& rsp) -> uint32_t { return rsp.push<uint32_t>(*state), 0; };
+        s.add_cmd(0, "InitializeOld", set(1));
+        s.add_cmd(1, "FinalizeOld", set(0));
+        s.add_cmd(2, "GetStateOld", get);
         s.add_cmd(3, "IsNfcEnabledOld", [](Request&, Response& rsp) -> uint32_t {
             rsp.push<uint8_t>(0);
             return 0;
         });
-        s.add_cmd(400, "Initialize", accept("nfc", "Initialize"));
-        s.add_cmd(401, "Finalize", accept("nfc", "Finalize"));
-        s.add_cmd(402, "GetState", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint32_t>(0);
-            return 0;
-        });
+        s.add_cmd(400, "Initialize", set(1));
+        s.add_cmd(401, "Finalize", set(0));
+        s.add_cmd(402, "GetState", get);
         s.add_cmd(403, "IsNfcEnabled", [](Request&, Response& rsp) -> uint32_t {
             rsp.push<uint8_t>(0);
             return 0;
@@ -1526,6 +1533,8 @@ void misc_reset() {
     e.nfc_available.clear();
     e.nfc_activate.clear();
     e.nfc_deactivate.clear();
+    std::lock_guard<std::mutex> lk(e.irs_mu);
+    e.irs.reset();
 }
 
 }  // namespace nxrt::services

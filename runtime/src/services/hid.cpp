@@ -153,6 +153,7 @@ struct HidState {
     bool sixaxis_fusion = false;
     bool vibration_permitted = true;
     bool unintended_home_protection = false;
+    TouchScreenState last_touch{};
     uint64_t joy_hold = 0;                  // NpadJoyHoldType: 0 Vertical, 1 Horizontal
     int64_t handheld_activation = 0;
     int64_t npad_communication = 0;
@@ -242,7 +243,7 @@ void init_shm(uint8_t* host) {
         for (uint64_t off : kCommonLifos) ring_init<NpadCommonState>(e, off);
         for (uint64_t off : kSixAxisLifos) ring_init<SixAxisState>(e, off);
     }
-    const uint32_t cond[4] = {0, 1, 1, 1};   // NpadCondition: _00 = 0, _04 = 1, hold type Horizontal (1), _0C = 1
+    const uint32_t cond[4] = {0, 1, 0, 1};   // NpadCondition: _00 = 0, _04 = 1, hold type vertical (kHoldType), _0C = 1
     std::memcpy(host + kNpadCondition, cond, sizeof cond);
 }
 
@@ -488,10 +489,16 @@ void sample_npad(HidState& s, uint8_t* host, uint32_t idx, const InputSnapshot& 
     }
 }
 
-void sample_touch(uint8_t* host, const nxrt::hid::TouchInput& t) {
+// `last`: the fingers of the sample before. A finger's first sample is marked as its start; after its last one comes one more, marked as its end.
+void sample_touch(uint8_t* host, const nxrt::hid::TouchInput& t, TouchScreenState& last) {
+    constexpr uint32_t kStart = 1, kEnd = 2;
     TouchScreenState ts{};
     const uint32_t n = std::min<uint32_t>(t.count, 16);
-    ts.count = static_cast<int32_t>(n);
+    const auto down = [](const TouchScreenState& s, uint32_t finger) {
+        for (int32_t i = 0; i < s.count; ++i)
+            if (s.touches[i].finger == finger && !(s.touches[i].attributes & kEnd)) return true;
+        return false;
+    };
     for (uint32_t i = 0; i < n; ++i) {
         const nxrt::hid::TouchFinger& f = t.fingers[i];
         TouchState& d = ts.touches[i];
@@ -501,7 +508,16 @@ void sample_touch(uint8_t* host, const nxrt::hid::TouchInput& t) {
         d.diameter_x = f.diameter_x;
         d.diameter_y = f.diameter_y;
         d.rotation_angle = static_cast<uint32_t>(f.angle);
+        d.attributes = down(last, f.id) ? 0 : kStart;
     }
+    ts.count = static_cast<int32_t>(n);
+    for (int32_t i = 0; i < last.count && ts.count < 16; ++i) {
+        const TouchState& f = last.touches[i];
+        if (f.attributes & kEnd || down(ts, f.finger)) continue;
+        ts.touches[ts.count] = f;
+        ts.touches[ts.count++].attributes = kEnd;
+    }
+    last = ts;
     ring_push(ring_at<TouchScreenState>(host, kTouchScreen), ts);
 }
 
@@ -696,6 +712,15 @@ uint32_t nm_initialize(ipc::Request& req, const char* what) {
 }
 
 // The input for one sample: the source's, or the default pads (player 1 idle FullKey, handheld in handheld mode).
+InputSnapshot read_input();
+}  // namespace
+uint32_t hid_connected_players() {
+    const InputSnapshot snap = read_input();
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < nxrt::hid::kNpadPlayers; ++i) bits |= snap.npad[i].connected ? 1u << i : 0;
+    return bits ? bits : snap.npad[nxrt::hid::kNpadSlotHandheld].connected ? 1u << 31 : 0;
+}
+namespace {
 InputSnapshot read_input() {
     InputSnapshot snap;
     if (auto src = nxrt::hid::input_source()) {
@@ -978,6 +1003,10 @@ void setup_hid(ipc::Service& svc) {
     svc.add_cmd(120, "SetNpadJoyHoldType", [](ipc::Request& req, ipc::Response&) -> uint32_t {
         std::lock_guard<std::mutex> lk(st().mu);
         st().joy_hold = req.arg<uint64_t>(8);
+        if (uint8_t* host = host_of(st())) {        // the SDK's GetNpadJoyHoldType reads it here
+            const auto hold = static_cast<uint32_t>(st().joy_hold);
+            std::memcpy(host + kNpadCondition + 8, &hold, sizeof hold);
+        }
         return 0;
     });
     svc.add_cmd(121, "GetNpadJoyHoldType", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
@@ -1425,6 +1454,7 @@ void hid_reset() {
     s.six_settings.clear();
     s.last_six_ns = 0;
     s.last_mouse = MouseState{};
+    s.last_touch = TouchScreenState{};
     drop_wheel();
     s.nm_addr = s.nm_size = s.jcms_addr = s.jcms_size = 0;
     s.nm_w = 1920;
@@ -1464,7 +1494,7 @@ void hid_sample_once() {
         for (uint32_t i = 0; i < kNpadCount; ++i) sample_npad(s, host, i, snap, docked, delta);
     }
     if (s.debug_pad_active) ring_push(ring_at<DebugPadState>(host, kDebugPad), DebugPadState{});
-    if (s.touch_active) sample_touch(host, snap.touch);
+    if (s.touch_active) sample_touch(host, snap.touch, s.last_touch);
     s.last_mouse = mouse_state(snap.mouse);
     if (s.mouse_active) ring_push(ring_at<MouseState>(host, kMouse), s.last_mouse);
     if (s.keyboard_active) sample_keyboard(host, snap.keyboard);

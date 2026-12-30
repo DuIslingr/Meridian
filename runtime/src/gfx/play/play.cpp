@@ -1829,6 +1829,7 @@ bool start(const StartOptions& opt) {
     st.source = std::shared_ptr<hid::InputSource>(st.source_owner.get(), [](hid::InputSource*) {});   // owned by G
     hid::set_input_source(st.source);
     hid::set_vibration_sink(&vib_sink, nullptr);
+    services::amctl::on_exit_request([] { g_host.request_exit(); });
     tt::set_mouse_sink(&input::mouse_delta_add);
     tt::set_key_sink(&key_sink);
     if (st.renderer) tt::set_screenshot_provider(&screenshot_provider, nullptr);
@@ -1929,6 +1930,7 @@ void stop() {
     if (st.hook_update) hook_remove(st.hook_update);
     st.hook_update = 0;
     hid::set_vibration_sink(nullptr, nullptr);
+    services::amctl::on_exit_request(nullptr);
     if (hid::input_source() == st.source) hid::set_input_source(nullptr);
     if (st.dirty) {
         std::string err;

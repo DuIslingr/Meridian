@@ -8,7 +8,9 @@
 // Adapted from Ryujinx src/Ryujinx.HLE/HOS/Services/Am (MIT): the result codes, the LaunchParameterKind values, the preselected user
 // layout (AppletAE/Storage/StorageHelper.cs MakeLaunchParams) and the GamePlay recording command id.
 // Adapted from SuperMarioWonderRecomp runtime/src/svc_am.cpp (MIT): the window controller's applet resource user id.
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -95,6 +97,10 @@ struct AmState {
 };
 
 // One mutex for the whole applet manager: the host threads (amctl) and the guest's sessions both go through it.
+std::atomic<void (*)()>& exit_request() {
+    static std::atomic<void (*)()> fn{nullptr};
+    return fn;
+}
 std::mutex& mu() {
     static std::mutex m;
     return m;
@@ -491,7 +497,9 @@ ServicePtr make_self_controller() {
         // Exit: the application asks to end. The run is ended by the graphics shell (src/gfx), which this library does not link, so
         // here the request is logged and answered with success only.
         s.add_cmd(0, "Exit", [](Request&, Response&) -> uint32_t {
-            NXLOG_W("am", "Exit requested by the application: nothing ends the run here (the shell is not linked into the services)");
+            auto* const fn = exit_request().load();
+            NXLOG_W("am", "the game ends itself%s", fn ? "" : ": nothing here can do that");
+            if (fn) fn();
             return 0;
         });
         s.add_cmd(1, "LockExit", ignored("LockExit"));
@@ -952,9 +960,22 @@ void player_select_start(AppletState& a) {
 }
 
 void controller_applet_start(AppletState& a) {
+    // In: the common arguments, a private argument (its mode, 0 = connect controllers, at 0xA), then nn::hid::ControllerSupportArg: least and most
+    // players, ..., single mode at 5. Out: the players (s8), the chosen pad, the result (2: cancelled).
+    const std::shared_ptr<Bytes> priv = a.in_data.size() > 1 ? a.in_data[1] : nullptr, arg = a.in_data.size() > 2 ? a.in_data[2] : nullptr;
+    const bool asks = priv && arg && priv->size() >= 0x14 && arg->size() >= 6 && (*priv)[0xA] == 0;
+    const bool single = asks && (*arg)[5];
+    const int least = single ? 1 : asks ? static_cast<int8_t>((*arg)[0]) : 0, most = single ? 1 : asks ? static_cast<int8_t>((*arg)[1]) : 1;
+    const uint32_t pads = hid_connected_players();
+    const int have = pads ? std::popcount(pads) : 1;
     auto out = std::make_shared<Bytes>(0xC, uint8_t{0});
-    (*out)[0] = 1;
-    NXLOG_I("am", "controller support applet 0x%x: answering one player on player 1, success", a.full_id);
+    const uint32_t chosen = pads == 1u << 31 ? 0x20u : pads ? static_cast<uint32_t>(std::countr_zero(pads)) : 0;
+    const uint32_t result = have < least ? 2 : 0;
+    (*out)[0] = static_cast<uint8_t>(std::max(1, std::min(have, std::max(most, 1))));
+    std::memcpy(out->data() + 4, &chosen, 4);
+    std::memcpy(out->data() + 8, &result, 4);
+    if (result) NXLOG_W("am", "the game asks for %d to %d players and %d controller(s) are connected: answered as cancelled; connect them and try again", least, most, have);
+    else NXLOG_I("am", "controller support applet 0x%x: %d to %d players, answering %d, success", a.full_id, least, most, (*out)[0]);
     push_out(a, out);
     applet_finish(a);
 }
@@ -1634,9 +1655,14 @@ bool prompt_enabled() { return prompt_flag().load(); }
 
 namespace amctl {
 
+void on_exit_request(void (*fn)()) { exit_request() = fn; }
+
 void set_docked(bool docked) {
     std::lock_guard<std::mutex> lk(mu());
-    if (st().docked != docked) st().resolution_event.signal();
+    if (st().docked != docked) {
+        st().resolution_event.signal();
+        vi_dock_changed();
+    }
     st().docked = docked;
     if (st().operation_notify) queue_message(kMsgOperationModeChanged);
     if (st().performance_notify) queue_message(kMsgPerformanceModeChanged);

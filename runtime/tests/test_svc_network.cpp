@@ -2,6 +2,7 @@
 // Offline network services (S3c): what a console without a connection, friends or BCAT data answers. The request bytes and the
 // expected values are written out from Switchbrew's command ids and result codes (result = module | (description << 9)), not read from
 // the service under test.
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <string>
@@ -304,6 +305,14 @@ NXTEST(friend_empty_list) {
     kernel::handle_close(done.copy[0]);
 }
 
+NXTEST(friend_notifications_run_out) {
+    nxsvc::Env env;
+    nxsvc::Session fr = nxsvc::connect("friend:u");
+    nxsvc::Session n = fr.sub(fr.call(1, nxsvc::Args().u64(1).u64(2)));     // CreateNotificationService
+    REQUIRE(n.valid());
+    CHECK_EQ(n.call(2).result, 0x1E7Cu);
+}
+
 NXTEST(pctl_no_restriction) {
     nxsvc::Env env;
     nxsvc::Session pc = nxsvc::connect("pctl");
@@ -358,12 +367,17 @@ NXTEST(bcat_sync_done_with_empty_cache) {
     REQUIRE(ev.copy.size() == 1);
     CHECK(signalled(ev.copy[0]));
     kernel::handle_close(ev.copy[0]);
-    // Open a file in the empty cache: path not found (fs 2002)
+    // Open a file in the empty cache
     nxsvc::Session storage = bcat.sub(bcat.call(1, nxsvc::Args().with_pid()));   // CreateDeliveryCacheStorageService (1)
     REQUIRE(storage.valid());
     nxsvc::Session file = storage.sub(storage.call(0));       // CreateFileService (0)
     REQUIRE(file.valid());
-    CHECK_EQ(file.call(0).result, 0x7D402u);                  // Open: 2 | (1002 << 9) = PathNotFound (fs 2002)
+    CHECK_EQ(file.call(0).result, 122u | 2u << 9);             // Open: not found
+    uint8_t progress[0x200];
+    std::memset(progress, 0xEE, sizeof progress);
+    CHECK_EQ(prog.call(1, nxsvc::Args().buf_b(progress, sizeof progress)).result, 0u);     // GetImpl: status 9, done; no error
+    CHECK_EQ(progress[0], 9);
+    CHECK(std::all_of(progress + 1, progress + sizeof progress, [](uint8_t b) { return b == 0; }));
 }
 
 NXTEST(nsd_environment_and_resolve) {

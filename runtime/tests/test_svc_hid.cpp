@@ -263,6 +263,42 @@ NXTEST(hid_touch_screen_entry) {
     CHECK_EQ(rd32(last, kTouch0Finger), 3u);
     CHECK_EQ(rd32(last, kTouch0X), 640u);
     CHECK_EQ(rd32(last, kTouch0Y), 360u);
+    // The first sample is the finger's start, the one after its last its end, at the same place.
+    constexpr uint64_t kTouch0Attributes = kTouch0Finger - 4, kTouchSize = 0x28;
+    CHECK_EQ(rd32(last, kTouch0Attributes), 1u);
+    services::hid_sample_once();
+    CHECK_EQ(rd32(latest_entry(touch, kTouchStorage), kTouch0Attributes), 0u);
+    s.touch.fingers[0].id = 4;                        // another finger at once: one ends, one starts
+    s.touch.fingers[0].x = 10;
+    src->set(s);
+    services::hid_sample_once();
+    last = latest_entry(touch, kTouchStorage);
+    CHECK_EQ(rd32(last, kTouchCount), 2u);
+    CHECK_EQ(rd32(last, kTouch0Finger), 4u);
+    CHECK_EQ(rd32(last, kTouch0Attributes), 1u);
+    CHECK_EQ(rd32(last, kTouch0Finger + kTouchSize), 3u);
+    CHECK_EQ(rd32(last, kTouch0Attributes + kTouchSize), 2u);
+    CHECK_EQ(rd32(last, kTouch0X + kTouchSize), 640u);
+    s.touch.count = 0;
+    src->set(s);
+    services::hid_sample_once();
+    last = latest_entry(touch, kTouchStorage);
+    CHECK_EQ(rd32(last, kTouchCount), 1u);
+    CHECK_EQ(rd32(last, kTouch0Attributes), 2u);
+    services::hid_sample_once();
+    CHECK_EQ(rd32(latest_entry(touch, kTouchStorage), kTouchCount), 0u);
+}
+
+NXTEST(hid_hold_type_is_in_the_shared_memory) {
+    nxsvc::Env env;
+    services::hid_set_background_sampling(false);
+    Hid h;
+    REQUIRE(open_hid(h));
+    constexpr uint64_t kHoldType = 0x3E208;
+    CHECK_EQ(rd32(h.shm, kHoldType), 0u);             // vertical
+    CHECK(h.service.call(120, nxsvc::Args().with_pid().u64(kAruid).u64(1)).ok());
+    CHECK_EQ(rd32(h.shm, kHoldType), 1u);
+    CHECK_EQ(rd32(h.shm, kHoldType + 4), 1u);
 }
 
 // ---- vibration sink: SendVibrationValue (cmd 201) forwards the value to nxrt::hid::set_vibration_sink ---------------------------------

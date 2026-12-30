@@ -3,6 +3,8 @@
 // here from Switchbrew (NV_services, Display_services: command ids, the Parcel header, the nvmap structs and their ioctl words)
 // and from Ryujinx (NvError numbers, the GM20B characteristics words). Nothing is read back from the service's own code.
 #include "nxrt/gpu_clock.h"
+#include "nxrt/services_api.h"
+#include "../src/services/services_internal.h"
 #include "svc_test_util.h"
 
 #include <algorithm>
@@ -179,6 +181,27 @@ NXTEST(vi_nv_vsync_event_signals) {
     CHECK_EQ(kernel::wait_synchronization(&h, 1, 500000000, &idx), 0u);
     CHECK_EQ(idx, 0);
     kernel::handle_close(h);
+}
+
+NXTEST(vi_tells_that_the_dock_was_used) {
+    nxsvc::Env env;
+    const bool docked = nxrt::services::amctl::docked();
+    nxsvc::Session app = open_app_display();
+    nxsvc::Session manager = app.sub(app.call(102));
+    REQUIRE(manager.valid());
+    for (const uint32_t cmd : {2302u, 2303u}) {              // GetDisplayHotplugEvent, GetDisplayModeChangedEvent
+        nxsvc::Reply r = manager.call(cmd, nxsvc::Args().u64(0));
+        REQUIRE(r.copy.size() == 1u);
+        uint32_t h = r.copy[0];
+        int32_t idx = -1;
+        nxrt::services::amctl::set_docked(docked);
+        CHECK(kernel::wait_synchronization(&h, 1, 0, &idx) != 0u);
+        nxrt::services::amctl::set_docked(!docked);
+        CHECK_EQ(kernel::wait_synchronization(&h, 1, 0, &idx), 0u);
+        nxrt::services::amctl::set_docked(docked);
+        kernel::handle_close(h);
+        nxrt::services::vi_nv_reset();
+    }
 }
 
 NXTEST(nvdrv_initialize_open_close) {

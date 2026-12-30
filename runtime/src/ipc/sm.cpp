@@ -32,11 +32,11 @@ std::shared_ptr<Service> make_sm() {
     });
     s->add_cmd(2, "RegisterService", [](Request&, Response&) -> uint32_t {
         NXLOG_W("sm", "sm: RegisterService: guest-provided services are not supported");
-        return kernel::kStubService;
+        return kernel::make_result(21, 8);                  // NotAllowed, as for an application on the console
     });
     s->add_cmd(3, "UnregisterService", [](Request&, Response&) -> uint32_t {
         NXLOG_W("sm", "sm: UnregisterService: guest-provided services are not supported");
-        return kernel::kStubService;
+        return kernel::make_result(21, 7);                  // NotRegistered
     });
     s->add_cmd(4, "DetachClient", [](Request&, Response&) -> uint32_t { return 0; });
     return s;

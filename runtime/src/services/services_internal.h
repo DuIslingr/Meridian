@@ -58,6 +58,9 @@ void apm_set_cpu_boost_mode(uint32_t mode);
 uint32_t apm_cpu_boost_mode();
 // vi_nv.cpp: the layers a movie maker draws in (never shown): opens one (its binder id, 0 when no layer is free), closes it, and the
 // IHOSBinderDriver they are reached through.
+void vi_dock_changed();                              // the dock was used: the display service's events
+// hid.cpp: the pads of players 1-8, as bits; the handheld one alone is bit 31.
+uint32_t hid_connected_players();
 uint32_t vi_offscreen_layer_open(uint64_t layer_id);
 void vi_offscreen_layer_close(uint64_t layer_id);
 std::shared_ptr<ipc::Service> vi_binder_driver();

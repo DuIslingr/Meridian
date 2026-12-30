@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/input_source.h"
 #include "nxrt/kernel.h"
 #include "nxrt/services_api.h"
 #include "svc_test_util.h"
@@ -227,6 +228,12 @@ NXTEST(am_self_controller) {
     kernel::handle_close(launch.copy[0]);
     // Exit is answered with success (the run is ended by the shell, not by the services library).
     CHECK_EQ(self.call(0).result, 0u);
+    static int asked;
+    asked = 0;
+    amctl::on_exit_request([] { ++asked; });
+    CHECK_EQ(self.call(0).result, 0u);
+    amctl::on_exit_request(nullptr);
+    CHECK_EQ(asked, 1);
 }
 
 NXTEST(am_window_and_audio_controllers) {
@@ -384,6 +391,43 @@ uint32_t make_storage(nxsvc::Session& creator, const std::vector<uint8_t>& bytes
     return st->handle();
 }
 }  // namespace
+
+// The controller screen: as many players as there are controllers, within what the game asks for, and cancelled when they are too few.
+NXTEST(am_controller_applet_counts_the_players) {
+    nxsvc::Env env;
+    nxsvc::Session proxy = open_proxy();
+    nxsvc::Session creator = proxy.sub(proxy.call(11));
+    REQUIRE(creator.valid());
+    auto pads = std::make_shared<nxrt::hid::ManualInputSource>();
+    nxrt::hid::set_input_source(pads);
+    struct Case { uint32_t connected; uint8_t least, most, single; uint8_t players; uint32_t chosen, result; };
+    for (const Case& k : {Case{1, 1, 4, 0, 1, 0, 0}, Case{1, 2, 4, 0, 1, 0, 2}, Case{3, 2, 4, 0, 3, 0, 0}, Case{3, 1, 2, 0, 2, 0, 0}, Case{3, 2, 4, 1, 1, 0, 0},
+                          Case{0, 0, 1, 0, 1, 0, 0}}) {
+        nxrt::hid::InputSnapshot snap;
+        for (uint32_t i = 0; i < k.connected; ++i) snap.npad[i].connected = true;
+        pads->set(snap);
+        nxsvc::Session a = creator.sub(creator.call(0, nxsvc::Args().u32(0x100000C).u32(0)));
+        REQUIRE(a.valid());
+        std::vector<uint8_t> common(0x20), priv(0x14), arg(0x21C);
+        common[0] = 1, common[4] = 0x20;
+        priv[0] = 0x14;
+        arg[0] = k.least, arg[1] = k.most, arg[5] = k.single;
+        for (const auto& bytes : {common, priv, arg}) CHECK_EQ(a.call(100, nxsvc::Args().hmove(make_storage(creator, bytes))).result, 0u);
+        CHECK_EQ(a.call(10).result, 0u);
+        nxsvc::Session st = a.sub(a.call(101));
+        REQUIRE(st.valid());
+        nxsvc::Session acc = st.sub(st.call(0));
+        uint8_t out[0xC] = {};
+        CHECK_EQ(acc.call(11, nxsvc::Args().i64(0).buf_b(out, sizeof out)).result, 0u);
+        uint32_t chosen, result;
+        std::memcpy(&chosen, out + 4, 4);
+        std::memcpy(&result, out + 8, 4);
+        CHECK_EQ(out[0], k.players);
+        CHECK_EQ(chosen, k.chosen);
+        CHECK_EQ(result, k.result);
+    }
+    nxrt::hid::set_input_source(nullptr);
+}
 
 // The 0x530-byte keyboard config of library version 0x140010 (Pokopia's name entry) keeps use_utf8 at 0x3AA, not at the 0x3BD of the
 // older layout: the answer must come back as UTF-8, or the game reads "Josh" as "J" (fork issue #6).

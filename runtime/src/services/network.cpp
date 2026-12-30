@@ -709,7 +709,7 @@ std::shared_ptr<ipc::Service> make_friend_notification() {
         });
         rows(s, "friend", {
             {1, "Clear", K::Ok},
-            {2, "Pop", K::Zeros, 0, 16},          // SizedNotificationInfo, all zero: nothing is queued
+            {2, "Pop", K::Fail, 124 | 15 << 9},   // nothing is queued: games pop until it fails
         });
     });
 }
@@ -864,6 +864,8 @@ std::shared_ptr<ipc::Service> make_pctl_factory() {
 // bcat: bcat:u, bcat:a (IServiceCreator). No BCAT data for this title and no network: the sync requests finish at once with an empty cache.
 // =============================================================================================================================================
 
+constexpr uint32_t kBcatNotFound = 122 | 2 << 9;
+
 struct ProgressEvents {
     ServiceEvent done{true};   // the sync is over
 };
@@ -875,8 +877,11 @@ std::shared_ptr<ipc::Service> make_bcat_progress() {
             rsp.out_copy.push_back(ev->done.new_handle());
             return 0;
         });
-        rows(s, "bcat", {
-            {1, "GetImpl", K::BufZero, 0, 0x200},
+        cmd(s, "bcat", 1, "GetImpl", [](ipc::Request& req, ipc::Response&) -> uint32_t {      // DeliveryCacheProgressImpl
+            const ipc::Buffer b = req.out_buf(0);
+            uint8_t progress[0x200] = {9};               // the status: done
+            if (b.addr) std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(b.addr)), progress, std::min<size_t>(b.size, sizeof progress));
+            return 0;
         });
     });
 }
@@ -894,7 +899,7 @@ std::shared_ptr<ipc::Service> make_bcat_notifier() {
 std::shared_ptr<ipc::Service> make_bcat_file() {
     return make_iface("nn::bcat::detail::ipc::IDeliveryCacheFileService", [](ipc::Service& s) {
         rows(s, "bcat", {
-            {0, "Open", K::Fail, kFsPathNotFound},
+            {0, "Open", K::Fail, kBcatNotFound},
             {1, "Read", K::U64, 0},
             {2, "GetSize", K::U64, 0},
             {3, "GetDigest", K::Zeros, 0, 0x10},
@@ -905,7 +910,7 @@ std::shared_ptr<ipc::Service> make_bcat_file() {
 std::shared_ptr<ipc::Service> make_bcat_directory() {
     return make_iface("nn::bcat::detail::ipc::IDeliveryCacheDirectoryService", [](ipc::Service& s) {
         rows(s, "bcat", {
-            {0, "Open", K::Fail, kFsPathNotFound},
+            {0, "Open", K::Fail, kBcatNotFound},
             {1, "Read", K::S32, 0},
             {2, "GetCount", K::S32, 0},
         });

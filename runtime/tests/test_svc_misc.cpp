@@ -102,7 +102,23 @@ NXTEST(misc_hwopus_size_and_refusal) {
     REQUIRE(h != 0);
     nxsvc::Reply open = s.call(0, nxsvc::Args().u64(packed).u32(size).hcopy(h));
     CHECK_EQ(open.result, 0u);                      // a decoder that decodes silence (misc.cpp make_hwopus), not a refusal
-    s.sub(open);                                    // and closed
+    {
+        nxsvc::Session dec = s.sub(open);           // closed at the end
+        REQUIRE(dec.valid());
+        const auto decode = [&](std::vector<uint8_t> packet, uint32_t room) {
+            static int16_t pcm[1920];
+            return dec.call(8, nxsvc::Args().u8(0).buf_a(packet.data(), packet.size()).buf_b(pcm, room));
+        };
+        nxsvc::Reply good = decode({0, 0, 0, 1, 0, 0, 0, 0, 0xFC}, 3840);      // an empty CELT frame of 20 ms, stereo
+        CHECK_EQ(good.result, 0u);
+        CHECK_EQ(good.get<uint32_t>(0), 9u);
+        CHECK_EQ(good.get<uint32_t>(4), 960u);
+        constexpr uint32_t kBad = 111u | 17u << 9;
+        CHECK_EQ(decode({0, 0, 0, 1}, 3840).result, kBad);                     // no whole header
+        CHECK_EQ(decode({0, 0, 0, 0, 0, 0, 0, 0, 0xFC}, 3840).result, kBad);   // no bytes
+        CHECK_EQ(decode({0, 0, 0, 9, 0, 0, 0, 0, 0xFC}, 3840).result, kBad);   // more than there are
+        CHECK_EQ(decode({0, 0, 0, 1, 0, 0, 0, 0, 0xFC}, 2).result, kBad);      // no room
+    }
     kernel::handle_close(h);
 }
 
@@ -328,6 +344,10 @@ NXTEST(misc_nfc_user_no_device) {
     nxsvc::Reply st = u.call(402);
     REQUIRE(st.ok());
     CHECK_EQ(st.get<uint32_t>(0), 0u);
+    CHECK_EQ(u.call(400, nxsvc::Args().u64(0).u64(0)).result, 0u);      // Initialize: 1 until Finalize
+    CHECK_EQ(u.call(402).get<uint32_t>(0), 1u);
+    CHECK_EQ(u.call(401).result, 0u);
+    CHECK_EQ(u.call(402).get<uint32_t>(0), 0u);
     // ListDevices (cmd 404): output array of device handles, s32 count = 0.
     uint8_t arr[0x40];
     std::memset(arr, 0xEE, sizeof arr);
@@ -518,6 +538,16 @@ NXTEST(misc_irs_no_camera) {
     nxsvc::Reply h = s.call(311, nxsvc::Args().u32(0));
     REQUIRE(h.ok());
     CHECK_EQ(h.get<uint32_t>(0), 0u);
+    // GetIrsensorSharedMemoryHandle (cmd 304): 0x8000 bytes, the same ones at every call.
+    std::shared_ptr<kernel::KSharedMemory> mem[2];
+    for (auto& m : mem) {
+        nxsvc::Reply r = s.call(304, nxsvc::Args().u64(1));
+        REQUIRE(r.copy.size() == 1);
+        m = kernel::handle_as<kernel::KSharedMemory>(r.copy[0]);
+        kernel::handle_close(r.copy[0]);
+    }
+    REQUIRE(mem[0] && mem[0] == mem[1]);
+    CHECK_EQ(mem[0]->size, uint64_t{0x8000});
 }
 
 NXTEST(misc_banana_is_a_stub) {

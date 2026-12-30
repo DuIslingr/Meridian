@@ -151,6 +151,7 @@ struct ViState {
     Layer layers[kLayerSlots];
     uint64_t next_stray = kStrayLayerBase;
     ServiceEvent vsync;
+    ServiceEvent hotplug, mode_changed;
     bool vsync_on = false;
     bool vsync_stop = false;
     std::condition_variable cv;
@@ -427,13 +428,13 @@ uint32_t vsync_handle(ipc::Response& rsp) {
 }
 
 // An unsignalled event handle (hotplug, mode changed, texture presenting): nothing here raises them.
-uint32_t fresh_event_handle(ipc::Response& rsp) {
-    ServiceEvent ev;
+uint32_t event_handle(const ServiceEvent& ev, ipc::Response& rsp) {
     const uint32_t h = ev.new_handle();
     if (!h) return kViOperationFailed;
     rsp.out_copy.push_back(h);
     return 0;
 }
+uint32_t fresh_event_handle(ipc::Response& rsp) { return event_handle(ServiceEvent(), rsp); }
 
 // The Default display's DisplayInfo (0x60 bytes): name at 0, has-limited-layers at 0x40, layer count max at 0x48, the 1080p size at
 // 0x50 and 0x58 (Switchbrew Display_services; the layer count of 1 is ScarletNX's value).
@@ -522,10 +523,10 @@ void setup_manager_display(ipc::Service& s) {
         return fresh_event_handle(rsp);
     });
     s.add_cmd(2302, "GetDisplayHotplugEvent", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-        return fresh_event_handle(rsp);
+        return event_handle(vi().hotplug, rsp);
     });
     s.add_cmd(2303, "GetDisplayModeChangedEvent", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-        return fresh_event_handle(rsp);
+        return event_handle(vi().mode_changed, rsp);
     });
     accept_cmd(s, 6002, "SetLayerVisibility", kTagVi);   // (bool, layer id): the one layer is always shown
 }
@@ -1330,7 +1331,14 @@ void register_vi_nv() {
         add(name, [] { return make_iface("nns::nvdrv::INvDrvServices", setup_nvdrv); });
 }
 
+void vi_dock_changed() {
+    vi().hotplug.signal();
+    vi().mode_changed.signal();
+}
+
 void vi_nv_reset() {
+    vi().hotplug.clear();
+    vi().mode_changed.clear();
     vsync_stop_and_join();
     {
         ViState& s = vi();

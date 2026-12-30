@@ -39,6 +39,7 @@ const char* debug_last_file_read();            // "" when this thread has not re
 // Each call queues the matching AppletMessage for the guest (it sees them through ICommonStateGetter::ReceiveMessage, with the message
 // event signalled) and updates the state the getters report.
 namespace amctl {
+void on_exit_request(void (*fn)());                 // called when the game asks to be ended; it must return and end the program from elsewhere
 void set_docked(bool docked);          // OperationModeChanged (30) + PerformanceModeChanged (31); GetOperationMode/GetPerformanceMode follow
 void set_focus(bool in_focus);         // FocusStateChanged (15); GetCurrentFocusState: 1 = InFocus, 2 = OutOfFocus
 // [am] follow_focus (off by default): the window's focus, told once a frame, becomes the game's. The loss counts after half a second, so that a
