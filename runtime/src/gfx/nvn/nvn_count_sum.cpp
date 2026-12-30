@@ -97,7 +97,7 @@ bool count_scale(Frame& f, VkBuffer counts, const std::vector<CountScale>& items
     return true;
 }
 
-bool count_sum_add(Frame& f, VkQueryPool pool, const std::vector<uint32_t>& queries, bool keep, const float* scale_of) {
+bool count_sum_add(Frame& f, VkQueryPool pool, const std::vector<uint32_t>& queries, bool keep, const float* scale_of, bool wait_once) {
     if (queries.size() > kCountSumMax || !init()) return false;
     const VkDescriptorBufferInfo bi = {g_buf.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorSet set = make_set(f, bi, bi);
@@ -105,8 +105,10 @@ bool count_sum_add(Frame& f, VkQueryPool pool, const std::vector<uint32_t>& quer
     memory_barrier(f.cb);
     static std::vector<CountScale> scaled;
     scaled.clear();
-    for (size_t i = 0; i < queries.size(); ++i) {
-        vkCmdCopyQueryPoolResults(f.cb, pool, queries[i], 1, g_buf.buffer, (i + 1) * 8, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    for (size_t i = queries.size(); i-- > 0;) {           // the last one first
+        const bool wait = !wait_once || i + 1 == queries.size();
+        vkCmdCopyQueryPoolResults(f.cb, pool, queries[i], 1, g_buf.buffer, (i + 1) * 8, 8, VK_QUERY_RESULT_64_BIT | (wait ? VK_QUERY_RESULT_WAIT_BIT : 0));
+        if (wait_once && wait) memory_barrier(f.cb);
         if (const float s = scale_of[queries[i]]; s != 1.0f) scaled.push_back({static_cast<uint32_t>(i + 1), 1.0f / (s * s)});
     }
     memory_barrier(f.cb);

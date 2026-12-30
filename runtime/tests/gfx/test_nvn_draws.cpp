@@ -1377,3 +1377,37 @@ NXTEST(odd_viewports) {
     }
     s.check_valid();
 }
+
+// Many reports in one submission, each of another count, until the ring of queries has gone round: every one arrives ([nvn] query_wait_once).
+NXTEST(many_sample_counts_in_one_submission) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    constexpr int kReports = 500;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const App::Buf rep = s.app.make_buffer(kReports * 16);
+    int bad = 0;
+    for (int round = 0; round < 10; ++round) {
+        std::memset(rep.ptr, 0xee, rep.size);
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(1, 1, 1, 1);
+        const auto want = [round](int i) { return static_cast<uint64_t>(((i + round) % kW + 1) * ((i / kW) % kH + 1)); };
+        for (int i = 0; i < kReports; ++i) {
+            api.nvnCommandBufferSetScissor(s.c, 0, 0, (i + round) % kW + 1, (i / kW) % kH + 1);
+            api.nvnCommandBufferResetCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED);
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            api.nvnCommandBufferReportCounter(s.c, NVN_COUNTER_TYPE_SAMPLES_PASSED, rep.address + static_cast<uint64_t>(i) * 16);
+        }
+        s.app.end_and_submit(*s.cb);
+        s.app.finish();
+        for (int i = 0; i < kReports; ++i) {
+            uint64_t v = 0;
+            std::memcpy(&v, rep.ptr + i * 16, 8);
+            if (v != want(i) && !bad++) std::printf("    round %d, report %d: %llu, want %llu\n", round, i, static_cast<unsigned long long>(v), static_cast<unsigned long long>(want(i)));
+        }
+    }
+    CHECK_EQ(bad, 0);
+    s.check_valid();
+}

@@ -40,7 +40,7 @@ struct Counters {
     std::atomic<uint64_t> submits{0}, lists_replayed{0}, draws{0}, draws_skipped{0}, dispatches{0}, clears{0}, copies{0}, presents{0};
     std::atomic<uint64_t> aligned_vertex_copies{0};   // vertex buffers not aligned to their components
     std::atomic<uint64_t> passes{0}, pass_breaks{0}, pipelines_created{0}, pipeline_cache_hits{0}, descriptor_sets{0};
-    std::atomic<uint64_t> textures_same{0}, textures_unchanged{0}, textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
+    std::atomic<uint64_t> textures_same{0}, textures_unchanged{0}, textures_created{0}, texture_uploads{0}, texture_loads_saved{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
 };
 Counters& counters();
@@ -333,6 +333,8 @@ void test_no_rgb9e5_targets(bool on);
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
 // Must be called with no render pass open on `f.cb`. Leaves the image in SHADER_READ_ONLY_OPTIMAL after an upload.
 void tex_ensure_current(Texture* t, Frame& f);
+// Instead of tex_ensure_current, before a command that writes every texel of level 0: true when that is all there is, so nothing has to be loaded.
+bool tex_overwritten(Texture* t);
 // Memory that recorded commands write as plain memory (not storage buffers of draws). `running`: the newest submission that writes there and is not
 // known to have run (0: none). `lately`: one of the last few did, so something may have read the bytes too early.
 void note_storage_write(uint64_t addr, uint64_t size, uint64_t serial);

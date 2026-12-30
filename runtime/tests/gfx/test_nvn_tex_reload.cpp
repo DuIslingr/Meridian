@@ -8,6 +8,7 @@
 
 #include "nvn_app.h"
 #include "nvn_core.h"
+#include "nvn_gpu_internal.h"
 #include "nvn_texture_layout.h"
 NXTEST_GROUP(gfx_nvn_tex_reload)
 
@@ -131,6 +132,44 @@ NXTEST(a_copy_over_the_storage_of_a_texture_shows) {
             CHECK_EQ(bad, 0);
             api.nvnTextureFinalize(t.obj.get());
         }
+    }
+    const auto v = app.validation();
+    CHECK_EQ(v.errors, 0ull);
+    if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());
+}
+
+// A copy or a clear of the whole of a one-level texture: its old bytes are not loaded first. One of a part of it: they are.
+NXTEST(a_texture_about_to_be_overwritten_is_not_loaded) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    auto& ctr = nxrt::nvn::be::gpu::counters();
+    constexpr int W = 128, H = 64;
+    const App::Buf src = app.make_buffer(W * H * 4);
+    std::memset(src.ptr, 0x22, src.size);
+    for (const int kind : {0, 1, 2, 3}) {                 // from a buffer, half of that, ClearTexture, from a texture
+        auto t = app.make_texture_2d(NVN_FORMAT_RGBA8, W, H), from = app.make_texture_2d(NVN_FORMAT_RGBA8, W, H);
+        REQUIRE(t && from);
+        std::memset(t->memory(), 0x11, t->size);
+        std::memset(from->memory(), 0x22, from->size);
+        const App::Buf out = app.make_buffer(W * H * 4);
+        const uint64_t loads = ctr.texture_uploads.load(), saved = ctr.texture_loads_saved.load();
+        auto cb = app.make_cmdbuf();
+        NVNcommandBuffer* c = cb->obj.get();
+        api.nvnCommandBufferBeginRecording(c);
+        const NVNcopyRegion all{0, 0, 0, W, H, 1}, half{0, 0, 0, W, H / 2, 1};
+        const float grey[4] = {0x22 / 255.0f, 0x22 / 255.0f, 0x22 / 255.0f, 0x22 / 255.0f};
+        if (kind < 2) api.nvnCommandBufferCopyBufferToTexture(c, src.address, t->obj.get(), nullptr, kind ? &half : &all, NVN_COPY_FLAGS_NONE);
+        else if (kind == 2) api.nvnCommandBufferClearTexture(c, t->obj.get(), nullptr, nullptr, grey, NVN_CLEAR_COLOR_MASK_RGBA);
+        else api.nvnCommandBufferCopyTextureToTexture(c, from->obj.get(), nullptr, &all, t->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferCopyTextureToBuffer(c, t->obj.get(), nullptr, &all, out.address, NVN_COPY_FLAGS_NONE);
+        app.end_and_submit(*cb);
+        app.finish();
+        CHECK_EQ(ctr.texture_uploads.load() - loads, kind == 1 || kind == 3 ? 1ull : 0ull);      // 3: the texture it comes from
+        CHECK_EQ(ctr.texture_loads_saved.load() - saved, kind == 1 ? 0ull : 1ull);
+        int bad = 0;
+        for (size_t i = 0; i < out.size && i < W * H * 4; ++i) bad += out.ptr[i] != (kind == 1 && i >= W * H * 2 ? 0x11 : 0x22);
+        CHECK_EQ(bad, 0);
     }
     const auto v = app.validation();
     CHECK_EQ(v.errors, 0ull);

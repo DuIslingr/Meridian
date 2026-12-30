@@ -86,6 +86,9 @@ struct TexGpu {
     bool early = false, up_hashed = false;              // up_hashed: up_hash is the content hash of the storage the last upload read
     uint64_t up_hash = 0;
     uint32_t up_epoch = 0;                              // g_tex_content_epoch at that upload
+    uint32_t look_at = 0, look_gap = 0, looks = 0;
+    uint64_t look_hash = 0;
+    bool look_hashed = false;      // Texture::unwatched: the present its storage is compared again at
     uint64_t again_after = 0;                           // the CPU read the storage before this submission had written it: once more after that
     uint32_t up_misses = 0;                             // changed content in a row, compared for nothing (tex_unchanged)
     // Shared by content (tex_adopt_same): findable by `same_key` while `same_listed`; `same_shared` once a texture on other storage took it,
@@ -778,7 +781,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
 }
 
 bool tex_ww_async_on();
-void tex_ww_arm(const Texture& t, const TexGpu& g);
+void tex_ww_arm(Texture& t, const TexGpu& g);
 void tex_ww_arm_later(Texture* t, const TexGpu& g, bool have_hash, uint64_t hash);
 
 // ---- one image for the same compressed picture at different addresses ([nvn] tex_same, default on; render thread) ---------------
@@ -1695,13 +1698,21 @@ mem::ww::Region* tex_ww() {
 
 bool tex_ww_wanted(const Texture& t, const TexGpu& g) { return t.cpu_coherent && t.mem && t.storage_size && !g.gpu_written && tex_ww(); }
 
-void tex_ww_arm(const Texture& t, const TexGpu& g) {
+// arm() takes all pages or none: a page another region has protected (a pool copy), or a file read in progress, and the texture is not watched.
+std::atomic<uint64_t> g_unwatched_n{0};
+void tex_set_watched(Texture& t, bool ok) {
+    if (t.unwatched.exchange(!ok) || ok) return;
+    if (const uint64_t n = g_unwatched_n.fetch_add(1) + 1; n <= 10 || (n & 0xfff) == 0)
+        NXLOG_I(kTag, "texture %u (%s %ux%u, %llu KiB): its pages cannot be watched now; its content is compared from time to time (%llu so far)", t.id, t.fmt ? t.fmt->name : "?",
+                t.b.width, t.b.height, static_cast<unsigned long long>(t.storage_size >> 10), static_cast<unsigned long long>(n));
+}
+void tex_ww_arm(Texture& t, const TexGpu& g) {
     if (!tex_ww_wanted(t, g)) return;
     mem::ww::Region* r = tex_ww();
     const uint64_t a = reinterpret_cast<uint64_t>(t.mem), base = mem::ww::region_base(r);
-    if (a < base) return;
+    if (a < base) { tex_set_watched(t, false); return; }
     const uint64_t first = (a - base) >> 12, last = (a + t.storage_size - 1 - base) >> 12;
-    mem::ww::arm(r, first, last - first + 1);   // false: a page it cannot protect (another view, a file read in progress): not watched
+    tex_set_watched(t, mem::ww::arm(r, first, last - first + 1));
 }
 
 // ---- arming off the render thread ([nvn] tex_ww_async, default on) ---------------------------------------------------------------
@@ -1747,7 +1758,7 @@ void arm_worker() {
         if (it == aq.latest.end() || it->second != j.seq) continue;   // a newer upload queued its own arm
         lk.unlock();
         if (!t->destroyed.load()) {
-            mem::ww::arm(g_tex_ww, j.first, j.count);   // false: a page it cannot protect: not watched (as the synchronous arm)
+            tex_set_watched(*t, mem::ww::arm(g_tex_ww, j.first, j.count));
             uint64_t h = 0;
             const bool same = texprep::hash_storage(*t, h) && h == j.hash;   // unreadable now: reported, as a write would be
             lk.lock();
@@ -2324,12 +2335,41 @@ void tex_note_early(Texture* t) {
     g->early = true;
 }
 
+// A texture whose pages could not be watched: watched after all if that works now, and its content compared with what was uploaded, first often,
+// then every 8 presents, and every 60 when it has not changed for long. At most 4 MiB a present.
+void tex_look_again(Texture* t, TexGpu& g) {
+    const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+    if (!g.uploaded || g.gpu_written || t->cpu_dirty.load()) return;
+    if (!g.look_gap) { g.look_gap = 1; g.look_at = now + 1; return; }
+    if (static_cast<int32_t>(now - g.look_at) < 0) return;
+    static uint32_t budget_at = 0;
+    static uint64_t used = 0;
+    if (budget_at != now) { budget_at = now; used = 0; }
+    if (used && used + t->storage_size > (4ull << 20)) return;
+    used += t->storage_size;
+    tex_ww_arm(*t, g);                                  // before the bytes are read
+    uint64_t h = 0;
+    if (!texprep::hash_storage(*t, h)) { g.look_at = now + 8; return; }
+    if (!g.look_hashed || h != g.look_hash) {           // changed, or not known: uploaded again, from these bytes or newer ones
+        g.look_hashed = true;
+        g.look_hash = h;
+        g.looks = 0;
+        g.look_gap = 1;
+        g.look_at = now + 1;
+        mark_texture_cpu_dirty(t);
+        return;
+    }
+    g.look_gap = ++g.looks < 64 ? std::min(g.look_gap * 2, 8u) : 60;
+    g.look_at = now + g.look_gap;
+}
+
 bool tex_confirm_early(Texture* t) {
     TexGpu* g = t ? t->gpu : nullptr;
     if (g && g->again_after && completed_serial() >= g->again_after) {
         g->again_after = 0;
         mark_texture_cpu_dirty(t);
     }
+    if (g && t->unwatched.load(std::memory_order_relaxed)) tex_look_again(t, *g);
     if (!g || !g->early) return false;
     g->early = false;
     if (g->gpu_written || t->cpu_dirty.load()) return false;   // the image is the newer one, or it is uploaded again anyway
@@ -2384,6 +2424,21 @@ bool tex_reload(Texture* t, TexGpu& g, Frame& f) {
     return true;
 }
 }  // namespace
+
+bool tex_overwritten(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    if (!g || g->depth || g->sparse || g->streamed || t->overflow || t->vpool || g->levels != 1 || g->layers != 1 || g->base.depth != 1 || g->scale != 1.0f || g->refs != 1) return false;
+    if (g->uploaded && !t->cpu_dirty.load()) return true;
+    t->cpu_dirty.exchange(false);
+    tex_ww_arm(*t, *g);                          // a write of the CPU from now on is newer
+    texprep::discard(t);
+    g->early = g->up_hashed = g->untiled = false;
+    g->again_after = 0;
+    g->rec_filled = g_rec_id;                    // if the recording is dropped, the storage counts again
+    g->uploaded = true;
+    counters().texture_loads_saved.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 
 void note_storage_write(uint64_t addr, uint64_t size, uint64_t serial) {
     if (!g_storage_wr.empty()) {

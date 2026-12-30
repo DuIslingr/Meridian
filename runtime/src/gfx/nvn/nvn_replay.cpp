@@ -527,12 +527,16 @@ bool gw_settled(uint64_t addr, uint64_t size) {
     return true;
 }
 
+// A copy, a fill or an update writes there: textures over that memory have to show it.
+void plain_write(uint64_t addr, uint64_t size) {
+    if (size <= 16 || !F) return;                    // a report is no texture
+    note_storage_write(addr, size, F->serial);
+    textures_gpu_wrote(addr, size);
+}
+
 void gpu_wrote(uint64_t addr, uint64_t size, int use) {
     note_gw(addr, size);
-    if (size > 16 && use != kWriteStorage && use != kWriteXfb && F) {      // a report is no texture
-        note_storage_write(addr, size, F->serial);
-        textures_gpu_wrote(addr, size);
-    }
+    if (use != kWriteStorage && use != kWriteXfb) plain_write(addr, size);
     if (note_gpu_write(addr, size, use)) {
         g_dirty |= kVb | kDesc;
         g_vb_dirty_mask = 0xFFFF;
@@ -628,6 +632,8 @@ int32_t g_occ_active = -1;
 // The render scale each query counts at ([gfx] render_scale: a game that reads the number gets it for its own size). 0: no pass yet. A pass with
 // another scale starts another query.
 float g_occ_scale[kOccSlots];
+uint64_t g_occ_ended[kOccSlots];     // counts up: which query ended last
+uint64_t g_occ_ends = 0;
 std::vector<uint32_t> g_occ_parts;     // the ended queries since the last reset that are not in the total yet
 bool g_occ_total = false;              // the total holds what was counted before them
 bool g_occ_fresh = false;              // reset, and not reported since
@@ -7490,6 +7496,20 @@ bool pending_report_overlaps(uint64_t addr, uint64_t size) {
     return false;
 }
 
+// AMD's drivers, and Intel's on Windows, wait for each query of a copy with the WAIT flag on its own (3 to 4 us each).
+bool query_wait_once() {
+    static const bool on = [] {
+        const std::string s = config_get_str("nvn", "query_wait_once", "auto");
+        if (s != "auto") return config_get_bool("nvn", "query_wait_once", false);
+        const uint32_t v = device().properties().vendorID;
+#ifdef _WIN32
+        if (v == 0x8086) return true;
+#endif
+        return v == 0x1002;
+    }();
+    return on;
+}
+
 bool rep_scratch() {
     if (!g_rep_scratch && device().create_buffer(static_cast<VkDeviceSize>(kOccSlots) * 8,
                                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -7502,6 +7522,7 @@ void forget_bound_pipeline();
 void flush_pending_reports() {
     if (g_pending_reports.empty() || !F) return;
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+    VkQueryResultFlags occ_flags = kFlags;       // of the samples-passed queries
     end_pass();
     transfer_pre_barrier(F->cb);
 
@@ -7586,6 +7607,16 @@ void flush_pending_reports() {
         }
     }
     scratch_copies.clear();
+    if (q_idx.size() > 1 && query_wait_once()) {    // one wait, for the query that ended last: the others are done then too
+        int last = -1;
+        for (const uint32_t i : q_idx)
+            if (const PendingReport& r = g_pending_reports[i]; r.qp == g_occ_pool && (last < 0 || g_occ_ended[r.query] > g_occ_ended[last])) last = r.query;
+        if (last >= 0 && rep_scratch()) {
+            vkCmdCopyQueryPoolResults(F->cb, g_occ_pool, static_cast<uint32_t>(last), 1, g_rep_scratch.buffer, static_cast<VkDeviceSize>(last) * 8, 8, kFlags);
+            transfer_post_barrier(F->cb);
+            occ_flags = VK_QUERY_RESULT_64_BIT;
+        }
+    }
     if (!q_idx.empty()) {
         std::sort(q_idx.begin(), q_idx.end(), [](uint32_t ia, uint32_t ib) {
             const PendingReport& a = g_pending_reports[ia];
@@ -7596,7 +7627,7 @@ void flush_pending_reports() {
             const PendingReport& r0 = g_pending_reports[q_idx[k]];
             if (r0.qp == g_occ_pool && g_occ_scale[r0.query] != 1.0f && rep_scratch()) {      // through the scratch buffer, where it is scaled
                 if (scales.empty() || scales.back().index != static_cast<uint32_t>(r0.query)) {
-                    vkCmdCopyQueryPoolResults(F->cb, r0.qp, static_cast<uint32_t>(r0.query), 1, g_rep_scratch.buffer, static_cast<VkDeviceSize>(r0.query) * 8, 8, kFlags);
+                    vkCmdCopyQueryPoolResults(F->cb, r0.qp, static_cast<uint32_t>(r0.query), 1, g_rep_scratch.buffer, static_cast<VkDeviceSize>(r0.query) * 8, 8, r0.qp == g_occ_pool ? occ_flags : kFlags);
                     scales.push_back({static_cast<uint32_t>(r0.query), 1.0f / (g_occ_scale[r0.query] * g_occ_scale[r0.query])});
                 }
                 scratch_copies.push_back({r0.copy.buffer, static_cast<VkDeviceSize>(r0.query) * 8, r0.copy.offset, 8});
@@ -7606,7 +7637,7 @@ void flush_pending_reports() {
             if (k + 1 < q_idx.size()) {
                 const PendingReport& rn = g_pending_reports[q_idx[k + 1]];
                 if (rn.qp == r0.qp && rn.query == r0.query) {
-                    vkCmdCopyQueryPoolResults(F->cb, r0.qp, static_cast<uint32_t>(r0.query), 1, r0.copy.buffer, r0.copy.offset, 8, kFlags);
+                    vkCmdCopyQueryPoolResults(F->cb, r0.qp, static_cast<uint32_t>(r0.query), 1, r0.copy.buffer, r0.copy.offset, 8, r0.qp == g_occ_pool ? occ_flags : kFlags);
                     ++k;
                     continue;
                 }
@@ -7635,7 +7666,7 @@ void flush_pending_reports() {
                     if (cm.copy.buffer != b0 || cm.copy.offset != pm.copy.offset + stride) uniform = false;
                 }
                 if (uniform) {
-                    vkCmdCopyQueryPoolResults(F->cb, r0.qp, static_cast<uint32_t>(r0.query), run_len, b0, r0.copy.offset, stride, kFlags);
+                    vkCmdCopyQueryPoolResults(F->cb, r0.qp, static_cast<uint32_t>(r0.query), run_len, b0, r0.copy.offset, stride, r0.qp == g_occ_pool ? occ_flags : kFlags);
                     k = run_end;
                     continue;
                 }
@@ -7643,7 +7674,7 @@ void flush_pending_reports() {
             if (r0.qp == g_occ_pool && run_len >= 4) {
                 if (rep_scratch()) {
                     const uint32_t first_q = static_cast<uint32_t>(r0.query);
-                    vkCmdCopyQueryPoolResults(F->cb, r0.qp, first_q, run_len, g_rep_scratch.buffer, static_cast<VkDeviceSize>(first_q) * 8, 8, kFlags);
+                    vkCmdCopyQueryPoolResults(F->cb, r0.qp, first_q, run_len, g_rep_scratch.buffer, static_cast<VkDeviceSize>(first_q) * 8, 8, r0.qp == g_occ_pool ? occ_flags : kFlags);
                     for (size_t m = k; m < run_end; ++m) {
                         const PendingReport& rm = g_pending_reports[q_idx[m]];
                         scratch_copies.push_back({rm.copy.buffer, static_cast<VkDeviceSize>(rm.query) * 8, rm.copy.offset, 8});
@@ -7654,7 +7685,7 @@ void flush_pending_reports() {
             }
             for (size_t m = k; m < run_end; ++m) {
                 const PendingReport& rm = g_pending_reports[q_idx[m]];
-                vkCmdCopyQueryPoolResults(F->cb, rm.qp, static_cast<uint32_t>(rm.query), 1, rm.copy.buffer, rm.copy.offset, 8, kFlags);
+                vkCmdCopyQueryPoolResults(F->cb, rm.qp, static_cast<uint32_t>(rm.query), 1, rm.copy.buffer, rm.copy.offset, 8, rm.qp == g_occ_pool ? occ_flags : kFlags);
             }
             k = run_end;
         }
@@ -7851,7 +7882,7 @@ void occ_begin() {
 // The queries so far go into the total.
 void occ_fold() {
     if (g_occ_parts.empty()) return;
-    if (count_sum_add(*F, g_occ_pool, g_occ_parts, g_occ_total, g_occ_scale)) {
+    if (count_sum_add(*F, g_occ_pool, g_occ_parts, g_occ_total, g_occ_scale, query_wait_once())) {
         g_occ_total = true;
         forget_bound_pipeline();
     } else {
@@ -7864,6 +7895,7 @@ void occ_end() {
     if (g_occ_active < 0) return;
     vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
     if (g_occ_scale[g_occ_active] == 0.0f) g_occ_scale[g_occ_active] = 1.0f;
+    g_occ_ended[g_occ_active] = ++g_occ_ends;
     g_occ_parts.push_back(static_cast<uint32_t>(g_occ_active));
     g_occ_active = -1;
 }
@@ -8168,7 +8200,7 @@ void do_clear_texture(const P_ClearTexture& p) {
     if (first >= all) return;
     count = std::min(count, all - first);
     const bool whole = rect.offset.x == 0 && rect.offset.y == 0 && rect.extent.width == ie.width && rect.extent.height == ie.height && (!volume || (first == 0 && count == all));
-    tex_ensure_current(t, *F);
+    if (!(whole && mask == have && tex_overwritten(t))) tex_ensure_current(t, *F);
     if ((whole && mask == have) || !clear_texture_part(t, s.level, first, count, rect, mask, p.kind, p.value)) {
         if (!whole || mask != have) note_unsupported("ClearTexture of a part of a texture that cannot be rendered to (the whole level is cleared)");
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -8327,7 +8359,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     };
     if (to_texture) {
         tex_before_gpu_copy(t);
-        tex_ensure_current(t, *F);
+        if (!(r.x == 0 && r.y == 0 && cw == ext.width && ch == ext.height && !convert && tex_overwritten(t))) tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         tev(t, "copy_buffer_to_texture", p.address, p.has_view ? 1 : 0);
         for (uint32_t i = 0; i < (volume ? 1u : cd); ++i) tex_sparse_before_copy(t, c.imageSubresource.baseArrayLayer + i, s.level);
@@ -8344,7 +8376,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
             for (const auto& copy : copies)
                 vkCmdCopyBuffer(F->cb, tmp.buffer, copy.buffer, 1, &copy.region);
         }
-        if (br.snapped) note_gw(p.address, buf_bytes);
+        if (br.snapped) { note_gw(p.address, buf_bytes); plain_write(p.address, buf_bytes); }
         else gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
     }
     if (tmp.buffer) F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
@@ -8399,7 +8431,8 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     tex_ensure_current(s, *F);
     if (s != d) {
         tex_before_gpu_copy(d);
-        tex_ensure_current(d, *F);
+        const VkExtent3D de = tex_image_extent(d, ds.level);
+        if (!(dr.x == 0 && dr.y == 0 && dr.w >= static_cast<int32_t>(de.width) && dr.h >= static_cast<int32_t>(de.height) && tex_overwritten(d))) tex_ensure_current(d, *F);
     }
     // An array's layers are the region's z and depth.
     const bool sv = s->b.target == NVN_TEXTURE_TARGET_3D, dv = d->b.target == NVN_TEXTURE_TARGET_3D;
@@ -8511,6 +8544,7 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
     BufRef b = resolve_command(gpu_addr, size, true);
     if (b.ok && b.snapped) {
         note_gw(gpu_addr, size);
+        plain_write(gpu_addr, size);
         mirror_capture_update(F->cb, gpu_addr, data, size);
     } else if (b.ok) {
         gpu_wrote(gpu_addr, size, kWriteUpdate);
@@ -9199,7 +9233,7 @@ void run_list(const CmdList& list, int depth) {
                 if (b.ok) {
                     if (total) {
                         vkCmdFillBuffer(F->cb, b.buffer, b.offset, total, p.value);
-                        if (b.snapped) note_gw(p.address, p.size);
+                        if (b.snapped) { note_gw(p.address, p.size); plain_write(p.address, p.size); }
                         else gpu_wrote(p.address, p.size, kWriteFill);
                     }
                     done = total;
@@ -9235,7 +9269,7 @@ void run_list(const CmdList& list, int depth) {
                 if (s.ok && d.ok) {
                     VkBufferCopy c = {s.offset, d.offset, p.size};
                     vkCmdCopyBuffer(F->cb, s.buffer, d.buffer, 1, &c);
-                    if (d.snapped) note_gw(p.dst, p.size);
+                    if (d.snapped) { note_gw(p.dst, p.size); plain_write(p.dst, p.size); }
                     else gpu_wrote(p.dst, p.size, kWriteCopy);
                     done = p.size;
                 } else if (p.size) {
