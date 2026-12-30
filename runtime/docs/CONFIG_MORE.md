@@ -140,6 +140,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] stencil_off` | `false` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] stencil_under_ro` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] submit_batch` | `auto` | `runtime/src/gfx/nvn/nvn_gpu.cpp` |
+| `[nvn] target_load` | `true` | `runtime/src/gfx/nvn/nvn_gpu_texture.cpp` |
 | `[nvn] tex_prep_stage_kb` | `1024` | `runtime/src/gfx/nvn/nvn_texprep.cpp` |
 | `[nvn] tex_stream` | `true` | `runtime/src/gfx/nvn/nvn_gpu_texture.cpp` |
 | `[nvn] tex_ww_async` | `true` | `runtime/src/gfx/nvn/nvn_gpu_texture.cpp` |

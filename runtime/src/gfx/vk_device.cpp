@@ -1568,7 +1568,10 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VmaAllocationCreateInfo ai = {};
     ai.usage = VMA_MEMORY_USAGE_AUTO;
-    if (stream_tex_pool_ && is_stream_texture(ci)) ai.pool = stream_tex_pool_;
+    if (stream_tex_pool_ && is_stream_texture(ci)) {
+        ai.pool = stream_tex_pool_;
+        if (features_.memory_budget) ai.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;     // over it: the way below, which first makes room
+    }
     // About 4 MB and up; there are few of those, and a device allows some thousand allocations.
     else if (features_.dedicated_targets && d.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
              uint64_t{d.width} * d.height * d.depth * d.array_layers * d.samples >= 1u << 20)
@@ -1585,6 +1588,7 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
         NXLOG_D(kTag, "image '%s' (%ux%u, format %d) does not fit the streaming texture pool: using the default pools",
                 d.name ? d.name : "?", d.width, d.height, static_cast<int>(d.format));
         ai.pool = nullptr;
+        ai.flags &= ~static_cast<VmaAllocationCreateFlags>(VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
     }
     if (r != VK_SUCCESS)
         r = make_device_local(ai, features_.memory_budget, impl_->memory_relief.load(std::memory_order_acquire), d.name,

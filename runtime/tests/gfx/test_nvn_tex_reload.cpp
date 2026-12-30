@@ -10,6 +10,7 @@
 #include "nvn_core.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_texture_layout.h"
+#include "synth_shader.h"
 NXTEST_GROUP(gfx_nvn_tex_reload)
 
 using namespace nvnapp;
@@ -102,6 +103,54 @@ std::vector<uint8_t> noise(size_t n, uint32_t seed) {
 
 }  // namespace
 
+// (First: the made shaders need a process that has opened no shader cache yet.) A compute shader writes the storage of a texture through a storage buffer: seen in the same submission and in the next.
+NXTEST(a_shader_that_writes_the_storage_of_a_texture_shows) {
+    const App::ShaderBlob* fill = synth("fill.comp");
+    if (!fill) { nxtest::skip("a shader cache of this machine is configured"); return; }
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    auto prog = app.make_program({fill});
+    REQUIRE(prog != nullptr);
+    const uint64_t base = api.nvnMemoryPoolGetBufferAddress(app.pool_main->obj.get());
+    const Shape& s = kShapes[0];
+    Made t = make(app, s);
+    REQUIRE(t.L.valid);
+    const std::vector<uint8_t> old = noise(t.size, 7);
+    std::memcpy(app.pool_main->base() + t.off, old.data(), t.size);
+    for (const uint32_t value : {0x01000000u, 0x02000000u}) {
+        const App::Buf u = app.make_buffer(256);
+        std::memcpy(u.ptr, &value, 4);
+        auto cb = app.make_cmdbuf();
+        NVNcommandBuffer* c = cb->obj.get();
+        api.nvnCommandBufferBeginRecording(c);
+        std::vector<Piece> before;
+        if (value == 0x01000000u) before = record_read(app, c, t, s);
+        api.nvnCommandBufferBindProgram(c, prog.get(), NVN_SHADER_STAGE_COMPUTE_BIT);
+        api.nvnCommandBufferBindUniformBuffer(c, NVN_SHADER_STAGE_COMPUTE, 0, u.address, 256);
+        api.nvnCommandBufferBindStorageBuffer(c, NVN_SHADER_STAGE_COMPUTE, 0, base + t.off, t.size);
+        api.nvnCommandBufferDispatchCompute(c, static_cast<int>(t.size / 256), 1, 1);
+        api.nvnCommandBufferBarrier(c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+        std::vector<Piece> after;
+        if (value == 0x02000000u) {                       // read by the next submission
+            app.end_and_submit(*cb);
+            cb = app.make_cmdbuf();
+            c = cb->obj.get();
+            api.nvnCommandBufferBeginRecording(c);
+        }
+        after = record_read(app, c, t, s);
+        app.end_and_submit(*cb);
+        app.finish();
+        std::vector<uint8_t> want(t.size);
+        for (uint32_t i = 0; i < t.size / 4; ++i) { const uint32_t w = value + i; std::memcpy(&want[i * 4], &w, 4); }
+        if (!before.empty()) CHECK_EQ(wrong_pieces(before, t, old), 0);
+        CHECK_EQ(wrong_pieces(after, t, want), 0);
+    }
+    const auto v = app.validation();
+    CHECK_EQ(v.errors, 0ull);
+    if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());
+}
+
 NXTEST(a_copy_over_the_storage_of_a_texture_shows) {
     App app;
     REQUIRE(app.init());
@@ -133,6 +182,109 @@ NXTEST(a_copy_over_the_storage_of_a_texture_shows) {
             api.nvnTextureFinalize(t.obj.get());
         }
     }
+    const auto v = app.validation();
+    CHECK_EQ(v.errors, 0ull);
+    if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());
+}
+
+// Copies that reach past a level, end inside a block, or go between a compressed texture and one with texels of a block's size.
+NXTEST(texture_copies_end_where_the_level_ends) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    struct Case { const char* name; NVNformat from, to; int sw, sh, dw, dh; NVNcopyRegion sr, dr; int level; int rows, row_bytes; };
+    const Case cases[] = {
+        {"BC1, a block at the small end", NVN_FORMAT_RGBA_DXT1, NVN_FORMAT_RGBA_DXT1, 16, 16, 16, 16, {0, 0, 0, 4, 4, 1}, {0, 0, 0, 4, 4, 1}, 3, 1, 8},
+        {"BC7, 50 texels into 52", NVN_FORMAT_BPTC_UNORM, NVN_FORMAT_BPTC_UNORM, 50, 50, 52, 52, {0, 0, 0, 50, 50, 1}, {0, 0, 0, 50, 50, 1}, 0, 13, 13 * 16},
+        {"BC7, 52 texels into 50", NVN_FORMAT_BPTC_UNORM, NVN_FORMAT_BPTC_UNORM, 52, 52, 50, 50, {0, 0, 0, 52, 52, 1}, {0, 0, 0, 52, 52, 1}, 0, 13, 13 * 16},
+        {"RGBA8, too large", NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8, 32, 32, 32, 32, {0, 0, 0, 64, 64, 1}, {0, 0, 0, 64, 64, 1}, 0, 32, 128},
+        {"RGBA32UI into BC7", NVN_FORMAT_RGBA32UI, NVN_FORMAT_BPTC_UNORM, 16, 16, 64, 64, {0, 0, 0, 16, 16, 1}, {0, 0, 0, 64, 64, 1}, 0, 16, 256},
+        {"BC1 into RG32UI", NVN_FORMAT_RGBA_DXT1, NVN_FORMAT_RG32UI, 64, 64, 16, 16, {0, 0, 0, 64, 64, 1}, {0, 0, 0, 16, 16, 1}, 0, 16, 128},
+    };
+    for (const Case& k : cases) {
+        const int levels = k.level + 2;
+        auto s = app.make_texture_2d(k.from, k.sw, k.sh, 0, k.level ? levels : 1), d = app.make_texture_2d(k.to, k.dw, k.dh, 0, k.level ? levels : 1);
+        REQUIRE(s && d);
+        const std::vector<uint8_t> a = noise(s->size, 5), b = noise(d->size, 6);
+        std::memcpy(s->memory(), a.data(), s->size);
+        std::memcpy(d->memory(), b.data(), d->size);
+        const App::Buf from = app.make_buffer(65536), to = app.make_buffer(65536);
+        std::memset(from.ptr, 1, from.size);
+        std::memset(to.ptr, 2, to.size);
+        auto cb = app.make_cmdbuf();
+        NVNcommandBuffer* c = cb->obj.get();
+        api.nvnCommandBufferBeginRecording(c);
+        NVNtextureView v;
+        api.nvnTextureViewSetDefaults(&v);
+        api.nvnTextureViewSetLevels(&v, k.level, 1);
+        const NVNtextureView* view = k.level ? &v : nullptr;
+        api.nvnCommandBufferCopyTextureToTexture(c, s->obj.get(), view, &k.sr, d->obj.get(), view, &k.dr, NVN_COPY_FLAGS_NONE);
+        const NVNcopyRegion sa{0, 0, 0, std::max(1, k.sw >> k.level), std::max(1, k.sh >> k.level), 1}, da{0, 0, 0, std::max(1, k.dw >> k.level), std::max(1, k.dh >> k.level), 1};
+        api.nvnCommandBufferCopyTextureToBuffer(c, s->obj.get(), view, &sa, from.address, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferCopyTextureToBuffer(c, d->obj.get(), view, &da, to.address, NVN_COPY_FLAGS_NONE);
+        app.end_and_submit(*cb);
+        app.finish();
+        const bool same = std::memcmp(from.ptr, to.ptr, static_cast<size_t>(k.rows) * k.row_bytes) == 0 && from.ptr[0] != 1;
+        if (!same) std::printf("    %s\n", k.name);
+        CHECK(same);
+    }
+    const auto v = app.validation();
+    CHECK_EQ(v.errors, 0ull);
+    if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());
+}
+
+// Two texture objects over one storage show one image: what one of them drew stays when the other is read, and an object made after the game wrote
+// the storage again shows the new bytes.
+NXTEST(two_objects_over_one_storage) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    constexpr int W = 64, H = 32;
+    auto a = app.make_texture_2d(NVN_FORMAT_RGBA8, W, H);
+    REQUIRE(a != nullptr);
+    const auto again = [&] {
+        auto o = std::make_unique<NVNtexture>();
+        std::memset(o.get(), 0, sizeof *o);
+        NVNtextureBuilder b;
+        api.nvnTextureBuilderSetDevice(&b, app.device.get());
+        api.nvnTextureBuilderSetDefaults(&b);
+        api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_2D);
+        api.nvnTextureBuilderSetSize2D(&b, W, H);
+        api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+        api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), static_cast<ptrdiff_t>(a->offset));
+        CHECK(api.nvnTextureInitialize(o.get(), &b));
+        return o;
+    };
+    auto second = again();
+    const NVNcopyRegion all{0, 0, 0, W, H, 1};
+    const auto run = [&](NVNtexture* clear, NVNtexture* read) {
+        const App::Buf out = app.make_buffer(W * H * 4);
+        auto cb = app.make_cmdbuf();
+        NVNcommandBuffer* c = cb->obj.get();
+        api.nvnCommandBufferBeginRecording(c);
+        const float white[4] = {1, 1, 1, 1};
+        if (clear) {
+            api.nvnCommandBufferSetRenderTargets(c, 1, &clear, nullptr, nullptr, nullptr);
+            api.nvnCommandBufferSetScissor(c, 0, 0, W, H);
+            api.nvnCommandBufferClearColor(c, 0, white, NVN_CLEAR_COLOR_MASK_RGBA);
+        }
+        api.nvnCommandBufferCopyTextureToBuffer(c, read, nullptr, &all, out.address, NVN_COPY_FLAGS_NONE);
+        app.end_and_submit(*cb);
+        app.finish();
+        return static_cast<int>(out.ptr[0]);
+    };
+    const auto write = [&](int v) {
+        std::memset(a->memory(), v, a->size);
+        api.nvnMemoryPoolFlushMappedRange(app.pool_main->obj.get(), static_cast<ptrdiff_t>(a->offset), a->size);
+    };
+    write(0x11);
+    CHECK_EQ(run(nullptr, a->obj.get()), 0x11);
+    CHECK_EQ(run(nullptr, second.get()), 0x11);
+    write(0x22);
+    CHECK_EQ(run(a->obj.get(), second.get()), 0xff);
+    write(0x33);
+    auto third = again();
+    CHECK_EQ(run(nullptr, third.get()), 0x33);
     const auto v = app.validation();
     CHECK_EQ(v.errors, 0ull);
     if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());

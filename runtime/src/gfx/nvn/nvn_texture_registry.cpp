@@ -287,6 +287,34 @@ void textures_gpu_wrote(uint64_t a, uint64_t size, const Texture* by) {
     }
 }
 
+bool textures_shader_wrote(uint64_t a, uint64_t size) {
+    if (!size) return false;
+    const uint64_t b = a + size;
+    std::vector<Ref<Texture>> hit;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto it = g_by_start.lower_bound(b); it != g_by_start.begin();) {
+            --it;
+            Texture* t = it->second;
+            // What was bound says little about what is written: a range much larger than the texture is taken for other data.
+            if (it->first + t->storage_size > a && size <= 4 * t->storage_size + 65536) { t->ref(); hit.emplace_back(t); }
+            if (it->first + g_max_storage < a) break;
+        }
+    }
+    for (auto& t : hit) gpu::texture_storage_written(t.get(), a == reinterpret_cast<uint64_t>(t->mem) && size >= t->storage_size && size < t->storage_size + 65536);
+    return !hit.empty();
+}
+
+void textures_sharing_are_current(const Texture* t) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    const auto each = [&](auto range) {
+        for (auto it = range.first; it != range.second; ++it)
+            if (it->second != t && it->second->gpu == t->gpu) it->second->cpu_dirty.store(false);
+    };
+    if (t->overflow) each(g_overflow.equal_range(overflow_key(t)));
+    else if (t->mem) each(g_by_start.equal_range(reinterpret_cast<uint64_t>(t->mem)));
+}
+
 void textures_cpu_wrote(const void* lo, uint64_t size) {
     const uint64_t a = reinterpret_cast<uint64_t>(lo), b = a + size;
     std::vector<Ref<Texture>> hit;

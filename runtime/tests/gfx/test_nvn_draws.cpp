@@ -435,6 +435,67 @@ NXTEST(texture_and_sampler_bound_apart) {
     s.check_valid();
 }
 
+// The game loads a picture and draws a part over it before anything samples it: the rest of the picture stays, in every level.
+NXTEST(a_first_pass_keeps_what_the_game_loaded) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW * 2, kH * 2, 0, 2);
+    NVNtextureView one;
+    api.nvnTextureViewSetDefaults(&one);
+    api.nvnTextureViewSetLevels(&one, 1, 1);
+    const std::vector<uint32_t> big(kW * kH * 4, 0xff102030u), small(kW * kH, 0xff405060u);
+    const NVNcopyRegion b{0, 0, 0, kW * 2, kH * 2, 1}, sm{0, 0, 0, kW, kH, 1};
+    api.nvnTextureWriteTexels(t->obj.get(), nullptr, &b, big.data());
+    api.nvnTextureWriteTexels(t->obj.get(), &one, &sm, small.data());
+    s.begin();
+    NVNtexture* target = t->obj.get();
+    const NVNtextureView* view = &one;
+    api.nvnCommandBufferSetRenderTargets(s.c, 1, &target, &view, nullptr, nullptr);
+    api.nvnCommandBufferSetViewport(s.c, 0, 0, kW, kH);
+    api.nvnCommandBufferSetScissor(s.c, 0, 0, 8, kH);
+    s.color(1, 1, 1, 1);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    const App::Buf out = s.app.make_buffer(kW * kH * 4);
+    api.nvnCommandBufferBarrier(s.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+    api.nvnCommandBufferCopyTextureToBuffer(s.c, t->obj.get(), &one, &sm, out.address, NVN_COPY_FLAGS_NONE);
+    CHECK_EQ(count_other(s.read(t->obj.get(), 4, kW * 2, kH * 2), 0xff102030u), size_t{0});
+    const std::vector<uint8_t> px(out.ptr, out.ptr + out.size);
+    CHECK_EQ(texel(px, 2, 2), 0xffffffffu);
+    CHECK_EQ(texel(px, 12, 2), 0xff405060u);
+    s.check_valid();
+}
+
+// Blending with a second colour that the shader does not write takes it as (0, 0, 0, 1).
+NXTEST(blending_with_a_second_colour_nobody_writes) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    const struct { NVNblendFunc src, dst; uint32_t want; } cases[] = {
+        {NVN_BLEND_FUNC_SRC1_ALPHA, NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA, 0xffffffu}, {NVN_BLEND_FUNC_SRC1_COLOR, NVN_BLEND_FUNC_ZERO, 0u},
+        {NVN_BLEND_FUNC_ONE_MINUS_SRC1_COLOR, NVN_BLEND_FUNC_ZERO, 0xffffffu}};
+    for (const auto& k : cases) {
+        auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        NVNcolorState cs;
+        api.nvnColorStateSetDefaults(&cs);
+        api.nvnColorStateSetBlendEnable(&cs, 0, true);
+        api.nvnCommandBufferBindColorState(s.c, &cs);
+        NVNblendState bs;
+        api.nvnBlendStateSetDefaults(&bs);
+        api.nvnBlendStateSetBlendFunc(&bs, k.src, k.dst, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO);
+        api.nvnCommandBufferBindBlendState(s.c, &bs);
+        s.color(1, 1, 1, 1);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        CHECK_EQ(texel(s.read(t->obj.get()), 5, 5) & 0xffffffu, k.want);
+    }
+    s.check_valid();
+}
+
 // A picture loaded with copies on the GPU repeats as one the processor wrote. One that was drawn into is held at its edge (rt_sampler_clamp).
 NXTEST(loaded_textures_repeat) {
     NEED_SYNTH();

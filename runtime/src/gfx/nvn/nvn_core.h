@@ -263,6 +263,10 @@ void texture_registry_add(Texture* t);
 void texture_registry_remove(Texture* t);
 void texture_registry_detach_gpu();   // sets Texture::gpu to null on every registered texture (the images are being freed: gpu::tex_shutdown)
 // Render thread: a command that is being recorded writes the storage of these textures as plain memory (a copy, a fill, an update).
+// The image all of these show was written by the card: none of them has to load the storage any more.
+void textures_sharing_are_current(const Texture* t);
+// A shader may have written somewhere in [a, a + size): it was given that range and does store. True when a texture lies there that can show it.
+bool textures_shader_wrote(uint64_t a, uint64_t size);
 void textures_gpu_wrote(uint64_t a, uint64_t size, const Texture* by = nullptr);   // by: a texture that has what was written already
 void textures_cpu_wrote(const void* lo, uint64_t size);      // marks every texture whose storage overlaps [lo, lo+size) cpu_dirty and tells the GPU layer
 size_t texture_registry_size();

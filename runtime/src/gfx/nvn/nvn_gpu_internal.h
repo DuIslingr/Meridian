@@ -344,6 +344,8 @@ bool tex_lists_view(Texture* t, VkFormat fmt);          // the image's own forma
 void tex_make_viewable(Texture* t, Frame& f);           // outside a rendering pass
 // Instead of tex_ensure_current, before a command that writes every texel of level 0: true when that is all there is, so nothing has to be loaded.
 bool tex_overwritten(Texture* t);
+// Before a pass draws into t for the first time: what the game put into its storage is loaded, because the pass may cover a part of it only.
+void tex_load_target(Texture* t, Frame& f);
 // Memory that recorded commands write as plain memory (not storage buffers of draws). `running`: the newest submission that writes there and is not
 // known to have run (0: none). `lately`: one of the last few did, so something may have read the bytes too early.
 void note_storage_write(uint64_t addr, uint64_t size, uint64_t serial);

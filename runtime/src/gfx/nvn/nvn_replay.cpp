@@ -578,6 +578,11 @@ VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 VkPrimitiveTopology g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 bool g_restart = false, g_restart_valid = false;
 uint32_t g_key_attr_count = 0;
+std::vector<std::pair<uint64_t, uint64_t>> g_ssbo_stored;      // the storage buffers the dispatch being recorded stores to
+void shader_stored(uint64_t addr, uint64_t size) {
+    if (size <= 16 || for_physical(addr, size, shader_stored)) return;
+    if (textures_shader_wrote(addr, size)) note_storage_write(addr, size, F->serial);
+}
 uint8_t g_key_binding[kMaxVertexAttrs] = {};
 
 // Vertex data that is not aligned to its components. NVN takes any address and stride; Vulkan wants each attribute at a multiple of its component
@@ -1589,6 +1594,8 @@ void flush_rt_cpu_readback() {
 // is cleared next. Integrated GPUs save 7 to 40 us for each 1024x1024 shadow map (xspe's measurements); no other is slower with it.
 struct DepthClear { VkClearDepthStencilValue value; bool taken; };
 DepthClear* g_depth_clear = nullptr;
+void out_texture_read(Texture* t);
+int g_color_clear = -1;            // the same for a clear of all of this colour target: its old content is not loaded
 VkClearRect full_rect();
 
 // Starts a pass on the current render targets if none is open for them. False when there is nothing to render to. `writes`: the program
@@ -1665,6 +1672,11 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         Texture* t = S.color_tex[i].get();
         P.color[i] = make_target(t, S.color_view[i], S.color_has_view[i]);
         if (!t || !tex_gpu(t) || (P.left_out >> i & 1u)) continue;
+        const bool first_pass = tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED;
+        if (t->cpu_dirty.load(std::memory_order_relaxed) && !(g_color_clear == static_cast<int>(i) && tex_overwritten(t))) {
+            out_texture_read(t);           // compute results held back for its storage go there first
+            tex_load_target(t, *F);
+        }
         const bool fresh = tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED;
         // a render target that the same draw writes through a storage image has to be GENERAL: the descriptor says
         // GENERAL (prepare_textures moves storage images there), so the attachment cannot be the colour-attachment
@@ -1687,7 +1699,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         if (g_trace)
             TRACE("    pass begin: color %u t%u load %s fresh %d fmt %u level %u layer %u draws since the last pass %d", i, t->id,
                   fresh ? "CLEAR" : "LOAD", fresh ? 1 : 0, static_cast<unsigned>(P.color[i].view_format), P.color[i].level, P.color[i].layer, g_pass_draws);
-        if (fresh) tex_note_fresh(t);
+        if (first_pass) tex_note_fresh(t);
         colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         P.color_fmt[i] = tex_attachment_format(t, P.color[i].view_format, int_outputs_wanted());
         if (g_trace)
@@ -3863,6 +3875,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     if (GState::Bind bind; storage_bind_of(d, bind)) {       // else the dummy buffer
                         // a dispatch counts as writing every buffer it was given; of a range as long as the pool only what it does write
                         const bool may_be_read_only = d.nvn_stage != kCompute || b.nvn.source == NvnSource::AddressInUniform;
+                        if (d.nvn_stage == kCompute && b.written && b.nvn.source == NvnSource::StorageBuffer) g_ssbo_stored.emplace_back(bind.addr, bind.size);
                         BufRef br;
                         if (mirror_capture_on()) {   // [nvn] mirror_capture: reads and writes go through the pool's copy
                             static const bool ro_cap = nxrt::config_get_bool("nvn", "gfx_ssbo_readonly", true);
@@ -4091,7 +4104,15 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         const bool add_compare = b.image.depth && s0.compare_mode == NVN_COMPARE_MODE_NONE;
                         SamplerInfo s = s0;
                         const bool new_border = border_for_view(s, vr.swizzle);
-                        if (!need_clamp && !need_int_nearest && !need_nearest && !drop_compare && !add_compare && !new_border && r.vk_sampler) {
+                        // Between levels is where anisotropy helps; of a picture with one level it only takes more samples of the same texels, which
+                        // blurs full-screen pictures on AMD (RADV turns it off for the same reason when a game asks for that).
+                        const bool one_level = s0.max_anisotropy > 1.0f && r.tex->levels <= 1;
+                        if (one_level) {
+                            s.max_anisotropy = 1.0f;
+                            s.min_filter = s.min_filter == NVN_MIN_FILTER_NEAREST_MIPMAP_NEAREST || s.min_filter == NVN_MIN_FILTER_NEAREST_MIPMAP_LINEAR ? NVN_MIN_FILTER_NEAREST
+                                           : s.min_filter == NVN_MIN_FILTER_NEAREST ? s.min_filter : NVN_MIN_FILTER_LINEAR;
+                        }
+                        if (!one_level && !need_clamp && !need_int_nearest && !need_nearest && !drop_compare && !add_compare && !new_border && r.vk_sampler) {
                             ii.sampler = r.vk_sampler;
                         } else {
                             if (drop_compare) s.compare_mode = NVN_COMPARE_MODE_NONE;
@@ -4777,6 +4798,17 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
                 for (uint32_t e = 0; e < (o.array ? o.array : 1); ++e)
                     if (o.location + e < 8 && o.location + e >= key.color_count) key.color_count = o.location + e + 1;
     }
+    // Blending with a second colour the shader does not have: undefined in Vulkan. Taken as (0, 0, 0, 1), like other colours nobody gave.
+    bool second = !fs_stage;
+    if (fs_stage)
+        for (const ShaderIo& o : fs_stage->refl.outputs) second |= o.location <= 1 && o.location + std::max<uint32_t>(1, o.array) > 1;
+    const auto without_second = [&](uint8_t& f) {
+        if (second) return;
+        const bool was = f == VK_BLEND_FACTOR_SRC1_COLOR || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR || f == VK_BLEND_FACTOR_SRC1_ALPHA || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+        if (!was) return;
+        log_once("blend-no-second", "a draw blends with a second source colour that its fragment shader does not write: taken as (0, 0, 0, 1)");
+        f = f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR || f == VK_BLEND_FACTOR_SRC1_ALPHA ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO;
+    };
     for (uint32_t i = 0; i < key.color_count && i < 8; ++i) {
         if (i >= P.ncolor) {
             key.color_format[i] = VK_FORMAT_UNDEFINED;
@@ -4795,6 +4827,14 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         if (key.blend_enable[i] && tf && tf->channels == 3) {
             key.blend_src_rgb[i] = opaque_dst_factor(key.blend_src_rgb[i]);
             key.blend_dst_rgb[i] = opaque_dst_factor(key.blend_dst_rgb[i]);
+        }
+        if (key.blend_enable[i]) {
+            const bool src1_a = key.blend_src_a[i] == VK_BLEND_FACTOR_SRC1_COLOR, dst1_a = key.blend_dst_a[i] == VK_BLEND_FACTOR_SRC1_COLOR;     // of alpha: its alpha
+            if (src1_a) key.blend_src_a[i] = VK_BLEND_FACTOR_SRC1_ALPHA;
+            if (dst1_a) key.blend_dst_a[i] = VK_BLEND_FACTOR_SRC1_ALPHA;
+            if (key.blend_src_a[i] == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR) key.blend_src_a[i] = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+            if (key.blend_dst_a[i] == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR) key.blend_dst_a[i] = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+            for (uint8_t* f : {&key.blend_src_rgb[i], &key.blend_dst_rgb[i], &key.blend_src_a[i], &key.blend_dst_a[i]}) without_second(*f);
         }
         key.blend_op_rgb[i] = b.eq_rgb ? vk_blend_op(b.eq_rgb) : VK_BLEND_OP_ADD;
         key.blend_op_a[i] = b.eq_a ? vk_blend_op(b.eq_a) : VK_BLEND_OP_ADD;
@@ -7817,6 +7857,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     g_shadow_uses.clear();
     g_sh_barrier = g_sh_copied = false;
     g_storage_copies.clear();
+    g_ssbo_stored.clear();
     // NVN2 compute c[0]: the work-group counts at 0x4 (x, y, z; the linearised group index of ee541a5d reads x and y there), the push
     // constant words from 0x10 (control +0xa9), then the resource table, whose descriptor words stay 0: storage buffers are bound at their
     // exact address, so the translated code's base - (c[0] word & ~alignment) offset must see 0 there.
@@ -7868,6 +7909,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     draw_ring_note_dispatch(*cs, x, y, z, indirect != 0);
     storage_copies_back();
     shadows_after_dispatch();
+    for (const auto& [addr, size] : g_ssbo_stored) shader_stored(addr, size);     // textures over that memory show it
     memory_barrier(F->cb);
     if (g_trace) trace_snap_after_dispatch(*cs, *pl);
     g_cs_c0 = UploadAlloc();
@@ -8500,7 +8542,15 @@ void do_clear_color(const P_ClearColor& p) {
     if (p.target >= 8 || !S.color_tex[p.target]) return;
     if (p.mask == 0) return;
     const OccPause pause(p.mask != 0xf || msaa_clears_drawn(static_cast<uint32_t>(vk_sample_count(S.color_tex[p.target]->b.samples))));
-    if (!ensure_pass()) return;
+    if (Texture* t = S.color_tex[p.target].get(); p.mask == 0xf && tex_gpu(t)) {
+        const VkExtent3D e = tex_image_extent(t, 0);
+        const VkRect2D r = S.nsc ? scissor_rect(S.sc[0]) : VkRect2D{{0, 0}, {e.width, e.height}};
+        if (r.offset.x <= 0 && r.offset.y <= 0 && r.offset.x + static_cast<int64_t>(r.extent.width) >= e.width && r.offset.y + static_cast<int64_t>(r.extent.height) >= e.height)
+            g_color_clear = static_cast<int>(p.target);
+    }
+    const bool begun = ensure_pass();
+    g_color_clear = -1;
+    if (!begun) return;
     if (p.mask == 0xf) tex_note_fresh(S.color_tex[p.target].get());
     if (P.left_out >> p.target & 1u) {           // the mask does not hold for clears: it goes to the image itself
         const Target tg = make_target(S.color_tex[p.target].get(), S.color_view[p.target], S.color_has_view[p.target]);
@@ -8969,6 +9019,51 @@ bool multisample_copy_ok(const P_CopyTexTex& p) {
     return size(p.src, p.src_region, p.has_src_region, p.src_view, p.has_src_view) == size(p.dst, p.dst_region, p.has_dst_region, p.dst_view, p.has_dst_view);
 }
 
+// Cuts one axis of a copy to what both sides have. Sizes may differ (a scaled copy keeps its proportion); mirrored: the source's end is the
+// destination's beginning. False: nothing is left.
+bool cut_axis(int32_t& a, int32_t& an, int64_t amax, int32_t& b, int32_t& bn, int64_t bmax, bool mirrored) {
+    if (an <= 0 || bn <= 0) return false;
+    const double k = static_cast<double>(bn) / an;
+    double lo = std::max(0.0, -static_cast<double>(a)), hi = std::min<double>(an, static_cast<double>(amax - a));
+    const double before = -static_cast<double>(b) / k, after = static_cast<double>(bmax - b) / k;      // of the destination, in source texels
+    lo = std::max(lo, mirrored ? an - after : before);
+    hi = std::min(hi, mirrored ? an - before : after);
+    if (hi <= lo) return false;
+    if (lo == 0.0 && hi == an) return true;
+    const int32_t a0 = static_cast<int32_t>(std::lround(lo)), a1 = static_cast<int32_t>(std::lround(hi));
+    const double to = mirrored ? an - hi : lo;
+    const int32_t b0 = static_cast<int32_t>(std::lround(to * k)), b1 = static_cast<int32_t>(std::lround((to + hi - lo) * k));
+    a += a0, an = a1 - a0;
+    b += b0, bn = b1 - b0;
+    return an > 0 && bn > 0;
+}
+
+// Blocks of compressed textures, or of a compressed one and one with texels of a block's size, through a buffer: Vulkan's image copy wants both
+// levels to end with the same number of texels.
+void copy_blocks(Texture* s, VkImageLayout sl, const VkImageSubresourceLayers& ss, VkOffset3D so, VkExtent3D sx, Texture* d, VkImageLayout dl,
+                 const VkImageSubresourceLayers& ds, VkOffset3D dof, VkExtent3D dx, uint32_t blocks_x, uint32_t blocks_y, uint32_t slices) {
+    const VkDeviceSize bytes = static_cast<VkDeviceSize>(blocks_x) * blocks_y * slices * s->fmt->bytes;
+    gfx::Buffer tmp;
+    if (device().create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::GpuOnly, &tmp, "nvn block copy") != VK_SUCCESS) {
+        log_once("copy-blocks-memory", "a copy between compressed textures was left out: no memory for it");
+        return;
+    }
+    const auto region = [&](Texture* t, const VkImageSubresourceLayers& sub, VkOffset3D at, VkExtent3D size) {
+        VkBufferImageCopy c = {};
+        c.bufferRowLength = blocks_x * t->fmt->block_w;
+        c.bufferImageHeight = blocks_y * t->fmt->block_h;
+        c.imageSubresource = sub;
+        c.imageOffset = at;
+        c.imageExtent = size;
+        return c;
+    };
+    const VkBufferImageCopy out = region(s, ss, so, sx), in = region(d, ds, dof, dx);
+    vkCmdCopyImageToBuffer(F->cb, tex_image(s), sl, tmp.buffer, 1, &out);
+    memory_barrier(F->cb);
+    vkCmdCopyBufferToImage(F->cb, tmp.buffer, tex_image(d), dl, 1, &in);
+    F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
+}
+
 void do_copy_texture_texture(const P_CopyTexTex& p) {
     Texture *s = p.src, *d = p.dst;
     if (!s || !d || !tex_gpu(s) || !tex_gpu(d)) return;
@@ -8998,7 +9093,48 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     };
     scale_region(sr, s, ss.level);
     scale_region(dr, d, ds.level);
-    if (sr.w <= 0 || sr.h <= 0 || dr.w <= 0 || dr.h <= 0) return;
+    const bool s_blocks = s->fmt && (s->fmt->block_w > 1 || s->fmt->block_h > 1), d_blocks = d->fmt && (d->fmt->block_w > 1 || d->fmt->block_h > 1);
+    const bool by_blocks = s_blocks || d_blocks;
+    const VkExtent3D si = tex_image_extent(s, ss.level), di = tex_image_extent(d, ds.level);
+    if (by_blocks) {
+        if (!s->fmt || !d->fmt || s->fmt->bytes != d->fmt->bytes || (s->fmt != d->fmt && (tex_vk_format(s) != s->fmt->vk || tex_vk_format(d) != d->fmt->vk)) ||
+            tex_vk_format(s) != (s->fmt == d->fmt ? tex_vk_format(d) : s->fmt->vk) || (p.flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_MIRROR_Z_BIT))) {
+            note_unsupported("CopyTextureToTexture that converts, scales or mirrors a compressed texture");
+            return;
+        }
+        // counted in blocks from here to the cut
+        const auto blocks = [](P_CopyRegion& r, const FormatInfo* f) {
+            const int32_t w = static_cast<int32_t>(f->block_w), h = static_cast<int32_t>(f->block_h);
+            r.x /= w, r.y /= h, r.w = (r.w + w - 1) / w, r.h = (r.h + h - 1) / h;
+        };
+        blocks(sr, s->fmt);
+        blocks(dr, d->fmt);
+        sr.w = dr.w = std::min(sr.w, dr.w);
+        sr.h = dr.h = std::min(sr.h, dr.h);
+    }
+    sr.d = std::max(1, sr.d);
+    dr.d = std::max(1, dr.d);
+    {
+        const auto max_of = [&](Texture* t, const VkExtent3D& e, const SubRes& sub, int axis) -> int64_t {
+            if (axis == 2) return t->b.target == NVN_TEXTURE_TARGET_3D ? e.depth : static_cast<int64_t>(tex_layers(t)) - sub.layer;
+            const uint32_t n = axis ? e.height : e.width, b = by_blocks ? (axis ? t->fmt->block_h : t->fmt->block_w) : 1u;
+            return (n + b - 1) / b;
+        };
+        if (!cut_axis(sr.x, sr.w, max_of(s, si, ss, 0), dr.x, dr.w, max_of(d, di, ds, 0), (p.flags & NVN_COPY_FLAGS_MIRROR_X_BIT) != 0) ||
+            !cut_axis(sr.y, sr.h, max_of(s, si, ss, 1), dr.y, dr.h, max_of(d, di, ds, 1), (p.flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) != 0) ||
+            !cut_axis(sr.z, sr.d, max_of(s, si, ss, 2), dr.z, dr.d, max_of(d, di, ds, 2), (p.flags & NVN_COPY_FLAGS_MIRROR_Z_BIT) != 0))
+            return;
+    }
+    const uint32_t blocks_x = static_cast<uint32_t>(sr.w), blocks_y = static_cast<uint32_t>(sr.h);
+    if (by_blocks) {
+        const auto texels = [](P_CopyRegion& r, const FormatInfo* f, const VkExtent3D& e) {
+            r.x *= static_cast<int32_t>(f->block_w), r.y *= static_cast<int32_t>(f->block_h);
+            r.w = std::min(r.w * static_cast<int32_t>(f->block_w), static_cast<int32_t>(e.width) - r.x);
+            r.h = std::min(r.h * static_cast<int32_t>(f->block_h), static_cast<int32_t>(e.height) - r.y);
+        };
+        texels(sr, s->fmt, si);
+        texels(dr, d->fmt, di);
+    }
     tex_ensure_current(s, *F);
     if (s != d) {
         tex_before_gpu_copy(d);
@@ -9031,7 +9167,13 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
                       d ? d->id : 0u, static_cast<unsigned>(dr.w), static_cast<unsigned>(dr.h));
         device().cmd_checkpoint(F->cb, cp);
     }
-    if (copy_only) {
+    if (by_blocks && !copy_only) {
+        const uint32_t slices = static_cast<uint32_t>(std::min(sr.d, dr.d));
+        const auto sub = [&](VkImageAspectFlags a, uint32_t level, uint32_t layer, bool volume) { return VkImageSubresourceLayers{a, level, layer, volume ? 1u : slices}; };
+        const auto size = [&](const P_CopyRegion& r, bool volume) { return VkExtent3D{static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h), volume ? slices : 1u}; };
+        copy_blocks(s, sl, sub(sa, ss.level, s_layer, sv), {sr.x, sr.y, sv ? sr.z : 0}, size(sr, sv), d, dl, sub(da, ds.level, d_layer, dv), {dr.x, dr.y, dv ? dr.z : 0}, size(dr, dv),
+                    blocks_x, blocks_y, slices);
+    } else if (copy_only) {
         const uint32_t depth = static_cast<uint32_t>(std::max(1, sr.d));
         VkImageCopy c = {};
         c.srcSubresource = {sa, ss.level, s_layer, sv ? 1u : std::min(depth, tex_layers(s) - s_layer)};

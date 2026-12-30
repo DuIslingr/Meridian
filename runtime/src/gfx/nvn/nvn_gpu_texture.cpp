@@ -42,6 +42,7 @@
 #include "nvn_enums.h"
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_guest_read.h"
 #include "nvn_tex_reload.h"
 #include "extras/hdr_nvn.h"
 #include "nvn_texdata.h"
@@ -125,6 +126,7 @@ struct TexGpu {
     uint32_t cpu_streak = 0, cpu_upload_at = 0;
     bool streamed = false;                              // rewritten by the CPU frame after frame: not write-watched, read again once per present
     uint32_t streamed_at = 0;                           // present count of the last read in that mode
+    bool as_target = false;                             // loaded only because a pass is about to draw into it: its pages are not watched
     bool untiled = false;                               // the last upload went through gpu_untile (cheap enough to repeat every frame)
     // What happened to the image's content (trace_dump_prepared writes it into the texdump .txt: "never uploaded" vs "uploaded zeros" vs
     // "the GPU wrote it" vs "a copy that did not land" are told apart there; XC2 port, 2026-11-10).
@@ -954,7 +956,8 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
                 t->released = false;
                 ++ag->owners;
             }
-            if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
+            // As new as that one is: when the game has written the storage since, both of them have to load it.
+            if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(alias->cpu_dirty.load());
             static int logged = 0;
             if (logged++ < 20) NXLOG_I(kTag, "texture %u shares the image of texture %u (the same storage)", t->id, alias->id);
             return ag;
@@ -1725,7 +1728,7 @@ mem::ww::Region* tex_ww() {
     return g_tex_ww;
 }
 
-bool tex_ww_wanted(const Texture& t, const TexGpu& g) { return t.cpu_coherent && t.mem && t.storage_size && !g.gpu_written && tex_ww(); }
+bool tex_ww_wanted(const Texture& t, const TexGpu& g) { return t.cpu_coherent && t.mem && t.storage_size && !g.gpu_written && !g.as_target && tex_ww(); }
 
 // arm() takes all pages or none: a page another region has protected (a pool copy), or a file read in progress, and the texture is not watched.
 std::atomic<uint64_t> g_unwatched_n{0};
@@ -2611,6 +2614,37 @@ void texture_storage_written(Texture* t, bool whole) {
     mark_texture_cpu_dirty(t);
 }
 
+// Anything but zeros in the storage (an image begins with zeros anyway).
+static bool storage_has_content(const Texture* t) {
+    static std::vector<uint8_t> part(64u << 10);
+    const uint8_t* at = static_cast<const uint8_t*>(t->mem);
+    for (uint64_t left = t->storage_size; left;) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(left, part.size()));
+        if (!guest_read(part.data(), at, n)) return false;
+        if (part[0] || std::memcmp(part.data(), part.data() + 1, n - 1) != 0) return true;
+        at += n;
+        left -= n;
+    }
+    return false;
+}
+
+void tex_load_target(Texture* t, Frame& f) {
+    if (!t || !t->mem || t->overflow || t->vpool || !t->cpu_dirty.load(std::memory_order_relaxed)) return;
+    TexGpu* g = tex_or_null(t);
+    // Drawn before: that picture stays. A target in another size or format than the game's cannot take the storage's bytes.
+    if (!g || g->gpu_written || g->depth || g->sparse || g->promoted || g->transcoded || g->scale != 1.0f || t->b.samples > 1 || target_is_multisample(t->b.target)) return;
+    if (!g->uploaded) {
+        static const bool on = nxrt::config_get_bool("nvn", "target_load", true);
+        if (!on || (!storage_writes(t).lately && !storage_has_content(t))) return;
+        // Targets made anew in the same place again and again hold what was left there, and nobody looks at that: not loaded each time.
+        static std::unordered_map<const void*, uint32_t> loads;
+        if (++loads[t->mem] > 4) return;
+    }
+    g->as_target = true;
+    tex_ensure_current(t, f);
+    if (t->gpu) t->gpu->as_target = false;
+}
+
 void tex_ensure_current(Texture* t, Frame& f) {
     tex_make_viewable(t, f);
     NXFT_MIN("tex.ensure", 30000);
@@ -2907,6 +2941,7 @@ void tex_mark_gpu_written(Texture* t, bool whole) {
     tex_note_newest(g);
     if (whole) g->whole_order = g->drawn_order;
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
+    if (g->refs > 1) textures_sharing_are_current(t);      // for every texture that shows this image
 }
 
 void tex_mark_loaded(Texture* t, Texture* from) {
