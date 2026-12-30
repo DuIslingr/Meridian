@@ -39,7 +39,11 @@ cache=${NXRT_DEPS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/nxrt/deps}
 python3 - "$M/runtime/cmake" <<'PY' | while read -r url file sum; do
 import pathlib, re, sys
 for f in sorted(pathlib.Path(sys.argv[1]).glob("*.cmake")):
-    for block in re.findall(r"^FetchContent_Declare\((.*?)\)", f.read_text(encoding="utf-8"), re.S | re.M):      # those every build needs
+    for block in re.findall(r"^\s*FetchContent_Declare\((.*?)\)", f.read_text(encoding="utf-8"), re.S | re.M):
+        repo, commit = re.search(r"\bGIT_REPOSITORY (\S+)", block), re.search(r"\bGIT_TAG ([0-9a-f]{40})\b", block)
+        if repo and commit:
+            print(repo[1], "git", commit[1])
+            continue
         url = re.search(r"\bURL (\S+)", block)
         name = re.search(r"\bDOWNLOAD_NAME (\S+)", block)
         sum_ = re.search(r"\bURL_HASH SHA256=([0-9a-f]{64})", block)
@@ -47,7 +51,16 @@ for f in sorted(pathlib.Path(sys.argv[1]).glob("*.cmake")):
             sys.exit("ERROR: no archive with a checksum: " + block.split()[0])
         print(url[1], name[1] if name else url[1].rsplit("/", 1)[1], sum_[1])
 PY
-  if echo "$sum  $cache/$file" | sha256sum -c --status 2>/dev/null; then cp "$cache/$file" "$top/deps/$file"
+  if [ "$file" = git ]; then
+    file=$(basename "$url" .git) to=$top/meridian/tools/textures/third_party
+    [ "$file" = astc-encoder ] || { echo "ERROR: where does $file go?" >&2; exit 1; }      # runtime/cmake/gfx_deps.cmake looks there first
+    git init -q --bare "$cache/$file.git"
+    if ! git -C "$cache/$file.git" cat-file -e "$sum^{commit}" 2>/dev/null; then
+      [ "${OFFLINE:-0}" != 1 ] || { echo "left out: $file"; continue; }
+      git -C "$cache/$file.git" fetch -q --depth 1 "$url" "$sum"
+    fi
+    mkdir -p "$to/$file"; git -C "$cache/$file.git" archive "$sum" Source LICENSE.txt | tar -x -C "$to/$file"
+  elif echo "$sum  $cache/$file" | sha256sum -c --status 2>/dev/null; then cp "$cache/$file" "$top/deps/$file"
   elif [ "${OFFLINE:-0}" = 1 ]; then echo "left out: $file"; continue
   else curl -fsSL --retry 3 -o "$top/deps/$file" "$url" && echo "$sum  $top/deps/$file" | sha256sum -c --status || { echo "ERROR: $url could not be fetched whole" >&2; exit 1; }; fi
   echo "$file"
