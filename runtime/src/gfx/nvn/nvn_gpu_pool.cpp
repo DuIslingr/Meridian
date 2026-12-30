@@ -4,6 +4,12 @@
 // (buffer, offset) with no copy, and anything the GPU writes (compute, copies, queries, events) is visible to the CPU through
 // the same pages. Measured on the RTX 3080 and the UHD 770 with MapViewOfFile views: imports work with 4096-byte alignment,
 // and GPU writes are visible through every view of the section.
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>

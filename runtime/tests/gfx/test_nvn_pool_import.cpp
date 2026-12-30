@@ -1205,7 +1205,7 @@ namespace late {
 NXTEST_GROUP(gfx_nvn_pool_late_setting)
 
 NXTEST(a_capture_setting_made_after_the_back_end_started_counts) {
-    unsetenv("NXRT_NVN_MIRROR_CAPTURE");   // it would win
+    nxtest::clear_env("NXRT_NVN_MIRROR_CAPTURE");   // it would win
     Rig r;
     if (!bring_up(r)) {
         CHECK(false);

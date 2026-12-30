@@ -93,6 +93,36 @@ void movie_adec_video_advanced(); // movie_adec.cpp: wake any decoder waiting on
 
 namespace nxrt::media {
 
+// Whether a decoder can start at this packet.
+bool packet_is_key(int codec, const uint8_t* p, size_t n) {
+    if (!n) return false;
+    if (codec == 8) return !(p[0] & 1);
+    if (codec == 9) {      // frame marker 2, profile (2 bits, a third one in profile 3), show_existing_frame, frame_type 0
+        const uint32_t v = p[0], at = (v & 0x30) == 0x30 ? 1 : 0;
+        return v >> 6 == 2 && !(v >> (3 - at) & 1) && !(v >> (2 - at) & 1);
+    }
+    bool sequence = false;                       // AV1: a sequence header, then a shown key frame
+    for (size_t i = 0; i < n;) {
+        const uint32_t h = p[i], type = h >> 3 & 15;
+        i += h & 4 ? 2 : 1;
+        size_t len = i < n ? n - i : 0;
+        if (h & 2) {
+            uint64_t v = 0;
+            for (int k = 0; k < 8 && i < n; ++k) {
+                const uint8_t b = p[i++];
+                v |= static_cast<uint64_t>(b & 0x7f) << (7 * k);
+                if (!(b & 0x80)) break;
+            }
+            if (v > n - i) return false;
+            len = static_cast<size_t>(v);
+        }
+        if (type == 1) sequence = true;
+        else if ((type == 3 || type == 6) && len) return sequence && !(p[i] & 0xe0);        // show_existing_frame 0, frame_type 0
+        i += len;
+    }
+    return false;
+}
+
 #if NXRT_HAVE_LIBVPX || NXRT_HAVE_DAV1D
 namespace {
 
@@ -773,36 +803,6 @@ void media_drain_signals(::Ctx* c) {
             gcall(c, os().signal_sysevent, reinterpret_cast<uint64_t>(d->submit_event));
         }
     }
-}
-
-// Whether a decoder can start at this packet.
-bool packet_is_key(int codec, const uint8_t* p, size_t n) {
-    if (!n) return false;
-    if (codec == 8) return !(p[0] & 1);
-    if (codec == 9) {      // frame marker 2, profile (2 bits, a third one in profile 3), show_existing_frame, frame_type 0
-        const uint32_t v = p[0], at = (v & 0x30) == 0x30 ? 1 : 0;
-        return v >> 6 == 2 && !(v >> (3 - at) & 1) && !(v >> (2 - at) & 1);
-    }
-    bool sequence = false;                       // AV1: a sequence header, then a shown key frame
-    for (size_t i = 0; i < n;) {
-        const uint32_t h = p[i], type = h >> 3 & 15;
-        i += h & 4 ? 2 : 1;
-        size_t len = i < n ? n - i : 0;
-        if (h & 2) {
-            uint64_t v = 0;
-            for (int k = 0; k < 8 && i < n; ++k) {
-                const uint8_t b = p[i++];
-                v |= static_cast<uint64_t>(b & 0x7f) << (7 * k);
-                if (!(b & 0x80)) break;
-            }
-            if (v > n - i) return false;
-            len = static_cast<size_t>(v);
-        }
-        if (type == 1) sequence = true;
-        else if ((type == 3 || type == 6) && len) return sequence && !(p[i] & 0xe0);        // show_existing_frame 0, frame_type 0
-        i += len;
-    }
-    return false;
 }
 
 namespace {
@@ -2237,6 +2237,7 @@ bool media_film_range_hit(uint64_t addr, uint64_t size) {
     (void)size;
     return false;
 }
+void decode_clip_for_test(int, const std::vector<std::vector<uint8_t>>&, bool, std::vector<FfDecPicture>*) {}
 #endif
 
 bool video_codec_enabled() { return g_enabled; }

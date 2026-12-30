@@ -30,6 +30,14 @@ std::vector<Case>& cases();
 std::vector<Child>& children();
 void fail(const char* file, int line, const char* expr, const std::string& detail);
 void skip(const char* why);  // mark the running case as skipped (counts as pass, printed as SKIP)
+// Removes an environment variable, so that what a case sets in the config counts.
+inline void clear_env(const char* name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
 struct Registrar {
     Registrar(const char* g, const char* n, void (*f)()) { cases().push_back({g, n, f}); }
 };

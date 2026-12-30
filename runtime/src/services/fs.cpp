@@ -1388,7 +1388,7 @@ void scan_for_scale(float scale, int bit) {
             if (slot < 0 && g_cand_n < kMaxCand) {
                 slot = g_cand_n++;
                 g_cand_addr[slot] = p;
-                NXLOG_I("fs", "scale scan: %.4f at 0x%llx (%+#llx from the settings object)", static_cast<double>(f),
+                NXLOG_I("fs", "scale scan: %.4f at 0x%llx (%+lld bytes from the settings object)", static_cast<double>(f),
                         static_cast<unsigned long long>(p), static_cast<long long>(p - obj));
             }
             if (slot >= 0) {
@@ -1444,7 +1444,7 @@ void scan_for_size(uint32_t w, uint32_t h) {
                 std::lock_guard<std::mutex> lk(g_rsize_mu);
                 g_rsize_cand[g_rsize_n < 8 ? g_rsize_n : 7] = p;
                 if (g_rsize_n < 8) ++g_rsize_n;
-                NXLOG_I("fs", "render-size scan: %ux%u also at 0x%llx (%+#llx from the settings object)", w, h,
+                NXLOG_I("fs", "render-size scan: %ux%u also at 0x%llx (%+lld bytes from the settings object)", w, h,
                         static_cast<unsigned long long>(p), static_cast<long long>(p - obj));
                 ++found;
             }

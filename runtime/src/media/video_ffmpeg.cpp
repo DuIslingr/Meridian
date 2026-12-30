@@ -495,5 +495,6 @@ FfDec* ffdec_create(int, std::string* why) { if (why) *why = "built without FFmp
 bool ffdec_decode(FfDec*, const uint8_t*, size_t, int64_t, std::vector<FfDecPicture>*) { return false; }
 void ffdec_flush(FfDec*) {}
 void ffdec_destroy(FfDec*) {}
+void ffdec_fail_after_for_test(int) {}
 }
 #endif
