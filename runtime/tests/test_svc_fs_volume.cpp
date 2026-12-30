@@ -523,6 +523,125 @@ NXTEST(journal_failed_delete_keeps_the_commit) {
     CHECK_EQ(read_all(v, "/g"), std::string("G2"));
 }
 
+#ifndef _WIN32   // Windows moves the folder that is in the way aside
+namespace {
+std::string on_disk(const stdfs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+// A folder in the save in place of a file of the commit: that file can't be moved in while it stands.
+void block(const stdfs::path& at) { stdfs::create_directories(at / "x"); }
+int work_folders_of(const stdfs::path& dir) {
+    int n = 0;
+    for (const auto& e : stdfs::directory_iterator(dir)) n += e.path().filename().string().find(".work.") != std::string::npos;
+    return n;
+}
+}  // namespace
+
+// A commit fails half way, and the game writes on. Those writes are not part of that commit when it is finished at the next start (they
+// went into the folder its marker names).
+NXTEST(journal_writes_after_a_failed_commit_stay_out_of_it) {
+    TempDir t("failwrite");
+    {
+        Volume v(t.root("save"), true, false, 0);
+        CHECK(put(v, "/a", "a1"));
+        CHECK(put(v, "/z", "z1"));
+        block(t.p / "save" / "z");
+        CHECK(v.commit() != 0);
+        CHECK(stdfs::exists(t.p / "save.commit"));
+        CHECK_EQ(read_all(v, "/a"), std::string("a1"));     // the game still sees what it wrote
+        CHECK_EQ(read_all(v, "/z"), std::string("z1"));
+        CHECK(put(v, "/a", "a2", false));
+        CHECK(put(v, "/z", "z2", false));
+        CHECK(put(v, "/new", "n"));
+        stdfs::remove_all(t.p / "save" / "z");
+    }
+    Volume v(t.root("save"), true, false, 0);
+    CHECK_EQ(read_all(v, "/a"), std::string("a1"));
+    CHECK_EQ(read_all(v, "/z"), std::string("z1"));
+    uint32_t type;
+    CHECK_EQ(v.entry_type("/new", &type), rc::kPathNotFound);
+    CHECK(!stdfs::exists(t.p / "save.commit"));
+    CHECK_EQ(work_folders_of(t.p), 1);
+}
+
+// The next commit while the earlier one still fails has all of it: files, deletions, and a file deleted since.
+NXTEST(journal_a_commit_after_a_failed_one_has_all_of_it) {
+    TempDir t("failtwice");
+    {
+        Volume v(t.root("save"), true, false, 0);
+        CHECK(put(v, "/gone", "x"));
+        CHECK(put(v, "/f", "old"));
+        CHECK_EQ(v.commit(), 0u);
+        CHECK_EQ(v.delete_file("/gone"), 0u);
+        CHECK_EQ(v.delete_file("/f"), 0u);
+        CHECK(put(v, "/tmp", "new"));
+        CHECK_EQ(v.rename_file("/tmp", "/f"), 0u);     // D f and F f: moved in before the failure
+        CHECK(put(v, "/a", "a1"));
+        CHECK(put(v, "/z", "z1"));
+        block(t.p / "save" / "z");
+        CHECK(v.commit() != 0);
+        CHECK_EQ(on_disk(t.p / "save" / "f"), std::string("new"));
+        CHECK_EQ(read_all(v, "/f"), std::string("new"));
+        CHECK_EQ(v.delete_file("/a"), 0u);
+        CHECK(put(v, "/b", "b2"));
+        CHECK(v.commit() != 0);                        // still blocked: this one is decided now, in place of the other
+        stdfs::remove_all(t.p / "save" / "z");
+        CHECK(put(v, "/b", "b3", false));
+        CHECK_EQ(v.commit(), 0u);
+        CHECK(!stdfs::exists(t.p / "save.commit"));
+        CHECK_EQ(work_folders_of(t.p), 1);
+    }
+    CHECK_EQ(on_disk(t.p / "save" / "f"), std::string("new"));
+    CHECK_EQ(on_disk(t.p / "save" / "z"), std::string("z1"));
+    CHECK_EQ(on_disk(t.p / "save" / "b"), std::string("b3"));
+    CHECK(!stdfs::exists(t.p / "save" / "a"));
+    CHECK(!stdfs::exists(t.p / "save" / "gone"));
+    CHECK_EQ(work_folders_of(t.p), 0);
+}
+
+// The same for a commit of a process that is gone: the new mount shows it, and its first commit holds it (it was lost).
+NXTEST(journal_a_crashed_commit_that_still_fails_is_not_lost) {
+    TempDir t("foreign");
+    stdfs::create_directories(t.p / "save.work.4000000000");
+    std::ofstream(t.p / "save.work.4000000000" / "a", std::ios::binary) << "a1";
+    std::ofstream(t.p / "save.work.4000000000" / "z", std::ios::binary) << "z1";
+    block(t.p / "save" / "z");
+    std::ofstream(t.p / "save.commit", std::ios::binary) << "W " << (t.p / "save.work.4000000000").string() << "\nR " << (t.p / "save").string()
+                                                         << "\nF a\nF z\n";
+    Volume v(t.root("save"), true, false, 0);
+    CHECK_EQ(read_all(v, "/a"), std::string("a1"));
+    CHECK_EQ(read_all(v, "/z"), std::string("z1"));
+    CHECK(put(v, "/a", "a2", false));
+    CHECK(v.commit() != 0);
+    CHECK(!stdfs::exists(t.p / "save.work.4000000000"));     // replaced by a commit that has its files
+    stdfs::remove_all(t.p / "save" / "z");
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(on_disk(t.p / "save" / "a"), std::string("a2"));
+    CHECK_EQ(on_disk(t.p / "save" / "z"), std::string("z1"));
+}
+
+// A marker that can't be read: its files are kept, and nothing is committed over it.
+NXTEST(journal_an_unreadable_marker_keeps_its_files) {
+    if (geteuid() == 0) return;
+    TempDir t("unreadable");
+    stdfs::create_directories(t.p / "save");
+    stdfs::create_directories(t.p / "save.work.4000000000");
+    std::ofstream(t.p / "save.work.4000000000" / "a", std::ios::binary) << "a1";
+    std::ofstream(t.p / "save.commit", std::ios::binary) << "W " << (t.p / "save.work.4000000000").string() << "\nR " << (t.p / "save").string()
+                                                         << "\nF a\n";
+    stdfs::permissions(t.p / "save.commit", stdfs::perms::none);
+    Volume v(t.root("save"), true, false, 0);
+    CHECK(stdfs::exists(t.p / "save.work.4000000000" / "a"));
+    CHECK(put(v, "/b", "b"));
+    CHECK(v.commit() != 0);
+    stdfs::permissions(t.p / "save.commit", stdfs::perms::owner_all);
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(read_all(v, "/a"), std::string("a1"));
+    CHECK_EQ(on_disk(t.p / "save" / "b"), std::string("b"));
+}
+#endif
+
 // A file the marker moves that is neither in the work folder nor in the committed one is lost: the marker is not removed as finished.
 NXTEST(journal_replay_with_a_missing_file_keeps_the_marker) {
     TempDir t("missingf");

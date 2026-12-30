@@ -372,6 +372,47 @@ bool pid_alive(DWORD pid) {
     return alive;
 }
 
+// The work folders of this process's mounts. One with this process's number that is not here was left by a process before it (a container
+// gives the same numbers again) or belongs to a commit that failed.
+struct WorkFolders {
+    std::mutex mu;
+    std::set<stdfs::path> in_use;
+};
+WorkFolders& work_folders() {
+    static WorkFolders& w = *new WorkFolders;      // never destroyed: saves that are still open at the exit give theirs back later
+    return w;
+}
+stdfs::path folder_key(const stdfs::path& p) {
+    std::error_code ec;
+    const stdfs::path real = stdfs::weakly_canonical(p, ec);
+    return ec ? p : real;
+}
+bool work_folder_in_use(const stdfs::path& p) {
+    WorkFolders& w = work_folders();
+    std::lock_guard<std::mutex> lk(w.mu);
+    return w.in_use.count(folder_key(p)) != 0;
+}
+void release_work_folder(const stdfs::path& p) {
+    WorkFolders& w = work_folders();
+    std::lock_guard<std::mutex> lk(w.mu);
+    w.in_use.erase(folder_key(p));
+}
+// Makes a work folder no other mount and no decided commit has. Empty when it cannot be made.
+stdfs::path claim_work_folder(const stdfs::path& root) {
+    WorkFolders& w = work_folders();
+    const std::string base = root.string() + ".work." + std::to_string(GetCurrentProcessId());
+    std::lock_guard<std::mutex> lk(w.mu);
+    for (int n = 0; n < 10000; n++) {
+        const stdfs::path p(n ? base + "." + std::to_string(n) : base);
+        std::error_code ec;
+        if (w.in_use.count(folder_key(p)) || stdfs::exists(p, ec) || ec) continue;
+        if (!stdfs::create_directory(p, ec)) return {};
+        w.in_use.insert(folder_key(p));
+        return p;
+    }
+    return {};
+}
+
 // A mutex shared by every process that opens the same save folder: commit and recovery do not interleave.
 class RootLock {
 public:
@@ -447,6 +488,14 @@ std::vector<std::string> marker_lines(const stdfs::path& marker, bool* ok = null
 }
 // The work folder a marker names (its W line, beside the marker); empty when it can't be read.
 stdfs::path marker_work(const stdfs::path& marker) { return marker_paths(marker, marker_lines(marker)).work; }
+// There may be a decided commit, and `work` may hold its files: also when the marker can't be looked at or read just now.
+bool marker_may_need(const stdfs::path& marker, const stdfs::path& work) {
+    std::error_code ec;
+    if (!stdfs::exists(marker, ec) && !ec) return false;
+    bool readable = false;
+    const std::vector<std::string> lines = marker_lines(marker, &readable);
+    return !readable || marker_paths(marker, lines).work == work;
+}
 // Deletes `at` (the committed copy of `rel`) except the kept paths at or below it. False, with `err`, when something that had to go
 // could not be deleted (or its folder listed).
 bool remove_all_but(const stdfs::path& at, const std::string& rel, const std::set<std::string>& kept, std::error_code& err) {
@@ -490,7 +539,12 @@ int apply_marker(const stdfs::path& marker, int stop_after = 0) {
         for (const std::string& line : lines)
             if (line[0] == 'F') {
                 const std::string arg = line.substr(2);
-                if (!stdfs::exists(work / u8(arg), ec) && stdfs::exists(root / u8(arg), ec)) moved.insert(arg);
+                const bool staged = stdfs::exists(work / u8(arg), ec);
+                if (!ec && !staged && stdfs::exists(root / u8(arg), ec)) moved.insert(arg);
+                if (ec) {             // not known: a deletion below could take what an earlier run moved in
+                    NXLOG_E("fs", "commit: checking %s failed: %s", arg.c_str(), ec.message().c_str());
+                    return -1;
+                }
             }
     std::set<stdfs::path> touched;
     // The folders whose names a step may change: those on the way to `rel`, which may be new themselves.
@@ -644,7 +698,7 @@ struct Volume::Impl {
     stdfs::path root, work, marker, journal_file, save_root;
     std::mutex mu;
     std::set<std::string> tomb;   // committed paths deleted since the last commit (journalled volumes)
-    std::set<std::string> failed_tombs;   // the deletions of this mount's last commit whose apply failed (its marker stays)
+    stdfs::path pending;          // the folder of a decided commit that is not finished, all of which `work` and `tomb` have as well
     std::shared_ptr<WriteFaults> faults = std::make_shared<WriteFaults>();     // open files keep it past the volume
     std::shared_ptr<OpenFiles> open = std::make_shared<OpenFiles>();           // the same
     int changes = 0;              // of the commit prepare() wrote down
@@ -657,6 +711,7 @@ struct Volume::Impl {
     uint32_t prepare(bool* any);
     uint32_t decide();
     uint32_t apply();
+    void take_over();
     stdfs::path cpath(const std::string& path) const { return root / u8(rel_of(path)); }
     stdfs::path wpath(const std::string& path) const { return (journal ? work : root) / u8(rel_of(path)); }
 
@@ -812,13 +867,15 @@ Volume::Volume(const std::string& root, bool journal, bool read_only, uint64_t c
         stdfs::create_directories(s.root, ec);
         recover(root);
         s.marker = stdfs::path(s.root.string() + ".commit");
-        s.work = stdfs::path(s.root.string() + ".work." + std::to_string(GetCurrentProcessId()));
         s.journal_file = stdfs::path(s.root.string() + ".journal." + std::to_string(GetCurrentProcessId()));
-        // A second open in this process starts from the committed state, unless a decided commit that could not be finished still needs
-        // this work folder: its files then stay and go into this mount's next commit.
-        if (!(stdfs::exists(s.marker, ec) && marker_work(s.marker) == s.work)) stdfs::remove_all(s.work, ec);
-        stdfs::create_directories(s.work, ec);
-        s.ok = stdfs::is_directory(s.root, ec) && stdfs::is_directory(s.work, ec);
+        // Every mount starts from the committed state in a folder of its own, and from what a decided commit that could not be finished
+        // brings.
+        s.work = claim_work_folder(s.root);
+        s.ok = stdfs::is_directory(s.root, ec) && !s.work.empty();
+        if (s.ok && stdfs::exists(s.marker, ec)) {
+            RootLock lock(root);
+            if (stdfs::exists(s.marker, ec)) s.take_over();
+        }
     } else {
         s.ok = stdfs::is_directory(s.root, ec);
         if (!s.ok && !read_only) {
@@ -829,11 +886,12 @@ Volume::Volume(const std::string& root, bool journal, bool read_only, uint64_t c
 }
 
 Volume::~Volume() {
-    if (!p_ || !p_->journal) return;
+    if (!p_ || !p_->journal || p_->work.empty()) return;
     std::error_code ec;
     // A decided commit that was not finished keeps its work folder: the next open rolls it forward. Otherwise the uncommitted
     // changes are dropped, as they are when a save is unmounted on the console without Commit.
-    if (!stdfs::exists(p_->marker, ec)) stdfs::remove_all(p_->work, ec);
+    if (!marker_may_need(p_->marker, p_->work)) stdfs::remove_all(p_->work, ec);
+    release_work_folder(p_->work);
 }
 
 bool Volume::ok() const { return p_->ok; }
@@ -852,6 +910,7 @@ void Volume::recover(const std::string& root_s) {
     std::error_code ec;
     const stdfs::path marker(root.string() + ".commit");
     if (stdfs::exists(marker, ec)) {
+        sync_folder(marker.parent_path());        // its name has to stay until every step is done
         const int n = apply_marker(marker);
         if (n < 0) {
             // The rest of the decided commit is in the work folder its marker names: that folder is kept (the leftovers of other
@@ -877,8 +936,8 @@ void Volume::recover(const std::string& root_s) {
         const bool is_work = tail.rfind(".work.", 0) == 0, is_journal = tail.rfind(".journal.", 0) == 0;
         if (!is_work && !is_journal) continue;
         const DWORD pid = static_cast<DWORD>(std::strtoul(tail.c_str() + (is_work ? 6 : 9), nullptr, 10));
-        if (!pid || pid == GetCurrentProcessId() || pid_alive(pid)) continue;
-        if (is_work && stdfs::exists(marker, ec) && marker_work(marker) == it->path()) continue;   // a kept commit's files
+        if (!pid || (pid == GetCurrentProcessId() ? is_journal || work_folder_in_use(it->path()) : pid_alive(pid))) continue;
+        if (is_work && marker_may_need(marker, it->path())) continue;   // a kept commit's files
         std::error_code e2;
         stdfs::remove_all(it->path(), e2);
         NXLOG_I("fs", "uncommitted %s of process %lu discarded (%s)", is_work ? "work folder" : "journal", static_cast<unsigned long>(pid), name.c_str());
@@ -1133,29 +1192,28 @@ uint32_t Volume::Impl::prepare(bool* any) {
     Impl& s = *this;
     s.open->committing();
     std::error_code ec;
-    // A decided commit that is not finished (this mount's apply failed, or a crashed process's was kept at start) would be replaced by
-    // this one's marker and the rest of it lost: it is run once more first. Its deletions are then done, so they leave the tombstones
-    // (otherwise this commit's D lines would delete the files it moved in). If it fails again, this commit goes ahead as before.
-    if (stdfs::exists(s.marker, ec)) {
-        std::set<std::string> its_d;
-        {
-            std::ifstream in(s.marker, std::ios::binary);
-            std::string line;
-            while (std::getline(in, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line.size() > 2 && line[0] == 'D') its_d.insert("/" + line.substr(2));
-            }
-        }
+    // A decided commit that is not finished (this mount's apply failed, or a crashed process's was kept at start) is run once more first.
+    // If it fails again, this commit takes its place when it holds all of it (take_over). Otherwise it would be lost: nothing is committed.
+    const bool earlier = stdfs::exists(s.marker, ec);
+    if (ec) {
+        NXLOG_E("fs", "commit %s: looking for an earlier commit failed (%s): not committed", to_u8(s.root).c_str(), ec.message().c_str());
+        return rc::kGenericFailure;
+    }
+    if (earlier) {
+        const stdfs::path its = marker_work(s.marker);
         if (apply_marker(s.marker) >= 0) {
-            for (const std::string& t : its_d) s.tomb.erase(t);
-            s.failed_tombs.clear();
             NXLOG_I("fs", "save commit %s: an earlier decided commit is finished now", to_u8(s.root).c_str());
+            if (!its.empty() && !work_folder_in_use(its)) stdfs::remove_all(its, ec);
+            s.pending.clear();
+        } else if (!its.empty() && its == s.pending) {
+            NXLOG_W("fs", "save commit %s: an earlier decided commit still can't be finished; this commit has all of it and replaces it",
+                    to_u8(s.root).c_str());
         } else {
-            NXLOG_E("fs", "save commit %s: an earlier decided commit still can't be finished; this commit replaces it", to_u8(s.root).c_str());
+            NXLOG_E("fs", "save commit %s: an earlier decided commit still can't be finished: not committed", to_u8(s.root).c_str());
+            return rc::kGenericFailure;
         }
-    } else if (!s.failed_tombs.empty()) {      // another mount (or the next start) finished it
-        for (const std::string& t : s.failed_tombs) s.tomb.erase(t);
-        s.failed_tombs.clear();
+    } else {
+        s.pending.clear();            // another mount finished it
     }
     ec.clear();
     if (s.tomb.empty() && !stdfs::exists(s.work, ec)) return 0;
@@ -1242,6 +1300,11 @@ uint32_t Volume::Impl::decide() {
     if (!MoveFileExW(s.journal_file.wstring().c_str(), s.marker.wstring().c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return rc::kGenericFailure;
     note_order("decided", to_u8(s.marker.filename()));
+    if (!s.pending.empty()) {         // the commit this one replaces
+        std::error_code ec;
+        if (!work_folder_in_use(s.pending)) stdfs::remove_all(s.pending, ec);
+        s.pending.clear();
+    }
     return 0;
 }
 
@@ -1252,16 +1315,65 @@ uint32_t Volume::Impl::apply() {
     const int applied = apply_marker(s.marker, g_crash_point >= 2 ? g_crash_point - 1 : 0);   // tests: stop after point - 1 steps
     if (g_crash_point >= 2) return rc::kGenericFailure;
     if (applied < 0) {
-        s.failed_tombs = s.tomb;      // the next commit runs the marker again first
         NXLOG_E("fs", "save commit %s: applying the decided marker failed", to_u8(s.root).c_str());
+        // The marker keeps the folder as it is, and the game goes on in another: what it writes from now on is not committed, and the next
+        // run of the marker would have put it into the save.
+        const stdfs::path its = s.work, fresh = claim_work_folder(s.root);
+        if (fresh.empty()) return rc::kGenericFailure;
+        s.work = fresh;
+        release_work_folder(its);
+        s.take_over();
         return rc::kGenericFailure;
     }
     s.tomb.clear();
-    s.failed_tombs.clear();
     stdfs::remove_all(s.work, ec);
     stdfs::create_directories(s.work, ec);
     NXLOG_D("fs", "commit %s: %d changes", to_u8(s.root).c_str(), s.changes);
     return 0;
+}
+
+// Makes the (empty) work folder and the tombstones what the decided commit of the marker is, all of it: also the files it has moved into the
+// save already, since its deletions may hide them. The game then sees that commit, and the next one can take its place. With mu and the
+// RootLock held. If that fails, the mount starts from the committed state, and its commits wait until the marker is finished.
+void Volume::Impl::take_over() {
+    Impl& s = *this;
+    s.pending.clear();
+    s.tomb.clear();
+    bool ok = false;
+    const std::vector<std::string> lines = marker_lines(s.marker, &ok);
+    const MarkerPaths mp = marker_paths(s.marker, lines);
+    if (!ok || mp.work.empty() || mp.root.empty()) return;
+    std::error_code ec;
+    for (const std::string& line : lines) {
+        const std::string arg = line.substr(2);
+        const stdfs::path to = s.work / u8(arg);
+        if (line[0] == 'D') {
+            s.tomb.insert("/" + arg);
+        } else if (line[0] == 'M') {
+            stdfs::create_directories(to, ec);
+        } else if (line[0] == 'F') {
+            stdfs::path from = mp.work / u8(arg);
+            bool there = stdfs::exists(from, ec);
+            if (!ec && !there) there = stdfs::is_regular_file(from = mp.root / u8(arg), ec) && !ec;
+            if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory) ec.clear();
+            if (!ec && !there) {
+                NXLOG_E("fs", "commit: %s of an earlier commit is lost", arg.c_str());
+                continue;
+            }
+            if (!ec) stdfs::create_directories(to.parent_path(), ec);
+            if (!ec) stdfs::copy_file(from, to, stdfs::copy_options::overwrite_existing, ec);
+        }
+        if (ec) break;
+    }
+    if (!ec) {
+        s.pending = mp.work;
+        return;
+    }
+    NXLOG_E("fs", "save %s: the files of an unfinished commit could not be copied (%s): the next commits wait for it", to_u8(s.root).c_str(),
+            ec.message().c_str());
+    s.tomb.clear();
+    stdfs::remove_all(s.work, ec);
+    stdfs::create_directories(s.work, ec);
 }
 
 }  // namespace nxrt::services::fs

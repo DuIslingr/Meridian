@@ -43,7 +43,29 @@ struct Entry {
     std::unique_ptr<FastImport[]> fns;                // per DynSym: cache-line-packed (fn, name) for host_import fast path
     std::atomic<uint32_t> fns_gen{0};                 // g_fns_gen when fns was last valid
     size_t ncache = 0;
+    std::vector<uint32_t> exports;                    // the defined symbols by name: open addressing, index + 1 of a DynSym, 0 = free
 };
+
+uint32_t name_hash(const char* s) {
+    uint32_t h = 2166136261u;                         // FNV-1a
+    for (; *s; s++) h = (h ^ static_cast<unsigned char>(*s)) * 16777619u;
+    return h ^ (h >> 15);
+}
+
+void index_exports(Entry& e) {
+    size_t n = 0;
+    for (int i = 0; i < e.nx->nsyms; i++) n += e.nx->syms[i].defined && e.nx->syms[i].name;
+    size_t size = 16;
+    while (size < n * 2) size *= 2;
+    e.exports.assign(size, 0);
+    for (int i = 0; i < e.nx->nsyms; i++) {
+        const DynSym& s = e.nx->syms[i];
+        if (!s.defined || !s.name) continue;
+        size_t at = name_hash(s.name) & (size - 1);
+        while (e.exports[at] && std::strcmp(e.nx->syms[e.exports[at] - 1].name, s.name) != 0) at = (at + 1) & (size - 1);
+        if (!e.exports[at]) e.exports[at] = static_cast<uint32_t>(i) + 1;      // the first of a name counts
+    }
+}
 
 constexpr size_t kMaxListed = 256;                    // the program's 13 at most, and the 64 a game may have loaded besides at one time
 std::mutex g_lock;                                    // registration and removal; lookups are lock free
@@ -127,14 +149,16 @@ const char* validate(const NxModule* nx) {
     return nullptr;
 }
 
+// The first module that defines `name`, in the order they were registered. Through each module's index: with a module loaded or unloaded every
+// import is looked up again (a game that loads one per scene), and reading all names of all modules for each took milliseconds.
 uint64_t find_export(const char* name, const NxModule* except) {
+    const uint32_t hash = name_hash(name);
     for (size_t k = 0, n = g_count.load(std::memory_order_acquire); k < n; k++) {
         Entry* e = g_list[k].load(std::memory_order_acquire);
         if (!e || e->nx == except) continue;
-        for (int i = 0; i < e->nx->nsyms; i++) {
-            const DynSym& s = e->nx->syms[i];
-            if (s.defined && s.name && std::strcmp(s.name, name) == 0) return nxmodule_symbol_address(e->nx, i);
-        }
+        const size_t mask = e->exports.size() - 1;
+        for (size_t at = hash & mask; const uint32_t i = e->exports[at]; at = (at + 1) & mask)
+            if (std::strcmp(e->nx->syms[i - 1].name, name) == 0) return nxmodule_symbol_address(e->nx, static_cast<int>(i - 1));
     }
     return 0;
 }
@@ -196,6 +220,7 @@ RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_vers
         e->fns = std::make_unique<FastImport[]>(e->ncache ? e->ncache : 1);
         for (size_t i = 0; i < e->ncache; ++i) e->fns[i].name = nx->syms[i].name;
         e->fns_gen.store(g_fns_gen.load());
+        index_exports(*e);
     }
     g_by_index[nx->index].store(e, std::memory_order_release);
     g_list[at].store(e, std::memory_order_release);
