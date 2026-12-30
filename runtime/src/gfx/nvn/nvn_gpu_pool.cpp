@@ -1910,9 +1910,10 @@ void mirror_src_used(Mirror& m, uint64_t off, uint64_t size) { chunk_used(pool_c
 // - what the GPU writes into the copy goes back to the pool at the end of its submission (exact bound ranges), and the captures leave out
 //   the bytes of such write-backs still in flight (the copy has the newer bytes there).
 bool mirror_capture_on() {
+    if (!active()) return false;   // no card yet, so no answer to keep: "auto" goes by its memory
     static const bool on = [] {
-        // auto (XC2 NS2's default, xc2_boot.cpp): on when the copies' budget can hold whole-pool copies (kCaptureMinBudget), else off
-        const std::string s = config_get_str("nvn", "mirror_capture", "0");
+        // auto: on when the copies' budget can hold whole-pool copies (kCaptureMinBudget), else off
+        const std::string s = config_get_str("nvn", "mirror_capture", "auto");
         const bool is_auto = s == "auto";
         const uint64_t budget = is_auto ? mirror_cap_bytes() : 0;
         const bool v = is_auto ? budget >= kCaptureMinBudget : config_get_bool("nvn", "mirror_capture", false);

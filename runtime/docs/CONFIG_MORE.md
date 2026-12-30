@@ -85,11 +85,11 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] fix_switch_fallthrough` | `true` | `runtime/src/gfx/nvn/nvn_pipeline.cpp` |
 | `[nvn] flush_denormals` | `true` | `runtime/src/gfx/nvn/nvn_pipeline.cpp` |
 | `[nvn] fragcoord_pixel_centre` | empty | `runtime/src/gfx/nvn/nvn_pipeline.cpp` |
-| `[nvn] front_face_mode` | `1` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
+| `[nvn] front_face_mode` | `0` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] fs_debug` | `false` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] gather_weights_real_size` | empty | `runtime/src/gfx/nvn/nvn_pipeline.cpp` |
 | `[nvn] gfx_ssbo_readonly` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
-| `[nvn] gob_switch1` | `false` | `runtime/src/gfx/nvn/nvn_texture_layout.cpp` |
+| `[nvn] gob_switch1` | `auto` | `runtime/src/gfx/nvn/nvn_texture_layout.cpp` |
 | `[nvn] gpl_async` | `true` | `runtime/src/gfx/nvn/nvn_gpl.cpp` |
 | `[nvn] gpu_untile` | `true` | `runtime/src/gfx/nvn/nvn_gpu_texture.cpp` |
 | `[nvn] hid_dbg` | `true` | `runtime/src/services/hid.cpp` |
@@ -105,7 +105,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] pad_dbg` | `true` | `runtime/src/gfx/play/play.cpp` |
 | `[nvn] pool_cache` | `true` | `runtime/src/gfx/nvn/nvn_objects.cpp` |
 | `[nvn] pool_import_granule_mb` | `32` | `runtime/src/gfx/nvn/nvn_gpu_pool.cpp` |
-| `[nvn] present_ahead` | empty | `runtime/src/gfx/nvn/nvn_gpu.cpp` |
+| `[nvn] present_ahead` | `auto` | `runtime/src/gfx/nvn/nvn_gpu.cpp` |
 | `[nvn] prewarm_boot` | `true` | `runtime/src/gfx/nvn/nvn_prewarm.cpp` |
 | `[nvn] push_uniforms` | `false` | `runtime/src/gfx/nvn/nvn_pipeline.cpp` |
 | `[nvn] quad_slopes` | `auto` | `runtime/src/gfx/nvn/nvn_pipeline.cpp` |

@@ -1355,6 +1355,35 @@ NXTEST(shrinking_without_mips_takes_the_min_filter) {
     s.check_valid();
 }
 
+// Counter-clockwise as the game sees it (y up) is the front of a CCW polygon state, whichever corner the window origin is in.
+NXTEST(front_faces_with_both_window_origins) {
+    NEED_SYNTH();
+    for (const bool upper_left : {true, false}) {
+        AppOpts o;
+        o.upper_left = upper_left;
+        Scene s;
+        REQUIRE(s.init("screen.vert", "flat_color.frag", o));
+        auto& api = s.app.api;
+        auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+        // screen.vert goes (-1,-1), (3,-1), (-1,3): counter-clockwise with y up
+        for (const auto& [front, cull, drawn] : {std::tuple{NVN_FRONT_FACE_CCW, NVN_FACE_BACK, true}, std::tuple{NVN_FRONT_FACE_CCW, NVN_FACE_FRONT, false},
+                                                 std::tuple{NVN_FRONT_FACE_CW, NVN_FACE_BACK, false}, std::tuple{NVN_FRONT_FACE_CW, NVN_FACE_FRONT, true}}) {
+            s.begin();
+            set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+            api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+            NVNpolygonState ps;
+            api.nvnPolygonStateSetDefaults(&ps);
+            api.nvnPolygonStateSetFrontFace(&ps, front);
+            api.nvnPolygonStateSetCullFace(&ps, cull);
+            api.nvnCommandBufferBindPolygonState(s.c, &ps);
+            s.color(1, 1, 1, 1);
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            CHECK_EQ(count_other(s.read(t->obj.get()), drawn ? 0xffffffffu : 0u), size_t(0));
+        }
+        s.check_valid();
+    }
+}
+
 // The colour outside a texture comes out as the sampler has it, whatever the texture's swizzle.
 NXTEST(border_colours_are_not_swizzled) {
     NEED_SYNTH();

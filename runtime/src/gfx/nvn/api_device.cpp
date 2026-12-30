@@ -43,6 +43,7 @@
 #include "nvn_gpu.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_impl.h"
+#include "nvn_texture_layout.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 
@@ -87,6 +88,11 @@ NVNboolean nvnDeviceInitialize(NVNdevice* device, const NVNdeviceBuilder* builde
     const DeviceBuilderInfo info = builder ? decode(builder) : DeviceBuilderInfo{};
     auto* dev = new be::Device();
     dev->flags = info.flags;
+    // Flag 0x10000 of an NVN2 device: its block-linear textures are in Switch 1's byte order.
+    const bool switch1_order = (static_cast<uint32_t>(info.flags) & 0x10000u) != 0;
+    be::g_device_wants_switch1_order.store(switch1_order, std::memory_order_relaxed);
+    NXLOG_I(kTag, "device flags 0x%x%s", static_cast<unsigned>(info.flags),
+            switch1_order && game::info().platform == game::Platform::Switch2 ? ": textures in Switch 1's byte order" : "");
     be::bind_guest(device, dev);
     return 1;
 }
@@ -403,14 +409,16 @@ NVNwindowAcquireTextureResult acquire_texture(be::Window* w, NVNsync* sync, int*
     // submitting; returning early lets the CPU overwrite live GPU UBOs/VBs in flight.
     // Release w->lock first because present_on_render_thread() acquires w->lock while completing the slot.
     // [nvn] acquire_wait = auto | on | off. auto skips the wait while mirror_capture is on (submissions own their bytes; the wait only cost fps).
-    static const bool wait_on = [] {
-        const std::string v = nxrt::config_get_str("nvn", "acquire_wait", "auto");
-        const bool on = v == "auto" ? !be::gpu::mirror_capture_on() : nxrt::config_get_bool("nvn", "acquire_wait", true);
-        NXLOG_I(kTag, "acquire_wait: %s ([nvn] acquire_wait = %s)", on ? "on (an acquire waits for the slot's last frame)" : "off (mirror_capture holds the bytes)",
-                v.c_str());
-        return on;
-    }();
-    if (slot_serial && wait_on) be::gpu::wait_serial(slot_serial, UINT64_MAX);
+    if (slot_serial) {   // presented before, so there is a card for "auto" to go by
+        static const bool wait_on = [] {
+            const std::string v = nxrt::config_get_str("nvn", "acquire_wait", "auto");
+            const bool on = v == "auto" ? !be::gpu::mirror_capture_on() : nxrt::config_get_bool("nvn", "acquire_wait", true);
+            NXLOG_I(kTag, "acquire_wait: %s ([nvn] acquire_wait = %s)", on ? "on (an acquire waits for the slot's last frame)" : "off (mirror_capture holds the bytes)",
+                    v.c_str());
+            return on;
+        }();
+        if (wait_on) be::gpu::wait_serial(slot_serial, UINT64_MAX);
+    }
     if (be::gpu::lost_for_game()) return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR;
     if (index) *index = slot;
     if (be::Sync* s = be::host_of<be::Sync>(sync)) {

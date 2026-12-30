@@ -68,7 +68,8 @@ recompiler's fixes. Then look at these:
 - **`Info::upscale_in_compute`:** the game computes its picture's last pass in a compute shader, and the upscaler has to look there (Xenoblade X).
 - **`Info::no_movies_default`:** films are off until the player asks for them.
 - **Sliders of the settings menu** for one game's values come from the port.
-- **A game that uses the Switch 1's texture layout on the Switch 2** (all four Xenoblade games) needs `[nvn] gob_switch1=1`.
+- **Defaults a port no longer sets:** `[nvn] gob_switch1` (a game's device asks for the Switch 1's texture layout itself), `front_face_mode`
+  (0, the console's rule), `mirror_capture`, `present_ahead` and `snapshot_instances` (`auto`). A port that sets them keeps its values.
 - **Renamed:** `XC2_DLSS_MIN_SCALE` is `[dlss] min_scale`, `XC2_DLSS_SCALE` is `[dlss] optimal_scale`.
 - **GPU timestamps** a game reads count at the console's 614.4 MHz.
 - Saves, settings, shader caches and pipeline caches of the old runtime are read as they are.

@@ -9,6 +9,7 @@
 #include "nvn_core.h"
 #include "nvn_gpu.h"
 #include "nvn_impl.h"
+#include "nvn_texture_layout.h"
 #include "test_framework.h"
 NXTEST_GROUP(gfx_nvn_device)
 
@@ -168,6 +169,18 @@ NXTEST(device_get_integer_follows_the_games_nvn2_driver) {
     }
     nxrt::game::set_current(before);
     P<void(NVNdevice*)>("nvnDeviceFinalize")(&dev);
+}
+
+NXTEST(device_flags_pick_the_texture_byte_order) {
+    setup();
+    const bool was = nxrt::nvn::be::g_device_wants_switch1_order;
+    for (const int flags : {0x10400, 0x400, 0x10000, 0}) {
+        NVNdevice dev{};
+        init_device(&dev, flags);
+        CHECK_EQ(nxrt::nvn::be::g_device_wants_switch1_order.load(), (flags & 0x10000) != 0);
+        P<void(NVNdevice*)>("nvnDeviceFinalize")(&dev);
+    }
+    nxrt::nvn::be::g_device_wants_switch1_order = was;
 }
 
 NXTEST(device_window_origin_and_depth_mode_round_trip) {

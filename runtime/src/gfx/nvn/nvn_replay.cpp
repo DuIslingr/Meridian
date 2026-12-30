@@ -836,7 +836,7 @@ bool skip_fs_draw(const std::string& hash) {
 // without a restart - the same idea as skip_fs_file above. Only the switches named here are live; everything else is read once at
 // startup. Handy lines (HANDOVER 90, the front-face A/B of HANDOVER 03 section 26):
 //
-//     front_face=0     0 = flip with the lower-left origin (the old, inverted choice), 1 = flip with the flipped viewport,
+//     front_face=0     0 = flip with the lower-left origin (the console's rule), 1 = flip with the upper-left origin,
 //                      2 = never flip, 3 = always flip        ([nvn] front_face_mode)
 int hot_int(const char* name, int def) {
     static const std::string file = nxrt::config_get_str("nvn", "hot_state_file", "");
@@ -5272,15 +5272,10 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
             ff_applied = ff_now;
         }
         const VkCullModeFlags cm = (cull_off || cull_off_all) ? VK_CULL_MODE_NONE : vk_cull_mode(S.poly.cull_face);
-        // The front face is numbered in Vulkan's framebuffer coordinates (y down), NVN's in GL's (y up), and the upper-left window
-        // origin makes the viewport flip y (set_viewports_and_scissors), which reverses the winding the rasterizer computes. So the
-        // Vulkan enum only matches the console's once the viewport flip is accounted for: flip the front face exactly when the
-        // viewport is flipped (the lower-left origin uses a positive height and needs no flip).
-        // Measured on XC2: the deferred lighting (#233) draws one full-screen triangle with cull BACK, and without the flip it is
-        // culled, which left t19/t20 at their clear value and the whole frame at G-buffer albedo (HANDOVER 26).
-        //   [nvn] front_face_mode: 0 = flip with the lower-left origin (the old, inverted choice), 1 = flip with the flipped
-        //                          viewport (default), 2 = never, 3 = always.
-        static const int ff_cfg = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "front_face_mode", 1), 0, 3));
+        // The console finds the winding in framebuffer coordinates, y down, as Vulkan does. With the lower-left origin the picture stands upside
+        // down in memory and the console turns the winding over (deko3d dk_device.h, windingFlip): only there the front face is flipped.
+        //   [nvn] front_face_mode: 0 = flip with the lower-left origin (default), 1 = flip with the upper-left one, 2 = never, 3 = always.
+        static const int ff_cfg = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "front_face_mode", 0), 0, 3));
         const int ff_mode = std::clamp(hot_int("front_face", ff_cfg), 0, 3);   // live: [nvn] hot_state_file, line "front_face=N"
         VkFrontFace ff = vk_front_face(S.poly.front_face);
         const bool vp_flipped = S.window_origin != NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
@@ -7194,7 +7189,7 @@ static void trace_dump_geometry(uint32_t mode, uint32_t count, bool indexed, uin
 
 bool snapshot_instances_on() {
     // auto (XC2 NS2's default, xc2_boot.cpp): off when [nvn] mirror_capture is on (vertex streams already read the captured copy)
-    static const bool on = nxrt::config_get_str("nvn", "snapshot_instances", "1") == "auto" ? !mirror_capture_on()
+    static const bool on = nxrt::config_get_str("nvn", "snapshot_instances", "auto") == "auto" ? !mirror_capture_on()
                                                                                           : nxrt::config_get_bool("nvn", "snapshot_instances", true);
     return on;
 }

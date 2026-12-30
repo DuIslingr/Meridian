@@ -206,12 +206,11 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
     ds.block_h = bh;
     ds.bytes_per_block = bpb;
     ds.linear_stride_align = 1;   // tight rows in the scratch buffers of the texel access
-    // Switch 2 GOB byte order (tegra_tiling.h). A title that runs the Switch 1 graphics stack on Switch 2
-    // (NVN 3.5.0, Maxwell shaders - Xenoblade 2's Switch 2 Edition) still writes Tegra X1 GOB order:
-    // [nvn] gob_switch1 = 1 keeps that order (a 16x16x16 RGBX8 LUT comes out smooth instead of scrambled).
-    static const bool gob_switch1 = nxrt::config_get_bool("nvn", "gob_switch1", false);
+    // GOB byte order (tegra_tiling.h): Switch 2's, unless the game's device asks for Switch 1's, which a game that brings its Switch 1 textures does.
+    // [nvn] gob_switch1: auto (what the device asked for), 1 or 0.
+    static const int gob_switch1 = nxrt::config_get_str("nvn", "gob_switch1", "auto") == "auto" ? -1 : nxrt::config_get_bool("nvn", "gob_switch1", false);
     ds.depth_halves_fully = true;
-    ds.gob_switch2 = nxrt::game::info().platform == nxrt::game::Platform::Switch2 && !gob_switch1;
+    ds.gob_switch2 = nxrt::game::info().platform == nxrt::game::Platform::Switch2 && !(gob_switch1 >= 0 ? gob_switch1 != 0 : g_device_wants_switch1_order.load(std::memory_order_relaxed));
     int tile[3] = {0, 0, 0};
     if (is3d && (b.flags & NVN_TEXTURE_FLAGS_SPARSE) && sparse_tile_shape(b.target, out.fmt, tile) && tile[2] <= 16 && tile[1] / static_cast<int>(bh) >= 8) {
         // A sparse volume is cut into 64 KiB tiles; a tile is whole GOB blocks, so the block shape is the tile's: rows of GOBs of its height, as deep

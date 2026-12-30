@@ -3,6 +3,7 @@
 // block-linear rules in tools/tiling (tegra::compute_layout); the rules were checked against the GPU buffer sizes of the
 // game's 6,927 textures (docs/mpr/survey/SURVEY.md section 3).
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 #include "nvn_decoded.h"
@@ -27,6 +28,9 @@ struct TexLayout {
 // blocks: 2D 256x256 / 256x128 / 128x128 / 128x64 / 64x64 blocks for 1 / 2 / 4 / 8 / 16 byte blocks; 3D 64x32x32 / 32x32x32 /
 // 32x32x16 / 32x16x16 / 16x16x16), times the block size of the format. False: no sparse tiles for this target or format.
 bool sparse_tile_shape(int nvn_target, const FormatInfo* fmt, int out[3]);
+
+// Whether the game's device asked for Switch 1's byte order inside block-linear textures (nvnDeviceBuilderSetFlags; Switch 2 only).
+inline std::atomic<bool> g_device_wants_switch1_order{false};
 
 // The layout of the texture the builder describes. Never fails on a zero-filled builder: it returns valid = false.
 TexLayout compute_texture_layout(const TextureBuilderInfo& b);

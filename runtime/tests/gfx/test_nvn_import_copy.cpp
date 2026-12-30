@@ -20,6 +20,7 @@ struct Imported {
     size_t used = 1u << 20;
 
     bool init() {
+        unsetenv("NXRT_NVN_MIRROR_CAPTURE");   // it would win
         nxrt::config_set("nvn", "mirror_capture", "1");
         nxrt::config_set("nvn", "pool_unshared", "0");
         if (!k.init()) return false;

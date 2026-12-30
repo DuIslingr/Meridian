@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "nvn_core.h"
+#include "nxrt/config.h"
 #include "nxrt/game.h"
 #include "nvn_impl.h"
 #include "nvn_texture_layout.h"
@@ -422,6 +423,28 @@ NXTEST(tiled_address_agrees_with_untile_in_both_gob_orders) {
                                      &linear[lv.linear_offset + y * lv.linear_row_stride + x * 4], 4) != 0;
         CHECK_EQ(wrong, 0);
     }
+}
+
+// A device that asks for Switch 1's byte order gets it, on a console that has another one.
+NXTEST(the_device_picks_the_byte_order_of_its_textures) {
+    if (nxrt::config_has("nvn", "gob_switch1")) {
+        skip("the order is set by hand");
+        return;
+    }
+    const bool switch2 = nxrt::game::info().platform == nxrt::game::Platform::Switch2;
+    TextureBuilderInfo b;
+    b.target = NVN_TEXTURE_TARGET_2D;
+    b.format = NVN_FORMAT_RGBA8;
+    b.width = b.height = 64;
+    b.depth = b.levels = 1;
+    const bool was = be::g_device_wants_switch1_order;
+    for (const bool wanted : {true, false}) {
+        be::g_device_wants_switch1_order = wanted;
+        const TexLayout l = be::compute_texture_layout(b);
+        REQUIRE(l.valid);
+        CHECK_EQ(l.desc.gob_switch2, switch2 && !wanted);
+    }
+    be::g_device_wants_switch1_order = was;
 }
 
 NXTEST(layout_survey_gpu_sizes) {
