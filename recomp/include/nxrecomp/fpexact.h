@@ -408,24 +408,24 @@ static inline double fp_s2d(float x) {
 
 /* To the nearest integer, ties away from zero, whatever the rounding mode is. Not round() / roundf(): clang makes an addition of them (SSE4.1 and
  * up) that follows the mode of the moment. The difference below is exact: a number with a fraction and its whole part are that close.
- * A number too large for a fraction stays out of it: infinity minus infinity would mark an invalid operation in FPSR. */
+ * A number too large for a fraction stays out of it: infinity minus infinity would mark an invalid operation in FPSR. So does a NaN, which trunc()
+ * makes a quiet one, with that mark if it was a signalling one. */
 static inline float fp_round_away32(float x) {
-    if (fabsf(x) >= 8388608.0f) return x;
-    float y = fabsf(x) < 8388608.0f ? x : 0.0f, t = truncf(y);
+    if (!__builtin_isless(fabsf(x), 8388608.0f)) return truncf(x);
+    float y = __builtin_isless(fabsf(x), 8388608.0f) ? x : 0.0f, t = truncf(y);
     return fabsf(y - t) >= 0.5f ? t + copysignf(1.0f, x) : t;
 }
 static inline double fp_round_away64(double x) {
-    if (fabs(x) >= 4503599627370496.0) return x;
-    double y = fabs(x) < 4503599627370496.0 ? x : 0.0, t = trunc(y);
+    if (!__builtin_isless(fabs(x), 4503599627370496.0)) return trunc(x);
+    double y = __builtin_isless(fabs(x), 4503599627370496.0) ? x : 0.0, t = trunc(y);
     return fabs(y - t) >= 0.5 ? t + copysign(1.0, x) : t;
 }
 
 /* FRINTx: mode 0 as FPCR says (FRINTX; nx_set_fpcr), 6 the same without the "inexact" mark (FRINTI), 5 nearest-even (FRINTN), 1 nearest ties away (FRINTA),
  * 2 floor (FRINTM), 3 ceiling (FRINTP), 4 towards zero (FRINTZ). A quiet NaN stays; a signalling NaN is quietened
- * (payload and sign kept); the sign of a zero result is that of the operand. */
+ * (payload and sign kept), which trunc() does with the "invalid" mark that goes with it; the sign of a zero result is that of the operand. */
 static inline float fp_frint32(float x, int mode) {
-    uint32_t b = fp_bits32(x);
-    if (fp_nan32b(b)) return fp_from_bits32(b | FP_QBIT32);
+    if (fp_nan32b(fp_bits32(x))) return truncf(x);
     switch (mode) {
     case 1: return fp_round_away32(x);
     case 2: return floorf(x);
@@ -437,8 +437,7 @@ static inline float fp_frint32(float x, int mode) {
     }
 }
 static inline double fp_frint64(double x, int mode) {
-    uint64_t b = fp_bits64(x);
-    if (fp_nan64b(b)) return fp_from_bits64(b | FP_QBIT64);
+    if (fp_nan64b(fp_bits64(x))) return trunc(x);
     switch (mode) {
     case 1: return fp_round_away64(x);
     case 2: return floor(x);
