@@ -277,6 +277,15 @@ static inline int fp_nan64b(uint64_t b) { return (b & 0x7fffffffffffffffull) > 0
 static inline int fp_snan64b(uint64_t b) { return fp_nan64b(b) && !(b & FP_QBIT64); }
 static inline int fp_inf64b(uint64_t b) { return (b & 0x7fffffffffffffffull) == 0x7ff0000000000000ull; }
 static inline int fp_zero64b(uint64_t b) { return (b & 0x7fffffffffffffffull) == 0; }
+/* Infinity times zero, in either order. fz: a subnormal is a zero too (fp_flushes, asked for only beside an infinity). */
+static inline int fp_inf_zero32(uint32_t a, uint32_t b, int fz) {
+    uint32_t some = fz ? 0x7f800000u : 0x7fffffffu;
+    return (fp_inf32b(a) && !(b & some)) || (!(a & some) && fp_inf32b(b));
+}
+static inline int fp_inf_zero64(uint64_t a, uint64_t b, int fz) {
+    uint64_t some = fz ? 0x7ff0000000000000ull : 0x7fffffffffffffffull;
+    return (fp_inf64b(a) && !(b & some)) || (!(a & some) && fp_inf64b(b));
+}
 
 /* The slow paths below stay out of line and are told apart from ordinary calls: they read and write no memory, so the code around them
  * may keep guest registers in host registers across every arithmetic instruction. */
@@ -339,32 +348,30 @@ static inline float fp_fmaf(float n, float m, float a) { return fmaf(n, m, a); }
 
 /* Fused n * m + a. NaN order is addend, n, m (measured on Unicorn, not the order of the operands in the encoding). A quiet
  * NaN addend with an invalid product (inf * 0) gives the default NaN, not the addend. */
-FP_COLD float fp_fma_nan32(float n, float m, float a) {
+FP_COLD float fp_fma_nan32(float n, float m, float a, int fz) {
     uint32_t bn = fp_bits32(n), bm = fp_bits32(m), ba = fp_bits32(a);
-    if (fp_nan32b(ba) && !fp_snan32b(ba) &&
-        ((fp_inf32b(bn) && fp_zero32b(bm)) || (fp_zero32b(bn) && fp_inf32b(bm))))
+    if (fp_nan32b(ba) && !fp_snan32b(ba) && fp_inf_zero32(bn, bm, fz))
         return fp_from_bits32(0x7fc00000u);
     return fp_nan_result32(3, a, n, m);       /* the addend has the first place (Unicorn, probed), then n, then m */
 }
-static inline float fp_fma32(float n, float m, float a) { float r = fp_fmaf(n, m, a); return FP_NUM(r) ? r : fp_fma_nan32(n, m, a); }
-FP_COLD double fp_fma_nan64(double n, double m, double a) {
+static inline float fp_fma32(float n, float m, float a) { float r = fp_fmaf(n, m, a); return FP_NUM(r) ? r : fp_fma_nan32(n, m, a, fp_flushes()); }
+FP_COLD double fp_fma_nan64(double n, double m, double a, int fz) {
     uint64_t bn = fp_bits64(n), bm = fp_bits64(m), ba = fp_bits64(a);
-    if (fp_nan64b(ba) && !fp_snan64b(ba) &&
-        ((fp_inf64b(bn) && fp_zero64b(bm)) || (fp_zero64b(bn) && fp_inf64b(bm))))
+    if (fp_nan64b(ba) && !fp_snan64b(ba) && fp_inf_zero64(bn, bm, fz))
         return fp_from_bits64(0x7ff8000000000000ull);
     return fp_nan_result64(3, a, n, m);
 }
-static inline double fp_fma64(double n, double m, double a) { double r = fma(n, m, a); return FP_NUM(r) ? r : fp_fma_nan64(n, m, a); }
+static inline double fp_fma64(double n, double m, double a) { double r = fma(n, m, a); return FP_NUM(r) ? r : fp_fma_nan64(n, m, a, fp_flushes()); }
 
 /* FPRecipStepFused (FRECPS) and FPRecipSqrtStepFused (FRSQRTS): the inf * 0 cases are fixed values, else a fused step. */
 static inline float fp_recps32(float a, float b) {
     uint32_t ba = fp_bits32(a), bb = fp_bits32(b);
-    if ((fp_inf32b(ba) && fp_zero32b(bb)) || (fp_zero32b(ba) && fp_inf32b(bb))) return 2.0f;
+    if ((fp_inf32b(ba) || fp_inf32b(bb)) && fp_inf_zero32(ba, bb, fp_flushes())) return 2.0f;
     return fp_fma32(fp_neg32(a), b, 2.0f);
 }
 static inline float fp_rsqrts32(float a, float b) {
     uint32_t ba = fp_bits32(a), bb = fp_bits32(b);
-    if ((fp_inf32b(ba) && fp_zero32b(bb)) || (fp_zero32b(ba) && fp_inf32b(bb))) return 1.5f;
+    if ((fp_inf32b(ba) || fp_inf32b(bb)) && fp_inf_zero32(ba, bb, fp_flushes())) return 1.5f;
     /* (3 - a*b) / 2, rounded once. Halving a normal operand is exact, so fold the / 2 into it: the fused multiply-add then
      * cannot overflow in the intermediate product (a = 1.5, b = FLT_MAX has the finite result -0.75 * FLT_MAX). */
     float na = fp_neg32(a);
@@ -376,12 +383,12 @@ static inline float fp_rsqrts32(float a, float b) {
 }
 static inline double fp_recps64(double a, double b) {
     uint64_t ba = fp_bits64(a), bb = fp_bits64(b);
-    if ((fp_inf64b(ba) && fp_zero64b(bb)) || (fp_zero64b(ba) && fp_inf64b(bb))) return 2.0;
+    if ((fp_inf64b(ba) || fp_inf64b(bb)) && fp_inf_zero64(ba, bb, fp_flushes())) return 2.0;
     return fp_fma64(fp_neg64(a), b, 2.0);
 }
 static inline double fp_rsqrts64(double a, double b) {
     uint64_t ba = fp_bits64(a), bb = fp_bits64(b);
-    if ((fp_inf64b(ba) && fp_zero64b(bb)) || (fp_zero64b(ba) && fp_inf64b(bb))) return 1.5;
+    if ((fp_inf64b(ba) || fp_inf64b(bb)) && fp_inf_zero64(ba, bb, fp_flushes())) return 1.5;
     double na = fp_neg64(a);
     if (a == a && b == b) {
         if (fabs(a) >= 2.0 * 2.2250738585072014e-308) return fma(na * 0.5, b, 1.5);

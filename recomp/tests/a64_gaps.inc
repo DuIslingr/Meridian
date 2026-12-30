@@ -13,8 +13,5 @@
     {"", "a NaN under FPCR.DN"},
     {"FMLA.4S (0x80800000)", "V11 low"},
     {"FMLA.4S (0x80800000)", "V11 high"},
-    // flush to zero: infinity times a denormal next to a NaN; Arm finds a result tiny before it rounds, x86 after
-#ifndef _WIN32   // comes out right there
-    {"FMLA.4S (denormal)", "V12 low"},
-#endif
+    // flush to zero: Arm finds a result tiny before it rounds, x86 after
     {"FMADD (0x80800000)", "V25 low"},

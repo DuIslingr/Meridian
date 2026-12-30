@@ -52,19 +52,21 @@ set(NX_LIFTER_SOURCES "${NX_LIFTER_SOURCES}" CACHE INTERNAL "")      # a port ca
 # How lifted code is compiled, for the processor `cpu` (-march).
 function(nxrecomp_compile_options target cpu)
   separate_arguments(extra_flags NATIVE_COMMAND "${NX_EXTRA_FLAGS}")
-  set(shared -fno-strict-aliasing -fno-math-errno -fno-finite-loops -mcx16 -march=${cpu})
+  set(shared -fno-strict-aliasing -fno-math-errno -mcx16 -march=${cpu})
+  set(clang_only -ffp-contract=off -fno-finite-loops)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
     message(FATAL_ERROR "the lifted code needs clang 17 or later (-fdenormal-fp-math=dynamic), and this is clang ${CMAKE_CXX_COMPILER_VERSION}")
   endif()
   if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    list(APPEND shared -fdenormal-fp-math=dynamic)      # the guest may flush denormals (ctx.h nx_set_fpcr)
+    list(APPEND clang_only -fdenormal-fp-math=dynamic)      # the guest may flush denormals (ctx.h nx_set_fpcr)
   endif()
   list(APPEND shared ${extra_flags})
-  if(MSVC)   # clang-cl ignores -ffp-contract=off (the compiler then contracts): it takes the clang spelling through /clang:.
+  if(MSVC)   # clang-cl leaves out these options with a warning, which /w hides: it takes clang's own through /clang:.
              # /GS-: no stack cookie in every lifted function that has a local array.
-    target_compile_options(${target} PRIVATE /O${NX_OPT} /w /EHs-c- /GR- /GS- /clang:-ffp-contract=off ${shared})
+    list(TRANSFORM clang_only PREPEND "/clang:")
+    target_compile_options(${target} PRIVATE /O${NX_OPT} /w /EHs-c- /GR- /GS- -Werror=unknown-argument ${clang_only} ${shared})
   else()
-    target_compile_options(${target} PRIVATE -O${NX_OPT} -w -fno-exceptions -fno-rtti -fno-stack-protector -ffp-contract=off ${shared})
+    target_compile_options(${target} PRIVATE -O${NX_OPT} -w -fno-exceptions -fno-rtti -fno-stack-protector ${clang_only} ${shared})
   endif()
 endfunction()
 

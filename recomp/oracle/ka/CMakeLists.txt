@@ -7,4 +7,4 @@ add_executable(ka ka_host.cpp "${KA_GEN_DIR}/ka_cases.cpp")
 target_include_directories(ka PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include")
 # as the difftest: -O0 (thousands of small statements, compile speed), -ffp-contract=off (no fused multiply-add),
 # -fno-strict-aliasing and -mcx16 as in the real build
-target_compile_options(ka PRIVATE /Od /w /EHsc -fno-strict-aliasing -ffp-contract=off -mcx16 -ferror-limit=0)
+target_compile_options(ka PRIVATE /Od /w /EHsc -fno-strict-aliasing /clang:-ffp-contract=off -mcx16 -ferror-limit=0)

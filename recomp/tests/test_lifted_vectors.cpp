@@ -142,7 +142,29 @@ static void loads() {
 }
 
 extern "C" { uint32_t *nx_fn_flat; uint64_t nx_fn_flat_n; uintptr_t nx_fn_flat_host; }
+// Infinity times a subnormal is infinity times zero while the guest flushes, and a plain infinity while it does not.
+static void flushed() {
+    const uint32_t inf = 0x7f800000, tiny = 0x807fffff, nan = 0x7fc12345;
+    const uint64_t inf64 = 0x7ff0000000000000, tiny64 = 0x800fffffffffffff, nan64 = 0x7ff8000012345678;
+    const unsigned mine = _mm_getcsr();
+    for (const bool fz : {false, true}) {
+        _mm_setcsr(fz ? 0x9fc0 : 0x1f80);
+        for (const bool swap : {false, true}) {
+            const float a = fp_from_bits32(swap ? tiny : inf), b = fp_from_bits32(swap ? inf : tiny);
+            const double p = fp_from_bits64(swap ? tiny64 : inf64), q = fp_from_bits64(swap ? inf64 : tiny64);
+            scalar32("fp_fma32 of a subnormal", fz ? 0x7fc00000 : nan, fp_fma32(a, b, fp_from_bits32(nan)));
+            scalar32("fp_recps32 of a subnormal", fz ? 0x40000000 : inf, fp_recps32(a, b));
+            scalar32("fp_rsqrts32 of a subnormal", fz ? 0x3fc00000 : inf, fp_rsqrts32(a, b));
+            scalar64("fp_fma64 of a subnormal", fz ? 0x7ff8000000000000 : nan64, fp_fma64(p, q, fp_from_bits64(nan64)));
+            scalar64("fp_recps64 of a subnormal", fz ? 0x4000000000000000 : inf64, fp_recps64(p, q));
+            scalar64("fp_rsqrts64 of a subnormal", fz ? 0x3ff8000000000000 : inf64, fp_rsqrts64(p, q));
+        }
+    }
+    _mm_setcsr(mine);
+}
+
 int main() {
+    flushed();
     three_all<0>(60000);
     one_all<0>(60000);
     Ctx c{};

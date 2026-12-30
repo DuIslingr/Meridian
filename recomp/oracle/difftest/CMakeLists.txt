@@ -7,4 +7,4 @@ file(GLOB DT_SOURCES CONFIGURE_DEPENDS "${DT_GEN_DIR}/*.cpp")
 add_executable(difftest host.cpp ${DT_SOURCES})
 target_include_directories(difftest PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../include" "${DT_GEN_DIR}")
 # -O0: thousands of tiny functions, compile speed matters; -ffp-contract=off and -fno-strict-aliasing as in the real build
-target_compile_options(difftest PRIVATE /Od /w /EHsc -fno-strict-aliasing -ffp-contract=off -mcx16 -ferror-limit=0)
+target_compile_options(difftest PRIVATE /Od /w /EHsc -fno-strict-aliasing /clang:-ffp-contract=off -mcx16 -ferror-limit=0)
