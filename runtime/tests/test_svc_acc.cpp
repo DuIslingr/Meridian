@@ -135,7 +135,7 @@ NXTEST(acc_profile_image_is_empty) {
     r = prof.call(10);
     CHECK(r.ok());
     const uint32_t size = r.get<uint32_t>(0);
-    static uint8_t image[0x20000];
+    uint8_t image[0x2000];
     REQUIRE(size > 4 && size < sizeof image);
     std::memset(image, 0xEE, sizeof image);
     r = prof.call(11, Args().buf_b(image, sizeof image));
