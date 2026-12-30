@@ -3894,6 +3894,9 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const BufRef sh = shadow_of(bind.addr, bi.range, br, true);
                             bi.buffer = sh.buffer;
                             bi.offset = sh.offset;
+                        } else if (g_shadowing && bind.size) {                       // crosses the pieces of the pool: read from the pool itself, so
+                            compute_out_guard(bind.addr, bind.size, kOutDispatch);   // held results go back first and other bindings over it stay there
+                            g_pool_ranges.emplace_back(bind.addr, bind.size);
                         }
                         // [nvn] gfx_ssbo_readonly (upstream 0.2.0 default true): a graphics shader that never stores to or
                         // applies an atomic to the buffer (reflection: DescriptorBinding::written) leaves the pages valid -
@@ -3906,17 +3909,21 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             NXLOG_I("nvn", "gfx_ssbo_readonly: first read-only storage buffer bind (binding %u, stage %d)", b.binding, int(d.nvn_stage));
                         }
                         if (!br.ok && read_only_gfx && bind.size > 0 && br.buffer && br.buffer != dummy_buffer()) {
-                            // Cross-chunk read-only graphics SSBO fallback: assemble into a temporary GPU buffer in the prologue
-                            // so disjoint chunks never silently truncate a read-only SSBO binding.
+                            // Cross-chunk read-only SSBO fallback: assemble into a temporary GPU buffer, so disjoint chunks never silently
+                            // truncate a read-only SSBO binding. For a draw in the prologue, as a pass may be open (what this submission
+                            // wrote before the draw is not in it); for a dispatch here, after the commands before it.
+                            const bool here = d.nvn_stage == kCompute;
+                            if (here) sh_barrier_once();
                             bi = {dummy_buffer(), 0, 65536};
                             const auto copies = plan_pool_copy(bind.addr, bind.size, br, false, [](uint64_t a, uint64_t n) { return resolve_buffer(a, n); });
-                            VkCommandBuffer pc = copies.empty() ? VK_NULL_HANDLE : F->prologue();
+                            VkCommandBuffer pc = copies.empty() ? VK_NULL_HANDLE : here ? F->cb : F->prologue();
                             gfx::Buffer tmp;
                             if (pc && device().create_buffer(bind.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                        gfx::MemoryUse::GpuOnly, &tmp, "nvn cross-chunk ro ssbo") == VK_SUCCESS) {
                                 for (const auto& copy : copies)
                                     vkCmdCopyBuffer(pc, copy.buffer, tmp.buffer, 1, &copy.region);
-                                memory_barrier(pc);
+                                if (here) g_sh_copied = true;      // the dispatch's own barrier
+                                else memory_barrier(pc);
                                 bi = {tmp.buffer, 0, bind.size};
                                 F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
                             }

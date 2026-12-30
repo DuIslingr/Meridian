@@ -239,8 +239,10 @@ bool import_try(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const cha
 
 // Pool bytes [off, off + size) of g for the GPU: imported, or, when that is refused, memory of our own (nvn_pool_standin.h). False (c.failed) when
 // neither works, on a thread other than the render thread, and for a large pool as a whole (it is cut up first).
-bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const char* what, size_t index, size_t count) {
-    if (may_import(size)) {
+// `own`: how much of it memory of our own takes (chunks overlap the next one when imported; two copies of the same bytes would not agree); 0: all.
+enum class Take { Any, ImportOnly, OwnOnly };
+bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const char* what, size_t index, size_t count, uint64_t own = 0, Take take = Take::Any) {
+    if (take != Take::OwnOnly && may_import(size)) {
         if (import_try(g, c, off, size, what, index, count)) {
             g_imported_bytes.fetch_add(size, std::memory_order_relaxed);
             return true;
@@ -250,7 +252,8 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         c.off = off;
         c.size = size;
     }
-    if (!on_render_thread() || (off == 0 && size == g->size && size > kRefusedStride)) return false;
+    if (take == Take::ImportOnly || !on_render_thread() || (take == Take::Any && off == 0 && size == g->size && size > kRefusedStride)) return false;
+    if (own && own < size) size = c.size = own;
     if (c.view) mem::heap_private_view_unmap(std::exchange(c.view, nullptr));
     if (c.buffer) vkDestroyBuffer(device().device(), std::exchange(c.buffer, VkBuffer{VK_NULL_HANDLE}), nullptr);     // made, but could not be bound
     if (c.mem) vkFreeMemory(device().device(), std::exchange(c.mem, VkDeviceMemory{VK_NULL_HANDLE}), nullptr);
@@ -481,10 +484,18 @@ PoolGpu* import_pool(MemoryPool* p) {
     return g;
 }
 
+// The span of memory of our own that holds pool byte `off`, if there is one.
+PoolChunk* own_span_at(PoolGpu* g, uint64_t off) {
+    for (PoolChunk& s : g->spans)
+        if (s.standin && off >= s.off && off < s.off + s.size) return &s;
+    return nullptr;
+}
+
 // Chunk k of g, imported now if it was not tried yet (render thread). Null when it cannot be imported.
 PoolChunk* pool_chunk(PoolGpu* g, uint64_t k) {
     if (k >= g->chunks.size()) return nullptr;
     PoolChunk& c = g->chunks[static_cast<size_t>(k)];
+    if (PoolChunk* s = own_span_at(g, k * g->stride)) return s;       // what is in it is not in the chunk any more
     if (!c.tried) {
         const uint64_t off = k * g->stride;
         const uint64_t len = std::min<uint64_t>(g->clen, g->size - off);
@@ -492,17 +503,42 @@ PoolChunk* pool_chunk(PoolGpu* g, uint64_t k) {
             if (!s.failed && s.buffer && off >= s.off && off < s.off + s.size && len <= s.off + s.size - off)
                 return &s;
         }
-        import_range(g, c, off, len, "chunk", static_cast<size_t>(k), g->chunks.size());
+        import_range(g, c, off, len, "chunk", static_cast<size_t>(k), g->chunks.size(), std::min<uint64_t>(g->stride, len));
     }
     return c.failed || !c.buffer ? nullptr : &c;
 }
 
 // An import holding pool bytes [off, off + size) when no chunk does: an existing span, or a new one over the strides the range touches.
-PoolChunk* pool_span(PoolGpu* g, uint64_t off, uint64_t size) {
+//
+// Memory of our own (nvn_pool_standin.h) agrees with the game's between submissions only, so no two pieces of it may hold the same bytes in one. A
+// span over pieces that are there already is therefore made when the GPU is done with them, at the latest at the start of the next submission, and they go; until
+// then the range ends with its first piece. Spans grow together rather than overlap.
+struct SpanWant { PoolGpu* g; uint64_t off, size; };
+std::vector<SpanWant> g_span_wants;       // g_live_mu
+PoolChunk* pool_span(PoolGpu* g, uint64_t off, uint64_t size, bool pieces_done = false) {
     for (PoolChunk& s : g->spans)
         if (off >= s.off && off < s.off + s.size && size <= s.off + s.size - off) return s.failed || !s.buffer ? nullptr : &s;   // a failed span is not tried again
-    const uint64_t s0 = off / g->stride * g->stride;
-    const uint64_t s1 = std::min<uint64_t>((off + size + g->stride - 1) / g->stride * g->stride, g->size);
+    uint64_t s0 = off / g->stride * g->stride;
+    uint64_t s1 = std::min<uint64_t>((off + size + g->stride - 1) / g->stride * g->stride, g->size);
+    bool pieces = false, own = false;
+    const auto meets = [&](const PoolChunk& c) { return c.buffer && c.off < s1 && c.off + c.size > s0; };
+    for (bool again = true; again;) {
+        again = false;
+        for (const PoolChunk& s : g->spans) {
+            if (!s.standin || !meets(s) || (s.off >= s0 && s.off + s.size <= s1)) continue;
+            s0 = std::min(s0, s.off);
+            s1 = std::max(s1, s.off + s.size);
+            again = true;
+        }
+    }
+    standin_apply(completed_serial());
+    const auto piece = [&](const PoolChunk& c) {
+        if (!meets(c)) return;
+        own |= c.standin != nullptr;
+        pieces |= !c.standin || standin_in_use(c.standin);
+    };
+    for (const PoolChunk& s : g->spans) piece(s);
+    for (const PoolChunk& c : g->chunks) piece(c);
     const uint64_t maxb = device().limits_ext().max_buffer_size;
     if (s1 <= s0 || (maxb && s1 - s0 > maxb)) return nullptr;
     // Disjoint unviewed chunks on non-NVIDIA GPUs must not overlap an already-imported chunk or span in host VA space (AMD returns -1000072003).
@@ -519,19 +555,68 @@ PoolChunk* pool_span(PoolGpu* g, uint64_t off, uint64_t size) {
                                           })) {
         return nullptr;
     }
+    const bool later = pieces && !pieces_done;
+    if (own || !may_import(s1 - s0)) {
+        if (later) {
+            std::lock_guard<std::mutex> lk(g_live_mu);
+            for (SpanWant& w : g_span_wants)
+                if (w.g == g && w.off <= s1 && w.off + w.size >= s0) {
+                    const uint64_t end = std::max(w.off + w.size, s1);
+                    w.off = std::min(w.off, s0);
+                    w.size = end - w.off;
+                    return nullptr;
+                }
+            g_span_wants.push_back({g, s0, s1 - s0});
+            return nullptr;
+        }
+    }
     NXLOG_I(kTag, "pool %p: a range of %llu KiB at offset 0x%llx crosses a chunk boundary: span import of %llu MiB at offset 0x%llx",
             static_cast<void*>(g->base), static_cast<unsigned long long>(size >> 10), static_cast<unsigned long long>(off),
             static_cast<unsigned long long>((s1 - s0) >> 20), static_cast<unsigned long long>(s0));
-    g->spans.emplace_back();
-    PoolChunk& s = g->spans.back();
-    if (!import_range(g, s, s0, s1 - s0, "span", g->spans.size() - 1, g->spans.size())) {
+    g->spans.emplace_front();
+    PoolChunk& s = g->spans.front();
+    if (!import_range(g, s, s0, s1 - s0, "span", 0, g->spans.size(), 0, own ? Take::OwnOnly : later ? Take::ImportOnly : Take::Any)) {
         destroy_chunk(s);              // keeps nothing but the range, so the same range is not tried again
+        if (later) {                   // refused: from now on with memory of our own, see above
+            g->spans.pop_front();
+            std::lock_guard<std::mutex> lk(g_live_mu);
+            g_span_wants.push_back({g, s0, s1 - s0});
+            return nullptr;
+        }
         s.off = s0;
         s.size = s1 - s0;
         s.tried = s.failed = true;
         return nullptr;
     }
+    if (s.standin) {
+        const auto replaced = [&](PoolChunk& c) {
+            if (&c == &s || !c.standin || !meets(c)) return;
+            PoolChunk old = c;
+            c = PoolChunk{};
+            defer_destroy([old]() mutable { destroy_chunk(old); });
+        };
+        for (PoolChunk& c : g->chunks) replaced(c);
+        for (PoolChunk& c : g->spans) replaced(c);
+    }
     return &s;
+}
+
+// Start of a submission, before anything of it is recorded: the spans that had to wait for the pieces they replace.
+void make_wanted_spans() {
+    std::vector<SpanWant> wants;
+    {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        wants.swap(g_span_wants);
+    }
+    if (wants.empty()) return;
+    const uint64_t before = current_serial() - 1;
+    if (!wait_serial(before, 5ull * 1000 * 1000 * 1000)) {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        g_span_wants.insert(g_span_wants.end(), wants.begin(), wants.end());
+        return;
+    }
+    standin_apply(before);
+    for (const SpanWant& w : wants) pool_span(w.g, w.off, w.size, true);
 }
 
 // The submission being recorded reads or writes these bytes of c (offsets from the start of the pool). Only a stand-in has to know.
@@ -721,6 +806,8 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
             }
         } else if (!c) {
             c = pool_chunk(pg, off / pg->stride);
+            if (c && c->standin && size > c->off + c->size - off && size <= pg->size - off)       // it holds nothing of the next chunk
+                if (const PoolChunk* s = pool_span(pg, off, size)) c = s;
         }
     }
     if (!pg || pg->failed || (off < pg->size && !c)) {
@@ -792,6 +879,7 @@ void pool_gpu_destroy(PoolGpu* p) {
     {
         std::lock_guard<std::mutex> lk(g_live_mu);
         was_live = g_live.erase(p) != 0;
+        std::erase_if(g_span_wants, [p](const SpanWant& w) { return w.g == p; });
         if (!was_live && !p->failed) return;   // already destroyed by pool_shutdown
     }
     if (was_live) g_gauge_pools_live.sub(1);
@@ -3400,6 +3488,7 @@ void pool_recording_dropped() {
 void mirror_begin_submit(Frame& f, bool on) {
     NXFT_MIN("mirror.begin", 2000000);   // [prof] trace: only the submissions where the copies and the write-watch poll took 2 ms or more
     g_cur_frame = nullptr;
+    make_wanted_spans();
     guest_read_next_submission();
     g_mirror_on = on && mirror_mode() != MirrorMode::Off;
     trim_tick();

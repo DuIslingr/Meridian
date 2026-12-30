@@ -180,12 +180,11 @@ NXTEST_GROUP(gfx_nvn_target_scale_up)
 NXTEST(sample_counts_at_a_larger_scale) { counts_at_scale("2"); }
 }  // namespace scale_up
 
-#ifndef _WIN32
 // With [nvn] mirror_capture the reports take another way: through a copy of the pool.
 namespace capture {
 NXTEST_GROUP(gfx_nvn_target_scale_capture)
 NXTEST(sample_counts_at_a_larger_scale_with_a_copy_of_the_pool) {
-    setenv("NXRT_NVN_MIRROR_CAPTURE", "1", 1);
+    nxrt::config_set("nvn", "mirror_capture", "1");
     auto* mem = reinterpret_cast<uint8_t*>(nxrt::mem::alias_base() + 0x40000000ull);
     for (uint64_t o = 0; o < 1 << 20; o += 0x10000) {       // as MapPhysicalMemory does it
         REQUIRE(VirtualAlloc(mem + o, 0x10000, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == mem + o);
@@ -195,4 +194,3 @@ NXTEST(sample_counts_at_a_larger_scale_with_a_copy_of_the_pool) {
     counts_at_scale("2");             // and a pool without one
 }
 }  // namespace capture
-#endif

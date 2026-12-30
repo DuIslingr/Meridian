@@ -102,6 +102,11 @@ void standin_use(StandIn* s, uint64_t off, uint64_t size, uint64_t serial, bool 
     if (added) writeback_expect(serial);
 }
 
+bool standin_in_use(const StandIn* s) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return std::any_of(g_used.begin(), g_used.end(), [s](const Used& u) { return u.s == s; });
+}
+
 void standin_apply(uint64_t done) {
     if (g_first.load(std::memory_order_acquire) > done) return;
     std::lock_guard<std::mutex> lk(g_mu);

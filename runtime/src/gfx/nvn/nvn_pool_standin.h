@@ -18,5 +18,7 @@ VkBuffer standin_buffer(const StandIn* s);
 void standin_use(StandIn* s, uint64_t off, uint64_t size, uint64_t serial, bool recording);
 // Any thread, before submissions up to `done` are reported as complete: their results into the pools.
 void standin_apply(uint64_t done);
+// A submission that has not been applied uses it.
+bool standin_in_use(const StandIn* s);
 
 }  // namespace nxrt::nvn::be::gpu
