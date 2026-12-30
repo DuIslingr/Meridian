@@ -1470,6 +1470,12 @@ void flush_rt_cpu_readback() {
     g_rt_cpu_readback.clear();
 }
 
+// Set around ensure_pass by a depth clear: a pass that begins there on the whole depth target starts with these values (`taken`) instead of loading what
+// is cleared next. Integrated GPUs save 7 to 40 us for each 1024x1024 shadow map (xspe's measurements); no other is slower with it.
+struct DepthClear { VkClearDepthStencilValue value; bool taken; };
+DepthClear* g_depth_clear = nullptr;
+VkClearRect full_rect();
+
 // Starts a pass on the current render targets if none is open for them. False when there is nothing to render to. `writes`: the program
 // writes images or buffers, so a draw without render targets still has an effect; it gets a pass without attachments over its viewports
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
@@ -1620,6 +1626,15 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     if (have_depth) layer_count = std::min(layer_count, std::max<uint32_t>(1, P.depth.layers));
     ri.layerCount = layer_count == UINT32_MAX ? 1 : layer_count;
     P.layers = ri.layerCount;
+    if (g_depth_clear && have_depth && !depth_ro && P.layers == std::max<uint32_t>(1, P.depth.layers)) {
+        const VkExtent3D e = tex_image_extent(dt, P.depth.level);
+        const VkRect2D r = full_rect().rect;
+        if (e.width == extent.width && e.height == extent.height && !r.offset.x && !r.offset.y && r.extent.width == extent.width && r.extent.height == extent.height) {
+            depth.loadOp = stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            depth.clearValue.depthStencil = stencil.clearValue.depthStencil = g_depth_clear->value;
+            g_depth_clear->taken = true;
+        }
+    }
     uint32_t last = 0;
     for (uint32_t i = 0; i < S.ncolor; ++i)
         if (colors[i].imageView) last = i + 1;
@@ -8107,7 +8122,18 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
     TRACE("clear depth/stencil d %g (mask %d) s %d (mask %x)", p.depth, p.depth_mask, p.stencil, p.stencil_mask);
     if (!S.render_enable) return;
     if (!S.depth_tex) return;
-    if (!ensure_pass()) return;
+    DepthClear dc = {{p.depth, static_cast<uint32_t>(p.stencil)}, false};
+    if (tex_gpu(S.depth_tex.get())) {
+        const VkImageAspectFlags has = tex_aspect(S.depth_tex.get());
+        if ((p.depth_mask || !(has & VK_IMAGE_ASPECT_DEPTH_BIT)) && ((p.stencil_mask & 0xff) == 0xff || !(has & VK_IMAGE_ASPECT_STENCIL_BIT))) g_depth_clear = &dc;
+    }
+    const bool open = ensure_pass();
+    g_depth_clear = nullptr;
+    if (!open) return;
+    if (dc.taken) {
+        counters().clears.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     VkClearAttachment ca = {};
     if (p.depth_mask && P.depth_fmt != VK_FORMAT_S8_UINT) ca.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
     if (p.stencil_mask && P.has_stencil) ca.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -8239,7 +8265,10 @@ void do_clear_texture(const P_ClearTexture& p) {
     count = std::min(count, all - first);
     const bool whole = rect.offset.x == 0 && rect.offset.y == 0 && rect.extent.width == ie.width && rect.extent.height == ie.height && (!volume || (first == 0 && count == all));
     if (!(whole && mask == have && tex_overwritten(t))) tex_ensure_current(t, *F);
-    if ((whole && mask == have) || !clear_texture_part(t, s.level, first, count, rect, mask, p.kind, p.value)) {
+    // Whole levels: the image clear is the dear way for the colour of a render target (a table of its compression is written by a dispatch: 2 to 50
+    // times a clear in a pass, xspe's measurements), and for depth on AMD's Windows driver; for many layers one image clear beats a pass for each.
+    const bool image_clear = whole && mask == have && (volume || count > 1 || !tex_is_attachment(t) || (depth && driver_id() != VK_DRIVER_ID_AMD_PROPRIETARY));
+    if (image_clear || !clear_texture_part(t, s.level, first, count, rect, mask, p.kind, p.value)) {
         if (!whole || mask != have) note_unsupported("ClearTexture of a part of a texture that cannot be rendered to (the whole level is cleared)");
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         tex_mark_gpu_written(t);

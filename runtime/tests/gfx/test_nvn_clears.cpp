@@ -488,3 +488,58 @@ NXTEST(texture_copies_of_layers_mirrored) {
     }
     check_validation(app);
 }
+
+// A depth clear that begins a pass sets the target through the load operation; one that a scissor, a mask or a layer keeps from part of it must not.
+NXTEST(depth_clears_that_begin_a_pass) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    auto t = app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH), other = app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH), ds = app.make_texture_2d(NVN_FORMAT_DEPTH24_STENCIL8, kW, kH);
+    REQUIRE(t && other && ds);
+    NVNtexture* tex = t->obj.get();
+    const auto target = [&](NVNcommandBuffer* c, NVNtexture* d) {
+        api.nvnCommandBufferSetRenderTargets(c, 0, nullptr, nullptr, d, nullptr);
+        api.nvnCommandBufferSetScissor(c, 0, 0, kW, kH);
+    };
+    auto px = run(app, tex, 0, [&](NVNcommandBuffer* c) {
+        target(c, tex);
+        api.nvnCommandBufferClearDepthStencil(c, 0.25f, 1, 0, 0xff);
+        api.nvnCommandBufferClearDepthStencil(c, 0.75f, 1, 0, 0xff);            // the pass is open
+    });
+    CHECK_EQ(wrong_texels(px, [](int, int) { return 0x3f400000u; }), size_t(0));
+    px = run(app, tex, 0, [&](NVNcommandBuffer* c) {
+        target(c, tex);
+        api.nvnCommandBufferClearDepthStencil(c, 1.0f, 1, 0, 0xff);
+        target(c, other->obj.get());
+        api.nvnCommandBufferClearDepthStencil(c, 0.0f, 1, 0, 0xff);
+        target(c, tex);
+        api.nvnCommandBufferSetScissor(c, kPart.xoffset, kPart.yoffset, kPart.width, kPart.height);
+        api.nvnCommandBufferClearDepthStencil(c, 0.5f, 1, 0, 0xff);
+    });
+    // the scissor counts from the lower left or the upper left corner, as the window origin says: compare what is covered
+    size_t part = 0, rest = 0;
+    for (uint32_t v : px) {
+        part += v == 0x3f000000u;
+        rest += v == 0x3f800000u;
+    }
+    CHECK_EQ(part, static_cast<size_t>(kPart.width) * static_cast<size_t>(kPart.height));
+    CHECK_EQ(part + rest, px.size());
+    // stencil alone, then depth alone: the other one stays
+    px = run(app, ds->obj.get(), 0, [&](NVNcommandBuffer* c) {
+        target(c, ds->obj.get());
+        api.nvnCommandBufferClearDepthStencil(c, 1.0f, 1, 0x11, 0xff);
+        target(c, tex);
+        api.nvnCommandBufferClearDepthStencil(c, 0.0f, 1, 0, 0xff);
+        target(c, ds->obj.get());
+        api.nvnCommandBufferClearDepthStencil(c, 0.0f, 0, 0x7e, 0xff);
+        target(c, tex);
+        api.nvnCommandBufferClearDepthStencil(c, 0.0f, 1, 0, 0xff);
+        target(c, ds->obj.get());
+        api.nvnCommandBufferClearDepthStencil(c, 0.0f, 1, 0x33, 0);
+    });
+    size_t good = 0;
+    for (uint32_t v : px) good += v == 0x0000007eu || v == 0x7e000000u;
+    CHECK_EQ(good, px.size());
+    if (good != px.size()) std::printf("    depth-stencil texel %08x\n", px[0]);
+    check_validation(app);
+}
