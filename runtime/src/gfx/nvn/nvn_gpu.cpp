@@ -41,6 +41,7 @@
 #include "vk_fault.h"
 #include "nvn_depth_copy.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_pool_standin.h"
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
 #include "nvn_present_pass.h"
@@ -208,6 +209,7 @@ uint64_t read_completed() {
     }
     uint64_t seen = g->completed.load();
     if (v > seen) {
+        standin_apply(v);
         wb_apply(v);   // [nvn] pool_unshared: the results are in game memory before anyone hears that the submission is done
         while (seen < v && !g->completed.compare_exchange_weak(seen, v)) {}
     }

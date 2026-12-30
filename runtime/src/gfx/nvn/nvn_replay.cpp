@@ -7823,7 +7823,8 @@ void pending_reports_before_op(const RecordReader& r) {
     }
 }
 
-void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int query, bool stamp_after) {
+// False: nothing done, the result has to be scaled and there is no copy of the pool to do that in.
+bool report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int query, bool stamp_after) {
     struct { uint64_t counter, timestamp; } rep = {0, timestamp};
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
     g_reports[address] = kReportUnknown;   // the query result lands on the GPU
@@ -7836,11 +7837,12 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
             g_pending_reports.push_back({address, timestamp, qp, query, stamp_after, pool, copy});
             if (address < g_pending_rep_lo) g_pending_rep_lo = address;
             if (address + sizeof rep > g_pending_rep_hi) g_pending_rep_hi = address + sizeof rep;
-            return;
+            return true;
         }
     }
+    if (query >= 0 && qp == g_occ_pool && g_occ_scale[query] != 1.0f) return false;
     const BufRef b = query < 0 ? BufRef{} : resolve_buffer(address, sizeof rep);
-    if (!b.ok) { do_write_memory(address, &rep, sizeof rep); return; }
+    if (!b.ok) { do_write_memory(address, &rep, sizeof rep); return true; }
     // The result first, the timestamp last (it also covers the feedback query's second result): a game that polls the timestamp must not
     // find it new above a counter that is still 0.
     const bool waited = end_pass() && g_pending_reports.empty();       // its barrier covers everything so far
@@ -7850,6 +7852,7 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
     vkCmdCopyQueryPoolResults(F->cb, qp, static_cast<uint32_t>(query), 1, b.buffer, b.offset, 16, kFlags);
     memory_barrier(F->cb);
     do_write_memory(address + 8, &rep.timestamp, 8);
+    return true;
 }
 
 // ---- samples passed (see g_occ_pool) ---------------------------------------------------------------------------------------------
@@ -7926,10 +7929,10 @@ void occ_report(const RecordReader& r, uint64_t address, uint64_t timestamp) {
     if (!g_occ_fresh) g_occ_runs = true;
     g_occ_fresh = false;
     occ_end();
-    const bool unscaled = g_occ_parts.empty() || g_occ_scale[g_occ_parts[0]] == 1.0f;
-    if (address && !g_occ_total && g_occ_parts.size() <= 1 && (unscaled || mirror_capture_on())) {      // the pending reports know the scale
-        report_from_query(address, timestamp, g_occ_pool, g_occ_parts.empty() ? -1 : static_cast<int>(g_occ_parts[0]), false);
-    } else if (address) {
+    const bool one = address && !g_occ_total && g_occ_parts.size() <= 1;
+    if (!address) {
+    } else if (one && report_from_query(address, timestamp, g_occ_pool, g_occ_parts.empty() ? -1 : static_cast<int>(g_occ_parts[0]), false)) {
+    } else {
         occ_fold();
         flush_pending_reports_if_overlaps(address, 16);
         g_reports[address] = kReportUnknown;

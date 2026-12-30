@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <new>
 #include <unordered_map>
@@ -33,6 +34,7 @@
 #include "nxrt/write_watch.h"
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_pool_standin.h"
 #include "nvn_merge.h"
 #include "nvn_bind_plan.h"
 #include "nvn_guest_read.h"
@@ -41,6 +43,7 @@
 #include "nvn_pool_policy.h"
 #ifndef _WIN32
 #include <sys/uio.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include "nxrt/win_compat.h"
 #endif
@@ -60,6 +63,7 @@ struct PoolChunk {
     bool failed = false;
     bool held = false;                // the pages at held_at are kept for the driver (HostHold)
     const void* held_at = nullptr;
+    gpu::StandIn* standin = nullptr;  // buffer: memory of our own, the driver did not take the pool's
 };
 
 // A pool is imported whole (one chunk; the background importer does it) or, when it is larger than one chunk ([nvn] pool_import_chunk_mb), in
@@ -210,11 +214,63 @@ bool pools_unshared() {
     return on;
 }
 namespace {
+Frame* g_cur_frame = nullptr;           // the submission being recorded (mirror_begin_submit)
 const char* g_import_why = "";   // render thread: who asked for the pool's own memory last (log only)
 int g_import_line = 0;
 
-// Imports pool bytes [off, off + size) of g into c. False (c.failed) when it cannot.
+VkBufferUsageFlags pool_buffer_usage() {
+    return VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+           VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+           (device().features().transform_feedback ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0u);
+}
+
+// A pool that is not imported whole after all (refused) goes in parts of this size.
+constexpr uint64_t kRefusedStride = 32ull << 20;
+std::atomic<uint64_t> g_imported_bytes{0};
+std::atomic<bool> g_no_more_imports{false};     // the driver takes no more memory (amdgpu: half of the RAM); each refusal can take seconds
+bool may_import(uint64_t size) {
+    if (!device().features().external_memory_host || g_no_more_imports.load(std::memory_order_relaxed)) return false;
+    static const int64_t max_mb = config_get_int("nvn", "pool_import_max_mb", -1);
+    return max_mb < 0 || g_imported_bytes.load(std::memory_order_relaxed) + size <= static_cast<uint64_t>(max_mb) << 20;
+}
+
+bool import_try(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const char* what, size_t index, size_t count);
+
+// Pool bytes [off, off + size) of g for the GPU: imported, or, when that is refused, memory of our own (nvn_pool_standin.h). False (c.failed) when
+// neither works, on a thread other than the render thread, and for a large pool as a whole (it is cut up first).
 bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const char* what, size_t index, size_t count) {
+    if (may_import(size)) {
+        if (import_try(g, c, off, size, what, index, count)) {
+            g_imported_bytes.fetch_add(size, std::memory_order_relaxed);
+            return true;
+        }
+    } else {
+        c.tried = c.failed = true;
+        c.off = off;
+        c.size = size;
+    }
+    if (!on_render_thread() || (off == 0 && size == g->size && size > kRefusedStride)) return false;
+    if (c.view) mem::heap_private_view_unmap(std::exchange(c.view, nullptr));
+    if (c.buffer) vkDestroyBuffer(device().device(), std::exchange(c.buffer, VkBuffer{VK_NULL_HANDLE}), nullptr);     // made, but could not be bound
+    if (c.mem) vkFreeMemory(device().device(), std::exchange(c.mem, VkDeviceMemory{VK_NULL_HANDLE}), nullptr);
+    c.standin = standin_create(g->base + off, size, pool_buffer_usage());
+    if (!c.standin) {
+        NXLOG_E(kTag, "pool %p %s %zu of %zu: no memory for a stand-in of %llu MiB either; what draws read there is empty", static_cast<void*>(g->base), what, index, count,
+                static_cast<unsigned long long>(size >> 20));
+        return false;
+    }
+    c.buffer = standin_buffer(c.standin);
+    c.failed = false;
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1) < 30)
+        NXLOG_I(kTag, "pool %p %s %zu of %zu (%llu MiB): not imported, its bytes are copied to and from memory of our own", static_cast<void*>(g->base), what, index, count,
+                static_cast<unsigned long long>(size >> 20));
+    return true;
+}
+
+// Imports pool bytes [off, off + size) of g into c. False (c.failed) when it cannot.
+bool import_try(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const char* what, size_t index, size_t count) {
     c.tried = true;
     c.off = off;
     c.size = size;
@@ -239,6 +295,11 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     // From before the import until it is freed: the game can give the memory back any time (a private view of the heap is ours alone).
     HostHold hold(c.view ? nullptr : import_ptr, size);
 
+#if !defined(_WIN32) && defined(MADV_POPULATE_WRITE)
+    // amdgpu faults untouched pages in itself, one by one, and waits a whole second each time that is disturbed (1 to 10 s for a pool; Slopinator99's
+    // ScarletNX fork 44e6095cad64). The import pins them all anyway. An error changes nothing.
+    madvise(import_ptr, size, MADV_POPULATE_WRITE);
+#endif
     VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     VkResult r;
     const auto tm0 = std::chrono::steady_clock::now();
@@ -282,6 +343,8 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
             NXLOG_E(kTag, "importing pool %p %s %zu of %zu (offset 0x%llx, 0x%llx bytes) failed (%d)", static_cast<void*>(g->base), what, index, count,
                     static_cast<unsigned long long>(off), static_cast<unsigned long long>(size), static_cast<int>(r));
         }
+        if ((r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) && size <= 2 * kRefusedStride && !g_no_more_imports.exchange(true))
+            NXLOG_W(kTag, "the driver takes no more of the game's memory (%llu MiB so far): the rest is copied", static_cast<unsigned long long>(g_imported_bytes.load() >> 20));
         c.mem = VK_NULL_HANDLE;
         c.failed = true;
         return false;
@@ -294,10 +357,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     ebi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ebi};
     bci.size = size;
-    bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-                (device().features().transform_feedback ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0u);
+    bci.usage = pool_buffer_usage();
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     r = vkCreateBuffer(dev.device(), &bci, nullptr, &c.buffer);
     if (r == VK_SUCCESS) vk_gauge_buffers().add(1);
@@ -335,6 +395,12 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
 void destroy_chunk(PoolChunk& c) {
     gfx::Device& dev = device();
     if (c.buffer) buffer_views_forget(c.buffer);
+    if (c.standin) {
+        standin_destroy(c.standin);
+        c.buffer = VK_NULL_HANDLE;
+    } else if (c.mem) {
+        g_imported_bytes.fetch_sub(c.size, std::memory_order_relaxed);
+    }
     if (c.buffer) { vkDestroyBuffer(dev.device(), c.buffer, nullptr); vk_gauge_buffers().sub(1); }
     if (c.mem) {
         vkFreeMemory(dev.device(), c.mem, nullptr);
@@ -352,10 +418,9 @@ PoolGpu* import_pool(MemoryPool* p) {
     auto* g = new PoolGpu();
     g->flags = p->flags;
     gfx::Device& dev = device();
-    if (!dev.features().external_memory_host || !p->base || !p->size) {
+    if (!p->base || !p->size) {
         g->failed = true;
-        NXLOG_E(kTag, "pool at %p size 0x%llx cannot be imported (%s)", static_cast<void*>(p->base), static_cast<unsigned long long>(p->size),
-                !dev.features().external_memory_host ? "VK_EXT_external_memory_host is missing" : "no storage");
+        NXLOG_E(kTag, "pool at %p size 0x%llx has no storage", static_cast<void*>(p->base), static_cast<unsigned long long>(p->size));
         return g;
     }
     const uint64_t align = std::max<uint64_t>(dev.limits_ext().min_imported_host_alignment, 4096);
@@ -401,8 +466,14 @@ PoolGpu* import_pool(MemoryPool* p) {
                 delete g;
                 return nullptr;
             }
-            g->failed = true;
-            return g;
+            if (size > kRefusedStride) {               // in parts: as many as the driver takes
+                destroy_chunk(g->chunks[0]);
+                g->stride = g->clen = kRefusedStride;
+                g->chunks.resize(static_cast<size_t>((size + kRefusedStride - 1) / kRefusedStride));
+            } else {
+                g->failed = true;
+                return g;
+            }
         }
     }
     { std::lock_guard<std::mutex> lk(g_live_mu); g_live.insert(g); }
@@ -461,6 +532,11 @@ PoolChunk* pool_span(PoolGpu* g, uint64_t off, uint64_t size) {
         return nullptr;
     }
     return &s;
+}
+
+// The submission being recorded reads or writes these bytes of c (offsets from the start of the pool). Only a stand-in has to know.
+void chunk_used(const PoolChunk* c, uint64_t off, uint64_t size) {
+    if (c && c->standin && off >= c->off) standin_use(c->standin, off - c->off, size, current_serial(), g_cur_frame != nullptr);
 }
 
 // ---- background import --------------------------------------------------------------------------------------------------
@@ -658,6 +734,7 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
     out.offset = off - c->off;
     out.avail = c->off + c->size - off;
     out.ok = size <= out.avail;
+    chunk_used(c, off, size);
     if (pool_out) *pool_out = hit.pool;
     if (gpu_out) *gpu_out = pg;
     if (pool_off_out) *pool_off_out = off;
@@ -694,6 +771,7 @@ void pool_shutdown() {
     if (g_dummy_buf.buffer) device().destroy_buffer(g_dummy_buf);
     g_dummy = VK_NULL_HANDLE;
     g_dummy_buf = gfx::Buffer();
+    g_no_more_imports = false;
     new (&g_dummy_once) std::once_flag();
 }
 
@@ -827,7 +905,6 @@ bool cpu_snapshot_on() {
     static const bool on = config_get_bool("nvn", "mirror_cpu_snapshot", true);
     return on;
 }
-Frame* g_cur_frame = nullptr;           // the submission being recorded (mirror_begin_submit)
 uint64_t g_snap_used = 0;               // its CPU-snapshot bytes so far
 // Zero-allocation generation-stamped flat hash table for per-submission CPU snapshots (replaces std::unordered_map heap churn)
 struct SnapMap {
@@ -1672,6 +1749,9 @@ VkBuffer mirror_src(Mirror& m, uint64_t page, uint64_t* base) {
     return c->buffer;
 }
 
+// The copies recorded read these bytes of it.
+void mirror_src_used(Mirror& m, uint64_t off, uint64_t size) { chunk_used(pool_chunk(m.pg, off / m.pg->stride), off, size); }
+
 // ---- [nvn] mirror_capture: every GPU access to a mirrored pool goes through its copy --------------------------------------------------
 // The model of the Switch 1 recomp of this game (github.com/AksharDP/xc2-recomp, MIT, runtime/vk_memory.c "VRAM mirror of buffer-bound
 // pools"). The game rewrites per-frame data (vertices, uniforms, storage) with no fence while the GPU may still run a frame that reads it;
@@ -1830,6 +1910,11 @@ bool wb_read(void* dst, const void* src, size_t n) {
 #endif
     return guest_read(dst, src, n);
 }
+
+}  // namespace
+bool pool_bytes_read(void* dst, const void* pool, size_t n) { return wb_read(dst, pool, n); }
+bool pool_bytes_write(void* pool, const void* src, size_t n) { return wb_copy(pool, src, n); }
+namespace {
 
 // The runs [first, second) of page bytes in which `want` differs from `now`, on 4-byte bounds within [lo, hi).
 void word_runs(const uint8_t* want, const uint8_t* now, uint64_t lo, uint64_t hi, std::vector<std::pair<uint32_t, uint32_t>>& runs) {
@@ -2812,6 +2897,7 @@ void mirror_capture_end(VkCommandBuffer cb) {
             const PoolChunk* c = pool_chunk(m->pg, a / m->pg->stride);
             if (!c || !c->buffer || a < c->off || a >= c->off + c->size) break;
             const uint64_t e = std::min<uint64_t>(hi, c->off + c->size);
+            chunk_used(c, a, e - a);
             if (src != cur_src || c->buffer != cur_dst) {
                 emit_batch();
                 cur_src = src;
@@ -3175,6 +3261,7 @@ bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64
                 const VkBufferCopy c{su.offset, p * kPageBytes - base, len};
                 vkCmdCopyBuffer(cb, su.buffer, chunk, 1, &c);
             } else {
+                mirror_src_used(m, p * kPageBytes, len);
                 copies.push_back(VkBufferCopy{p * kPageBytes - src_base, p * kPageBytes - base, (q - p) * kPageBytes});
             }
             m.st_copied += static_cast<int64_t>(q - p);
@@ -3384,7 +3471,10 @@ void mirror_begin_submit(Frame& f, bool on) {
             while (j < g_copy_tmp.size() && g_copy_tmp[j].srcOffset / granule_bytes() == ci) ++j;
             uint64_t src_base = 0;
             const VkBuffer src = mirror_src(m, g_copy_tmp[i].srcOffset / kPageBytes, &src_base);   // imported when the run was made
-            for (size_t k = i; k < j; ++k) g_copy_tmp[k].srcOffset -= src_base;
+            for (size_t k = i; k < j; ++k) {
+                mirror_src_used(m, g_copy_tmp[k].srcOffset, g_copy_tmp[k].size);
+                g_copy_tmp[k].srcOffset -= src_base;
+            }
             if (src) vkCmdCopyBuffer(f.cb, src, m.chunks[ci].buffer, static_cast<uint32_t>(j - i), g_copy_tmp.data() + i);
             i = j;
         }
@@ -3634,6 +3724,7 @@ uint64_t record_copies(VkCommandBuffer cb, const std::vector<size_t>& idx) {
     for (size_t i : idx) {
         const OutEntry& e = g_out[i];
         VkBufferCopy c = {e.moff, e.hoff, e.size};
+        mirror_src_used(*e.m, e.addr - reinterpret_cast<uint64_t>(e.m->pg->base), e.size);
         vkCmdCopyBuffer(cb, e.mbuf, e.hbuf, 1, &c);
         bytes += e.size;
     }

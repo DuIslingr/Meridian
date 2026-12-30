@@ -3,6 +3,7 @@
 // it) and a depth buffer that is drawn smaller than the game's size ([upscale] render_quality at a 1440p output: 3840x2160 at 2/3) once
 // left the pass drawing at 2/3 into the full-size image: Xenoblade 3's menus came out small, in the corner, beside their own glow.
 #include "nvn_app.h"
+#include "nxrt/memory.h"
 
 #include <nxrt/config.h>
 
@@ -47,7 +48,7 @@ std::vector<uint8_t> pixels(App& app, Tex& t) {
 }  // namespace
 
 // The samples-passed counter counts at the game's own size, whatever the size of the image is.
-static void counts_at_scale(const char* scale) {
+static void counts_at_scale(const char* scale, uint8_t* watched = nullptr) {
     if (!synth("screen.vert")) {
         nxtest::skip("a shader cache of this machine is configured");
         return;
@@ -62,7 +63,21 @@ static void counts_at_scale(const char* scale) {
     auto prog = app.make_program({synth("screen.vert"), synth("flat_color.frag")});
     auto big = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH), small = app.make_texture_2d(NVN_FORMAT_RGBA8, 60, 44);
     REQUIRE(prog && big && small);
-    const App::Buf rep = app.make_buffer(16 * 8), color = app.make_buffer(256);
+    App::Buf rep = app.make_buffer(16 * 8);
+    const App::Buf color = app.make_buffer(256);
+    std::unique_ptr<NVNmemoryPool> pool;
+    if (watched) {                      // a pool of which [nvn] mirror_capture keeps a copy: the reports go there
+        pool = std::make_unique<NVNmemoryPool>();
+        std::memset(pool.get(), 0, sizeof(NVNmemoryPool));
+        NVNmemoryPoolBuilder b;
+        app.api.nvnMemoryPoolBuilderSetDevice(&b, app.device.get());
+        app.api.nvnMemoryPoolBuilderSetDefaults(&b);
+        app.api.nvnMemoryPoolBuilderSetStorage(&b, watched, 1 << 20);
+        app.api.nvnMemoryPoolBuilderSetFlags(&b, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
+        REQUIRE(app.api.nvnMemoryPoolInitialize(pool.get(), &b));
+        rep.ptr = watched;
+        rep.address = app.api.nvnMemoryPoolGetBufferAddress(pool.get());
+    }
     std::memset(rep.ptr, 0xee, rep.size);
     std::memset(color.ptr, 0, color.size);
     auto cb = app.make_cmdbuf();
@@ -164,3 +179,20 @@ NXTEST_GROUP(gfx_nvn_target_scale_up)
 
 NXTEST(sample_counts_at_a_larger_scale) { counts_at_scale("2"); }
 }  // namespace scale_up
+
+#ifndef _WIN32
+// With [nvn] mirror_capture the reports take another way: through a copy of the pool.
+namespace capture {
+NXTEST_GROUP(gfx_nvn_target_scale_capture)
+NXTEST(sample_counts_at_a_larger_scale_with_a_copy_of_the_pool) {
+    setenv("NXRT_NVN_MIRROR_CAPTURE", "1", 1);
+    auto* mem = reinterpret_cast<uint8_t*>(nxrt::mem::alias_base() + 0x40000000ull);
+    for (uint64_t o = 0; o < 1 << 20; o += 0x10000) {       // as MapPhysicalMemory does it
+        REQUIRE(VirtualAlloc(mem + o, 0x10000, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) == mem + o);
+        REQUIRE(VirtualAlloc(mem + o, 0x10000, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+    }
+    counts_at_scale("2", mem);
+    counts_at_scale("2");             // and a pool without one
+}
+}  // namespace capture
+#endif

@@ -167,6 +167,9 @@ bool pools_unshared();
 // Bytes the CPU can read from a GPU address on, to the end of its pool (0: in no pool). Never imports the pool: with pool_unshared an import
 // makes every later capture wait for the GPU.
 uint64_t pool_bytes_from(uint64_t gpu_address);
+// Game memory that may be gone (the game may give a pool back once it saw its fence): zeros, or nothing, then; no fault.
+bool pool_bytes_read(void* dst, const void* pool, size_t n);
+bool pool_bytes_write(void* pool, const void* src, size_t n);
 void wb_apply(uint64_t done);             // [nvn] pool_unshared: results of finished submissions into the pools (read_completed calls it)
 void writeback_expect(uint64_t serial);   // ... and one to look after: applied as soon as it has run, also when nobody asks (nvn_gpu.cpp)
 // Plan the entire transfer before recording commands that reference a temporary buffer.
