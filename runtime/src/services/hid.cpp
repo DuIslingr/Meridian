@@ -652,6 +652,8 @@ void sample_nmouse(HidState& s, const InputSnapshot& snap) {
     if (!mem::is_mapped(s.nm_addr, kNmMinSize)) {
         NXLOG_W("hid", "Joy-Con 2 mouse: the game's memory at %llx is gone", static_cast<unsigned long long>(s.nm_addr));
         s.nm_addr = s.nm_size = 0;
+        g_jc2_listed.store(false);
+        g_jc2_active.store(false);
         return;
     }
     if (s.jcms_addr && !mem::is_mapped(s.jcms_addr, kJcmsMinSize)) s.jcms_addr = s.jcms_size = 0;

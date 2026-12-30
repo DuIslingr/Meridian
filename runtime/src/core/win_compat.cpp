@@ -475,10 +475,11 @@ static HANDLE create_mutex(bool initial, const std::string& name) {
         w->mutex_name = name;
         named_mutexes()[name] = w;
         const std::string file = named_file(name.c_str());
-        w->lock_fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (!file.empty()) w->lock_fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (w->lock_fd < 0) {     // goes on as a lock of this process alone
             static bool told = false;
-            if (!told) fprintf(stderr, "nxrt: cannot open the lock file %s (%s): other running games are not seen\n", file.c_str(), strerror(errno));
+            if (!told && file.empty()) fprintf(stderr, "nxrt: no folder for lock files that only this user can write to: other running games are not seen\n");
+            else if (!told) fprintf(stderr, "nxrt: cannot open the lock file %s (%s): other running games are not seen\n", file.c_str(), strerror(errno));
             told = true;
         } else {
             exists = !lock_byte(w->lock_fd, 0, F_WRLCK, false);
@@ -539,7 +540,7 @@ std::string posix_sem_name(const char* name) {
 
 }  // namespace
 // The lock file of a named mutex: in the user's own runtime folder, else in a folder of the user's in /tmp or the home folder. Only one that
-// nobody else can write to: a file another user made first could not be opened, or would hold the lock against us.
+// nobody else can write to: a file another user made first could not be opened, or would hold the lock against us. Empty: there is none.
 static std::string named_file(const char* name) {
     const auto own = [](const std::string& dir) {
         struct stat st {};
@@ -555,7 +556,7 @@ static std::string named_file(const char* name) {
         mkdir(dir.c_str(), 0700);
         if (own(dir)) return dir + file;
     }
-    return tmp + file;        // opening it says why it can't be had
+    return {};
 }
 namespace {
 
@@ -2701,10 +2702,24 @@ BOOL CopyFileA(const char* from, const char* to, BOOL fail_if_exists) {
     if (S_ISDIR(st.st_mode)) { set_errno_win(ERROR_ACCESS_DENIED); return FALSE; }
     int in = open(from, O_RDONLY | O_CLOEXEC);
     if (in < 0) { set_errno_win(ERROR_ACCESS_DENIED); return FALSE; }
-    int out = open(to, O_WRONLY | O_CREAT | O_CLOEXEC | (fail_if_exists ? O_EXCL : O_TRUNC), st.st_mode & 07777);
+    int out = open(to, O_WRONLY | O_CREAT | O_CLOEXEC | (fail_if_exists ? O_EXCL : 0), st.st_mode & 07777);
     if (out < 0) {
         close(in);
         set_errno_win(errno == EEXIST ? ERROR_FILE_EXISTS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    // Emptied only once it is known to be another file: a copy onto itself (also by a link) would leave nothing.
+    struct stat si, so;
+    if (fstat(in, &si) != 0 || fstat(out, &so) != 0 || (si.st_dev == so.st_dev && si.st_ino == so.st_ino)) {
+        close(in);
+        close(out);
+        set_errno_win(ERROR_SHARING_VIOLATION);
+        return FALSE;
+    }
+    if (S_ISREG(so.st_mode) && ftruncate(out, 0) != 0) {
+        close(in);
+        close(out);
+        set_errno_win(ERROR_ACCESS_DENIED);
         return FALSE;
     }
     bool ok = true;

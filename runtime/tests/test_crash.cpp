@@ -469,6 +469,25 @@ NXTEST_CHILD(crash_locked) {
     return 3;
 }
 
+// Two of them, and the full report hangs: the short one is on disk before the process ends.
+NXTEST_CHILD(crash_two_locked) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    o.wait_ms = 300;
+    nxrt::crash_install(o);
+    nxrt::test_with_thread_table_locked([] {
+        std::atomic<int> ready{0};
+        const auto fall = [&] {
+            for (++ready; ready < 2;) {}
+            std::abort();
+        };
+        std::thread a(fall), b(fall);
+        a.join(), b.join();
+    });
+    return 3;
+}
+
 NXTEST_CHILD(crash_execute) {
     nxrt::CrashOptions o;
     child_options(argc, argv, o);
@@ -513,6 +532,7 @@ NXTEST(signals_are_reported_for_what_they_are) {
         {"crash_uncaught", "a C++ exception nobody caught"},
         {"crash_uncaught", "text of the exception"},
         {"crash_locked", "short report: writing the full one took too long"},
+        {"crash_two_locked", "short report: writing the full one took too long"},
         {"crash_execute", "executing address 0x"},
     };
     for (const auto& c : cases) {

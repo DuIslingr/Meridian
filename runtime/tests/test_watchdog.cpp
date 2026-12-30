@@ -218,6 +218,28 @@ NXTEST(progress_heartbeats_prevent_firing_without_counting_frames) {
     nxrt::watchdog_stop();
 }
 
+// Work before the first frame is no frame: the start keeps its longer time.
+NXTEST(progress_before_the_first_frame_keeps_the_start_allowance) {
+    nxrt::config_clear();
+    nxrt::config_set("diag", "watchdog_seconds", "0.3");
+    nxrt::config_set("diag", "watchdog_start_seconds", "30");
+    FireCapture cap;
+    nxrt::WatchdogOptions opt;
+    opt.seconds = 0;                              // from the config
+    opt.poll_ms = 20;
+    opt.report_path = "";
+    opt.on_fire = capture_fire;
+    opt.user = &cap;
+    nxrt::watchdog_start(opt);
+    nxrt::diag_progress();
+    std::this_thread::sleep_for(milliseconds(1000));
+    CHECK_EQ(cap.calls.load(), 0);
+    nxrt::diag_frame_tick();
+    CHECK(wait_for([&] { return cap.calls.load() >= 1; }, 4000));
+    nxrt::watchdog_stop();
+    nxrt::config_clear();
+}
+
 NXTEST(rearms_after_a_tick) {
     FireCapture cap;
     nxrt::WatchdogOptions opt;

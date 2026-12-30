@@ -42,7 +42,8 @@ struct VehNode { PVECTORED_EXCEPTION_HANDLER fn; };
 std::mutex g_veh_mtx;                       // guards g_veh, g_filter and g_installed
 // std::list keeps node addresses stable across push_front/push_back/erase, which is what makes the returned
 // AddVectoredExceptionHandler token (the node address) valid for RemoveVectoredExceptionHandler.
-std::list<VehNode> g_veh;                   // dispatch order: front runs first
+std::list<VehNode> g_veh;                   // dispatch order: front runs first; at most kMaxVeh
+constexpr size_t kMaxVeh = 32;              // a fault copies them to its stack
 LPTOP_LEVEL_EXCEPTION_FILTER g_filter = nullptr;
 
 // ---- per-thread altstack -----------------------------------------------------------------------------------------------
@@ -126,13 +127,13 @@ thread_local FaultStreak tls_streak;
 
 // The handlers as they are now, without the heap: a fault can come from inside it.
 struct Handlers {
-    PVECTORED_EXCEPTION_HANDLER fn[32];
+    PVECTORED_EXCEPTION_HANDLER fn[kMaxVeh];
     size_t n = 0;
     LPTOP_LEVEL_EXCEPTION_FILTER filter = nullptr;
     Handlers() {
         std::lock_guard<std::mutex> lk(g_veh_mtx);
         for (const VehNode& v : g_veh)
-            if (n < std::size(fn)) fn[n++] = v.fn;
+            fn[n++] = v.fn;
         filter = g_filter;
     }
     const PVECTORED_EXCEPTION_HANDLER* begin() const { return fn; }
@@ -626,6 +627,7 @@ PVOID AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER fn) {
     if (!fn) return nullptr;
     install_signals_for_thread();
     std::lock_guard<std::mutex> lk(g_veh_mtx);
+    if (g_veh.size() >= kMaxVeh) return nullptr;      // rather than one that would never be asked
     if (first) g_veh.push_front(VehNode { fn });
     else g_veh.push_back(VehNode { fn });
     // the token IS the list node's address; std::list never moves nodes on push/erase

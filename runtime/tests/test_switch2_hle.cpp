@@ -48,7 +48,7 @@ NXTEST(frames_shown_newest_first) {
     // two threads present at once: each marks its own, and a mark for one long gone does nothing
     const uint64_t a = frame_history().queued(1), b = frame_history().queued(2);
     frame_history().shown(a, 3);
-    frame_history().shown(b - 100, 4);
+    frame_history().shown(b - 8, 4);             // the entry b has now
     FrameInfo two[2];
     CHECK_EQ(call(kList, {p(two), 2, 0}), uint64_t{2});
     CHECK(two[0].number == b && two[0].status == 1 && two[1].number == a && two[1].status == 2);

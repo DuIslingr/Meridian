@@ -510,8 +510,12 @@ static void note_missed(uint64_t addr) {
     for (std::string l; std::getline(in, l);)
         if (l == line) return;
     in.close();
-    std::ofstream(path, std::ios::app) << line << '\n';
-    NXLOG_E("guest", "%s+0x%llx was not lifted: noted in %s for the next lift", m->name().c_str(), static_cast<unsigned long long>(addr - m->base()), path.c_str());
+    std::ofstream out(path, std::ios::app);
+    out << line << '\n';
+    out.close();
+    const unsigned long long at = addr - m->base();
+    if (out) NXLOG_E("guest", "%s+0x%llx was not lifted: noted in %s for the next lift", m->name().c_str(), at, path.c_str());
+    else NXLOG_E("guest", "%s+0x%llx was not lifted, and %s could not be written: add the line \"%s\" to it for the next lift", m->name().c_str(), at, path.c_str(), line);
 }
 
 void trap(const char* what, uint64_t addr) {

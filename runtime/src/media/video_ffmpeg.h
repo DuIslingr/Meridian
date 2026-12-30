@@ -28,5 +28,5 @@ bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::
 // Drops the decoder's internal pipeline (codec state and hardware surfaces) after a Flush: the next packet starts a new stream.
 void ffdec_flush(FfDec* d);
 void ffdec_destroy(FfDec* d);
-void ffdec_fail_after_for_test(int packets);        // the decoders fail once they took so many; negative: never
+bool ffdec_fail_after_for_test(int packets);        // a decoder fails once they took so many; negative: never. Whether the one asked for before came
 }

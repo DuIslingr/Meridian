@@ -436,11 +436,15 @@ static bool take_pictures(FfDec* d, int64_t pts, std::vector<FfDecPicture>* out)
 }
 
 static std::atomic<int> g_fail_after{-1};
-void ffdec_fail_after_for_test(int packets) { g_fail_after = packets; }
+static std::atomic<bool> g_failed_for_test{false};
+bool ffdec_fail_after_for_test(int packets) {
+    g_fail_after = packets;
+    return g_failed_for_test.exchange(false);
+}
 
 bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::vector<FfDecPicture>* out) {
     if (!d || d->failed || !out) return false;
-    if (g_fail_after >= 0 && g_fail_after-- == 0) { d->failed = true; return false; }
+    if (g_fail_after >= 0 && g_fail_after-- == 0) { d->failed = g_failed_for_test = true; return false; }
     if (av_new_packet(d->pkt, static_cast<int>(size)) < 0) return false;
     std::memcpy(d->pkt->data, data, size);
     d->pkt->pts = pts;
@@ -496,6 +500,6 @@ FfDec* ffdec_create(int, std::string* why) { if (why) *why = "built without FFmp
 bool ffdec_decode(FfDec*, const uint8_t*, size_t, int64_t, std::vector<FfDecPicture>*) { return false; }
 void ffdec_flush(FfDec*) {}
 void ffdec_destroy(FfDec*) {}
-void ffdec_fail_after_for_test(int) {}
+bool ffdec_fail_after_for_test(int) { return false; }
 }
 #endif

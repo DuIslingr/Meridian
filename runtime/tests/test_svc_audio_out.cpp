@@ -223,11 +223,15 @@ NXTEST(two_audio_outs_do_not_share_a_voice) {
         REQUIRE(audout.valid());
         nxsvc::Session a, b;
         REQUIRE(open_out(audout, kRate48k, 2, a).ok() && open_out(audout, kRate44k1, 6, b).ok());
+        const nxsvc::Reply ea = a.call(4), eb = b.call(4);         // RegisterBufferEvent
+        REQUIRE(ea.ok() && eb.ok() && ea.copy.size() == 1 && eb.copy.size() == 1);
         REQUIRE(a.call(1).ok() && b.call(1).ok());
         OutBuffer buf{0, reinterpret_cast<uint64_t>(samples), sizeof samples, sizeof samples, 0};
         CHECK(a.call(3, nxsvc::Args().u64(1).buf_a(&buf, sizeof buf)).ok());
         CHECK(b.call(3, nxsvc::Args().u64(2).buf_a(&buf, sizeof buf)).ok());
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK_EQ(collect_released(a, 5, ea.copy[0], 1).size(), size_t{1});       // played: nothing writes the counters any more
+        CHECK_EQ(collect_released(b, 5, eb.copy[0], 1).size(), size_t{1});
+        CHECK(a.call(2).ok() && b.call(2).ok());
         REQUIRE(devices.size() == 2);
         CHECK_EQ(devices[0]->rate, kRate48k);
         CHECK_EQ(devices[1]->rate, kRate44k1);

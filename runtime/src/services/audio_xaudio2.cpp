@@ -97,6 +97,7 @@ public:
     void close() override;
     uint32_t write(const int16_t* pcm, uint32_t frames) override;
     uint32_t queued_frames() override;
+    void drop_queued() override;
     bool has_device_clock() const override { return true; }   // SamplesPlayed is the device's own clock
     bool lost() override;
     const char* name() const override { return "xaudio2"; }
@@ -144,6 +145,8 @@ private:
     uint32_t queued_now() noexcept;                  // submitted frames minus the frames the device has played
     void note_queue_frames(bool playing) noexcept;   // peak and low water marks of queued_now()
     uint32_t submit(const int16_t* pcm, uint32_t frames);
+    bool start_voice(uint32_t sample_rate, uint32_t channels);      // makes and starts the source voice; the engine is there
+    void stop_voice();
     void teardown();   // destroys the voices and the engine and undoes our COM initialisation; safe when nothing is open
 
     IXAudio2* engine_ = nullptr;
@@ -231,6 +234,17 @@ bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
         return false;
     }
 
+    if (!start_voice(sample_rate, channels)) {
+        teardown();
+        return false;
+    }
+    channels_ = channels;
+    rate_ = sample_rate;
+    NXLOG_I("audio", "xaudio2: opened %u Hz, %u channels, volume %.2f", sample_rate, channels, applied_volume_);
+    return true;
+}
+
+bool XAudio2Sink::start_voice(uint32_t sample_rate, uint32_t channels) {
     // Stereo is plain PCM; 5.1 needs WAVEFORMATEXTENSIBLE with the channel mask.
     WAVEFORMATEXTENSIBLE wfx{};
     WAVEFORMATEX& f = wfx.Format;
@@ -251,22 +265,6 @@ bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
     starved_.store(false);
     submitted_frames_.store(0);
     callback_.owner = this;
-    hr = engine_->CreateSourceVoice(&source_, &wfx.Format, 0, XAUDIO2_DEFAULT_FREQ_RATIO, &callback_, nullptr, nullptr);
-    if (FAILED(hr)) {
-        NXLOG_W("audio", "xaudio2: CreateSourceVoice(%u Hz, %u ch) failed (0x%08lx)", sample_rate, channels,
-                static_cast<unsigned long>(hr));
-        teardown();
-        return false;
-    }
-    hr = source_->Start(0);
-    if (FAILED(hr)) {
-        NXLOG_W("audio", "xaudio2: source voice Start failed (0x%08lx)", static_cast<unsigned long>(hr));
-        teardown();
-        return false;
-    }
-    applied_volume_ = effective_volume();
-    source_->SetVolume(applied_volume_);
-
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (Slot& s : slots_) {
@@ -275,23 +273,49 @@ bool XAudio2Sink::open(uint32_t sample_rate, uint32_t channels) {
             s.busy = false;
         }
     }
-    channels_ = channels;
-    rate_ = sample_rate;
-    NXLOG_I("audio", "xaudio2: opened %u Hz, %u channels, volume %.2f", sample_rate, channels, applied_volume_);
+    IXAudio2SourceVoice* voice = nullptr;
+    HRESULT hr = engine_->CreateSourceVoice(&voice, &wfx.Format, 0, XAUDIO2_DEFAULT_FREQ_RATIO, &callback_, nullptr, nullptr);
+    if (FAILED(hr)) {
+        NXLOG_W("audio", "xaudio2: CreateSourceVoice(%u Hz, %u ch) failed (0x%08lx)", sample_rate, channels,
+                static_cast<unsigned long>(hr));
+        return false;
+    }
+    hr = voice->Start(0);
+    if (FAILED(hr)) {
+        NXLOG_W("audio", "xaudio2: source voice Start failed (0x%08lx)", static_cast<unsigned long>(hr));
+        voice->DestroyVoice();
+        return false;
+    }
+    applied_volume_ = effective_volume();
+    voice->SetVolume(applied_volume_);
+    std::lock_guard<std::mutex> vl(voice_mu_);
+    source_ = voice;
     return true;
+}
+
+void XAudio2Sink::stop_voice() {
+    if (!source_) return;
+    started_.store(false);
+    source_->Stop(0);
+    source_->FlushSourceBuffers();
+    // DestroyVoice waits for the audio thread to leave the callbacks.
+    std::lock_guard<std::mutex> vl(voice_mu_);
+    source_->DestroyVoice();
+    source_ = nullptr;
+}
+
+// A new voice: flushed buffers would not count as played, and the queue length (submitted less played) would be too large for good.
+void XAudio2Sink::drop_queued() {
+    if (!source_) return;
+    stop_voice();
+    if (!start_voice(rate_, channels_)) engine_callback_.failed.store(true);      // the owner opens the sink again
 }
 
 void XAudio2Sink::close() {
     if (!engine_ && !com_owned_) return;
     if (source_) {
         NXLOG_I("audio", "%s", format_stats(name(), stats()).c_str());
-        started_.store(false);
-        source_->Stop(0);
-        source_->FlushSourceBuffers();
-        // DestroyVoice waits for the audio thread to leave the callbacks.
-        std::lock_guard<std::mutex> vl(voice_mu_);
-        source_->DestroyVoice();
-        source_ = nullptr;
+        stop_voice();
     }
     teardown();
     std::lock_guard<std::mutex> lk(mu_);

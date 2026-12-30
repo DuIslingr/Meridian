@@ -114,7 +114,8 @@ FrameInfo find_frame(uint64_t pc) {
 }
 
 // Computes the CFA of the frame `fr` is in and turns `fr` into the state of its caller. False when the CFI says nothing about pc - 1.
-bool step(const FrameInfo& fi, Frame* fr, uint64_t* cfa_out) {
+// `guard` (reports only): also false when the stack it would read is not there.
+bool step(const FrameInfo& fi, Frame* fr, uint64_t* cfa_out, bool guard = false) {
     const NxEh* eh = fi.mod->eh;
     const NxFde* f = fi.fde;
     const uint64_t pcm1 = fr->pc - 1;
@@ -129,7 +130,9 @@ bool step(const FrameInfo& fi, Frame* fr, uint64_t* cfa_out) {
     const uint64_t cfa = base + static_cast<uint64_t>(static_cast<int64_t>(row->cfa_off));
     for (int i = 0; i < row->nsaved; i++) {
         const NxCfiSaved* s = &eh->saved[row->saved_first + i];
-        const uint64_t v = rd64(cfa + static_cast<uint64_t>(static_cast<int64_t>(s->off)));
+        const uint64_t at = cfa + static_cast<uint64_t>(static_cast<int64_t>(s->off));
+        if (guard && !mem::is_mapped(at, 8)) return false;
+        const uint64_t v = rd64(at);
         if (s->reg <= 30) fr->x[s->reg] = v;
         else if (s->reg >= 72 && s->reg < 80) fr->d[s->reg - 72] = v;
     }
@@ -541,8 +544,9 @@ std::string guest_backtrace(const ::Ctx* c, size_t max_frames) {
         snprintf(line, sizeof line, "  #%zu 0x%llx %s\n", n, static_cast<unsigned long long>(fr.pc), describe_pc(fr.pc - 1).c_str());
         out += line;
         uint64_t cfa = 0;
-        if (!fi.fde || !step(fi, &fr, &cfa)) {
-            snprintf(line, sizeof line, "  (end: no unwind information for 0x%llx)\n", static_cast<unsigned long long>(fr.pc));
+        if (!fi.fde || !step(fi, &fr, &cfa, true)) {
+            snprintf(line, sizeof line, "  (end: %s for 0x%llx)\n", fi.fde ? "no unwind row or no readable stack" : "no unwind information",
+                     static_cast<unsigned long long>(fr.pc));
             out += line;
             break;
         }

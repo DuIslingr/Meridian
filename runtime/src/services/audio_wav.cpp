@@ -112,6 +112,7 @@ public:
     }
 
     uint32_t queued_frames() override { return inner_->queued_frames(); }
+    void drop_queued() override { inner_->drop_queued(); }      // the file keeps what was written
     bool has_device_clock() const override { return inner_->has_device_clock(); }
     bool lost() override { return inner_->lost(); }
     const char* name() const override { return name_.c_str(); }

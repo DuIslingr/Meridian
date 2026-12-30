@@ -67,6 +67,13 @@ public:
         return static_cast<uint32_t>(std::max(0.0, written_ - played_));
     }
 
+    void drop_queued() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        advance();
+        played_ = written_;
+        running_ = starved_ = false;      // an empty queue is meant now, no underrun
+    }
+
     bool has_device_clock() const override { return true; }
     const char* name() const override { return "paced"; }
 

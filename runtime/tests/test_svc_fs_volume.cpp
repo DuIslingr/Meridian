@@ -925,6 +925,33 @@ NXTEST(journal_torn_write_is_not_committed) {
     CHECK_EQ(read_all(seen, "/new"), std::string("2"));
 }
 
+// A handle left open over a commit writes to the committed file. What fails there says nothing about the next commit.
+NXTEST(journal_an_old_handle_does_not_hold_up_the_next_commit) {
+    TempDir t("oldhandle");
+    const std::string big(200000, 'b');
+    Volume v(t.root("s"), true, false, 0);
+    CHECK_EQ(v.create_file("/f", 0), 0u);
+    std::shared_ptr<VFile> old_handle;
+    REQUIRE(v.open_file("/f", kModeWrite | kModeAppend, &old_handle) == 0);
+    CHECK_EQ(old_handle->write(0, "first", 5), 0u);
+    CHECK_EQ(v.commit(), 0u);
+    CHECK(put(v, "/f", "second", false));
+    rlimit old{};
+    REQUIRE(getrlimit(RLIMIT_FSIZE, &old) == 0);
+    const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+    rlimit small = old;
+    small.rlim_cur = 100000;
+    REQUIRE(setrlimit(RLIMIT_FSIZE, &small) == 0);
+    const uint32_t r = old_handle->write(0, big.data(), big.size());
+    setrlimit(RLIMIT_FSIZE, &old);
+    std::signal(SIGXFSZ, handler);
+    CHECK(r != 0u);
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(read_all(v, "/f"), std::string("second"));
+    Volume seen(t.root("s"), true, true, 0);
+    CHECK_EQ(read_all(seen, "/f"), std::string("second"));
+}
+
 // The missing part of a file is made good by the file's open handle after a rename, or left out by a smaller size; a write to a deleted file
 // does nothing for the new one of its name.
 NXTEST(journal_torn_file_is_made_good) {

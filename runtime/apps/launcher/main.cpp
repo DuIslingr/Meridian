@@ -192,6 +192,7 @@ private:
     GameStatus game_;
     Settings cur_;                     // the settings the pages edit (whole file, including what no page shows)
     bool settings_broken_ = false;     // controls.ini exists but could not be read, or not all of it
+    bool settings_partial_ = false;    // it was read, without some of its lines
     std::wstring settings_error_;
     bool dirty_ = false;
     bool setup_running_ = false;
@@ -365,7 +366,7 @@ void App::load_game_dir(const std::wstring& dir) {
     std::string err;
     Settings s;
     const std::string path = narrow(controls_path(game_dir_));
-    load_settings(path, &s, &err);
+    settings_partial_ = load_settings(path, &s, &err) && !err.empty();
     cur_ = s;
     settings_broken_ = !err.empty();         // also when only some lines were left out: saving drops them
     settings_error_ = widen(err);
@@ -407,7 +408,8 @@ void App::refresh_status() {
     std::wstring text = game_.summary();
     status_color_ = game_.ready() && game_.setup_finished ? kGreen : (game_.ready() ? kAmber : kRed);
     if (settings_broken_) {
-        text = L"controls.ini could not be read, so the defaults are shown. Saving replaces it (a copy is kept as controls.ini.bak).";
+        text = settings_partial_ ? L"Some lines of controls.ini make no sense and were left out. Saving drops them (a copy is kept as controls.ini.bak)."
+                                 : L"controls.ini could not be read, so the defaults are shown. Saving replaces it (a copy is kept as controls.ini.bak).";
         status_color_ = kAmber;
     }
     SetWindowTextW(status_, text.c_str());
@@ -780,7 +782,7 @@ int App::run() {
     {
         std::string err;
         Settings s;
-        load_settings(narrow(controls_path(game_dir_)), &s, &err);
+        settings_partial_ = load_settings(narrow(controls_path(game_dir_)), &s, &err) && !err.empty();
         cur_ = s;
         settings_broken_ = !err.empty();         // also when only some lines were left out: saving drops them
         settings_error_ = widen(err);

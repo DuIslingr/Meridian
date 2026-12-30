@@ -349,7 +349,7 @@ NXTEST(the_cpu_decoder_takes_over_without_a_gap) {
         media::ffdec_fail_after_for_test(fail);
         std::vector<media::FfDecPicture> got;
         media::decode_clip_for_test(10, p, true, &got);
-        media::ffdec_fail_after_for_test(-1);
+        CHECK_EQ(media::ffdec_fail_after_for_test(-1), fail >= 0);
         CHECK_EQ(got.size(), cpu.size());
         size_t same = 0;
         for (size_t i = 0; i < got.size() && i < cpu.size(); ++i) same += got[i].nv12 == cpu[i].nv12;

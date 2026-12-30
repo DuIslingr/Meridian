@@ -440,7 +440,7 @@ NXTEST(a_signalled_thread_goes_before_a_late_one) {
             order.push_back(id);
             mutex_unlock(m);
         }));
-        sleep_ms(60);                            // queued before the next one
+        until_waiting(hs.size());                // queued before the next one
     };
     hs.push_back(guest_spawn(44, 0, [&] {
         mutex_lock(m);
@@ -450,7 +450,7 @@ NXTEST(a_signalled_thread_goes_before_a_late_one) {
         mutex_unlock(m);
     }));
     CHECK(wait_until([&] { return waiting.load() == 1; }));
-    sleep_ms(60);
+    until_waiting(1);
     std::atomic<nxrt::kernel::KThread*> holder{nullptr};
     const uint32_t hold = guest_spawn(44, 1, [&] {
         mutex_lock(m);

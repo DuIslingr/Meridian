@@ -88,6 +88,34 @@ NXTEST(without_a_device_the_stream_keeps_time) {
     CHECK_EQ(g_devices[0]->opened, 1);                 // not at every call
 }
 
+// A pause does not count as played: after one the frames written are queued like before it.
+NXTEST(time_with_nothing_queued_plays_nothing) {
+    Setup setup;
+    g_plugged = false;
+    OutputStream s(48000, 2, 4096, false);
+    const std::vector<int16_t> pcm(4096 * 2);
+    s.write(pcm.data(), 480);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK_EQ(s.queued_frames(), 0u);
+    s.write(pcm.data(), 4096);                         // 85 ms
+    CHECK(s.queued_frames() > 1000u);
+}
+
+NXTEST(what_is_queued_can_be_dropped) {
+    for (const char* kind : {"auto", "paced", "null"}) {
+        Setup setup;
+        nxrt::config_set("audio", "sink", kind);
+        OutputStream s(48000, 2, 48000, false);
+        const std::vector<int16_t> pcm(4096 * 2);
+        s.write(pcm.data(), 4096);
+        CHECK(s.queued_frames() > 1000u);
+        s.drop_queued();
+        CHECK_EQ(s.queued_frames(), 0u);
+        s.write(pcm.data(), 4096);
+        CHECK(s.queued_frames() > 1000u);
+    }
+}
+
 NXTEST(a_second_stream_has_a_device_of_its_own) {
     Setup setup;
     OutputStream a(48000, 2, 4096, true), b(32000, 2, 4096, false);

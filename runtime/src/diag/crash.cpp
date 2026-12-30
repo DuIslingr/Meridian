@@ -76,7 +76,7 @@ std::atomic<bool> g_overflow_reported{false};   // the vectored handler already 
 std::atomic<uint32_t> g_reports{0};
 
 uint32_t g_wait_ms = 30000;
-char g_note[1024] = {};                          // what ended the program, when somebody said so (an exception nobody caught)
+thread_local char t_note[1024] = {};             // what ended the program, when somebody said so on this thread (an exception nobody caught)
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((format(printf, 2, 3)))
@@ -140,8 +140,8 @@ bool write_file(const std::string& path, const std::string& text) {
     return ok && done == text.size();
 }
 
-// Builds the whole report text for an exception raised on thread `tid`.
-std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD tid, ::Ctx* own_ctx) {
+// Builds the whole report text for an exception raised on thread `tid`. `note`: that thread's t_note.
+std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD tid, ::Ctx* own_ctx, const char* note) {
     g_reports.fetch_add(1, std::memory_order_relaxed);
     std::string out;
     const uint64_t rip = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rec->ExceptionAddress));
@@ -178,7 +178,7 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
                 static_cast<unsigned long>(tid));
     }
     appendf(out, "  in %s\n", symbols_describe(rip).c_str());
-    if (g_note[0]) appendf(out, "  %s\n", g_note);
+    if (note[0]) appendf(out, "  %s\n", note);
 #ifndef _WIN32
     if (rec->ExceptionCode == kSignalCode && rec->NumberParameters >= 2) {
         const int sig = static_cast<int>(rec->ExceptionInformation[0]);
@@ -366,12 +366,16 @@ struct Reporter {
     Signal wake, told, done;                     // a report to write; file and log are written; the callback has returned as well
     std::atomic<bool> busy{false};
     std::atomic<bool> file_there{false};
+    enum : int { kNobody, kFull, kShort };
+    std::atomic<int> file_by{kNobody};           // who writes the file: never both reports at the same time
+    std::atomic<bool> settled{false};            // the thread that went down has its report, the full one or the short one
     bool runs = false;
     std::atomic<DWORD> tid{0};
     EXCEPTION_RECORD rec{};
     CONTEXT ctx{};
     DWORD who = 0;
     ::Ctx* gctx = nullptr;
+    char note[sizeof t_note] = {};
 };
 Reporter g_rep;
 char g_short_path[1024] = {};
@@ -379,7 +383,8 @@ char g_short_path[1024] = {};
 // Report file, log, stderr. The file first: a thread that went down inside the log keeps the log's lock.
 void emit(const std::string& text) {
     const std::string path = g_path_given ? g_path : default_report_path();
-    if (!path.empty() && write_file(path, text)) g_rep.file_there.store(true);
+    int by = Reporter::kNobody;
+    if (!path.empty() && (g_rep.file_by.compare_exchange_strong(by, Reporter::kFull) || !g_rep.runs) && write_file(path, text)) g_rep.file_there.store(true);
     for (size_t pos = 0; pos < text.size();) {
         size_t eol = text.find('\n', pos);
         if (eol == std::string::npos) eol = text.size();
@@ -394,7 +399,8 @@ void emit(const std::string& text) {
 }
 
 // Without the heap, the log and every lock: what the processor said, and where. The addresses are the program's own when `base` is taken off.
-void short_report(const EXCEPTION_RECORD& rec, const CONTEXT& cx, DWORD tid, const char* why) {
+// `alone`: the thread that writes the full one is gone, so its unfinished file may be replaced.
+void short_report(const EXCEPTION_RECORD& rec, const CONTEXT& cx, DWORD tid, const char* note, const char* why, bool alone = false) {
     static char b[4096];
     size_t n = 0;
     const auto put = [&](const char* fmt, auto... v) {
@@ -403,7 +409,7 @@ void short_report(const EXCEPTION_RECORD& rec, const CONTEXT& cx, DWORD tid, con
     };
     put("HOST EXCEPTION 0x%08lX at host address 0x%llx on thread (tid %lu)\n", static_cast<unsigned long>(rec.ExceptionCode),
         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rec.ExceptionAddress)), static_cast<unsigned long>(tid));
-    if (g_note[0]) put("  %s\n", static_cast<const char*>(g_note));
+    if (note[0]) put("  %s\n", note);
     put("  short report: %s\n", why);
     for (DWORD i = 0; i < rec.NumberParameters && i < 4; ++i) put("  parameter %u: 0x%llx\n", static_cast<unsigned>(i), static_cast<unsigned long long>(rec.ExceptionInformation[i]));
     put("  the function short_report is at 0x%llx\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&short_report)));
@@ -411,12 +417,14 @@ void short_report(const EXCEPTION_RECORD& rec, const CONTEXT& cx, DWORD tid, con
     const size_t nf = detail::capture_stack(&cx, frames, kMaxHostFrames);
     put("host call stack (innermost first):\n");
     for (size_t i = 0; i < nf; ++i) put("  0x%llx\n", static_cast<unsigned long long>(frames[i]));
+    int by = Reporter::kNobody;
+    const bool file = g_short_path[0] && (g_rep.file_by.compare_exchange_strong(by, Reporter::kShort) || by == Reporter::kShort || (alone && !g_rep.file_there.load()));
 #ifdef _WIN32
     const auto write_all = [&](HANDLE h) {
         DWORD done = 0;
         WriteFile(h, b, static_cast<DWORD>(n), &done, nullptr);
     };
-    if (g_short_path[0]) {
+    if (file) {
         const HANDLE h = CreateFileA(g_short_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             write_all(h);
@@ -432,7 +440,7 @@ void short_report(const EXCEPTION_RECORD& rec, const CONTEXT& cx, DWORD tid, con
             at += static_cast<size_t>(w);
         }
     };
-    if (g_short_path[0]) {
+    if (file) {
         const int fd = ::open(g_short_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd >= 0) {
             write_all(fd);
@@ -453,7 +461,7 @@ void reporter_loop() {
     g_rep.tid.store(GetCurrentThreadId());
     for (;;) {
         if (!g_rep.wake.wait(INFINITE)) continue;
-        const std::string text = build_report(&g_rep.rec, &g_rep.ctx, g_rep.who, g_rep.gctx);
+        const std::string text = build_report(&g_rep.rec, &g_rep.ctx, g_rep.who, g_rep.gctx, g_rep.note);
         emit(text);
         g_rep.told.post();
         if (g_on_report) g_on_report(text.c_str(), g_user);
@@ -465,29 +473,33 @@ void reporter_loop() {
 bool report(const EXCEPTION_RECORD& rec, const CONTEXT& cx) {
     const DWORD me = GetCurrentThreadId();
     if (!g_rep.runs) {
-        const std::string text = build_report(&rec, &cx, me, diag_thread_ctx());
+        const std::string text = build_report(&rec, &cx, me, diag_thread_ctx(), t_note);
         emit(text);
         if (g_on_report) g_on_report(text.c_str(), g_user);
         return true;
     }
     if (g_rep.tid.load() == me) {                // the writer itself went down: its table was what is broken
-        if (!g_rep.file_there.load()) short_report(g_rep.rec, g_rep.ctx, g_rep.who, "writing the full one failed");
+        if (!g_rep.file_there.load()) short_report(g_rep.rec, g_rep.ctx, g_rep.who, g_rep.note, "writing the full one failed", true);
         end_process();
     }
     for (DWORD waited = 0; g_rep.busy.exchange(true); waited += 10) {      // two threads at once: one report after the other
-        if (waited >= g_wait_ms) return false;
+        // The caller ends the program after this: not before the other thread has at least its short report, which it writes at its own limit.
+        if (waited >= g_wait_ms && (g_rep.settled.load() || waited - g_wait_ms >= g_wait_ms + 5000)) return false;
         Sleep(10);
     }
     g_rep.rec = rec;
     g_rep.ctx = cx;
     g_rep.who = me;
     g_rep.gctx = diag_thread_ctx();
+    std::memcpy(g_rep.note, t_note, sizeof g_rep.note);
     g_rep.file_there.store(false);
+    g_rep.file_by.store(Reporter::kNobody);
+    g_rep.settled.store(false);
     g_rep.wake.post();
-    if (!g_rep.told.wait(g_wait_ms)) {
-        if (!g_rep.file_there.load()) short_report(rec, cx, me, "writing the full one took too long");
-        return true;                             // the writer stays busy
-    }
+    const bool full = g_rep.told.wait(g_wait_ms);
+    if (!full && !g_rep.file_there.load()) short_report(rec, cx, me, t_note, "writing the full one took too long");
+    g_rep.settled.store(true);
+    if (!full) return true;                      // the writer stays busy
     g_rep.done.wait(INFINITE);                   // the callback may ask the player something
     g_rep.busy.store(false);
     return true;
@@ -502,7 +514,7 @@ LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_SEARCH;  // the vectored handler already wrote this report
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
     if (g_in_handler) {
-        short_report(*ep->ExceptionRecord, *ep->ContextRecord, GetCurrentThreadId(), "a second exception inside the crash handler");
+        short_report(*ep->ExceptionRecord, *ep->ContextRecord, GetCurrentThreadId(), t_note, "a second exception inside the crash handler");
         end_process();
     }
     g_in_handler = true;
@@ -520,12 +532,12 @@ std::terminate_handler g_prev_terminate = nullptr;
         try {
             std::rethrow_exception(e);
         } catch (const std::exception& x) {
-            std::snprintf(g_note, sizeof g_note, "a C++ exception nobody caught (%s): %s", typeid(x).name(), x.what());
+            std::snprintf(t_note, sizeof t_note, "a C++ exception nobody caught (%s): %s", typeid(x).name(), x.what());
         } catch (...) {
-            std::snprintf(g_note, sizeof g_note, "a C++ exception nobody caught, not a std::exception");
+            std::snprintf(t_note, sizeof t_note, "a C++ exception nobody caught, not a std::exception");
         }
-    } else if (!g_note[0]) {
-        std::snprintf(g_note, sizeof g_note, "std::terminate without an exception (a thread object destroyed while its thread runs, for example)");
+    } else if (!t_note[0]) {
+        std::snprintf(t_note, sizeof t_note, "std::terminate without an exception (a thread object destroyed while its thread runs, for example)");
     }
     std::abort();
 }
@@ -533,7 +545,7 @@ std::terminate_handler g_prev_terminate = nullptr;
 #ifdef _WIN32
 // Windows ends the program for these without telling the exception filter.
 void raise_note(const char* what) {
-    if (!g_note[0]) std::snprintf(g_note, sizeof g_note, "%s", what);
+    if (!t_note[0]) std::snprintf(t_note, sizeof t_note, "%s", what);
     RaiseException(kSignalCode, EXCEPTION_NONCONTINUABLE, 0, nullptr);
 }
 void __cdecl on_abort(int) { raise_note("abort()"); }
@@ -657,7 +669,7 @@ void crash_uninstall() {
 std::string crash_build_report(void* exception_pointers) {
     auto* ep = static_cast<EXCEPTION_POINTERS*>(exception_pointers);
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return "HOST EXCEPTION: no exception information\n";
-    return build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId(), diag_thread_ctx());
+    return build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId(), diag_thread_ctx(), t_note);
 }
 
 std::string crash_report_path() { return g_path_given ? g_path : default_report_path(); }

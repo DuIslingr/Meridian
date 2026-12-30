@@ -123,6 +123,11 @@ public:
         }
         m_ = std::move(m);
     }
+    // A commit took them all. A file that is still open for writing has its own state from now on: what fails there is not in the next commit.
+    void committed() {
+        std::lock_guard<std::mutex> lk(mu_);
+        m_.clear();
+    }
     // The first file with a part missing: its name and what to tell the game. 0: none.
     uint32_t first(std::string* path) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1425,6 +1430,7 @@ uint32_t Volume::Impl::apply() {
         return rc::kGenericFailure;
     }
     s.tomb.clear();
+    s.files.committed();
     stdfs::remove_all(s.work, ec);
     stdfs::create_directories(s.work, ec);
     NXLOG_D("fs", "commit %s: %d changes", to_u8(s.root).c_str(), s.changes);

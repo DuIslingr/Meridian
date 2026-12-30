@@ -480,6 +480,9 @@ NXTEST(terminate_handler_gets_a_backtrace) {
     std::string bt = nxrt::eh::guest_backtrace(&c);
     CHECK(bt.find("#0 0x") != std::string::npos);
     CHECK(bt.find("function 0x") != std::string::npos);     // names the FDE start when no symbol is known
+    c.x[31] = 0x10;                                          // a report about a broken stack must not read it
+    bt = nxrt::eh::guest_backtrace(&c);
+    CHECK(bt.find("no readable stack") != std::string::npos);
     nxrt::eh::set_terminate_handler(nullptr);
 }
 

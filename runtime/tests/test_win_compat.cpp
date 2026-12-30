@@ -231,6 +231,35 @@ NXTEST(a_section_larger_than_its_file) {
     std::filesystem::remove(p);
 }
 
+// A copy onto itself, by its name or by a link, is refused and leaves the file as it was.
+NXTEST(a_file_copied_onto_itself_stays) {
+    const std::filesystem::path p = std::filesystem::temp_directory_path() / ("nxrt_copy_" + std::to_string(GetCurrentProcessId())), l = p.string() + "_link";
+    { std::ofstream(p) << "content"; }
+    std::filesystem::create_hard_link(p, l);
+    CHECK(!CopyFileA(p.string().c_str(), p.string().c_str(), FALSE));
+    CHECK_EQ(GetLastError(), static_cast<DWORD>(ERROR_SHARING_VIOLATION));
+    CHECK(!CopyFileA(p.string().c_str(), l.string().c_str(), FALSE));
+    CHECK_EQ(std::filesystem::file_size(p), uintmax_t{7});
+    std::filesystem::remove(l);
+    { std::ofstream(l) << "something longer"; }
+    CHECK(CopyFileA(p.string().c_str(), l.string().c_str(), FALSE));
+    CHECK_EQ(std::filesystem::file_size(l), uintmax_t{7});
+    std::filesystem::remove(p);
+    std::filesystem::remove(l);
+}
+
+NXTEST(too_many_vectored_handlers_are_refused) {
+    std::vector<PVOID> h;
+    while (h.size() < 100)
+        if (PVOID const p = AddVectoredExceptionHandler(0, count_a)) h.push_back(p);
+        else break;
+    CHECK(h.size() >= 16 && h.size() < 100);
+    g_a = 0;
+    RaiseException(kCode, 0, 0, nullptr);
+    CHECK_EQ(static_cast<size_t>(g_a), h.size());            // every one that was taken is asked
+    for (PVOID p : h) CHECK(RemoveVectoredExceptionHandler(p));
+}
+
 // Removing one handler leaves the tokens of the others good.
 NXTEST(vectored_handlers_are_removed_by_their_own_token) {
     g_a = g_b = g_c = 0;

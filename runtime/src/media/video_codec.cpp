@@ -537,6 +537,13 @@ std::vector<uint64_t> take_reached(uint32_t dec, uint64_t /*done*/) {
     return out;
 }
 
+// The picture's size as the console's library tells it: two 16-bit numbers, both even.
+bool picture_fits(const Decoder& d, uint64_t w, uint64_t h) {
+    if (w && h && w <= 0xfffe && h <= 0xfffe) return true;
+    note_error("decoder %u: a picture of %llux%llu is left out", d.id, static_cast<unsigned long long>(w), static_cast<unsigned long long>(h));
+    return false;
+}
+
 // ---- picture conversion -----------------------------------------------------------------------------------------------------------
 #if NXRT_HAVE_LIBVPX
 Picture to_nv12(const vpx_image_t* img, int64_t pts) {
@@ -889,6 +896,7 @@ void decode_packet(Decoder& d, const uint8_t* data, size_t size, int64_t pts, st
             std::vector<NvDecPicture> pics;
             if (nvdec_decode(d.nv, data, size, pts, &pics)) {
                 for (NvDecPicture& q : pics) {
+                    if (!picture_fits(d, static_cast<uint64_t>(std::max(0, static_cast<int>(q.w))), static_cast<uint64_t>(std::max(0, static_cast<int>(q.h))))) continue;
                     Picture pic;
                     pic.w = static_cast<uint16_t>(q.w);
                     pic.h = static_cast<uint16_t>(q.h);
@@ -909,6 +917,10 @@ void decode_packet(Decoder& d, const uint8_t* data, size_t size, int64_t pts, st
             for (;;) {
                 Dav1dPicture pic{};
                 if (dav1d_get_picture(d.av1, &pic) < 0) break;
+                if (!picture_fits(d, static_cast<uint64_t>(std::max(0, pic.p.w)), static_cast<uint64_t>(std::max(0, pic.p.h)))) {
+                    dav1d_picture_unref(&pic);
+                    continue;
+                }
                 if (pic.p.layout == DAV1D_PIXEL_LAYOUT_I420) {
                     Picture p;
                     p.w = static_cast<uint16_t>((pic.p.w + 1) & ~1u);
@@ -969,6 +981,7 @@ void decode_packet(Decoder& d, const uint8_t* data, size_t size, int64_t pts, st
             note_error("decoder %u: picture format 0x%x not handled (4:2:0 only)", d.id, img->fmt);
             continue;
         }
+        if (!picture_fits(d, img->d_w, img->d_h)) continue;
         Picture p = to_nv12(img, pts);
         if (d.pictures++ == 0) NXLOG_I("vcodec", "decoder %u: first picture %ux%u (VP%d, %d threads)", d.id, img->d_w, img->d_h, d.codec, g_threads);
         out.push_back(std::move(p));

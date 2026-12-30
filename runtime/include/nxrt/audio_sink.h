@@ -5,11 +5,13 @@
 // Options (all under [audio], see docs/CONFIG.md): wav_dump (tee every frame into a WAV file), volume (process-wide master volume)
 // and device (which output endpoint the XAudio2 sink plays on).
 #pragma once
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -38,6 +40,8 @@ public:
     virtual uint32_t write(const int16_t* pcm, uint32_t frames) = 0;
     // Frames queued but not yet played.
     virtual uint32_t queued_frames() = 0;
+    // Throws away what is queued and not yet played; the next frames are played from there on.
+    virtual void drop_queued() {}
     // True when queued_frames() follows a real (or simulated) device clock that drains at the sample rate. The audio renderer then
     // paces itself by the queue level (it keeps about 40 ms queued) instead of by the host clock, so a device that runs a little fast
     // or slow never overflows or starves the queue. The null sink has no clock.
@@ -53,16 +57,27 @@ public:
 // The null sink: accepts everything, plays nothing, reports an empty queue. Counts frames for tests.
 class NullSink : public AudioSink {
 public:
-    bool open(uint32_t sr, uint32_t ch) override { rate = sr; channels = ch; started = std::chrono::steady_clock::now(); return true; }
+    bool open(uint32_t sr, uint32_t ch) override { rate = sr; channels = ch; drop_queued(); return true; }
     void close() override;   // logs the stats line (src/services/audio_sink.cpp)
-    uint32_t write(const int16_t*, uint32_t frames) override { total_frames += frames; return frames; }
+    uint32_t write(const int16_t*, uint32_t frames) override {
+        const std::lock_guard<std::mutex> lk(mu_);
+        advance();
+        total_frames += frames;
+        queued_ += frames;
+        return frames;
+    }
     // "How much is still to be played": the null sink has no device, so playback is simulated against the wall clock.
     // Returning 0 made the game's audio thread see endless room and write in a tight loop (write_stream was 24% of the
-    // process's CPU in the 2026-11-25 profile).
+    // process's CPU in the 2026-11-25 profile). Time with nothing queued plays nothing.
     uint32_t queued_frames() override {
-        if (!rate) return 0;
-        const double played = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() * rate;
-        return played >= static_cast<double>(total_frames) ? 0u : static_cast<uint32_t>(static_cast<double>(total_frames) - played);
+        const std::lock_guard<std::mutex> lk(mu_);
+        advance();
+        return static_cast<uint32_t>(queued_);
+    }
+    void drop_queued() override {
+        const std::lock_guard<std::mutex> lk(mu_);
+        queued_ = 0.0;
+        last_ = std::chrono::steady_clock::now();
     }
     const char* name() const override { return "null"; }
     SinkStats stats() override {
@@ -73,8 +88,17 @@ public:
         return s;
     }
     uint32_t rate = 0, channels = 0;
-    std::chrono::steady_clock::time_point started{};
     uint64_t total_frames = 0;
+
+private:
+    void advance() {
+        const auto now = std::chrono::steady_clock::now();
+        queued_ = rate ? std::max(0.0, queued_ - std::chrono::duration<double>(now - last_).count() * rate) : 0.0;
+        last_ = now;
+    }
+    std::mutex mu_;
+    double queued_ = 0.0;
+    std::chrono::steady_clock::time_point last_{};
 };
 
 void set_sink(std::shared_ptr<AudioSink> s);          // replaces the active sink (closing the old one)

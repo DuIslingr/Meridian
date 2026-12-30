@@ -125,8 +125,8 @@ const Buffer* bad_buffer(const Request& req) {
     return nullptr;
 }
 
-uint32_t refuse_buffer(const std::shared_ptr<Service>& svc, const Request& req, const Buffer& b) {
-    NXLOG_E("ipc", "%s command %u refused: its buffer 0x%llx (%llu bytes) is not mapped", svc ? svc->name().c_str() : "?", req.cmd,
+uint32_t refuse_buffer(const std::string& name, const Request& req, const Buffer& b) {
+    NXLOG_E("ipc", "%s command %u refused: its buffer 0x%llx (%llu bytes) is not mapped", name.c_str(), req.cmd,
             static_cast<unsigned long long>(b.addr), static_cast<unsigned long long>(b.size));
     return kernel::kInvalidCurrentMemory;
 }
@@ -514,7 +514,7 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
         req.in = m.raw.data();
         req.in_size = m.raw.size();
         fill_request_buffers(m, req);
-        if (const Buffer* b = bad_buffer(req)) return refuse_buffer(s->svc, req, *b);
+        if (const Buffer* b = bad_buffer(req)) return refuse_buffer(s->svc ? s->svc->name() : "?", req, *b);
         for (uint32_t h : m.move) {
             auto ks = kernel::handle_as<KSession>(h);
             req.in_services.push_back(ks ? ks->svc : nullptr);
@@ -579,12 +579,12 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
         fill_request_buffers(m, req);
         req.cmd = rd32(m.raw, kHeaderBytes + 8);
         if (const Buffer* b = bad_buffer(req)) {
-            std::shared_ptr<Service> to;
+            std::string name = s->svc ? s->svc->name() : "?";      // not the object: a second reference would hide its close
             {
                 std::lock_guard<std::recursive_mutex> lk(mu());
-                if (const auto it = dom->objects.find(target); it != dom->objects.end()) to = it->second;
+                if (const auto it = dom->objects.find(target); it != dom->objects.end() && it->second) name = it->second->name();
             }
-            return refuse_buffer(to ? to : s->svc, req, *b);
+            return refuse_buffer(name, req, *b);
         }
         {
             std::lock_guard<std::recursive_mutex> lk(mu());
@@ -634,7 +634,7 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
     req.in = m.raw.data() + kHeaderBytes;
     req.in_size = m.raw.size() - kHeaderBytes;
     fill_request_buffers(m, req);
-    if (const Buffer* b = bad_buffer(req)) return refuse_buffer(s->svc, req, *b);
+    if (const Buffer* b = bad_buffer(req)) return refuse_buffer(s->svc ? s->svc->name() : "?", req, *b);
     for (uint32_t h : m.move) {
         auto ks = kernel::handle_as<KSession>(h);
         req.in_services.push_back(ks ? ks->svc : nullptr);

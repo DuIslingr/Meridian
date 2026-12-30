@@ -27,6 +27,7 @@ public:
     uint32_t write(const int16_t* pcm, uint32_t frames);      // frames taken; interleaved, `channels` each
     uint32_t write(const float* pcm, uint32_t frames);
     uint32_t queued_frames();
+    void drop_queued();                                       // what is not played yet is not played at all
     uint32_t free_frames();                                   // capacity less what is queued; more for a while after the sound ran dry
     void set_gain(float gain, uint32_t fade_frames);          // reached after so many written frames
     uint32_t channels() const { return channels_; }

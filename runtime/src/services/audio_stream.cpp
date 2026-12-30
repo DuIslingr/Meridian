@@ -65,7 +65,6 @@ AudioSink& OutputStream::device_locked() {
     }
     if (!clock_on_) {
         clock_on_ = true;
-        clock_.total_frames = 0;
         clock_.open(rate_, 2);
     }
     return clock_;
@@ -107,6 +106,11 @@ uint32_t OutputStream::write(const float* pcm, uint32_t frames) { return write_a
 uint32_t OutputStream::queued_frames() {
     std::lock_guard lk(mu_);
     return device_locked().queued_frames();
+}
+
+void OutputStream::drop_queued() {
+    std::lock_guard lk(mu_);
+    device_locked().drop_queued();              // also the shared sink's: it was opened for this stream alone
 }
 
 // A game fills the 40 ms or so it asked for, and a frame that takes longer is a click. After one the stream has room for 20 ms more, 40 at most,
@@ -242,7 +246,10 @@ void set_state(Ctx* c, int state) {
 }
 void start_stream(Ctx* c) { set_state(c, 2); }
 void stop_stream(Ctx* c) { set_state(c, 1); }
-void purge_stream(Ctx* c) { c->x[0] = 0; }
+void purge_stream(Ctx* c) {
+    if (const auto s = of(c->x[0])) s->out->drop_queued();
+    c->x[0] = 0;
+}
 void stream_state(Ctx* c) {
     const auto s = of(c->x[0]);
     c->x[0] = s ? static_cast<uint64_t>(s->state.load()) : 0;

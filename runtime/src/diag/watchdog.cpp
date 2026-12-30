@@ -281,6 +281,8 @@ struct Control {
     bool stop = false;
     std::thread th;
     // Parameters, written by watchdog_start before the thread is created.
+    Clock::time_point started;          // what the first look compares with; taken before the thread runs, which may be late
+    uint64_t frames0 = 0, progress0 = 0;
     double threshold_s = 0;
     double start_s = 0;        // the same until the first frame: a game loads before it shows anything
     uint32_t poll_ms = 250;
@@ -304,11 +306,10 @@ bool stopped_within(Control* c, double seconds) {
 
 void run_loop(Control* c) {
     log_set_thread_name("watchdog");
-    Clock::time_point last_change = Clock::now();  // idle time counts from the start, then from the last tick
-    uint64_t last_seen = g_frames.load(std::memory_order_relaxed);
-    uint64_t last_progress = g_progress.load(std::memory_order_relaxed);
-    bool fired = false, moved = false;
-    Clock::time_point last_look = last_change, last_flush = last_change;
+    Clock::time_point last_change = c->started;    // idle time counts from the start, then from the last tick
+    uint64_t last_seen = c->frames0, last_progress = c->progress0;
+    bool fired = false, moved = false;             // moved: there was a frame
+    Clock::time_point last_look = Clock::now(), last_flush = last_look;
     for (;;) {
         {
             std::unique_lock<std::mutex> lk(c->m);
@@ -327,10 +328,10 @@ void run_loop(Control* c) {
         const uint64_t frames = g_frames.load(std::memory_order_relaxed);
         const uint64_t progress = g_progress.load(std::memory_order_relaxed);
         if (frames != last_seen || progress != last_progress) {
+            if (frames != last_seen) moved = true;      // work before the first frame leaves the start its longer time
             last_seen = frames;
             last_progress = progress;
             last_change = now;
-            moved = true;
             fired = false;  // a tick (or a progress heartbeat) re-arms the watchdog
         }
         // <exe dir>\dump_threads (whichever process sees it first) or <exe dir>\dump_threads.<pid> (this process only)
@@ -394,6 +395,9 @@ void watchdog_start(const WatchdogOptions& opt) {
         std::lock_guard<std::mutex> lk(c.m);
         c.stop = false;
     }
+    c.started = Clock::now();
+    c.frames0 = g_frames.load(std::memory_order_relaxed);
+    c.progress0 = g_progress.load(std::memory_order_relaxed);
     c.th = std::thread(run_loop, &c);
     g_running.store(true);
     NXLOG_I("watchdog", "started: threshold %.1f s, poll %u ms, report file %s", secs, c.poll_ms,
