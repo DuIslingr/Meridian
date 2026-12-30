@@ -10,6 +10,8 @@ import tempfile
 RESOURCES = {
     'fill.comp': 'sb[c0+0xc4]=s1b0',
     'counts.comp': 'sb[c0+0xc4]=s1b0',
+    'add_by_address.comp': 'cb3=s0b4 sb[c3+0x4]=s1b0 sb[c3+0x6]=s1b1',
+    'image_by_handle.frag': 'cb3=s0b22 imgTexture2D[c3:8]=s3b0',
     'add.comp': 'sb[c0+0xc4]=s1b0 sb[c0+0xc8]=s1b1',
     'image_load.frag': 'imgTexture2D[c2:72]=s3b0',
     'store.vert': 'sb[c0+0x44]=s1b0',

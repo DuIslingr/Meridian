@@ -942,6 +942,8 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
                         else
                             pl.ssbo_mask[d.nvn_stage] = 0xFFFFu;
                     }
+                } else if (src == NvnSource::AddressInUniform && d.nvn_stage >= 0 && d.nvn_stage < 6 && db.nvn.index >= 0 && db.nvn.index < 16) {
+                    pl.ubo_mask[d.nvn_stage] |= static_cast<uint16_t>(1u << db.nvn.index);
                 }
             }
             if (db.nvn.source == NvnSource::HandleInUniform) {
@@ -988,7 +990,7 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
         for (const BindingDesc& d : pl.bindings) {
             if (d.set == 0) continue;
             const NvnSource src = d.shader->refl.bindings[d.index].nvn.source;
-            if (src == NvnSource::HandleInUniform || src == NvnSource::UniformBlock || src == NvnSource::UniformAsStorage ||
+            if (src == NvnSource::HandleInUniform || src == NvnSource::AddressInUniform || src == NvnSource::UniformBlock || src == NvnSource::UniformAsStorage ||
                 src == NvnSource::PushConstants)
                 ubo_only = false;
         }

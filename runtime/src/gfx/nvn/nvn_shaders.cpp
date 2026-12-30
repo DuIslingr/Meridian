@@ -326,7 +326,7 @@ void set_texture_handle(NvnMeaning& m, bool image, int bank, int word) {
             m.source = image ? NvnSource::ImageBinding : NvnSource::SamplerBinding;
             m.index = image ? (word - 72) / 2 : bound_handle_slot(word);
         }
-    } else if (m.bank >= 3 && !image) {
+    } else if (m.bank >= 3) {
         m.source = NvnSource::HandleInUniform;
         m.index = m.bank - 3;
     }
@@ -824,10 +824,15 @@ bool apply_harness(ShaderReflection& refl, const std::vector<HarnessResource>& r
         }
         switch (r.kind) {
         case HarnessResource::Storage:
-            if (b->type != DescriptorType::StorageBuffer || r.bank != 0) {
+            if (b->type != DescriptorType::StorageBuffer || (r.bank != 0 && (r.bank < 3 || r.bank >= 18))) {
                 ok = false;
                 if (why) *why = "s" + std::to_string(r.set) + "b" + std::to_string(r.binding) +
                                 " is recorded as a storage buffer but the SPIR-V does not have one there";
+                break;
+            }
+            if (r.bank) {
+                b->nvn.source = NvnSource::AddressInUniform;
+                b->nvn.bank = r.bank, b->nvn.index = r.bank - 3, b->nvn.word = r.word, b->nvn.c0_offset = -1;
                 break;
             }
             set_c0_offset(b->nvn, refl.stage, r.word * 4);  // the harness prints 32-bit words
@@ -866,7 +871,9 @@ std::string describe_like_harness(const ShaderReflection& refl) {
                 std::snprintf(tmp, sizeof tmp, "cb%d=s%ub%u", m.bank, set, binding);
             break;
         case DescriptorType::StorageBuffer:
-            if (m.c0_offset >= 0)
+            if (m.source == NvnSource::AddressInUniform)
+                std::snprintf(tmp, sizeof tmp, "sb[c%d+0x%x]=s%ub%u", m.bank, m.word, set, binding);
+            else if (m.c0_offset >= 0)
                 std::snprintf(tmp, sizeof tmp, "sb[c0+0x%x]=s%ub%u", m.c0_offset / 4, set, binding);
             else
                 std::snprintf(tmp, sizeof tmp, "sb[?]=s%ub%u", set, binding);
@@ -1087,6 +1094,7 @@ const char* source_name(NvnSource s) {
     case NvnSource::SamplerBinding: return "sampler binding";
     case NvnSource::ImageBinding: return "image binding";
     case NvnSource::HandleInUniform: return "handle in uniform block";
+    case NvnSource::AddressInUniform: return "storage buffer (address in uniform block)";
     case NvnSource::PushConstants: return "push constants";
     case NvnSource::TexturePoolArray: return "texture pool array";
     case NvnSource::SamplerPoolArray: return "sampler pool array";

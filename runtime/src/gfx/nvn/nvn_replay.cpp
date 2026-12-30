@@ -3127,6 +3127,34 @@ int storage_slot_for(int nvn_stage, int c0_offset) {
     return (c0_offset - base) / 0x10;
 }
 
+// What a storage buffer binding shows: the slot of nvnCommandBufferBindStorageBuffer, or for an address the game keeps in a uniform block
+// everything from there to the end of its pool, since nothing says how much the shader uses. Newer games hold their buffers that way (Lichii
+// 5f4d19d2a4 and the forks it names). What a shader writes counts as written over the whole range and goes back over the CPU's bytes there, so
+// a written one stops after [nvn] uniform_address_write_mb.
+bool storage_bind_of(const BindingDesc& d, GState::Bind& out) {
+    const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+    if (b.nvn.source == NvnSource::StorageBuffer) {
+        const int slot = b.nvn.index >= 0 ? b.nvn.index : storage_slot_for(d.nvn_stage, b.nvn.c0_offset);   // NVN2 compute: index from the c[0] table
+        if (slot < 0 || slot >= 16) return false;
+        out = S.ssbo[d.nvn_stage][slot];
+        return out.addr && out.size;      // size 0 is an empty binding
+    }
+    if (b.nvn.source != NvnSource::AddressInUniform) return false;
+    const uint64_t at = read_handle_word(d.nvn_stage, b.nvn.bank, b.nvn.word) | static_cast<uint64_t>(read_handle_word(d.nvn_stage, b.nvn.bank, b.nvn.word + 1)) << 32;
+    const PoolHit hit = at ? pool_lookup(at) : PoolHit{};
+    if (!hit.pool) return false;
+    static const uint64_t write_max = static_cast<uint64_t>(std::max<int64_t>(1, nxrt::config_get_int("nvn", "uniform_address_write_mb", 4))) << 20;
+    uint64_t most = std::min<uint64_t>(device().properties().limits.maxStorageBufferRange & ~15ull, 64ull << 20);
+    if (b.written) most = std::min(most, write_max);
+    out.addr = at;
+    out.size = std::min<uint64_t>(hit.pool->size - hit.offset, most);
+    if (static bool told = false; !told) {
+        told = true;
+        NXLOG_I(kTag, "a shader takes a storage buffer's address from a uniform block (first: %s, c[%d] word %d)", d.shader->hash.c_str(), b.nvn.bank, b.nvn.word);
+    }
+    return out.size != 0;
+}
+
 // ---- compute shadows: storage and texel buffers of a dispatch in device-local memory ---------------------------------------------
 // Pools are the game's own memory imported into Vulkan, so a shader reaches storage buffers and texel buffers over PCIe. Compute shaders
 // that work on such buffers (the exposure histogram's atomics, the 4 MiB simulation buffers) took 9 ms each on an RTX 3080. [nvn]
@@ -3737,11 +3765,11 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     }
                     break;
                 }
-                case NvnSource::StorageBuffer: {
-                    const int slot = b.nvn.index >= 0 ? b.nvn.index : storage_slot_for(d.nvn_stage, b.nvn.c0_offset);   // NVN2 compute: index from the c[0] table
-                    // Size 0 is an empty binding: keep the dummy buffer.
-                    if (slot >= 0 && slot < 16 && S.ssbo[d.nvn_stage][slot].addr && S.ssbo[d.nvn_stage][slot].size > 0) {
-                        const GState::Bind& bind = S.ssbo[d.nvn_stage][slot];
+                case NvnSource::StorageBuffer:
+                case NvnSource::AddressInUniform: {
+                    if (GState::Bind bind; storage_bind_of(d, bind)) {       // else the dummy buffer
+                        // a dispatch counts as writing every buffer it was given; of a range as long as the pool only what it does write
+                        const bool may_be_read_only = d.nvn_stage != kCompute || b.nvn.source == NvnSource::AddressInUniform;
                         BufRef br;
                         if (mirror_capture_on()) {   // [nvn] mirror_capture: reads and writes go through the pool's copy
                             static const bool ro_cap = nxrt::config_get_bool("nvn", "gfx_ssbo_readonly", true);
@@ -3754,7 +3782,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             // them, so the effects missed their CPU updates every few frames (the waterfall mist blinking at render_scale 3,
                             // where the GPU runs long enough to overlap). The write-back went from ~65 to ~1 MB per second.
                             static const bool gfx_wb = nxrt::config_get_bool("nvn", "mirror_gfx_storage_writeback", true);
-                            const bool gpu_written = !(ro_cap && d.nvn_stage != kCompute && !b.written);
+                            const bool gpu_written = !(ro_cap && may_be_read_only && !b.written);
                             // A blended shape ([nvn] shape_vs) does go back. XC3 blends a face while it changes and then never again, and
                             // often before the first draw of it: its pages also hold other meshes, and when the CPU wrote one of those
                             // the capture put the pool's bytes, the neutral face, back over parts of the eyes until the model was made again.
@@ -3790,7 +3818,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         // applies an atomic to the buffer (reflection: DescriptorBinding::written) leaves the pages valid -
                         // no GPU write is recorded, the device copies of the pool stay usable and the next draw need not bind again.
                         static const bool ssbo_ro = nxrt::config_get_bool("nvn", "gfx_ssbo_readonly", true);
-                        const bool read_only_gfx = ssbo_ro && d.nvn_stage != kCompute && !b.written;
+                        const bool read_only_gfx = ssbo_ro && may_be_read_only && !b.written;
                         static bool ro_logged = false;   // one line, so a run says whether the reflection flag reaches here
                         if (read_only_gfx && !ro_logged) {
                             ro_logged = true;
@@ -5556,13 +5584,10 @@ bool vertex_store_barrier_on() {
     return on;
 }
 bool storage_range_of(const BindingDesc& d, uint64_t* lo, uint64_t* hi) {
-    const DescriptorBinding& b = d.shader->refl.bindings[d.index];
-    if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || b.nvn.source != NvnSource::StorageBuffer) return false;
-    const int slot = b.nvn.index >= 0 ? b.nvn.index : storage_slot_for(d.nvn_stage, b.nvn.c0_offset);
-    if (slot < 0 || slot >= 16) return false;
-    const GState::Bind& bind = S.ssbo[d.nvn_stage][slot];
+    GState::Bind bind;
+    if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || !storage_bind_of(d, bind)) return false;
     *lo = bind.addr, *hi = bind.addr + bind.size;
-    return bind.addr != 0 && bind.size != 0;
+    return true;
 }
 bool ranges_meet(const std::vector<std::pair<uint64_t, uint64_t>>& l, uint64_t lo, uint64_t hi) {
     for (const auto& r : l) if (r.first < hi && lo < r.second) return true;

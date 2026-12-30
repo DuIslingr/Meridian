@@ -121,6 +121,7 @@ enum class NvnSource : uint8_t {
     PushConstants,    // c[24 + n] (NVN2 graphics): the data of nvnCommandBufferPushGraphicsConstants slot n = `index`
     TexturePoolArray, // the texture pool as an array indexed by texture id: a handle the translator could not pin to one binding
     SamplerPoolArray, // the sampler pool as an array indexed by sampler id (handle >> 20)
+    AddressInUniform, // storage buffer whose address the game wrote into uniform block `index` (c[bank]), at byte word * 4: no size is known
 };
 
 struct NvnMeaning {

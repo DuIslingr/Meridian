@@ -25,3 +25,42 @@ NXTEST(a_cleared_counter_starts_again) {
     REQUIRE(k.init());
     counts_after_a_clear(k);
 }
+
+// Games keep the addresses of their buffers in uniform blocks of their own. The shader names the word of the block, no binding.
+NXTEST(buffers_by_an_address_in_a_uniform_block) {
+    if (!synth("add_by_address.comp")) { nxtest::skip("a shader cache of this machine is configured"); return; }
+    Compute k;
+    REQUIRE(k.init());
+    auto by_address = k.app.make_program({synth("add_by_address.comp")});
+    REQUIRE(by_address != nullptr);
+    auto& api = k.app.api;
+    const App::Buf in = k.words(256, 1000), out = k.words(256), behind = k.words(1024, 7000), later = k.words(256);
+    struct Block { uint32_t plus[4]; uint64_t out, in, pad[28]; };
+    const auto block = [&](uint32_t plus, uint64_t to, uint64_t from) {
+        const App::Buf u = k.app.make_buffer(256);
+        Block b{};
+        b.plus[0] = plus, b.out = to, b.in = from;
+        std::memcpy(u.ptr, &b, sizeof b);
+        return u;
+    };
+    k.begin();
+    api.nvnCommandBufferBindProgram(k.c, by_address.get(), NVN_SHADER_STAGE_COMPUTE_BIT);
+    const App::Buf first = block(5, out.address, in.address), second = block(100, later.address, out.address + 4), none = block(9, 0, in.address);
+    api.nvnCommandBufferBindUniformBuffer(k.c, NVN_SHADER_STAGE_COMPUTE, 0, first.address, 256);
+    api.nvnCommandBufferDispatchCompute(k.c, 4, 1, 1);
+    api.nvnCommandBufferBarrier(k.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT);
+    api.nvnCommandBufferBindUniformBuffer(k.c, NVN_SHADER_STAGE_COMPUTE, 0, second.address, 256);      // only the block changes: other buffers
+    api.nvnCommandBufferDispatchCompute(k.c, 3, 1, 1);
+    api.nvnCommandBufferBindUniformBuffer(k.c, NVN_SHADER_STAGE_COMPUTE, 0, none.address, 256);        // no target: nothing is written
+    api.nvnCommandBufferDispatchCompute(k.c, 4, 1, 1);
+    k.run();
+    CHECK_EQ(Compute::get(out, 0), 1005u);
+    CHECK_EQ(Compute::get(out, 255), 1260u);
+    CHECK_EQ(Compute::get(later, 0), 1106u);
+    CHECK_EQ(Compute::get(later, 191), 1297u);
+    CHECK_EQ(Compute::get(later, 192), 192u);
+    size_t changed = 0;
+    for (uint32_t i = 0; i < 1024; ++i) changed += Compute::get(behind, i) != 7000 + i;      // what lies in the pool behind the target stays
+    CHECK_EQ(changed, size_t{0});
+    CHECK_EQ(k.app.validation().errors, 0ull);
+}

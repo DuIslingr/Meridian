@@ -754,6 +754,36 @@ NXTEST(reading_a_storage_image_is_no_write) {
     s.check_valid();
 }
 
+// The handle of the image a shader writes stands in a uniform block of the game's, no nvnCommandBufferBindImage.
+NXTEST(an_image_by_a_handle_in_a_uniform_block) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "image_by_handle.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    std::unique_ptr<Tex> img[2];
+    for (int i = 0; i < 2; ++i) {
+        img[i] = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH, NVN_TEXTURE_FLAGS_IMAGE, 1, false);
+        api.nvnTexturePoolRegisterImage(s.app.tex_pool.get(), 300 + i, img[i]->obj.get(), nullptr);
+    }
+    s.begin();
+    api.nvnCommandBufferBindProgram(s.c, s.prog.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    for (int i = 0; i < 2; ++i) {                 // green into the first, red into the second: only the block changes between the draws
+        struct { float color[4]; uint64_t pad[2], image, rest[27]; } block{};
+        block.color[i ? 0 : 1] = 1, block.color[3] = 1;
+        block.image = api.nvnDeviceGetImageHandle(s.app.device.get(), 300 + i);
+        const App::Buf u = s.app.make_buffer(256);
+        std::memcpy(u.ptr, &block, sizeof block);
+        api.nvnCommandBufferBindUniformBuffer(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, u.address, 256);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    }
+    CHECK_EQ(count_other(s.read(img[0]->obj.get()), 0xff00ff00u), size_t{0});
+    s.begin();
+    CHECK_EQ(count_other(s.read(img[1]->obj.get()), 0xff0000ffu), size_t{0});
+    s.check_valid();
+}
+
 // An image is drawn in its own format and sampled through the others it may be viewed in: every such view is in the list the image was made with.
 NXTEST(views_of_other_formats_are_in_the_list) {
     NEED_SYNTH();

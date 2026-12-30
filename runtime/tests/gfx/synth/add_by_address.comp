@@ -1,0 +1,8 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// add.comp with the addresses of both buffers in uniform block 0: at byte 16 the target's, at 24 the source's.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 4) uniform cp_c3_t { uvec4 value; } cp_c3;
+layout(std430, set = 1, binding = 0) buffer cp_s0_t { uint data[]; } cp_s0;
+layout(std430, set = 1, binding = 1) readonly buffer cp_s1_t { uint data[]; } cp_s1;
+void main() { cp_s0.data[gl_GlobalInvocationID.x] = cp_s1.data[gl_GlobalInvocationID.x] + cp_c3.value.x; }
