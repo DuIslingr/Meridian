@@ -248,6 +248,7 @@ NXTEST(a_file_copied_onto_itself_stays) {
     std::filesystem::remove(l);
 }
 
+#ifndef _WIN32      // the limit is ours: Windows has none, and ends a program whose exception nobody takes
 NXTEST(too_many_vectored_handlers_are_refused) {
     std::vector<PVOID> h;
     while (h.size() < 100)
@@ -259,6 +260,7 @@ NXTEST(too_many_vectored_handlers_are_refused) {
     CHECK_EQ(static_cast<size_t>(g_a), h.size());            // every one that was taken is asked
     for (PVOID p : h) CHECK(RemoveVectoredExceptionHandler(p));
 }
+#endif
 
 // Removing one handler leaves the tokens of the others good.
 NXTEST(vectored_handlers_are_removed_by_their_own_token) {
