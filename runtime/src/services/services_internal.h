@@ -44,6 +44,11 @@ void register_audio_out();   void audio_out_reset();   // audio_out.cpp   audout
 std::shared_ptr<ipc::Service> audio_out_manager();   std::shared_ptr<ipc::Service> audio_in_manager();   // for aud:u (Switch 2)
 void register_vi_nv();       void vi_nv_reset();       // vi_nv.cpp       vi:u (vi:m, vi:s), nvdrv (nvdrv:a, nvdrv:s)
 
+// bsd_loopback.cpp: the sockets of bsd:u that stay inside the program. When its last client goes, its sockets do.
+void add_loopback_sockets(ipc::Service& s);
+void loopback_client_opened();
+void loopback_client_closed();
+bool loopback_name(const std::string& name, uint32_t& ip);   // "localhost" or a written IPv4 address
 // hwopus_session.cpp: the Switch 2 SDK's way to decode Opus (hwopus command 100).
 std::shared_ptr<ipc::Service> make_hwopus_client_session();
 // power.cpp: the nn::apm::PerformanceConfiguration in effect, which the applet manager answers too.

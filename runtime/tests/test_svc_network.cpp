@@ -2,6 +2,12 @@
 // Offline network services (S3c): what a console without a connection, friends or BCAT data answers. The request bytes and the
 // expected values are written out from Switchbrew's command ids and result codes (result = module | (description << 9)), not read from
 // the service under test.
+#include <chrono>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
 #include "svc_test_util.h"
 
 NXTEST_GROUP(svc_network)
@@ -49,20 +55,201 @@ NXTEST(nifm_no_connection) {
     for (uint32_t h : ev.copy) kernel::handle_close(h);
 }
 
-NXTEST(bsd_socket_enetdown) {
+namespace {
+// sockaddr_in as the service has it: u8 length, u8 family, port and address in network order
+struct Sin {
+    uint8_t b[16] = {16, 2};
+    Sin() = default;
+    explicit Sin(uint16_t port, uint32_t ip = 0x7F000001) {
+        b[2] = uint8_t(port >> 8), b[3] = uint8_t(port);
+        for (int i = 0; i < 4; ++i) b[4 + i] = uint8_t(ip >> (24 - 8 * i));
+    }
+    uint16_t port() const { return uint16_t(b[2] << 8 | b[3]); }
+    uint32_t ip() const { return uint32_t(b[4]) << 24 | b[5] << 16 | b[6] << 8 | b[7]; }
+};
+// A copy a message can name: constants (Windows) and other threads' stacks (Linux) lie above its 39 bits.
+template <class T>
+T* low(const T* from, size_t n) {
+    T* const p = reinterpret_cast<T*>(static_cast<uintptr_t>(mem::alloc_kernel(n * sizeof(T), 16)));
+    std::memcpy(p, from, n * sizeof(T));
+    return p;
+}
+struct Bsd {
+    nxsvc::Session s = nxsvc::connect("bsd:u");
+    uint32_t err = 0, size = 0;
+    int take(const nxsvc::Reply& r) {
+        CHECK_EQ(r.result, 0u);
+        err = r.get<uint32_t>(4);
+        size = r.out.size() >= 12 ? r.get<uint32_t>(8) : 0;
+        return r.get<int32_t>(0);
+    }
+    int socket(int type) { return take(s.call(2, nxsvc::Args().i32(2).i32(type).i32(0))); }
+    int bind(int fd, const Sin& a) { return take(s.call(13, nxsvc::Args().i32(fd).buf_a(a.b, 16))); }
+    int connect(int fd, const Sin& a) { return take(s.call(14, nxsvc::Args().i32(fd).buf_a(a.b, 16))); }
+    Sin name(int fd, uint32_t cmd = 16) {
+        Sin a(0, 0);
+        CHECK_EQ(take(s.call(cmd, nxsvc::Args().i32(fd).buf_b(a.b, 16))), 0);
+        return a;
+    }
+    int send(int fd, const void* p, size_t n, int flags = 0) { return take(s.call(10, nxsvc::Args().i32(fd).i32(flags).buf_a(low(static_cast<const char*>(p), n), n))); }
+    int recv(int fd, void* p, size_t n, int flags = 0) { return take(s.call(8, nxsvc::Args().i32(fd).i32(flags).buf_b(p, n))); }
+    int close(int fd) { return take(s.call(26, nxsvc::Args().i32(fd))); }
+    int poll(int fd, int16_t events, int ms, int16_t& got) {
+        struct Entry { int32_t fd; int16_t events, revents; };
+        const Entry asked{fd, events, 0};
+        Entry& p = *low(&asked, 1);
+        const int r = take(s.call(6, nxsvc::Args().u32(1).i32(ms).buf_a(&p, sizeof p).buf_b(&p, sizeof p)));
+        got = p.revents;
+        return r;
+    }
+};
+}  // namespace
+
+NXTEST(bsd_nothing_leaves_the_program) {
     nxsvc::Env env;
-    nxsvc::Session bsd = nxsvc::connect("bsd:u");
-    REQUIRE(bsd.valid());
-    // Socket(i32 domain = AF_INET 2, i32 type = SOCK_STREAM 1, i32 protocol 0) -> (i32 ret, u32 errno): -1, ENETDOWN 100
-    nxsvc::Reply r = bsd.call(2, nxsvc::Args().i32(2).i32(1).i32(0));
-    CHECK_EQ(r.result, 0u);
-    CHECK_EQ(r.get<int32_t>(0), -1);
-    CHECK_EQ(r.get<uint32_t>(4), 100u);
-    // Close(i32 fd) -> (i32 ret, u32 errno): accepted, (0, 0)
-    nxsvc::Reply c = bsd.call(26, nxsvc::Args().i32(3));
-    CHECK_EQ(c.result, 0u);
-    CHECK_EQ(c.get<int32_t>(0), 0);
-    CHECK_EQ(c.get<uint32_t>(4), 0u);
+    Bsd b;
+    const int s = b.socket(1), d = b.socket(2);
+    CHECK(s > 0 && d > 0 && s != d);
+    CHECK_EQ(b.connect(s, Sin(80, 0x08080808)), -1);
+    CHECK_EQ(b.err, 100u);                            // ENETDOWN
+    const Sin out(53, 0x08080808);
+    CHECK_EQ(b.take(b.s.call(11, nxsvc::Args().i32(d).i32(0).buf_a(low("x", 1), 1).buf_a(out.b, 16))), -1);
+    CHECK_EQ(b.err, 100u);
+    CHECK_EQ(b.bind(d, Sin(4000, 0x0A000001)), -1);
+    CHECK_EQ(b.err, 99u);                             // EADDRNOTAVAIL
+    CHECK_EQ(b.socket(3), -1);                        // a raw one is for bsd:s
+    CHECK_EQ(b.err, 22u);
+    CHECK_EQ(b.close(s), 0);
+    CHECK_EQ(b.close(s), -1);
+    CHECK_EQ(b.err, 9u);                              // EBADF
+}
+
+NXTEST(bsd_loopback_datagrams) {
+    nxsvc::Env env;
+    Bsd b;
+    const int x = b.socket(2), y = b.socket(2);
+    CHECK_EQ(b.bind(x, Sin(0)), 0);
+    CHECK_EQ(b.bind(y, Sin(0)), 0);
+    const Sin xa = b.name(x), ya = b.name(y);
+    CHECK(xa.port() >= 49152 && ya.port() >= 49152 && xa.port() != ya.port());
+    CHECK_EQ(xa.ip(), 0x7F000001u);
+    CHECK_EQ(b.bind(b.socket(2), xa), -1);
+    CHECK_EQ(b.err, 98u);                             // EADDRINUSE
+    uint8_t shorter[16];
+    std::memset(shorter, 0xEE, sizeof shorter);
+    CHECK_EQ(b.take(b.s.call(16, nxsvc::Args().i32(x).buf_b(shorter, 8))), 0);
+    CHECK_EQ(b.size, 8u);
+    CHECK_EQ(shorter[8], 0xEEu);
+
+    CHECK_EQ(b.take(b.s.call(11, nxsvc::Args().i32(x).i32(0).buf_a(low("probe", 5), 5).buf_a(ya.b, 16))), 5);
+    char got[16] = {};
+    Sin from;
+    CHECK_EQ(b.take(b.s.call(9, nxsvc::Args().i32(y).i32(0).buf_b(got, sizeof got).buf_b(from.b, 16))), 5);
+    CHECK_EQ(b.size, 16u);
+    CHECK(std::string(got) == "probe");
+    CHECK_EQ(from.port(), xa.port());
+    CHECK_EQ(b.recv(y, got, sizeof got, 0x80), -1);   // MSG_DONTWAIT
+    CHECK_EQ(b.err, 11u);                             // EAGAIN
+
+    int64_t tv[2] = {0, 60000};
+    CHECK_EQ(b.take(b.s.call(21, nxsvc::Args().i32(y).i32(0xFFFF).i32(0x1006).buf_a(tv, sizeof tv))), 0);     // SO_RCVTIMEO
+    const auto start = std::chrono::steady_clock::now();
+    CHECK_EQ(b.recv(y, got, sizeof got), -1);
+    CHECK_EQ(b.err, 11u);
+    CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(50));
+    CHECK_EQ(b.take(b.s.call(21, nxsvc::Args().i32(y).i32(0xFFFF).i32(0x1006).buf_a(tv, 4))), -1);
+    CHECK_EQ(b.err, 22u);
+    tv[1] = 1000000;
+    CHECK_EQ(b.take(b.s.call(21, nxsvc::Args().i32(y).i32(0xFFFF).i32(0x1006).buf_a(tv, sizeof tv))), -1);
+    CHECK_EQ(b.err, 33u);                             // EDOM
+}
+
+NXTEST(bsd_loopback_streams) {
+    nxsvc::Env env;
+    Bsd b;
+    const int server = b.socket(1), client = b.socket(1);
+    CHECK_EQ(b.bind(server, Sin(0)), 0);
+    const Sin at = b.name(server);
+    CHECK_EQ(b.connect(client, at), -1);
+    CHECK_EQ(b.err, 111u);                            // ECONNREFUSED: nobody listens
+    CHECK_EQ(b.take(b.s.call(18, nxsvc::Args().i32(server).i32(1))), 0);
+    int16_t ev = 0;
+    CHECK_EQ(b.poll(server, 1, 0, ev), 0);
+    CHECK_EQ(b.connect(client, at), 0);
+    CHECK_EQ(b.poll(server, 1, 0, ev), 1);
+    CHECK_EQ(ev, 1);
+    Sin from;
+    const int served = b.take(b.s.call(12, nxsvc::Args().i32(server).buf_b(from.b, 16)));
+    CHECK(served > 0);
+    CHECK_EQ(from.port(), b.name(client).port());
+    CHECK_EQ(b.name(served, 15).port(), from.port());
+    CHECK_EQ(b.send(client, "one", 3), 3);
+    CHECK_EQ(b.send(client, "two", 3), 3);
+    char got[16] = {};
+    CHECK_EQ(b.recv(served, got, 4, 2), 4);           // MSG_PEEK
+    CHECK_EQ(b.recv(served, got, sizeof got), 6);
+    CHECK(std::string(got) == "onetwo");
+
+    // more than the buffer holds, with a reader in another thread
+    std::vector<uint8_t> big(1 << 20), back(big.size());
+    for (size_t i = 0; i < big.size(); ++i) big[i] = uint8_t(i * 7 + (i >> 9));
+    int read = 0;
+    std::thread reader([&] {
+        Bsd o;
+        read = o.recv(served, back.data(), back.size(), 0x40);      // MSG_WAITALL
+    });
+    CHECK_EQ(b.send(client, big.data(), big.size()), int(big.size()));
+    reader.join();
+    CHECK_EQ(read, int(big.size()));
+    CHECK(big == back);
+
+    // a thread asleep in poll is woken by a byte
+    int woke = 0;
+    int16_t seen = 0;
+    std::thread sleeper([&] {
+        Bsd o;
+        woke = o.poll(client, 1, 10000, seen);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    CHECK_EQ(b.send(served, "!", 1), 1);
+    sleeper.join();
+    CHECK_EQ(woke, 1);
+    CHECK_EQ(seen, 1);
+    uint8_t set[128] = {}, out[128] = {};
+    set[client / 8] |= uint8_t(1 << client % 8);
+    CHECK_EQ(b.take(b.s.call(5, nxsvc::Args().i32(client + 1).pad(4).i64(0).i64(0).u8(0).pad(7).buf_a(set, 128).buf_a(nullptr, 0).buf_a(nullptr, 0)
+                                    .buf_b(out, 128).buf_b(nullptr, 0).buf_b(nullptr, 0))), 1);
+    CHECK(std::memcmp(set, out, sizeof set) == 0);
+    CHECK_EQ(b.recv(client, got, sizeof got), 1);
+
+    CHECK_EQ(b.close(client), 0);
+    CHECK_EQ(b.recv(served, got, sizeof got), 0);     // the end
+    CHECK_EQ(b.send(served, "x", 1), -1);
+    CHECK_EQ(b.err, 32u);                             // EPIPE
+    CHECK_EQ(b.close(served), 0);
+    CHECK_EQ(b.take(b.s.call(20, nxsvc::Args().i32(server).i32(4).i32(0x800))), 0);
+    CHECK_EQ(b.take(b.s.call(20, nxsvc::Args().i32(server).i32(3).i32(0))), 0x800);
+    CHECK_EQ(b.take(b.s.call(12, nxsvc::Args().i32(server))), -1);
+    CHECK_EQ(b.err, 11u);
+}
+
+NXTEST(sfdnsres_names_that_need_no_network) {
+    nxsvc::Env env;
+    nxsvc::Session dns = nxsvc::connect("sfdnsres");
+    uint8_t out[256] = {};
+    nxsvc::Reply r = dns.call(2, nxsvc::Args().u32(0).u32(0).u64(0).buf_a(low("localhost", 10), 10).buf_b(out, sizeof out));
+    CHECK_EQ(r.get<uint32_t>(0), 0u);
+    const uint8_t host[26] = {'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0, 0, 0, 0, 0, 0, 2, 0, 4, 0, 0, 0, 1, 1, 0, 0, 127};
+    CHECK_EQ(r.get<uint32_t>(8), uint32_t(sizeof host));
+    CHECK(std::memcmp(out, host, sizeof host) == 0);
+    r = dns.call(6, nxsvc::Args().u32(0).u32(0).u64(0).buf_a(low("10.1.2.3", 9), 9).buf_a(low("8080", 5), 5).buf_b(out, sizeof out));
+    CHECK_EQ(r.get<int32_t>(4), 0);
+    CHECK_EQ(r.get<uint32_t>(8), 2u * 41 + 4);        // a stream and a datagram entry, and the end
+    const uint8_t entry[41] = {0xBE, 0xEF, 0xCA, 0xFE, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 16, 0, 2, 0x90, 0x1F, 3, 2, 1, 10};
+    CHECK(std::memcmp(out, entry, sizeof entry) == 0);
+    r = dns.call(6, nxsvc::Args().u32(0).u32(0).u64(0).buf_a(low("example.org", 12), 12).buf_a(low("80", 3), 3).buf_b(out, sizeof out));
+    CHECK_EQ(r.get<int32_t>(4), 8);
+    CHECK_EQ(dns.call(10, nxsvc::Args().u32(0).u32(0).u64(0).buf_a(low("1.2.3.400", 10), 10).buf_b(out, sizeof out)).get<uint32_t>(4), 1u);
 }
 
 NXTEST(ssl_context_connection_fails) {
@@ -234,13 +421,13 @@ NXTEST(sfdnsres_lookups_fail) {
     REQUIRE(dns.valid());
     nxsvc::Reply r = dns.call(6, nxsvc::Args());               // GetAddrInfoRequest: (bsd_errno, gai_error, size)
     CHECK_EQ(r.result, 0u);
-    CHECK_EQ(r.get<int32_t>(4), -2);                           // EAI_NONAME
+    CHECK_EQ(r.get<int32_t>(4), 8);                           // EAI_NONAME
     r = dns.call(7);                                           // GetNameInfoRequest: (bsd_errno, gai_error)
     CHECK_EQ(r.result, 0u);
-    CHECK_EQ(r.get<int32_t>(4), -2);
+    CHECK_EQ(r.get<int32_t>(4), 8);
     r = dns.call(13);                                          // with options: gai_error first
     CHECK_EQ(r.result, 0u);
-    CHECK_EQ(r.get<int32_t>(0), -2);
+    CHECK_EQ(r.get<int32_t>(0), 8);
     CHECK_EQ(dns.call(8, nxsvc::Args().with_pid()).get<uint32_t>(0), 1u);   // GetCancelHandleRequest: first handle
 }
 

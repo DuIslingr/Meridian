@@ -41,7 +41,7 @@ constexpr uint32_t kSslInvalidOption = res(123, 126);         // ssl InvalidOpti
 constexpr uint32_t kFsPathNotFound = res(2, 1002);            // fs PathNotFound 2002: the bcat delivery cache is empty
 constexpr uint32_t kBsdNetDown = 100;                         // ENETDOWN (Linux errno numbers, as Switchbrew's bsd page says)
 constexpr uint32_t kNetdbHostNotFound = 1;                    // HOST_NOT_FOUND
-constexpr int32_t kEaiNoName = -2;                            // EAI_NONAME
+constexpr int32_t kEaiNoName = 8, kEaiService = 9;            // EAI_NONAME, EAI_SERVICE in FreeBSD's numbers, which the console has
 constexpr uint32_t kLdnStateNone = 0, kLdnStateInitialized = 1;   // nn::ldn::State
 
 // ---- process state -----------------------------------------------------------------------------------------------------------------------
@@ -337,12 +337,13 @@ std::shared_ptr<ipc::Service> make_nifm_static() {
 }
 
 // =============================================================================================================================================
-// bsd: bsd:u, bsd:s, bsd:a (IClient). Switchbrew "Sockets services". Every socket-level command returns -1 with errno ENETDOWN, or the
-// success pair where the command is a control call. bsdcfg has an empty command table (ScarletNX bsd.swipc).
+// bsd: bsd:u, bsd:s, bsd:a (IClient). Switchbrew "Sockets services". Sockets work inside the program (127.0.0.1, bsd_loopback.cpp); what is
+// left here returns -1 with errno ENETDOWN, or the success pair where the command is a control call. bsdcfg has an empty command table (ScarletNX bsd.swipc).
 // =============================================================================================================================================
 
 std::shared_ptr<ipc::Service> make_bsd() {
-    return make_iface("nn::socket::sf::IClient", [](ipc::Service& s) {
+    loopback_client_opened();
+    return tracked("nn::socket::sf::IClient", loopback_client_closed, [](ipc::Service& s) {
         cmd(s, "bsd", 0, "RegisterClient", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
             close_copied(req);                  // the transfer memory is not used
             rsp.push(static_cast<uint32_t>(0));
@@ -350,32 +351,8 @@ std::shared_ptr<ipc::Service> make_bsd() {
         });
         rows(s, "bsd", {
             {1, "StartMonitoring", K::Ok},
-            {2, "Socket", K::Errno},
-            {3, "SocketExempt", K::Errno},
             {4, "Open", K::Errno},
-            {5, "Select", K::Errno},
-            {6, "Poll", K::Errno},
             {7, "Sysctl", K::Errno, 0, 1},
-            {8, "Recv", K::Errno},
-            {9, "RecvFrom", K::Errno, 0, 1},
-            {10, "Send", K::Errno},
-            {11, "SendTo", K::Errno},
-            {12, "Accept", K::Errno, 0, 1},
-            {13, "Bind", K::Errno},
-            {14, "Connect", K::Errno},
-            {15, "GetPeerName", K::Errno, 0, 1},
-            {16, "GetSockName", K::Errno, 0, 1},
-            {17, "GetSockOpt", K::Errno, 0, 1},
-            {18, "Listen", K::Errno},
-            {19, "Ioctl", K::Errno},
-            {20, "Fcntl", K::Errno},
-            {21, "SetSockOpt", K::Errno},
-            {22, "Shutdown", K::Errno},
-            {23, "ShutdownAllSockets", K::Errno},
-            {24, "Write", K::Errno},
-            {25, "Read", K::Errno},
-            {26, "Close", K::ErrnoOk},          // no socket is ever open, so there is nothing to fail on
-            {27, "DuplicateSocket", K::Errno},
             {28, "GetResourceStatistics", K::Zeros, 0, 8},
             {29, "RecvMMsg", K::Errno},
             {30, "SendMMsg", K::Errno},
@@ -396,6 +373,7 @@ std::shared_ptr<ipc::Service> make_bsd() {
             {200, "SetThreadCoreMask", K::Ok},
             {201, "GetThreadCoreMask", K::U32, 0},
         });
+        add_loopback_sockets(s);
     });
 }
 
@@ -1119,18 +1097,22 @@ std::string netdb_text(int32_t e) {
 }
 
 std::string gai_text(int32_t e) {
-    switch (e) {
-        case -1: return "Invalid value for ai_flags";
-        case -2: return "Name or service not known";
-        case -3: return "Temporary failure in name resolution";
-        case -4: return "Non-recoverable failure in name resolution";
-        case -5: return "No address associated with hostname";
-        case -6: return "ai_family not supported";
-        case -7: return "ai_socktype not supported";
-        case -8: return "Servicename not supported for ai_socktype";
-        case -9: return "Address family for hostname not supported";
-        case -10: return "Memory allocation failure";
-        case -11: return "System error";
+    switch (e) {                                  // FreeBSD's numbers and words
+        case 0: return "Success";
+        case 1: return "Address family for hostname not supported";
+        case 2: return "Name could not be resolved at this time";
+        case 3: return "Flags parameter had an invalid value";
+        case 4: return "Non-recoverable failure in name resolution";
+        case 5: return "Address family not recognized";
+        case 6: return "Memory allocation failure";
+        case 7: return "No address associated with hostname";
+        case 8: return "Name does not resolve";
+        case 9: return "Service was not recognized for socket type";
+        case 10: return "Intended socket type was not recognized";
+        case 11: return "System error returned in errno";
+        case 12: return "Invalid value for hints";
+        case 13: return "Resolved protocol is unknown";
+        case 14: return "Argument buffer overflow";
         default: return "Unknown error";
     }
 }
@@ -1141,13 +1123,77 @@ void write_text(const ipc::Buffer& out, const std::string& text) {
     buf_write(out, z.data(), z.size());
 }
 
+std::string read_text(const ipc::Buffer& b) {
+    const char* const p = reinterpret_cast<const char*>(buf_ptr(b));
+    return b.addr ? std::string(p, strnlen(p, static_cast<size_t>(b.size))) : std::string();
+}
+void put_be32(std::vector<uint8_t>& v, uint32_t x) {
+    for (int shift = 24; shift >= 0; shift -= 8) v.push_back(static_cast<uint8_t>(x >> shift));
+}
+// Addresses and ports cross the service with their bytes turned round once more than they should.
+void put_le(std::vector<uint8_t>& v, uint32_t x, int bytes) {
+    for (int i = 0; i < bytes; ++i) v.push_back(static_cast<uint8_t>(x >> 8 * i));
+}
+
+// Without a network there are still the names that need none: "localhost" and written addresses. The size of the answer, 0: no such name. (The
+// form of the two answers is from Eden's sfdnsres.cpp, GPL-3.0-or-later.)
+uint32_t host_by_name(const ipc::Request& req) {
+    const std::string name = read_text(req.in_buf(0));
+    uint32_t ip = 0;
+    if (!loopback_name(name, ip)) return 0;
+    std::vector<uint8_t> v(name.begin(), name.end());
+    v.push_back(0);
+    put_be32(v, 0);                                 // no aliases
+    put_be32(v, 2 << 16 | 4);                       // u16 address family, u16 length
+    put_be32(v, 1);
+    put_le(v, ip, 4);
+    return buf_write(req.out_buf(0), v.data(), v.size()) == v.size() ? static_cast<uint32_t>(v.size()) : 0;
+}
+
+// Name, service and hints (in the form of an answer) in, one entry for each kind of socket out.
+uint32_t addr_info(const ipc::Request& req, int32_t& error) {
+    const std::string name = read_text(req.in_buf(0)), service = read_text(req.in_buf(1));
+    const auto hint = [&, b = req.in_buf(2)](size_t at) -> uint32_t {
+        if (!b.addr || b.size < 24) return 0;
+        const uint8_t* const p = buf_ptr(b) + at;
+        return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
+    };
+    const uint32_t flags = hint(4), type = hint(12);
+    uint32_t ip = flags & 1 ? 0 : 0x7F000001;       // no name: AI_PASSIVE asks for any address, else this machine
+    error = kEaiNoName;
+    if (name.empty() ? service.empty() : !loopback_name(name, ip)) return 0;
+    uint32_t port = 0;
+    if (service.find_first_not_of("0123456789") == std::string::npos && service.size() < 6) {
+        for (char c : service) port = port * 10 + static_cast<uint32_t>(c - '0');
+    } else {
+        port = service == "http" ? 80 : service == "https" ? 443 : 0x10000;
+    }
+    error = kEaiService;
+    if (port > 0xFFFF) return 0;
+    std::vector<uint8_t> v;
+    for (uint32_t kind : {1u, 2u}) {                // stream, datagram
+        if (type && type != kind) continue;
+        for (uint32_t x : {0xBEEFCAFEu, 0u, 2u, kind, kind == 1 ? 6u : 17u, 16u}) put_be32(v, x);
+        v.push_back(0);
+        v.push_back(2);
+        put_le(v, port, 2);
+        put_le(v, ip, 4);
+        v.insert(v.end(), 8 + 1, uint8_t{0});       // the rest of the address, no canonical name
+    }
+    put_be32(v, 0);
+    if (buf_write(req.out_buf(0), v.data(), v.size()) != v.size()) return 0;
+    error = 0;
+    return static_cast<uint32_t>(v.size());
+}
+
 std::shared_ptr<ipc::Service> make_resolver() {
     return make_iface("nn::socket::resolver::IResolver", [](ipc::Service& s) {
         // GetHostByNameRequest / GetHostByAddrRequest: (netdb_error, bsd_errno, size)
-        cmd(s, "sfdnsres", 2, "GetHostByNameRequest", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-            rsp.push(static_cast<uint32_t>(kNetdbHostNotFound));
-            rsp.push(static_cast<uint32_t>(kBsdNetDown));
-            rsp.push(static_cast<uint32_t>(0));
+        cmd(s, "sfdnsres", 2, "GetHostByNameRequest", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            const uint32_t size = host_by_name(req);
+            rsp.push(static_cast<uint32_t>(size ? 0 : kNetdbHostNotFound));
+            rsp.push(static_cast<uint32_t>(size ? 0 : kBsdNetDown));
+            rsp.push(size);
             return 0;
         });
         cmd(s, "sfdnsres", 3, "GetHostByAddrRequest", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
@@ -1167,10 +1213,12 @@ std::shared_ptr<ipc::Service> make_resolver() {
             return 0;
         });
         // GetAddrInfoRequest: (bsd_errno, gai_error, size)
-        cmd(s, "sfdnsres", 6, "GetAddrInfoRequest", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+        cmd(s, "sfdnsres", 6, "GetAddrInfoRequest", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            int32_t error = 0;
+            const uint32_t size = addr_info(req, error);
             rsp.push(static_cast<uint32_t>(0));
-            rsp.push(static_cast<int32_t>(kEaiNoName));
-            rsp.push(static_cast<uint32_t>(0));
+            rsp.push(error);
+            rsp.push(size);
             return 0;
         });
         cmd(s, "sfdnsres", 8, "GetCancelHandleRequest", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
@@ -1181,10 +1229,11 @@ std::shared_ptr<ipc::Service> make_resolver() {
             {9, "CancelRequest", K::Ok},
         });
         // GetHostByNameRequestWithOptions / GetHostByAddrRequestWithOptions: (size, netdb_error, bsd_errno)
-        cmd(s, "sfdnsres", 10, "GetHostByNameRequestWithOptions", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-            rsp.push(static_cast<uint32_t>(0));
-            rsp.push(static_cast<uint32_t>(kNetdbHostNotFound));
-            rsp.push(static_cast<uint32_t>(kBsdNetDown));
+        cmd(s, "sfdnsres", 10, "GetHostByNameRequestWithOptions", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            const uint32_t size = host_by_name(req);
+            rsp.push(size);
+            rsp.push(static_cast<uint32_t>(size ? 0 : kNetdbHostNotFound));
+            rsp.push(static_cast<uint32_t>(size ? 0 : kBsdNetDown));
             return 0;
         });
         cmd(s, "sfdnsres", 11, "GetHostByAddrRequestWithOptions", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
@@ -1194,9 +1243,11 @@ std::shared_ptr<ipc::Service> make_resolver() {
             return 0;
         });
         // GetAddrInfoRequestWithOptions: (size, gai_error, netdb_error, bsd_errno)
-        cmd(s, "sfdnsres", 12, "GetAddrInfoRequestWithOptions", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-            rsp.push(static_cast<uint32_t>(0));
-            rsp.push(static_cast<int32_t>(kEaiNoName));
+        cmd(s, "sfdnsres", 12, "GetAddrInfoRequestWithOptions", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            int32_t error = 0;
+            const uint32_t size = addr_info(req, error);
+            rsp.push(size);
+            rsp.push(error);
             rsp.push(static_cast<uint32_t>(0));
             rsp.push(static_cast<uint32_t>(0));
             return 0;
