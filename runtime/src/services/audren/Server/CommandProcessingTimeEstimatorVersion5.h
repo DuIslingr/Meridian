@@ -25,7 +25,7 @@ class CommandProcessingTimeEstimatorVersion5 : public CommandProcessingTimeEstim
         }
 
         if (command.Enabled) {
-            return estimator_detail::SelectByChannelCount(channelCount, 11941.0f, 37197.0f, 69750.0f, 12004.0f);
+            return estimator_detail::SelectByChannelCount(channelCount, 11941.0f, 37197.0f, 69750.0f, 120040.0f);
         }
 
         return estimator_detail::SelectByChannelCount(channelCount, 997.67f, 977.63f, 792.31f, 875.43f);

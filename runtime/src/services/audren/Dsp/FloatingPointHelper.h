@@ -13,9 +13,9 @@ namespace nxrt::audren {
 struct FloatingPointHelper {
     static float MultiplyRoundDown(float a, float b) { return RoundDown(a * b); }
 
-    static float RoundDown(float a) { return std::nearbyint(a); }
+    static float RoundDown(float a) { return RoundHalfToEven(a); }
 
-    static float RoundUp(float a) { return std::nearbyint(a); }
+    static float RoundUp(float a) { return RoundHalfToEven(a); }
 
     static float MultiplyRoundUp(float a, float b) { return RoundUp(a * b); }
 

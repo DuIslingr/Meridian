@@ -2,6 +2,7 @@
 // Implementation of HostAudioDevice / HostAudioDeviceDriver (see HostAudioDevice.h).
 #include "HostAudioDevice.h"
 
+#include <chrono>
 #include <mutex>
 #include <vector>
 
@@ -19,7 +20,22 @@ namespace {
 std::mutex gSinkMutex;
 std::shared_ptr<::nxrt::audio::AudioSink> gOpenSink;
 uint32_t gOpenRate = 0;
-uint32_t gOpenChannels = 0;
+uint32_t gOpenChannels = 0;      // what the renderer makes
+uint32_t gDeviceChannels = 0;    // what the device was opened with: 2 when it refused 6
+std::shared_ptr<::nxrt::audio::AudioSink> gRefused;                  // the sink that opened no device the last time ...
+std::chrono::steady_clock::time_point gTryAgain;                     // ... is asked again from here on
+
+// The console's own weights for six channels on two speakers.
+void DownMixSurroundToStereo(std::vector<int16_t>& pcm, size_t frames) {
+    for (size_t i = 0; i < frames; i++) {
+        const int16_t* const s = &pcm[i * 6];
+        const float centre = s[2] * 0.707f + s[3] * 0.251f;
+        const float left = s[0] + centre + s[4] * 0.707f, right = s[1] + centre + s[5] * 0.707f;
+        pcm[i * 2] = PcmHelper::Saturate(left);
+        pcm[i * 2 + 1] = PcmHelper::Saturate(right);
+    }
+    pcm.resize(frames * 2);
+}
 
 }  // namespace
 
@@ -68,17 +84,35 @@ void HostAudioDevice::AppendBuffer(Span<const int16_t> data, uint32_t channelCou
             gOpenSink->close();
         }
 
-        if (!sink->open(_sampleRate, _channelCount)) {
-            NXLOG_W("AudioRenderer", "host audio sink %s failed to open (%u Hz, %u channels)", sink->name(), _sampleRate, _channelCount);
+        // A buffer comes every 5 ms: a device that refuses is left alone for a while.
+        const auto now = std::chrono::steady_clock::now();
+        if (sink == gRefused && now < gTryAgain) {
             gOpenSink.reset();
             return;
         }
+        uint32_t channels = _channelCount;
+        bool open = sink->open(_sampleRate, channels);
+        if (!open && channels > 2) {
+            channels = 2;
+            open = sink->open(_sampleRate, channels);
+            if (open) NXLOG_W("AudioRenderer", "the sound device takes no %u channels: they are mixed down to 2", _channelCount);
+        }
+        if (!open) {
+            if (sink != gRefused) NXLOG_W("AudioRenderer", "host audio sink %s failed to open (%u Hz, %u channels): tried again every 2 s", sink->name(), _sampleRate, _channelCount);
+            gOpenSink.reset();
+            gRefused = sink;
+            gTryAgain = now + std::chrono::seconds(2);
+            return;
+        }
 
+        gRefused.reset();
+        gDeviceChannels = channels;
         gOpenSink = sink;
         gOpenRate = _sampleRate;
         gOpenChannels = _channelCount;
     }
 
+    if (_channelCount == 6 && gDeviceChannels == 2) DownMixSurroundToStereo(out, frames);
     sink->write(out.data(), static_cast<uint32_t>(frames));
 }
 

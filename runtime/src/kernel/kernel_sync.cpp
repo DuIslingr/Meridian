@@ -140,7 +140,10 @@ void note_lost_owner(const KThread& w, uint64_t addr, uint32_t owner, const char
 // w joins the waiters of the mutex that the thread with this handle holds. False: that thread is gone. A value that never was a handle is no
 // error here, unlike on the console: a port that starts its program without the SDK's boot parameters can have a main thread that signs its
 // locks with 0, and it lets go of them like any other. g_k held.
-bool add_mutex_waiter(KThread& w, uint32_t owner) {
+// `signalled`: w comes from a condition variable, not by asking. A thread the holder signals goes before those that only got ahead of it
+// because the holder needed time to wake up (KThread::late): the SDK's pools of sessions wake one waiter when an item comes back, and a thread
+// that takes the item instead wakes nobody. (After ScarletNX e35f7e0b1.)
+bool add_mutex_waiter(KThread& w, uint32_t owner, bool signalled) {
     const auto o = handle_as<KThread>(owner);
     if (!o && handle_was_closed(owner)) {
         note_lost_owner(w, w.wait_mutex, owner, "is closed");
@@ -148,7 +151,10 @@ bool add_mutex_waiter(KThread& w, uint32_t owner) {
     }
     w.lock_owner = nullptr;
     w.lock_owner_handle = owner;
-    g_mutex_waiters.push_back(&w);
+    w.late = !signalled && o && o->handed;
+    const auto at = signalled ? std::find_if(g_mutex_waiters.begin(), g_mutex_waiters.end(), [&](const KThread* t) { return t->late && t->wait_mutex == w.wait_mutex; })
+                              : g_mutex_waiters.end();
+    g_mutex_waiters.insert(at, &w);
     // The pointer stays good: a thread object lives until its thread has ended, and that takes it out of here (thread_mark_exited).
     if (!inheritance_on() || !o || o->exited || o.get() == &w) return true;
     w.lock_owner = o.get();
@@ -174,11 +180,13 @@ bool unlock_mutex(uint64_t addr) {
     for (KThread* t : g_mutex_waiters)
         if (t != next && t->wait_mutex == addr) {
             more++;
+            t->late = false;                                   // from here on it has waited like the others
             t->lock_owner_handle = next->wait_tag & ~kHandleWaitMask;
             if (inheritance_on()) t->lock_owner = next;        // the best of them, so nothing it would have to be lent now
         }
     remove_mutex_waiter(*next);
     const bool there = store32(addr, next->wait_tag | (more ? kHandleWaitMask : 0));
+    next->handed = there;
     wake_thread(*next, there ? kOk : kInvalidCurrentMemory);
     return there;
 }
@@ -433,6 +441,11 @@ void apply_host_priority(KThread& t) {
     if (t.host_handle && !t.exited) SetThreadPriority(static_cast<HANDLE>(t.host_handle), wanted_host_priority(t));
 }
 
+void test_set_handed(KThread& t, bool handed) {
+    Guard g;
+    t.handed = handed;
+}
+
 void set_aged(KThread& t, bool aged) {
     Guard g;
     t.aged = aged;
@@ -558,8 +571,9 @@ uint32_t arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) {
     me.wait_result = 0;
     me.wait_mutex = addr;
     me.wait_tag = tag;
-    if (!add_mutex_waiter(me, owner)) return kInvalidHandle;
+    if (!add_mutex_waiter(me, owner, false)) return kInvalidHandle;
     block_on_wake(me, -1, 1);
+    me.handed = false;
     return me.wait_result;
 }
 
@@ -595,7 +609,9 @@ uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64
         remove_from(g_cv_waiters, &me);
         return kInvalidCurrentMemory;
     }
-    if (timeout_ns == 0 || !block_on_wake(me, timeout_ns, 2)) {
+    const bool woken = timeout_ns != 0 && block_on_wake(me, timeout_ns, 2);
+    me.handed = false;
+    if (!woken) {
         // Timed out (not handed the mutex): leave the condition variable or the mutex queue a signal moved us to, return without
         // the mutex (the SDK re-locks it itself: TimedWait -> InternalCriticalSection::Enter).
         remove_from(g_cv_waiters, &me);
@@ -686,8 +702,10 @@ uint32_t signal_process_wide_key(uint64_t key, int32_t count) {
             if (done == Cas::Done && (v == 0 || !(v & kHandleWaitMask))) done = cas32(t->wait_mutex, v, v == 0 ? t->wait_tag : v | kHandleWaitMask);
             if (done == Cas::Other) continue;
             if (done == Cas::Gone) wake_thread(*t, kInvalidCurrentMemory);     // the mutex's page has gone since: the waiter gets the error
-            else if (v == 0) wake_thread(*t);
-            else if (!add_mutex_waiter(*t, v & ~kHandleWaitMask)) wake_thread(*t, kInvalidState);
+            else if (v == 0) {
+                t->handed = true;
+                wake_thread(*t);
+            } else if (!add_mutex_waiter(*t, v & ~kHandleWaitMask, true)) wake_thread(*t, kInvalidState);
             break;
         }
     }

@@ -424,9 +424,9 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
         NXLOG_I("nvn.ui", "%s", line);
     }
     g_textures_created.add(1);
-    const bool was_live = tex_of(texture) != nullptr;        // initialized over a live texture: replaced, not added
-
-    if (Texture* old = tex_of(texture)) {                    // initialized twice: the old one goes
+    Texture* const old = be::owned_host_of<Texture>(texture);
+    const bool was_live = old != nullptr;                    // initialized over a live texture: replaced, not added
+    if (old) {
         be::texture_registry_remove(old);
         be::texture_registry_remove_virtual(old);
         overflow_gone(old);
@@ -444,7 +444,7 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
 }
 
 void nvnTextureFinalize(NVNtexture* texture) {
-    Texture* t = tex_of(texture);
+    Texture* t = be::owned_host_of<Texture>(texture);
     if (!t) return;
     be::tev(t, "finalize");
     t->destroyed.store(true);

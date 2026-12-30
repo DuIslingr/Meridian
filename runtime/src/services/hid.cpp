@@ -632,6 +632,13 @@ void sample_nmouse(HidState& s, const InputSnapshot& snap) {
         s.active_logs++;
         NXLOG_I("hid", "Joy-Con 2 mouse %s (mode %s)", active ? "ON: the game sees the PC mouse" : "off", nxrt::hid::jc2_mouse_mode_name(nxrt::hid::jc2_mouse_mode()));
     }
+    // The game lent this memory and may have given it back without a word.
+    if (!mem::is_mapped(s.nm_addr, kNmMinSize)) {
+        NXLOG_W("hid", "Joy-Con 2 mouse: the game's memory at %llx is gone", static_cast<unsigned long long>(s.nm_addr));
+        s.nm_addr = s.nm_size = 0;
+        return;
+    }
+    if (s.jcms_addr && !mem::is_mapped(s.jcms_addr, kJcmsMinSize)) s.jcms_addr = s.jcms_size = 0;
     uint8_t* b = reinterpret_cast<uint8_t*>(s.nm_addr);
     for (uint32_t i = 0; i < 2; ++i) ring_push(ring_at<NmouseInternal>(b, kNmRings + i * kNmRingSize), ns);
     const bool moved = active && (ns.x != prev_x || ns.y != prev_y);

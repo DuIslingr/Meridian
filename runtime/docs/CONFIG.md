@@ -59,6 +59,7 @@ Rules:
 | `nvn` | `tex_prep_log` | `false` | `NXRT_NVN_TEX_PREP_LOG` | `src/gfx/nvn/nvn_gpu_texture.cpp` | One log line per texture upload: format, size, and whether the data came from a background job or was prepared on the render thread, with the time spent. |
 | `nvn` | `tex_prep_verify` | `false` | `NXRT_NVN_TEX_PREP_VERIFY` | `src/gfx/nvn/nvn_texprep.cpp` | Test aid: every background result is compared with a fresh preparation on the render thread; a difference is logged as an error and the fresh data is used. |
 | `diag` | `watchdog_seconds` | `10` | `NXRT_DIAG_WATCHDOG_SECONDS` | `src/diag/watchdog.cpp` | Freeze threshold in seconds. Zero or negative disables the watchdog. Read only when the start call passes no value. |
+| `diag` | `watchdog_start_seconds` | `60` | `NXRT_DIAG_WATCHDOG_START_SECONDS` | `src/diag/watchdog.cpp` | The threshold until the first frame, when a game is still loading. Never less than `watchdog_seconds`. |
 | `diag` | `freeze_resample_s` | `0` | `NXRT_DIAG_FREEZE_RESAMPLE_S` | `src/diag/watchdog.cpp` | When the watchdog fires, wait this many seconds and dump every thread again if there is still no frame tick (a second sample tells a stalled thread from a busy one). 0 = one dump. The sweep sets 4. |
 | `diag` | `soak_csv` | empty | `NXRT_DIAG_SOAK_CSV` | `src/diag/gauge.cpp` | Path of a file that receives one JSON line every `soak_interval_s` seconds for long-session monitoring: working set, private bytes, handles, threads, frame times of the window, and every gauge the runtime registers (live Vulkan objects, NVN objects, cache sizes, kernel tables, audio and movie queues). Empty: off, nothing runs. Read the file with `soak_report.py` (local test script). |
 | `diag` | `soak_interval_s` | `10` | `NXRT_DIAG_SOAK_INTERVAL_S` | `src/diag/gauge.cpp` | Seconds between two lines of the soak file (0.5 or more). |
@@ -99,6 +100,7 @@ Rules:
 | `gfx` | `validation` | `true` in debug builds, `false` otherwise | `NXRT_GFX_VALIDATION` | `src/gfx/vk_device.cpp` | Load VK_LAYER_KHRONOS_validation (with synchronization validation) and count what it reports. Needs the Vulkan SDK; without the layer a warning is logged and the run goes on. |
 | `gfx` | `fault_inject` | (empty) | `NXRT_GFX_FAULT_INJECT` | `src/gfx/vk_fault.cpp` | Test aid: Vulkan failures on demand, to see what a game does when the GPU runs short. A comma-separated list of `name@n` (the n-th attempt fails) or `name@nxcount` (that many from the n-th on). Names: `descriptor_set`, `present_submit`, `guest_submit`, `begin_commands`, `end_commands`, `device_memory`, `swapchain`, `compile_crash`. |
 | `gfx` | `vram_limit_mb` | `0` | `NXRT_GFX_VRAM_LIMIT_MB` | `src/gfx/vk_device.cpp` | Takes no more than this many MiB from each device-local heap (0: no limit). For tests, and to see how a game does on a small card: past it caches are freed, then images go to system memory. |
+| `gfx` | `gpu_hang_s` | `120` | `NXRT_GFX_GPU_HANG_S` | `src/gfx/vk_device.cpp` | Seconds a wait for the graphics card may last without any progress before the card counts as lost: a report is written and the program ends. `0` waits forever. |
 | `gfx` | `headless` | `false` | `NXRT_GFX_HEADLESS` | `src/gfx/vk_device.cpp`, `src/gfx/scene_runner.cpp` | No window and no surface: rendering goes to offscreen images (screenshots and automated tests). |
 | `gfx` | `vma_tex_pool` | `true` | `NXRT_GFX_VMA_TEX_POOL` | `src/gfx/vk_device.cpp` | Dedicated VMA pool for streamed textures: an image that is sampled only (no attachment, storage or transient use), single-sampled and optimally tiled is allocated from its own pool of 64 MiB blocks instead of the default pools, so the scenery textures the game creates and destroys at every area switch do not fragment the memory the render targets live in. An image bigger than one block, or one whose memory type does not fit the pool, falls back to the default pools. `false` puts every image back into the default pools (before/after runs). |
 | `gfx` | `hidden` | `false` | `NXRT_GFX_HIDDEN` | `src/gfx/platform.cpp` | Create the window hidden. CTest sets it to 1. |
@@ -520,6 +522,7 @@ poll_ms = 250
 
 [diag]
 watchdog_seconds = 10
+watchdog_start_seconds = 60
 
 [sched]
 console_cores = true

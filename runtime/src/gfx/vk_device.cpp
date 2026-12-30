@@ -21,6 +21,7 @@
 #include <tuple>
 #include <unordered_map>
 
+#include "hang_watch.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
@@ -1243,6 +1244,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         vkGetDeviceProcAddr = sl_gdpa;
     }
     volkLoadDevice(device_);
+    drop_features_without_functions(features_);
     count_view_destroys();
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
     if (present_queue) vkGetDeviceQueue(device_, queue_family_, 1, &present_queue_);
@@ -1457,6 +1459,32 @@ const char* image_trace_describe(uint64_t handle) {
     return buf;
 }
 
+namespace {
+}  // namespace
+// A driver can list an extension whose functions it does not have (NVIDIA 620 and 621: VK_EXT_depth_clamp_control). Calling one is a crash.
+void drop_features_without_functions(DeviceFeatures& f) {
+    const auto need = [](bool& feature, const char* name, std::initializer_list<PFN_vkVoidFunction> fns) {
+        if (!feature || std::find(fns.begin(), fns.end(), nullptr) == fns.end()) return;
+        feature = false;
+        NXLOG_W(kTag, "the driver lists %s without its functions: not used", name);
+    };
+#define FN(x) reinterpret_cast<PFN_vkVoidFunction>(x)
+    need(f.depth_clamp_control, "VK_EXT_depth_clamp_control", {FN(vkCmdSetDepthClampRangeEXT)});
+    need(f.depth_bias_control_force_unorm, "VK_EXT_depth_bias_control", {FN(vkCmdSetDepthBias2EXT)});
+    need(f.transform_feedback, "VK_EXT_transform_feedback", {FN(vkCmdBindTransformFeedbackBuffersEXT), FN(vkCmdBeginTransformFeedbackEXT), FN(vkCmdEndTransformFeedbackEXT),
+                                                            FN(vkCmdBeginQueryIndexedEXT), FN(vkCmdEndQueryIndexedEXT), FN(vkCmdDrawIndirectByteCountEXT)});
+    need(f.push_descriptor, "VK_KHR_push_descriptor", {FN(vkCmdPushDescriptorSetKHR), FN(vkCmdPushDescriptorSetWithTemplateKHR)});
+    need(f.external_memory_host, "VK_EXT_external_memory_host", {FN(vkGetMemoryHostPointerPropertiesEXT)});
+    need(f.buffer_marker, "VK_AMD_buffer_marker", {FN(vkCmdWriteBufferMarkerAMD)});
+    need(f.device_diagnostic_checkpoints, "VK_NV_device_diagnostic_checkpoints", {FN(vkCmdSetCheckpointNV), FN(vkGetQueueCheckpointDataNV)});
+    need(f.device_fault, "VK_EXT_device_fault", {FN(vkGetDeviceFaultInfoEXT)});
+    need(f.hdr_metadata, "VK_EXT_hdr_metadata", {FN(vkSetHdrMetadataEXT)});
+    need(f.low_latency2, "VK_NV_low_latency2", {FN(vkSetLatencySleepModeNV), FN(vkLatencySleepNV), FN(vkSetLatencyMarkerNV)});
+    need(f.low_latency2_timings, "VK_NV_low_latency2 (timings)", {FN(vkGetLatencyTimingsNV)});
+    need(f.anti_lag, "VK_AMD_anti_lag", {FN(vkAntiLagUpdateAMD)});
+#undef FN
+    f.transform_feedback_queries = f.transform_feedback_queries && f.transform_feedback;
+}
 namespace {
 bool out_of_memory(VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; }
 
@@ -1730,24 +1758,40 @@ bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
     }
     bool ok = (sr == VK_SUCCESS);
     if (!ok) note_device_lost(sr, "Device::submit_once(vkQueueSubmit)");
-    if (ok) {
-        for (;;) {
-            const VkResult wr = vkWaitForFences(device_, 1, &impl_->once_fence, VK_TRUE, 2000000000ull);
-            if (wr == VK_SUCCESS) break;
-            if (wr == VK_TIMEOUT && !device_lost()) continue;
-            if (out_of_memory(wr) && !device_lost()) {   // the wait failed, not the work: it still uses the command buffer and the fence
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                continue;
-            }
-            note_device_lost(wr, "Device::submit_once(vkWaitForFences)");
-            ok = false;
-            break;
-        }
-    }
+    if (ok) ok = wait_fence(impl_->once_fence, "Device::submit_once(vkWaitForFences)");
     if (ok && !device_lost()) vkResetFences(device_, 1, &impl_->once_fence);
     vkFreeCommandBuffers(device_, impl_->once_pool, 1, &cmd);
     vk_gauge_command_buffers().sub(1);
     return ok;
+}
+
+bool HangWatch::lost() {
+    if (dev_.device_lost()) return true;
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - since_).count();
+    if (s >= 10 && !told_) {
+        told_ = true;
+        NXLOG_W(kTag, "%s: the graphics card has not answered for 10 s", where_);
+    }
+    const double limit = config_get_double("gfx", "gpu_hang_s", 120);
+    if (limit <= 0 || s < limit) return false;
+    // Told like a loss the driver reports, so that the player gets the report instead of a frozen window.
+    NXLOG_E(kTag, "%s: no answer from the graphics card in %.0f s: taken as lost", where_, s);
+    dev_.note_device_lost(VK_ERROR_DEVICE_LOST, where_);
+    return true;
+}
+
+bool Device::wait_fence(VkFence fence, const char* where) {
+    HangWatch hang(*this, where);
+    for (;;) {
+        const VkResult r = vkWaitForFences(device_, 1, &fence, VK_TRUE, 1000000000ull);
+        if (r == VK_SUCCESS) return true;
+        if (out_of_memory(r)) std::this_thread::sleep_for(std::chrono::milliseconds(1));      // the wait failed, not the work, which goes on
+        else if (r != VK_TIMEOUT) {
+            note_device_lost(r, where);
+            return false;
+        }
+        if (hang.lost()) return false;
+    }
 }
 
 void Device::wait_idle() {

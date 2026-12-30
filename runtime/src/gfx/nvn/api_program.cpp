@@ -131,14 +131,14 @@ void report_missing(const uint8_t* code, const uint8_t* control) {
 NVNboolean nvnProgramInitialize(NVNprogram* program, NVNdevice* device) {
     (void)device;   // the program needs no device state of its own
     if (!program) return 0;
-    const bool was_live = host_of<Program>(program) != nullptr;   // initialised over a live program: replaced, not added
+    const bool was_live = owned_host_of<Program>(program) != nullptr;   // initialised over a live program: replaced, not added
     bind_guest(program, new Program());
     if (!was_live) g_programs.add(1);
     return 1;
 }
 
 void nvnProgramFinalize(NVNprogram* program) {
-    if (!host_of<Program>(program)) return;
+    if (!owned_host_of<Program>(program)) return;
     g_programs.sub(1);
     unbind_guest(program);
 }

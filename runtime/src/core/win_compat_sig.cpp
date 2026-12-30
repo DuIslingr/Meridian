@@ -124,6 +124,21 @@ thread_local bool tls_in_handler = false;
 struct FaultStreak { uint64_t rip = 0, addr = 0, lost = 0; int n = 0; };
 thread_local FaultStreak tls_streak;
 
+// The handlers as they are now, without the heap: a fault can come from inside it.
+struct Handlers {
+    PVECTORED_EXCEPTION_HANDLER fn[32];
+    size_t n = 0;
+    LPTOP_LEVEL_EXCEPTION_FILTER filter = nullptr;
+    Handlers() {
+        std::lock_guard<std::mutex> lk(g_veh_mtx);
+        for (const VehNode& v : g_veh)
+            if (n < std::size(fn)) fn[n++] = v.fn;
+        filter = g_filter;
+    }
+    const PVECTORED_EXCEPTION_HANDLER* begin() const { return fn; }
+    const PVECTORED_EXCEPTION_HANDLER* end() const { return fn + n; }
+};
+
 // ---- signal -> Windows exception code -----------------------------------------------------------------------------------
 DWORD code_for_signal(int sig, const siginfo_t* si) {
     switch (sig) {
@@ -425,7 +440,7 @@ bool fault_is_stack_overflow(const siginfo_t* si, uint64_t rsp) {
 // ============================================================================
 // the signal handler
 // ============================================================================
-void on_signal(int sig, siginfo_t* si, void* uc_) {
+void handle_signal(int sig, siginfo_t* si, void* uc_) {
     if (tls_in_handler) {              // a fault inside the handler: stop, die via default disposition
         for (int s : kSignals) signal(s, SIG_DFL);
         tls_in_handler = false;
@@ -470,7 +485,7 @@ void on_signal(int sig, siginfo_t* si, void* uc_) {
         // after 16 identical faults (2026-11-25).
 #if defined(__x86_64__) && defined(REG_ERR)
         if (sig == SIGSEGV)
-            rec.ExceptionInformation[0] = (uc->uc_mcontext.gregs[REG_ERR] & 0x2) ? 1 : 0;
+            rec.ExceptionInformation[0] = (uc->uc_mcontext.gregs[REG_ERR] & 0x10) ? 8 : (uc->uc_mcontext.gregs[REG_ERR] & 0x2) ? 1 : 0;      // 8: executing
         else
             rec.ExceptionInformation[0] = fault_is_store(ctx.Rip) ? 1 : 0;
 #else
@@ -499,13 +514,8 @@ void on_signal(int sig, siginfo_t* si, void* uc_) {
     EXCEPTION_POINTERS ep { &rec, &ctx };
 
     // 1) VEH chain (snapshot under the lock, run unlocked).
-    std::vector<PVECTORED_EXCEPTION_HANDLER> fns;
-    LPTOP_LEVEL_EXCEPTION_FILTER filter;
-    {
-        std::lock_guard<std::mutex> lk(g_veh_mtx);
-        for (const VehNode& n : g_veh) fns.push_back(n.fn);
-        filter = g_filter;
-    }
+    const Handlers fns;
+    const LPTOP_LEVEL_EXCEPTION_FILTER filter = fns.filter;
     if (!looping) {
         for (PVECTORED_EXCEPTION_HANDLER fn : fns) {
             if (fn(&ep) == EXCEPTION_CONTINUE_EXECUTION) {
@@ -552,16 +562,17 @@ void on_signal(int sig, siginfo_t* si, void* uc_) {
     tls_in_handler = false;
 }
 
+void on_signal(int sig, siginfo_t* si, void* uc) {
+    const int saved = errno;           // the code that faulted may be about to read it
+    handle_signal(sig, si, uc);
+    errno = saved;
+}
+
 // Offer a synthetic (RaiseException) record to the same chain.
 void dispatch_synthetic(EXCEPTION_RECORD& rec, NX_CONTEXT64& ctx) {
     EXCEPTION_POINTERS ep { &rec, &ctx };
-    std::vector<PVECTORED_EXCEPTION_HANDLER> fns;
-    LPTOP_LEVEL_EXCEPTION_FILTER filter;
-    {
-        std::lock_guard<std::mutex> lk(g_veh_mtx);
-        for (const VehNode& n : g_veh) fns.push_back(n.fn);
-        filter = g_filter;
-    }
+    const Handlers fns;
+    const LPTOP_LEVEL_EXCEPTION_FILTER filter = fns.filter;
     for (PVECTORED_EXCEPTION_HANDLER fn : fns)
         if (fn(&ep) == EXCEPTION_CONTINUE_EXECUTION) return;
     if (tls_try_top) {
@@ -581,13 +592,8 @@ void dispatch_synthetic(EXCEPTION_RECORD& rec, NX_CONTEXT64& ctx) {
 // already been unlinked, so the walk continues with the outer frames.
 void offer_record(NX_TRY_FRAME& f) {
     EXCEPTION_POINTERS ep { &f.record, &f.ctx };
-    std::vector<PVECTORED_EXCEPTION_HANDLER> fns;
-    LPTOP_LEVEL_EXCEPTION_FILTER filter;
-    {
-        std::lock_guard<std::mutex> lk(g_veh_mtx);
-        for (const VehNode& n : g_veh) fns.push_back(n.fn);
-        filter = g_filter;
-    }
+    const Handlers fns;
+    const LPTOP_LEVEL_EXCEPTION_FILTER filter = fns.filter;
     for (PVECTORED_EXCEPTION_HANDLER fn : fns)
         if (fn(&ep) == EXCEPTION_CONTINUE_EXECUTION) return;
     if (tls_try_top) {

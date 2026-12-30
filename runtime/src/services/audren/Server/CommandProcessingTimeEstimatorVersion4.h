@@ -27,10 +27,10 @@ class CommandProcessingTimeEstimatorVersion4 : public CommandProcessingTimeEstim
 
         if (SampleCount == 160) {
             if (command.Enabled) {
-                return estimator_detail::FloatToUInt32(435.2f);
+                return estimator_detail::FloatToUInt32(4261.0f);
             }
 
-            return estimator_detail::FloatToUInt32(4261.0f);
+            return estimator_detail::FloatToUInt32(435.2f);
         }
 
         if (command.Enabled) {

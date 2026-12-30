@@ -616,8 +616,9 @@ static const std::vector<uint32_t>& aoc_indices() {
             // Inspect filename().native() directly without u8string()/string(): those throw system_error on Windows when any
             // entry inside the DLC folder cannot be mapped between UTF-16 and UTF-8/ANSI (issue #25).
             std::error_code ec;
-            for (const auto& e : std::filesystem::directory_iterator(dir_path, std::filesystem::directory_options::skip_permission_denied, ec)) {
-                if (ec) { ec.clear(); continue; }
+            // increment(ec): the loop's own ++ throws on a disk that fails.
+            for (std::filesystem::directory_iterator it(dir_path, std::filesystem::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+                const auto& e = *it;
                 std::error_code dec;
                 if (!e.is_directory(dec) || dec) continue;
                 // Take native() by value: e.path() is a temporary, and a reference to its native string dangles

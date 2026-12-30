@@ -20,6 +20,7 @@
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/eh.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/runtime.h"
@@ -384,6 +385,8 @@ void svc_break(::Ctx* c) {
     NXLOG_E("svc", "svcBreak reason 0x%x arg 0x%llx size 0x%llx%s lr=0x%llx in f_%llx", reason, (unsigned long long)arg, (unsigned long long)size, extra,
             (unsigned long long)X(c, 30), (unsigned long long)c->fn);
     if (notify_only) return;
+    // lr lies in the SDK's own abort code: who called that is further up.
+    NXLOG_E("svc", "the game's calls up to svcBreak:\n%s", eh::guest_backtrace(c, 24).c_str());
     NXLOG_I("runtime", "state at svcBreak:\n%s", summary().c_str());
     log_flush();
     RaiseException(0xE0000003, EXCEPTION_NONCONTINUABLE, 0, nullptr);

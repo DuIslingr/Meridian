@@ -2,20 +2,93 @@
 // Guest/host object binding and the memory pool registry (GPU address -> pool).
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <map>
+#include <mutex>
 #include <shared_mutex>
+#include <unordered_map>
 
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
+#include "../../core/guest_word.h"
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "nvn_cmd.h"
 #include "nvn_core.h"
 
 namespace nxrt::nvn::be {
 
+namespace {
+// Which guest object holds the reference of a host object. Never destroyed: games finalize things while the process ends.
+struct Owners {
+    std::mutex mu;
+    std::unordered_map<const Obj*, void*> at;
+};
+Owners& owners() {
+    static Owners* const o = new Owners;
+    return *o;
+}
+
+// Whether the memory at `guest` (which may be gone) still names this host object.
+bool still_names(const void* guest, const Obj* host) {
+    const uint64_t a = reinterpret_cast<uint64_t>(guest);
+    uint64_t p = 0;
+    uint32_t mark = 0;
+    return guest_word::load64(a + offsetof(GuestHeader, host), &p) && guest_word::load32(a + offsetof(GuestHeader, magic), &mark) &&
+           p == reinterpret_cast<uint64_t>(host) && mark == guest_mark(host);
+}
+
+void wipe(GuestHeader* h) {
+    h->host = nullptr;
+    h->magic = 0;
+    h->kind = 0;
+}
+
+// The host object whose reference the guest object holds, taken out of it.
+Obj* take_owned(void* guest) {
+    if (!owns_host(guest)) return nullptr;
+    GuestHeader* h = static_cast<GuestHeader*>(guest);
+    Obj* const old = h->host;
+    {
+        std::lock_guard<std::mutex> lk(owners().mu);
+        owners().at.erase(old);
+    }
+    wipe(h);
+    return old;
+}
+}  // namespace
+
+bool owns_host(void* guest) {
+    GuestHeader* h = static_cast<GuestHeader*>(guest);
+    if (!h || !h->host || h->magic != guest_mark(h->host)) return false;
+    void* first = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(owners().mu);
+        const auto it = owners().at.find(h->host);
+        if (it != owners().at.end()) {
+            if (it->second == guest) return true;
+            first = it->second;
+            if (!still_names(first, h->host)) {         // moved here
+                it->second = guest;
+                return true;
+            }
+        }
+    }
+    // A copy of an object that is still there, or (first == null) of one that was finalized.
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 5)
+        NXLOG_I("nvn", "the game finalized or made anew a copy (%p) of the object of kind %u at %p: only the copy goes", guest, h->kind, first);
+    wipe(h);
+    return false;
+}
+
 void bind_guest(void* guest, Obj* obj) {
     GuestHeader* h = static_cast<GuestHeader*>(guest);
-    Obj* old = (h->magic == guest_mark(h->host)) ? h->host : nullptr;
+    Obj* const old = take_owned(guest);
+    {
+        std::lock_guard<std::mutex> lk(owners().mu);
+        owners().at[obj] = guest;
+    }
     h->host = obj;
     h->kind = static_cast<uint32_t>(obj->kind);
     h->magic = guest_mark(obj);
@@ -23,12 +96,7 @@ void bind_guest(void* guest, Obj* obj) {
 }
 
 void unbind_guest(void* guest) {
-    GuestHeader* h = static_cast<GuestHeader*>(guest);
-    Obj* old = (h->magic == guest_mark(h->host)) ? h->host : nullptr;
-    h->host = nullptr;
-    h->magic = 0;
-    h->kind = 0;
-    if (old) old->unref();
+    if (Obj* const old = take_owned(guest)) old->unref();
 }
 
 namespace {
@@ -175,7 +243,26 @@ void addresses_to_physical(P_ReportValue& p) { one_piece(p.address, 16); }
 void addresses_to_physical(P_DrawXfb& p) { one_piece(p.control, 32); }
 void addresses_to_physical(P_PushConstants& p) { one_piece(p.address, p.size); }
 
+namespace {
+// The game gives memory back (nxrt/memory.h, set_release_watch).
+void note_pools_in(uint64_t addr, uint64_t size) {
+    static std::atomic<int> told{0};
+    if (told.load(std::memory_order_relaxed) >= 10) return;
+    std::shared_lock<std::shared_mutex> lk(g_pool_mu);
+    for (const auto& [base, p] : g_pools) {
+        if (base >= addr + size) break;
+        if (p->is_virtual || p->dead.load() || base + p->size <= addr) continue;
+        if (told.fetch_add(1, std::memory_order_relaxed) < 10)
+            NXLOG_W("nvn", "the game gives back memory %llx (+%llx) with the live memory pool %llx (+%llx) in it: late results of the card can land there",
+                    static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size), static_cast<unsigned long long>(base),
+                    static_cast<unsigned long long>(p->size));
+    }
+}
+}  // namespace
+
 void pool_register(MemoryPool* p) {
+    static const bool watching = (nxrt::mem::set_release_watch(note_pools_in), true);
+    (void)watching;
     if (p->is_virtual) g_virtual_pools.fetch_add(1);
     std::unique_lock<std::shared_mutex> lk(g_pool_mu);
     g_pools[p->gpu_base] = p;

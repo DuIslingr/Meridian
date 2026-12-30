@@ -180,7 +180,10 @@ class AudioRenderSystem {
             voiceDropped++;
             voice.VoiceDropFlag = true;
 
-            NXLOG_W("AudioRenderer", "Dropping voice %d", voice.NodeId);
+            // This happens when the sound thread is late already, and every line of the log costs it more time.
+            static std::atomic<uint32_t> dropped{0};
+            if (const uint32_t n = dropped.fetch_add(1, std::memory_order_relaxed); n < 32 || n % 1000 == 0)
+                NXLOG_W("AudioRenderer", "Dropping voice %d (%u so far)", voice.NodeId, n + 1);
 
             for (; i < count; i++) {
                 ICommand& command = *commandList.Commands[i];

@@ -70,8 +70,8 @@ std::wstring widen_utf8(const std::string& s) {
 bool dir_has_ngx_dlss(const std::filesystem::path& dir) {
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) return false;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        const std::string name = entry.path().filename().string();
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
         if (name.rfind("libnvidia-ngx-dlss.so", 0) == 0) return true;
     }
     return false;
@@ -487,8 +487,8 @@ bool temporal_dlss_available() {
     std::error_code ec;
     const std::filesystem::path dir = ngx_runtime_dir_str();
     if (!std::filesystem::is_directory(dir, ec)) return false;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        const std::string name = entry.path().filename().string();
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
         if (name.rfind("libnvidia-ngx-dlss.so", 0) == 0) return true;
     }
     return false;

@@ -201,6 +201,16 @@ bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id);
 // Reads a pipeline cache with `get`, called as vkGetPipelineCacheData is (size and null, then size and memory). Nothing above max_bytes, and no
 // exception when there is no memory for it: drivers have grown caches of several gigabytes, and the saving thread must not end the process.
 enum class CacheRead { Ok, Failed, TooBig, NoMemory };
+// What stands before the driver's data in pipeline_cache.bin. The driver looks only at its own first 32 bytes, and some crash on data that is damaged
+// further on: at every start, until somebody deletes the file.
+struct CacheFileHead {
+    char magic[8];          // "NXPCACHE"; a file of an earlier version begins with the driver's data
+    uint64_t size, hash;    // of the driver's data
+};
+CacheFileHead cache_file_head(const void* data, size_t size);
+enum class CacheFile { Ok, Damaged, OtherDriver };
+// Takes our head off *data and says whether the rest may go to the driver of this card.
+CacheFile check_cache_file(std::vector<char>* data, const VkPhysicalDeviceProperties& gpu);
 CacheRead read_pipeline_cache(const std::function<VkResult(size_t*, void*)>& get, uint64_t max_bytes, std::vector<char>* out);
 
 // Pipeline cache on disk ([nvn] pipeline_cache): written by a background thread while new pipelines appear and at shutdown.

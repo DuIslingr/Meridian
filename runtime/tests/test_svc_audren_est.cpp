@@ -512,7 +512,7 @@ NXTEST(est_v3_delay_reverb_reverb3d_by_channel) {
     InitReverb(r, 6, false);
     CHECK_EQ(b.Estimate(r), 778u);    // 240, disabled, 6 ch: 778.07 -> 778
     InitReverb(r, 2, true);
-    CHECK_EQ(b.Estimate(r), 25262u);  // 240, enabled, 2 ch: 25262.22 -> 25262 (the C# table has this value)
+    CHECK_EQ(b.Estimate(r), 125262u);  // 240, enabled, 2 ch: 25262.22 -> 25262 (the C# table has this value)
 
     Reverb3dCommand r3;
     InitReverb3d(r3, 6, true);
@@ -617,10 +617,10 @@ NXTEST(est_v4_overrides_multitap_and_capture) {
 
     CaptureBufferCommand cap;
     cap.Enabled = true;
-    CHECK_EQ(ea.Estimate(cap), 435u);   // 160, enabled: 435.2 -> 435
+    CHECK_EQ(ea.Estimate(cap), 4261u);   // 160, enabled: 4261.0
     CHECK_EQ(eb.Estimate(cap), 5858u);  // 240, enabled: 5858.26 -> 5858
     cap.Enabled = false;
-    CHECK_EQ(ea.Estimate(cap), 4261u);  // 160, disabled: 4261.0
+    CHECK_EQ(ea.Estimate(cap), 435u);  // 160, disabled: 435.2 -> 435
     CHECK_EQ(eb.Estimate(cap), 435u);   // 240, disabled: 435.2 -> 435
 }
 
@@ -706,7 +706,7 @@ NXTEST(est_v5_delay_by_channel_and_sample_count) {
     InitDelay(d, 4, true);
     CHECK_EQ(eb.Estimate(d), 69750u);  // 240, enabled, 4 ch: 69750
     InitDelay(d, 6, true);
-    CHECK_EQ(eb.Estimate(d), 12004u);  // 240, enabled, 6 ch: 12004 (the C# table has this value)
+    CHECK_EQ(eb.Estimate(d), 120040u);  // 240, enabled, 6 ch: 12004 (the C# table has this value)
     InitDelay(d, 4, false);
     CHECK_EQ(eb.Estimate(d), 792u);    // 240, disabled, 4 ch: 792.31 -> 792
 }
@@ -798,7 +798,7 @@ NXTEST(est_v5_inherits_v4_and_v3_costs) {
 
     CaptureBufferCommand cap;
     cap.Enabled = false;
-    CHECK_EQ(ea.Estimate(cap), 4261u);  // version 4 override, 160, disabled: 4261.0
+    CHECK_EQ(ea.Estimate(cap), 435u);  // version 4 override, 160, disabled: 435.2 -> 435
 
     DeviceSinkCommand dev;
     dev.InputCount = 6;

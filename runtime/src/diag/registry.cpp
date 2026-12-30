@@ -27,6 +27,11 @@ size_t g_files_next = 0, g_files_count = 0;
 
 }  // namespace
 
+void test_with_thread_table_locked(void (*fn)()) {
+    std::lock_guard<std::mutex> lk(g_lock);
+    fn();
+}
+
 size_t diag_register_thread(const char* name, ::Ctx* ctx, uint64_t guest_tid) {
     HANDLE real = nullptr;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &real,

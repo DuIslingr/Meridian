@@ -244,6 +244,8 @@ public:
     // Use and budget of the largest device-local heap, read from the driver now. False without a budget to read.
     bool vram_usage(uint64_t* used, uint64_t* budget) const;
     bool note_device_lost(VkResult r, const char* where);
+    // Waits for work given to the card. False when the device is lost, or counts as lost because no answer came (src/gfx/hang_watch.h).
+    bool wait_fence(VkFence fence, const char* where);
     std::string query_device_fault() const;
     void cmd_checkpoint(VkCommandBuffer cb, const char* tag) const;
     std::string query_checkpoints() const;

@@ -815,12 +815,7 @@ bool Renderer::begin_frame(FrameInfo* out, void (*before_wait)()) {
 
     Impl::Slot& slot = s.slots[s.cur_slot];
     if (vkGetFenceStatus(s.vk(), slot.fence) == VK_NOT_READY) will_wait();
-    for (;;) {
-        if (s.dev->device_lost()) { s.st.skipped++; return false; }
-        const VkResult fr = vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, 2000000000ull);
-        if (fr == VK_SUCCESS) break;
-        if (fr == VK_TIMEOUT) continue;
-        s.dev->note_device_lost(fr, "Renderer::begin_frame(vkWaitForFences)");
+    if (!s.dev->wait_fence(slot.fence, "Renderer::begin_frame(vkWaitForFences)")) {
         s.st.skipped++;
         return false;
     }
@@ -838,7 +833,8 @@ bool Renderer::begin_frame(FrameInfo* out, void (*before_wait)()) {
             if (s.dev->device_lost()) { s.st.skipped++; return false; }
             r = vkAcquireNextImageKHR(s.vk(), s.swapchain, timeout, slot.acquire, VK_NULL_HANDLE, &idx);
             if (r != VK_TIMEOUT && r != VK_NOT_READY) break;
-            if (timeout) ++timeouts;
+            // Not the card's fault alone: a window system that shows nothing (a locked screen) gives no pictures back either, so this one goes on.
+            if (timeout && ++timeouts == 5) NXLOG_W(kTag, "the window system has not given a picture back for 10 s");
             will_wait();
             timeout = 2000000000ull;
         }
@@ -1122,18 +1118,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     s.cur_slot = (s.cur_slot + 1) % static_cast<uint32_t>(s.slots.size());
 
     if (cap) {
-        bool cap_ok = (submit_r == VK_SUCCESS) && !s.dev->device_lost();
-        while (cap_ok) {
-            const VkResult wr = vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, 2000000000ull);
-            if (wr == VK_SUCCESS) break;
-            if (wr == VK_TIMEOUT && !s.dev->device_lost()) continue;
-            if ((wr == VK_ERROR_OUT_OF_HOST_MEMORY || wr == VK_ERROR_OUT_OF_DEVICE_MEMORY) && !s.dev->device_lost()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));   // the wait failed, not the copy: it still writes the buffer
-                continue;
-            }
-            s.dev->note_device_lost(wr, "Renderer::end_frame(capture vkWaitForFences)");
-            cap_ok = false;
-        }
+        const bool cap_ok = submit_r == VK_SUCCESS && !s.dev->device_lost() && s.dev->wait_fence(slot.fence, "Renderer::end_frame(capture vkWaitForFences)");
         if (!cap_ok) {
             s.dev->destroy_buffer(cap);
             s.cancel_capture();

@@ -25,7 +25,15 @@ NXTEST(the_game_runs_on) {
     CHECK(api.nvnSyncWait(&before, UINT64_MAX) != NVN_SYNC_WAIT_RESULT_FAILED);
     CHECK_EQ(static_cast<int>(api.nvnQueueGetError(app.queue.get(), nullptr)), static_cast<int>(NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR));
     app.finish();
-    app.dev->note_device_lost(VK_ERROR_DEVICE_LOST, "a loss made up by the test");
+    // A card that stopped and a driver that says nothing: the wait ends by itself.
+    nxrt::config_set("gfx", "gpu_hang_s", "0.5");
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence never = VK_NULL_HANDLE;
+    CHECK_EQ(static_cast<int>(vkCreateFence(app.dev->device(), &fi, nullptr, &never)), 0);
+    CHECK(!app.dev->device_lost());
+    CHECK(!app.dev->wait_fence(never, "a fence nobody signals"));
+    CHECK(app.dev->device_lost());
+    vkDestroyFence(app.dev->device(), never, nullptr);
     auto b = run(&after);
     int index = -1;
     CHECK_EQ(static_cast<int>(api.nvnQueueGetError(app.queue.get(), nullptr)), static_cast<int>(NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR));

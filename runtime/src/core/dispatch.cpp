@@ -14,6 +14,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <x86intrin.h>
 #include <atomic>
 #include <cstring>
@@ -31,8 +32,10 @@
 
 #include "nxrt/ftrace.h"
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/module.h"
 #include "nxrt/nxmodule.h"
 
 // The flat table of the main module's functions, under C names: one entry per 4-byte guest slot of [kMainBase, kMainBase +
@@ -492,6 +495,25 @@ void host_callback_restore(uint32_t flags) { t_host_cb_flags = flags; }
 
 // ---- dispatch ---------------------------------------------------------------------------------------------------------
 
+// A function the recompiler did not find, kept for the next lift (recomp/README.md): "<program>_missed.txt", one line each.
+static void note_missed(uint64_t addr) {
+    const Module* const m = module_at(addr);
+    if (!m || (addr & 3) || (m->text_end() && addr - m->base() >= m->text_end())) return;
+    std::string path = crash_report_path();
+    const std::string suf = "_crash.txt";
+    if (path.size() < suf.size() || path.compare(path.size() - suf.size(), suf.size(), suf) != 0) return;
+    path.replace(path.size() - suf.size(), suf.size(), "_missed.txt");
+    char line[256];
+    std::snprintf(line, sizeof line, "%s 0x%llx %s", m->name().c_str(), static_cast<unsigned long long>(addr - m->base()),
+                  m->build_id().empty() ? "-" : m->build_id().c_str());
+    std::ifstream in(path);
+    for (std::string l; std::getline(in, l);)
+        if (l == line) return;
+    in.close();
+    std::ofstream(path, std::ios::app) << line << '\n';
+    NXLOG_E("guest", "%s+0x%llx was not lifted: noted in %s for the next lift", m->name().c_str(), static_cast<unsigned long long>(addr - m->base()), path.c_str());
+}
+
 void trap(const char* what, uint64_t addr) {
     NXLOG_E("guest", "GUEST TRAP: %s (0x%llx)", what, static_cast<unsigned long long>(addr));
     log_flush();
@@ -612,6 +634,7 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
         return;
     }
     eh::jump_back(c, addr);
+    note_missed(addr);
     trap("indirect call to an address that is not a known function", addr);
 }
 

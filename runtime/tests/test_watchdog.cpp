@@ -281,6 +281,8 @@ NXTEST(threshold_from_config) {
     opt.user = &cap;
     nxrt::watchdog_start(opt);
     CHECK(nxrt::watchdog_running());
+    CHECK(!wait_for([&] { return cap.calls.load() >= 1; }, 2500));      // nothing drawn yet: the game may still be loading
+    nxrt::diag_frame_tick();
     CHECK(wait_for([&] { return cap.calls.load() >= 1; }, 5000));
     nxrt::watchdog_stop();
     CHECK_EQ(nxrt::watchdog_fire_count() - base, 1u);

@@ -424,6 +424,37 @@ NXTEST(pipeline_cache_of_any_size_is_read_or_refused) {
     CHECK(gpu::read_pipeline_cache(get, 100, &out) == CacheRead::Failed);
 }
 
+NXTEST(a_damaged_cache_file_stays_away_from_the_driver) {
+    using gpu::CacheFile;
+    VkPhysicalDeviceProperties card = {}, other = {};
+    card.vendorID = 1, card.deviceID = 2, card.pipelineCacheUUID[3] = 7;
+    other = card;
+    other.pipelineCacheUUID[3] = 8;
+    VkPipelineCacheHeaderVersionOne v = {sizeof v, VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 1, 2, {}};
+    v.pipelineCacheUUID[3] = 7;
+    std::vector<char> body(1003, 'b');
+    std::memcpy(body.data(), &v, sizeof v);
+    const gpu::CacheFileHead h = gpu::cache_file_head(body.data(), body.size());
+    std::vector<char> file(reinterpret_cast<const char*>(&h), reinterpret_cast<const char*>(&h) + sizeof h);
+    file.insert(file.end(), body.begin(), body.end());
+    std::vector<char> d = file;
+    CHECK(gpu::check_cache_file(&d, card) == CacheFile::Ok);
+    CHECK(d == body);
+    d = body;                                              // a file of an earlier version
+    CHECK(gpu::check_cache_file(&d, card) == CacheFile::Ok);
+    d = file;
+    CHECK(gpu::check_cache_file(&d, other) == CacheFile::OtherDriver);
+    for (const size_t at : {sizeof h + 40, file.size() - 1, sizeof h - 1}) {
+        d = file;
+        d[at] ^= 1;
+        CHECK_MSG(gpu::check_cache_file(&d, card) == CacheFile::Damaged, std::to_string(at));
+    }
+    for (const size_t n : {size_t{0}, size_t{5}, sizeof h, file.size() - 1}) {
+        d.assign(file.begin(), file.begin() + static_cast<std::ptrdiff_t>(n));
+        CHECK_MSG(gpu::check_cache_file(&d, card) == CacheFile::Damaged, std::to_string(n));
+    }
+}
+
 NXTEST(reflex_timings_need_revision_two) {
     CHECK(!nxrt::gfx::reflex_has_timings(1));      // four arguments there
     CHECK(nxrt::gfx::reflex_has_timings(2));

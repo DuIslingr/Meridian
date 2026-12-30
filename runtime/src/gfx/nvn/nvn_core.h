@@ -91,6 +91,13 @@ inline T* host_of(const void* guest) {
 void bind_guest(void* guest, Obj* obj);
 // Finalize: the guest object stops naming its host object (which lives on while commands still refer to it).
 void unbind_guest(void* guest);
+// Games copy these objects as plain memory, and a copy names the same host object without a reference of its own. True when `guest` is the one
+// that Finalize and Initialize may act on: the object it was made in, or the place it was moved to. A copy is only wiped.
+bool owns_host(void* guest);
+template <class T>
+inline T* owned_host_of(void* guest) {
+    return host_of<T>(guest) && owns_host(guest) ? host_of<T>(guest) : nullptr;
+}
 
 // ---- memory ----------------------------------------------------------------------------------------------------------------
 struct PoolGpu;   // Vulkan side of a pool (nvn_gpu_pool.cpp): imported memory and buffer(s)

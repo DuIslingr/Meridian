@@ -15,6 +15,7 @@
 //
 // Constants (C# Constants.cs): VoiceChannelCountMax 6, VoiceWaveBufferCount 4, TargetSampleCount 240, BufferAlignment 0x40,
 // WorkBufferAlignment 0x1000, TargetSampleRate 48000, AudioRendererSessionCountMax 2.
+#include <bit>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -518,6 +519,60 @@ NXTEST(failed_open_leaves_the_running_renderer_alone) {
     first.reset();
     manager.Dispose();
     nxrt::audio::set_sink(nullptr);
+}
+
+// A device that refuses to open is not asked again with every buffer, and one that takes no six channels gets two.
+NXTEST(refused_devices_are_left_alone_for_a_while) {
+    struct Sink : nxrt::audio::AudioSink {
+        uint32_t most = 0, opens = 0, channels = 0;
+        std::vector<int16_t> got;
+        bool open(uint32_t, uint32_t ch) override {
+            opens++;
+            channels = ch;
+            return ch <= most;
+        }
+        void close() override {}
+        uint32_t write(const int16_t* pcm, uint32_t frames) override {
+            got.assign(pcm, pcm + frames * channels);
+            return frames;
+        }
+        uint32_t queued_frames() override { return 0; }
+        const char* name() const override { return "test"; }
+    };
+    HostAudioDevice device(48000, 6);
+    const std::vector<int16_t> pcm = {1000, 2000, 100, 0, 200, 400, -1000, -2000, 0, 1000, 0, 0};
+    auto none = std::make_shared<Sink>();
+    nxrt::audio::set_sink(none);
+    for (int i = 0; i < 50; i++) device.AppendBuffer(Span<const int16_t>(pcm.data(), pcm.size()), 6);
+    CHECK_EQ(none->opens, 2u);                       // with six channels and with two, once
+    auto stereo = std::make_shared<Sink>();
+    stereo->most = 2;
+    nxrt::audio::set_sink(stereo);
+    for (int i = 0; i < 3; i++) device.AppendBuffer(Span<const int16_t>(pcm.data(), pcm.size()), 6);
+    CHECK_EQ(stereo->opens, 2u);
+    REQUIRE(stereo->got.size() == 4u);
+    CHECK_EQ(stereo->got[0], 1212);                  // 1000 + 0.707 * 100 + 0.707 * 200
+    CHECK_EQ(stereo->got[1], 2353);
+    CHECK_EQ(stereo->got[2], -749);                  // -1000 + 0.251 * 1000
+    CHECK_EQ(stereo->got[3], -1749);
+    nxrt::audio::set_sink(nullptr);
+}
+
+NXTEST(rounding_is_that_of_the_c_library) {
+    uint32_t bits = 1;
+    int bad = 0;
+    for (int i = 0; i < 20000000; i++) {
+        bits = bits * 1664525u + 1013904223u;
+        const float f = std::bit_cast<float>(bits);
+        if (f != f) continue;
+        const float a = RoundHalfToEven(f), b = std::nearbyint(f);
+        bad += std::bit_cast<uint32_t>(a) != std::bit_cast<uint32_t>(b);
+    }
+    for (int i = -4000; i <= 4000; i++) {            // the halves
+        const float f = static_cast<float>(i) * 0.5f;
+        bad += std::bit_cast<uint32_t>(RoundHalfToEven(f)) != std::bit_cast<uint32_t>(std::nearbyint(f));
+    }
+    CHECK_EQ(bad, 0);
 }
 
 // The console has two renderers; a third is refused.

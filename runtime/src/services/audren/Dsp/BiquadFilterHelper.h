@@ -32,7 +32,7 @@ class BiquadFilterHelper {
     }
 
     // C# MathF.Round(a * b): round half to even, like std::nearbyint in the default rounding mode.
-    static float FloatingPointMultiplyRoundUp(float a, float b) { return std::nearbyint(a * b); }
+    static float FloatingPointMultiplyRoundUp(float a, float b) { return RoundHalfToEven(a * b); }
 
     struct Coefficients {
         float a0, a1, a2, b1, b2;

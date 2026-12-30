@@ -6,6 +6,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "nxrt/win_compat.h"
@@ -193,7 +194,17 @@ const char* log_path() {
     return g_path.c_str();  // valid until the next log_init or log_shutdown
 }
 
-void log_set_thread_name(const char* name) { std::snprintf(t_name, sizeof t_name, "%s", name ? name : ""); }
+void log_set_thread_name(const char* name) {
+    std::snprintf(t_name, sizeof t_name, "%s", name ? name : "");
+#ifndef _WIN32
+    // For perf, htop and debuggers too: the system keeps 15 bytes. The first thread's name is the program's, which stays.
+    if (t_name[0] && gettid() != getpid()) {
+        char cut[16];
+        std::snprintf(cut, sizeof cut, "%s", t_name);
+        pthread_setname_np(pthread_self(), cut);
+    }
+#endif
+}
 
 const char* log_thread_name() { return t_name; }
 

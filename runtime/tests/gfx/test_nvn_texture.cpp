@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <fstream>
 #include <random>
 #include <string>
@@ -1003,6 +1004,38 @@ NXTEST(bc1_block_aligned_region) {
     a.read(&tex, nullptr, &all, after.data());
     CHECK(std::memcmp(before.data(), after.data(), before.size()) == 0);
     a.finalize(&tex);
+}
+
+// Games copy these objects as plain memory. Only the original holds the texture, wherever it is moved to.
+NXTEST(copies_do_not_own_the_texture) {
+    Api a;
+    Pool pool(1 << 20);
+    NVNtextureBuilder bld;
+    a.bdefaults(&bld);
+    a.btarget(&bld, NVN_TEXTURE_TARGET_2D);
+    a.bsize2d(&bld, 64, 32);
+    a.bformat(&bld, NVN_FORMAT_RGBA8);
+    a.bstorage(&bld, &pool.guest, 0);
+    auto tex = std::make_unique<NVNtexture>(), copy = std::make_unique<NVNtexture>(), moved = std::make_unique<NVNtexture>();
+    std::memset(tex.get(), 0, sizeof *tex);
+    CHECK_EQ(a.init(tex.get(), &bld), 1);
+    const auto host = [](NVNtexture* t) { return be::host_of<be::Texture>(t); };
+    be::Texture* const t = host(tex.get());
+    const auto ref = be::Ref<be::Texture>::share(t);               // so that a mistake is a wrong count here and no freed memory
+    *copy = *tex;
+    CHECK_EQ(a.width(copy.get()), 64);                             // a copy works like the original
+    a.finalize(copy.get());
+    CHECK(!host(copy.get()));
+    CHECK(host(tex.get()) == t && !t->destroyed.load() && t->refs.load() == 2);
+    *copy = *tex;
+    a.bsize2d(&bld, 16, 16);
+    CHECK_EQ(a.init(copy.get(), &bld), 1);                         // made anew over a copy: a texture of its own
+    CHECK(host(copy.get()) != t && host(tex.get()) == t && !t->destroyed.load() && t->refs.load() == 2);
+    a.finalize(copy.get());
+    *moved = *tex;
+    std::memset(tex.get(), 0, sizeof *tex);
+    a.finalize(moved.get());                                       // moved, not copied: this one ends it
+    CHECK(t->destroyed.load() && t->refs.load() == 1);
 }
 
 // The last levels of a compressed texture are smaller than a block; a copy of the whole block is what games ask for, and it is written.

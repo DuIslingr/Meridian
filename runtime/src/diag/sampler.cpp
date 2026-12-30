@@ -77,10 +77,17 @@ uint32_t name_index(State& s, const std::string& n) {
 
 // True when the two bytes before `ip` are a `syscall` instruction (0F 05): the thread is inside a system call. No C++ objects here (SEH).
 bool after_syscall(uint64_t ip) {
-    uint8_t b[2] = {0, 0};
-    SIZE_T got = 0;
-    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(ip - 2), b, 2, &got) || got != 2) return false;   // no fault if the page is not mapped
-    return b[0] == 0x0F && b[1] == 0x05;
+    const auto syscall_at = [](uint64_t at) {
+        uint8_t b[2] = {0, 0};
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), b, 2, &got) || got != 2) return false;   // no fault if the page is not mapped
+        return b[0] == 0x0F && b[1] == 0x05;
+    };
+#ifndef _WIN32
+    // The signal that stops a thread here interrupts its call, and Linux puts the thread back on the instruction to make the call again.
+    if (syscall_at(ip)) return true;
+#endif
+    return syscall_at(ip - 2);
 }
 
 void flush_samples(State& s);

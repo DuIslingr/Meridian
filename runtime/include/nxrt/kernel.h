@@ -133,6 +133,8 @@ struct KThread : KObject {
     int occ_group = 0;                  // [kernel] occupancy (occupancy.cpp): 0 none, 1 main, 2.. a named game pool; set before the thread starts
     // wait state, protected by the kernel lock (kernel_sync.cpp)
     bool wake = false;
+    bool handed = false;                // it was given a mutex and has not run since: on the console it would have run at once
+    bool late = false;                  // it asked for a mutex whose holder was `handed`: on the console it would have asked later
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;

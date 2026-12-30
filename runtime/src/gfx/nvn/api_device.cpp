@@ -92,7 +92,7 @@ NVNboolean nvnDeviceInitialize(NVNdevice* device, const NVNdeviceBuilder* builde
 }
 
 void nvnDeviceFinalize(NVNdevice* device) {
-    if (!be::host_of<be::Device>(device)) return;
+    if (!be::owned_host_of<be::Device>(device)) return;
     be::unbind_guest(device);
 }
 
@@ -294,7 +294,7 @@ NVNboolean nvnQueueInitialize(NVNqueue* queue, const NVNqueueBuilder* builder) {
 }
 
 void nvnQueueFinalize(NVNqueue* queue) {
-    const be::Queue* q = be::host_of<be::Queue>(queue);
+    const be::Queue* q = be::owned_host_of<be::Queue>(queue);
     if (!q) return;
     be::gpu::finish();
     be::gpu::queue_gone(q->id);
@@ -500,7 +500,7 @@ NVNboolean nvnQueueWaitSync(NVNqueue* queue, const NVNsync* sync) {
 // ---- sync ---------------------------------------------------------------------------------------------------------------
 NVNboolean nvnSyncInitialize(NVNsync* sync, NVNdevice*) {
     if (!sync) return 0;
-    const bool was_live = be::host_of<be::Sync>(sync) != nullptr;   // initialised over a live sync: replaced, not added
+    const bool was_live = be::owned_host_of<be::Sync>(sync) != nullptr;   // initialised over a live sync: replaced, not added
     be::bind_guest(sync, new be::Sync());
     if (!was_live) g_syncs.add(1);
     return 1;
@@ -516,7 +516,7 @@ NVNboolean nvnSyncInitializeFromFencedGLSync(NVNsync*, NVNdevice*, int, int* sta
 }
 
 void nvnSyncFinalize(NVNsync* sync) {
-    if (!be::host_of<be::Sync>(sync)) return;
+    if (!be::owned_host_of<be::Sync>(sync)) return;
     g_syncs.sub(1);
     be::unbind_guest(sync);
 }
@@ -563,7 +563,7 @@ const NVNmemoryPool* nvnEventGetMemoryPool(const NVNevent* event) {
 }
 
 void nvnEventFinalize(NVNevent* event) {
-    if (!be::host_of<be::Event>(event)) return;
+    if (!be::owned_host_of<be::Event>(event)) return;
     be::unbind_guest(event);
 }
 
@@ -591,7 +591,7 @@ ptrdiff_t nvnEventGetMemoryOffset(const NVNevent* event) {
 NVNboolean nvnWindowInitialize(NVNwindow* window, const NVNwindowBuilder* builder) {
     if (!window) return 0;
     const WindowBuilderInfo info = builder ? decode(builder) : WindowBuilderInfo{};
-    if (be::Window* old = be::host_of<be::Window>(window)) window_gone(old);   // initialised over a live window: the old one is replaced
+    if (be::Window* old = be::owned_host_of<be::Window>(window)) window_gone(old);   // initialised over a live window: the old one is replaced
     auto* w = new be::Window();
     for (int i = 0; i < info.texture_count && i < 4; ++i) {
         if (!info.textures[i]) continue;
@@ -611,7 +611,7 @@ NVNboolean nvnWindowInitialize(NVNwindow* window, const NVNwindowBuilder* builde
 }
 
 void nvnWindowFinalize(NVNwindow* window) {
-    const be::Window* w = be::host_of<be::Window>(window);
+    const be::Window* w = be::owned_host_of<be::Window>(window);
     if (!w) return;
     window_gone(w);
     be::unbind_guest(window);

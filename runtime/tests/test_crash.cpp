@@ -16,12 +16,14 @@
 #include "nxrt/win_compat.h"
 #endif
 
+#include <atomic>
 #include <cstdint>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #ifndef _WIN32
@@ -32,6 +34,8 @@
 #ifdef _WIN32
 namespace nxrt { bool test_crash_grow_stack(uintptr_t bottom, uintptr_t& limit); }   // crash.cpp
 #endif
+
+namespace nxrt { void test_with_thread_table_locked(void (*fn)()); }   // registry.cpp
 
 NXTEST_GROUP(crash)
 
@@ -445,11 +449,71 @@ NXTEST_CHILD(crash_bad_pointer) {
     return static_cast<int>(*reinterpret_cast<volatile uint64_t*>(where));
 }
 
+NXTEST_CHILD(crash_uncaught) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    nxrt::crash_install(o);
+    std::thread([] { throw std::runtime_error("text of the exception"); }).join();
+    return 3;
+}
+
+// The thread that goes down holds a lock the report needs: here that of the table of threads.
+NXTEST_CHILD(crash_locked) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    o.wait_ms = 300;
+    nxrt::crash_install(o);
+    nxrt::test_with_thread_table_locked([] { std::abort(); });
+    return 3;
+}
+
+NXTEST_CHILD(crash_execute) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    nxrt::crash_install(o);
+    static uint64_t data[4] = {};
+    reinterpret_cast<void (*)()>(reinterpret_cast<uintptr_t>(data))();
+    return 3;
+}
+
+// Two threads that go down at the same moment: a whole report, and the end of the process.
+NXTEST_CHILD(crash_two) {
+    nxrt::CrashOptions o;
+    child_options(argc, argv, o);
+    ensure_symbols();
+    nxrt::crash_install(o);
+    std::atomic<int> ready{0};
+    const auto fall = [&] {
+        for (++ready; ready < 2;) {}
+        std::abort();
+    };
+    std::thread a(fall), b(fall);
+    a.join(), b.join();
+    return 3;
+}
+
+NXTEST(two_crashes_at_once_leave_a_whole_report) {
+    const std::string report = temp_file("nxr"), log = temp_file("nxl");
+    DWORD code = 0;
+    CHECK_MSG(run_child("crash_two", report, log, code), "child did not finish within 30 s");
+    CHECK_EQ(code, static_cast<DWORD>(kChildExitCode));
+    check_report_sections(read_file(report));
+    remove_temp(report);
+    remove_temp(log);
+}
+
 NXTEST(signals_are_reported_for_what_they_are) {
     const struct { const char* mode; const char* says; } cases[] = {
         {"crash_abort", "(Aborted), sent by this process"},
         {"crash_sent_signal", "not a fault of this program"},
         {"crash_bad_pointer", "an address no pointer can have"},
+        {"crash_uncaught", "a C++ exception nobody caught"},
+        {"crash_uncaught", "text of the exception"},
+        {"crash_locked", "short report: writing the full one took too long"},
+        {"crash_execute", "executing address 0x"},
     };
     for (const auto& c : cases) {
         const std::string report = temp_file("nxr"), log = temp_file("nxl");

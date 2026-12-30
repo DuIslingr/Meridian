@@ -282,6 +282,7 @@ struct Control {
     std::thread th;
     // Parameters, written by watchdog_start before the thread is created.
     double threshold_s = 0;
+    double start_s = 0;        // the same until the first frame: a game loads before it shows anything
     uint32_t poll_ms = 250;
     std::string report_path;   // "" = no file
     std::string request_path;  // <exe dir>\dump_threads
@@ -306,7 +307,7 @@ void run_loop(Control* c) {
     Clock::time_point last_change = Clock::now();  // idle time counts from the start, then from the last tick
     uint64_t last_seen = g_frames.load(std::memory_order_relaxed);
     uint64_t last_progress = g_progress.load(std::memory_order_relaxed);
-    bool fired = false;
+    bool fired = false, moved = false;
     Clock::time_point last_look = last_change, last_flush = last_change;
     for (;;) {
         {
@@ -329,6 +330,7 @@ void run_loop(Control* c) {
             last_seen = frames;
             last_progress = progress;
             last_change = now;
+            moved = true;
             fired = false;  // a tick (or a progress heartbeat) re-arms the watchdog
         }
         // <exe dir>\dump_threads (whichever process sees it first) or <exe dir>\dump_threads.<pid> (this process only)
@@ -349,7 +351,7 @@ void run_loop(Control* c) {
         const double idle_s = std::chrono::duration<double>(now - last_change).count();
         // A window closed on purpose stops the frames: measured on a laptop, closing the game wrote a FREEZE report 10 s
         // later that read exactly like a hang, and it is what a player would attach to a bug report.
-        if (!fired && !g_exiting.load(std::memory_order_relaxed) && idle_s >= c->threshold_s) {
+        if (!fired && !g_exiting.load(std::memory_order_relaxed) && idle_s >= (moved ? c->threshold_s : c->start_s)) {
             fired = true;
             std::string header;
             appendf(header, "FREEZE: no frame tick for %.1f s (frame count %llu)", idle_s,
@@ -382,6 +384,7 @@ void watchdog_start(const WatchdogOptions& opt) {
     if (!(secs > 0)) return;      // disabled (also for a NaN value)
     const std::string exe = exe_path();
     c.threshold_s = secs;
+    c.start_s = opt.seconds > 0 ? secs : std::max(secs, config_get_double("diag", "watchdog_start_seconds", 60.0));
     c.poll_ms = opt.poll_ms ? opt.poll_ms : 1;
     c.report_path = opt.report_path ? std::string(opt.report_path) : default_report_path(exe);
     c.request_path = exe_dir(exe) + "/dump_threads";

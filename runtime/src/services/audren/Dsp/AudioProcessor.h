@@ -176,7 +176,7 @@ class AudioProcessor {
         _sessionCommandList.clear();
         _sessionCommandList.resize(static_cast<size_t>(Constants::AudioRendererSessionCountMax));
         _lastTime = ElapsedNanoseconds();
-        _pacing.reset(_lastTime, 0);
+        _pacing.reset(_lastTime, DeviceUnderrunCount());      // the device keeps its count when a renderer starts again
         _frameClock.reset();
 
         StartThread();

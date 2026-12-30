@@ -72,6 +72,10 @@ bool heap_create(uint64_t reserve_bytes);       // 0 = use the configured size; 
 bool heap_exists();
 bool heap_has_section();                        // false: private memory, no other views of the heap pages
 bool heap_write_watched();                      // private memory whose writes the system records (GetWriteWatch): never protected to track them
+// Called when the game gives memory back (UnmapPhysicalMemory, a smaller heap), before it goes. The graphics side says so in the log when a memory
+// pool still lies there: the card's results would land in what the game puts there next.
+void set_release_watch(void (*fn)(uint64_t addr, uint64_t size));
+void note_release(uint64_t addr, uint64_t size);
 void set_gpu_takes_sections(bool yes);          // before heap_create: whether the GPU can import a section's pages (gfx::Device; default yes)
 uint64_t heap_reserved();                       // section size
 bool heap_commit(uint64_t offset, uint64_t size);     // commit [kHeapBase+offset, +size) (page granularity)

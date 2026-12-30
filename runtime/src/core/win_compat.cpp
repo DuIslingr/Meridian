@@ -1098,10 +1098,11 @@ int GetThreadPriority(HANDLE h) {
 BOOL SetThreadDescription(HANDLE h, const wchar_t* name) {
     ThreadObj* t = resolve_thread(h);
     if (!t) { set_errno_win(ERROR_INVALID_HANDLE); return FALSE; }
-    char utf8[16] = { 0 };
+    char utf8[256] = { 0 };
     int n = WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8, sizeof utf8 - 1, nullptr, nullptr);
     if (n <= 0) return FALSE;
-    pthread_setname_np(t->pt, utf8);   // truncates to 15 chars; Linux cap
+    utf8[15] = 0;                      // Linux keeps 15 bytes and refuses more
+    pthread_setname_np(t->pt, utf8);
     return TRUE;
 }
 

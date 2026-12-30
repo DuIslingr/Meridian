@@ -153,7 +153,7 @@ NVNboolean nvnMemoryPoolInitialize(NVNmemoryPool* pool, const NVNmemoryPoolBuild
                             (info.storage && (reinterpret_cast<uintptr_t>(info.storage) & (kPageSize - 1)) != 0);
     if (misaligned) NVN_WARN_ONCE("nvnMemoryPoolInitialize: storage or size is not 4096 aligned; accepted");
 
-    if (MemoryPool* old = pool_of_guest(pool)) retire_pool(old);
+    if (MemoryPool* old = owned_host_of<MemoryPool>(pool)) retire_pool(old);
     auto* p = new MemoryPool();
     p->size = info.size;
     p->flags = info.flags;
@@ -180,7 +180,7 @@ NVNboolean nvnMemoryPoolInitialize(NVNmemoryPool* pool, const NVNmemoryPoolBuild
 void nvnMemoryPoolSetDebugLabel(NVNmemoryPool*, const char*) {}
 
 void nvnMemoryPoolFinalize(NVNmemoryPool* pool) {
-    MemoryPool* p = pool_of_guest(pool);
+    MemoryPool* p = owned_host_of<MemoryPool>(pool);
     if (!p) return;
     retire_pool(p);
     unbind_guest(pool);
@@ -350,7 +350,7 @@ NVNboolean nvnTexturePoolInitialize(NVNtexturePool* pool, const NVNmemoryPool* m
         NVN_WARN_ONCE("nvnTexturePoolInitialize: the memory pool is not a live pool or the count is negative; pool not created");
         return 0;
     }
-    if (TexturePool* old = host_of<TexturePool>(pool)) {
+    if (TexturePool* old = owned_host_of<TexturePool>(pool)) {
         texture_pool_gone(old);
         drop_pool_ref(old);
     }
@@ -369,7 +369,7 @@ NVNboolean nvnTexturePoolInitialize(NVNtexturePool* pool, const NVNmemoryPool* m
 void nvnTexturePoolSetDebugLabel(NVNtexturePool*, const char*) {}
 
 void nvnTexturePoolFinalize(NVNtexturePool* pool) {
-    TexturePool* tp = host_of<TexturePool>(pool);
+    TexturePool* tp = owned_host_of<TexturePool>(pool);
     if (!tp) return;
     texture_pool_gone(tp);
     drop_pool_ref(tp);
@@ -430,7 +430,7 @@ NVNboolean nvnSamplerPoolInitialize(NVNsamplerPool* pool, const NVNmemoryPool* m
         NVN_WARN_ONCE("nvnSamplerPoolInitialize: the memory pool is not a live pool or the count is negative; pool not created");
         return 0;
     }
-    if (SamplerPool* old = host_of<SamplerPool>(pool)) {
+    if (SamplerPool* old = owned_host_of<SamplerPool>(pool)) {
         sampler_pool_gone(old);
         drop_pool_ref(old);
     }
@@ -450,7 +450,7 @@ NVNboolean nvnSamplerPoolInitialize(NVNsamplerPool* pool, const NVNmemoryPool* m
 void nvnSamplerPoolSetDebugLabel(NVNsamplerPool*, const char*) {}
 
 void nvnSamplerPoolFinalize(NVNsamplerPool* pool) {
-    SamplerPool* sp = host_of<SamplerPool>(pool);
+    SamplerPool* sp = owned_host_of<SamplerPool>(pool);
     if (!sp) return;
     sampler_pool_gone(sp);
     drop_pool_ref(sp);

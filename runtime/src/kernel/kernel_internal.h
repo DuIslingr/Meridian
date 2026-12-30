@@ -25,6 +25,7 @@ void set_base_priority(KThread& t, int prio);        // svcSetThreadPriority: a 
 // Gives the host thread the priority t.prio stands for, or the top one while the starvation guard has it aged. The one place that sets it.
 void apply_host_priority(KThread& t);
 void set_aged(KThread& t, bool aged);
+void test_set_handed(KThread& t, bool handed);
 void thread_handle_closed(uint32_t h);               // the last a mutex's waiters could learn of its holder (kernel_sync.cpp)
 void park_if_paused(KThread& t);                     // the calling thread stops here while svcSetThreadActivity has it paused
 uint32_t set_paused(KThread& t, bool pause);         // result code

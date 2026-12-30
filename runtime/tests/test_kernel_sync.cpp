@@ -30,6 +30,7 @@
 #include "nxrt/kernel.h"
 #include "nxrt/memory.h"
 #include "nxrt/svc.h"
+#include "../src/kernel/kernel_internal.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(kernel_sync)
@@ -414,6 +415,60 @@ NXTEST(mutex_handoff_follows_priority) {
     CHECK_EQ(order[1], 45);
     CHECK_EQ(order[2], 50);
     CHECK_EQ(load_word(&m.word), 0u);
+    end();
+}
+
+// A holder that was handed the mutex and has not run yet: who asks for it in that gap comes after the one the holder then signals, as on the
+// console, where the holder would have run at once. Who asked before the hand-over stays in front, and priority decides first.
+NXTEST(a_signalled_thread_goes_before_a_late_one) {
+    const char* test = "a_signalled_thread_goes_before_a_late_one";
+    begin();
+    GMutex m;
+    GCond c;
+    bool go = false;                             // under m, like order
+    std::vector<int> order;
+    std::vector<uint32_t> hs;
+    std::atomic<int> waiting{0}, step{0};
+    const auto taker = [&](int id, int prio) {
+        hs.push_back(guest_spawn(prio, id % 3, [&, id] {
+            mutex_lock(m);
+            order.push_back(id);
+            mutex_unlock(m);
+        }));
+        sleep_ms(60);                            // queued before the next one
+    };
+    hs.push_back(guest_spawn(44, 0, [&] {
+        mutex_lock(m);
+        waiting = 1;
+        while (!go) cond_wait(c, m, -1);
+        order.push_back(9);                      // the signalled one
+        mutex_unlock(m);
+    }));
+    CHECK(wait_until([&] { return waiting.load() == 1; }));
+    sleep_ms(60);
+    std::atomic<nxrt::kernel::KThread*> holder{nullptr};
+    const uint32_t hold = guest_spawn(44, 1, [&] {
+        mutex_lock(m);
+        holder = nxrt::kernel::current_thread();
+        while (step.load() == 0) sleep_ms(1);
+        go = true;
+        cond_signal(c, 1);
+        mutex_unlock(m);
+    });
+    CHECK(wait_until([&] { return holder.load() != nullptr; }));
+    taker(1, 44);                                // asked before the hand-over
+    nxrt::kernel::detail::test_set_handed(*holder, true);
+    taker(2, 44);                                // late
+    taker(3, 40);                                // late, but more important
+    step = 1;
+    join_guest(test, hold);
+    for (uint32_t h : hs) join_guest(test, h);
+    REQUIRE(order.size() == 4u);
+    CHECK_EQ(order[0], 3);
+    CHECK_EQ(order[1], 1);
+    CHECK_EQ(order[2], 9);
+    CHECK_EQ(order[3], 2);
+    CHECK_EQ(g_guest_errors.load(), 0);
     end();
 }
 

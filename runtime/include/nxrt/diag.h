@@ -48,8 +48,10 @@ struct CrashOptions {
     // Called with the finished report text before termination (tests). May be null.
     void (*on_report)(const char* text, void* user) = nullptr;
     void* user = nullptr;
+    uint32_t wait_ms = 30000;            // how long the report may take before the thread that went down writes a short one itself
 };
-// Installs SetUnhandledExceptionFilter (+ a vectored handler for stack overflow and guest traps 0xE0000001/2). Idempotent.
+// Installs SetUnhandledExceptionFilter (+ a vectored handler for stack overflow and guest traps 0xE0000001/2), and handlers for abort() and
+// C++ exceptions nobody caught. Idempotent. A thread of its own writes the report and calls on_report.
 void crash_install(const CrashOptions& opt = {});
 void crash_uninstall();
 // Keeps part of the calling thread's (or fiber's) stack for the handlers, should it overflow. Each guest thread and fiber calls it when it starts.

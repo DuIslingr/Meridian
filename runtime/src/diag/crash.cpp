@@ -8,18 +8,28 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <errno.h>
+#include <fcntl.h>
+#include <semaphore.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "nxrt/win_compat.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <csignal>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <exception>
 #include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
+#include <typeinfo>
 #include <vector>
 
 #include "nxrt/abi.h"
@@ -45,7 +55,6 @@ constexpr DWORD kGuestBreakCode = 0xE0000003u;   // svcBreak / svcReturnFromExce
 constexpr DWORD kSignalCode = 0xE0000004u;       // Linux: a signal somebody sent, or abort() (NXRT_EXCEPTION_SIGNAL, win_compat.h)
 constexpr size_t kMaxHostFrames = 32;
 constexpr int kMaxGuestFrames = 24;
-constexpr DWORD kOverflowWaitMs = 30000;
 
 std::mutex g_install_mu;
 bool g_installed = false;
@@ -66,12 +75,8 @@ thread_local bool g_in_handler = false;        // set while the handler runs ON 
 std::atomic<bool> g_overflow_reported{false};   // the vectored handler already reported this stack overflow
 std::atomic<uint32_t> g_reports{0};
 
-// Stack overflow: the faulting thread has no stack left, so its record and context are copied into these statics and a
-// helper thread builds the report from them.
-EXCEPTION_RECORD g_ov_rec{};
-CONTEXT g_ov_ctx{};
-DWORD g_ov_tid = 0;
-std::atomic<bool> g_ov_taken{false};             // the three above belong to one overflowing thread at a time
+uint32_t g_wait_ms = 30000;
+char g_note[1024] = {};                          // what ended the program, when somebody said so (an exception nobody caught)
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((format(printf, 2, 3)))
@@ -136,14 +141,13 @@ bool write_file(const std::string& path, const std::string& text) {
 }
 
 // Builds the whole report text for an exception raised on thread `tid`.
-std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD tid) {
+std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD tid, ::Ctx* own_ctx) {
     g_reports.fetch_add(1, std::memory_order_relaxed);
     std::string out;
     const uint64_t rip = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rec->ExceptionAddress));
     const std::vector<ThreadRecord> threads = diag_threads();
 
-    // The faulting thread: its registered name and Ctx. The current thread uses its thread-local Ctx; another thread
-    // (stack-overflow helper) uses the Ctx its registry record holds.
+    // The faulting thread: its registered name, and its Ctx (own_ctx) or else the one its registry record holds.
     std::string tname = "unregistered";
     bool named = false;
     ::Ctx* gctx = nullptr;
@@ -155,7 +159,7 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
         }
         if (!gctx && t.ctx) gctx = t.ctx;
     }
-    if (tid == GetCurrentThreadId()) gctx = diag_thread_ctx();
+    if (own_ctx) gctx = own_ctx;
     if (gctx && !readable(reinterpret_cast<uint64_t>(gctx), sizeof(::Ctx))) gctx = nullptr;
 
     // Header.
@@ -174,6 +178,7 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
                 static_cast<unsigned long>(tid));
     }
     appendf(out, "  in %s\n", symbols_describe(rip).c_str());
+    if (g_note[0]) appendf(out, "  %s\n", g_note);
 #ifndef _WIN32
     if (rec->ExceptionCode == kSignalCode && rec->NumberParameters >= 2) {
         const int sig = static_cast<int>(rec->ExceptionInformation[0]);
@@ -323,8 +328,58 @@ std::string build_report(const EXCEPTION_RECORD* rec, const CONTEXT* cx, DWORD t
     return out;
 }
 
-// Log block, report file, stderr, then the on_report callback. Terminating is the caller's decision.
+// ---- the thread that writes the report ----------------------------------------------------------------------------------
+// The thread that went down may hold the lock of the heap, of the log or of a table the report asks, and its stack may be full. So another one
+// writes the report; it is there from crash_install on, because starting one takes the heap too. When it does not get through within the time
+// limit, the thread that went down writes a short report by itself, without any of those.
+#ifdef _WIN32
+class Signal {
+public:
+    bool create() { return (h_ = CreateSemaphoreA(nullptr, 0, 1000, nullptr)) != nullptr; }
+    void post() { ReleaseSemaphore(h_, 1, nullptr); }
+    bool wait(DWORD ms) { return WaitForSingleObject(h_, ms) == WAIT_OBJECT_0; }
+private:
+    HANDLE h_ = nullptr;
+};
+#else
+class Signal {                                   // a plain semaphore: usable in a signal handler, unlike the events of win_compat
+public:
+    bool create() { return sem_init(&s_, 0, 0) == 0; }
+    void post() { sem_post(&s_); }
+    bool wait(DWORD ms) {
+        timespec until{};
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += ms / 1000;
+        until.tv_nsec += static_cast<long>(ms % 1000) * 1000000;
+        if (until.tv_nsec >= 1000000000) until.tv_sec++, until.tv_nsec -= 1000000000;
+        for (;;) {
+            if ((ms == INFINITE ? sem_wait(&s_) : sem_timedwait(&s_, &until)) == 0) return true;
+            if (errno != EINTR) return false;
+        }
+    }
+private:
+    sem_t s_;
+};
+#endif
+
+struct Reporter {
+    Signal wake, told, done;                     // a report to write; file and log are written; the callback has returned as well
+    std::atomic<bool> busy{false};
+    std::atomic<bool> file_there{false};
+    bool runs = false;
+    std::atomic<DWORD> tid{0};
+    EXCEPTION_RECORD rec{};
+    CONTEXT ctx{};
+    DWORD who = 0;
+    ::Ctx* gctx = nullptr;
+};
+Reporter g_rep;
+char g_short_path[1024] = {};
+
+// Report file, log, stderr. The file first: a thread that went down inside the log keeps the log's lock.
 void emit(const std::string& text) {
+    const std::string path = g_path_given ? g_path : default_report_path();
+    if (!path.empty() && write_file(path, text)) g_rep.file_there.store(true);
     for (size_t pos = 0; pos < text.size();) {
         size_t eol = text.find('\n', pos);
         if (eol == std::string::npos) eol = text.size();
@@ -332,43 +387,159 @@ void emit(const std::string& text) {
         pos = eol + 1;
     }
     log_flush();
-    const std::string path = g_path_given ? g_path : default_report_path();
-    if (!path.empty()) write_file(path, text);
     if (!log_holds_stderr()) {
         std::fwrite(text.data(), 1, text.size(), stderr);
         std::fflush(stderr);
     }
-    if (g_on_report) g_on_report(text.c_str(), g_user);
 }
 
-[[noreturn]] void second_exception() {
-    std::fputs("nxrt: second exception inside the crash handler, terminating\n", stderr);
-    std::fflush(stderr);
+// Without the heap, the log and every lock: what the processor said, and where. The addresses are the program's own when `base` is taken off.
+void short_report(const EXCEPTION_RECORD& rec, const CONTEXT& cx, DWORD tid, const char* why) {
+    static char b[4096];
+    size_t n = 0;
+    const auto put = [&](const char* fmt, auto... v) {
+        const int k = std::snprintf(b + n, sizeof b - n, fmt, v...);
+        if (k > 0) n = std::min(n + static_cast<size_t>(k), sizeof b - 1);
+    };
+    put("HOST EXCEPTION 0x%08lX at host address 0x%llx on thread (tid %lu)\n", static_cast<unsigned long>(rec.ExceptionCode),
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(rec.ExceptionAddress)), static_cast<unsigned long>(tid));
+    if (g_note[0]) put("  %s\n", static_cast<const char*>(g_note));
+    put("  short report: %s\n", why);
+    for (DWORD i = 0; i < rec.NumberParameters && i < 4; ++i) put("  parameter %u: 0x%llx\n", static_cast<unsigned>(i), static_cast<unsigned long long>(rec.ExceptionInformation[i]));
+    put("  the function short_report is at 0x%llx\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&short_report)));
+    uint64_t frames[kMaxHostFrames] = {};
+    const size_t nf = detail::capture_stack(&cx, frames, kMaxHostFrames);
+    put("host call stack (innermost first):\n");
+    for (size_t i = 0; i < nf; ++i) put("  0x%llx\n", static_cast<unsigned long long>(frames[i]));
+#ifdef _WIN32
+    const auto write_all = [&](HANDLE h) {
+        DWORD done = 0;
+        WriteFile(h, b, static_cast<DWORD>(n), &done, nullptr);
+    };
+    if (g_short_path[0]) {
+        const HANDLE h = CreateFileA(g_short_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            write_all(h);
+            CloseHandle(h);
+        }
+    }
+    write_all(GetStdHandle(STD_ERROR_HANDLE));
+#else
+    const auto write_all = [&](int fd) {
+        for (size_t at = 0; at < n;) {
+            const ssize_t w = ::write(fd, b + at, n - at);
+            if (w <= 0) break;
+            at += static_cast<size_t>(w);
+        }
+    };
+    if (g_short_path[0]) {
+        const int fd = ::open(g_short_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            write_all(fd);
+            ::close(fd);
+        }
+    }
+    write_all(2);
+#endif
+}
+
+[[noreturn]] void end_process() {
     TerminateProcess(GetCurrentProcess(), g_exit_code);
     for (;;) Sleep(1000);
 }
 
+void reporter_loop() {
+    log_set_thread_name("crash-report");
+    g_rep.tid.store(GetCurrentThreadId());
+    for (;;) {
+        if (!g_rep.wake.wait(INFINITE)) continue;
+        const std::string text = build_report(&g_rep.rec, &g_rep.ctx, g_rep.who, g_rep.gctx);
+        emit(text);
+        g_rep.told.post();
+        if (g_on_report) g_on_report(text.c_str(), g_user);
+        g_rep.done.post();
+    }
+}
+
+// Has the report of this exception written. False: another thread's took all the time there is.
+bool report(const EXCEPTION_RECORD& rec, const CONTEXT& cx) {
+    const DWORD me = GetCurrentThreadId();
+    if (!g_rep.runs) {
+        const std::string text = build_report(&rec, &cx, me, diag_thread_ctx());
+        emit(text);
+        if (g_on_report) g_on_report(text.c_str(), g_user);
+        return true;
+    }
+    if (g_rep.tid.load() == me) {                // the writer itself went down: its table was what is broken
+        if (!g_rep.file_there.load()) short_report(g_rep.rec, g_rep.ctx, g_rep.who, "writing the full one failed");
+        end_process();
+    }
+    for (DWORD waited = 0; g_rep.busy.exchange(true); waited += 10) {      // two threads at once: one report after the other
+        if (waited >= g_wait_ms) return false;
+        Sleep(10);
+    }
+    g_rep.rec = rec;
+    g_rep.ctx = cx;
+    g_rep.who = me;
+    g_rep.gctx = diag_thread_ctx();
+    g_rep.file_there.store(false);
+    g_rep.wake.post();
+    if (!g_rep.told.wait(g_wait_ms)) {
+        if (!g_rep.file_there.load()) short_report(rec, cx, me, "writing the full one took too long");
+        return true;                             // the writer stays busy
+    }
+    g_rep.done.wait(INFINITE);                   // the callback may ask the player something
+    g_rep.busy.store(false);
+    return true;
+}
+
 LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep) {
+#ifdef _WIN32
+    if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0x406D1388u) return EXCEPTION_CONTINUE_EXECUTION;    // only gives a thread a name
+#endif
     if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW &&
         g_overflow_reported.exchange(false))
         return EXCEPTION_CONTINUE_SEARCH;  // the vectored handler already wrote this report
-    if (g_in_handler) second_exception();
-    g_in_handler = true;
-    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) {
-        g_in_handler = false;
-        return EXCEPTION_CONTINUE_SEARCH;
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_in_handler) {
+        short_report(*ep->ExceptionRecord, *ep->ContextRecord, GetCurrentThreadId(), "a second exception inside the crash handler");
+        end_process();
     }
-    emit(build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId()));
-    if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
+    g_in_handler = true;
+    report(*ep->ExceptionRecord, *ep->ContextRecord);
+    if (g_terminate) end_process();
     g_in_handler = false;
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-DWORD WINAPI overflow_thread(LPVOID) {
-    emit(build_report(&g_ov_rec, &g_ov_ctx, g_ov_tid));
-    if (g_terminate) TerminateProcess(GetCurrentProcess(), g_exit_code);
-    return 0;
+// ---- ends that are no fault of the processor ---------------------------------------------------------------------------
+std::terminate_handler g_prev_terminate = nullptr;
+
+[[noreturn]] void on_terminate() {
+    if (const std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            std::snprintf(g_note, sizeof g_note, "a C++ exception nobody caught (%s): %s", typeid(x).name(), x.what());
+        } catch (...) {
+            std::snprintf(g_note, sizeof g_note, "a C++ exception nobody caught, not a std::exception");
+        }
+    } else if (!g_note[0]) {
+        std::snprintf(g_note, sizeof g_note, "std::terminate without an exception (a thread object destroyed while its thread runs, for example)");
+    }
+    std::abort();
 }
+
+#ifdef _WIN32
+// Windows ends the program for these without telling the exception filter.
+void raise_note(const char* what) {
+    if (!g_note[0]) std::snprintf(g_note, sizeof g_note, "%s", what);
+    RaiseException(kSignalCode, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+}
+void __cdecl on_abort(int) { raise_note("abort()"); }
+void __cdecl on_bad_argument(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) { raise_note("a C library function was called with an invalid argument"); }
+void __cdecl on_pure_call() { raise_note("a pure virtual function was called"); }
+#endif
 
 constexpr ULONG kHandlerStack = 64 * 1024;      // kept for the handlers on an overflowing stack
 
@@ -414,29 +585,14 @@ bool grow_this_stack(DWORD wait_ms) {
 LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
-    if (g_in_handler) second_exception();
+    if (g_in_handler) return EXCEPTION_CONTINUE_SEARCH;      // the filter knows what to do
 #ifdef _WIN32
     if (grow_this_stack(kGrowWaitMs)) return EXCEPTION_CONTINUE_EXECUTION;
 #endif
     g_in_handler = true;
-    for (DWORD waited = 0; g_ov_taken.exchange(true); waited += 10) {
-        if (waited >= kOverflowWaitMs) {
-            g_in_handler = false;
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        Sleep(10);
-    }
-    g_ov_rec = *ep->ExceptionRecord;
-    g_ov_ctx = *ep->ContextRecord;
-    g_ov_tid = GetCurrentThreadId();
-    HANDLE th = CreateThread(nullptr, 0, overflow_thread, nullptr, 0, nullptr);
-    bool finished = true;
-    if (th) {
-        finished = WaitForSingleObject(th, kOverflowWaitMs) == WAIT_OBJECT_0;
-        CloseHandle(th);
-        g_overflow_reported = true;
-    }
-    if (finished) g_ov_taken = false;            // else the report thread still reads them
+    const bool told = report(*ep->ExceptionRecord, *ep->ContextRecord);
+    if (told && g_terminate) end_process();
+    if (told) g_overflow_reported = true;
     g_in_handler = false;
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -460,7 +616,23 @@ void crash_install(const CrashOptions& opt) {
     g_exit_code = opt.exit_code;
     g_on_report = opt.on_report;
     g_user = opt.user;
+    g_wait_ms = opt.wait_ms;
+    std::snprintf(g_short_path, sizeof g_short_path, "%s", crash_report_path().c_str());
     if (g_installed) return;
+    if (!g_rep.runs && g_rep.wake.create() && g_rep.told.create() && g_rep.done.create()) {
+        try {
+            std::thread(reporter_loop).detach();
+            g_rep.runs = true;
+        } catch (const std::system_error&) {     // no thread to be had: the one that goes down writes the report
+        }
+    }
+    g_prev_terminate = std::set_terminate(on_terminate);
+#ifdef _WIN32
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    std::signal(SIGABRT, on_abort);
+    _set_invalid_parameter_handler(on_bad_argument);
+    _set_purecall_handler(on_pure_call);
+#endif
     g_prev_filter = SetUnhandledExceptionFilter(crash_filter);
     crash_guard_stack();
     g_veh = AddVectoredExceptionHandler(0, crash_vectored);
@@ -471,6 +643,12 @@ void crash_uninstall() {
     std::lock_guard<std::mutex> lk(g_install_mu);
     if (!g_installed) return;
     SetUnhandledExceptionFilter(g_prev_filter);
+    std::set_terminate(g_prev_terminate);
+#ifdef _WIN32
+    std::signal(SIGABRT, SIG_DFL);
+    _set_invalid_parameter_handler(nullptr);
+    _set_purecall_handler(nullptr);
+#endif
     if (g_veh) RemoveVectoredExceptionHandler(g_veh);
     g_veh = nullptr;
     g_installed = false;
@@ -479,7 +657,7 @@ void crash_uninstall() {
 std::string crash_build_report(void* exception_pointers) {
     auto* ep = static_cast<EXCEPTION_POINTERS*>(exception_pointers);
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return "HOST EXCEPTION: no exception information\n";
-    return build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId());
+    return build_report(ep->ExceptionRecord, ep->ContextRecord, GetCurrentThreadId(), diag_thread_ctx());
 }
 
 std::string crash_report_path() { return g_path_given ? g_path : default_report_path(); }

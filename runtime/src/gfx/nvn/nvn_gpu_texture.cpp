@@ -525,7 +525,7 @@ bool sparse_flush_binds(TexGpu& g) {
         std::lock_guard<std::mutex> lk(device().queue_mutex());
         r = vkQueueBindSparse(device().queue(), 1, &bi, fence);
     }
-    if (r == VK_SUCCESS) r = vkWaitForFences(vkdev(), 1, &fence, VK_TRUE, UINT64_MAX);
+    if (r == VK_SUCCESS && !device().wait_fence(fence, "nvn sparse_flush_binds(vkWaitForFences)")) r = VK_ERROR_DEVICE_LOST;
     vkDestroyFence(vkdev(), fence, nullptr);
     sp.binds.clear();
     sp.opaque.clear();

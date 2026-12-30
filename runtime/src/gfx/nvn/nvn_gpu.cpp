@@ -40,6 +40,7 @@
 #include "nxrt/lowlat.h"
 #include "vk_gauges.h"
 #include "vk_fault.h"
+#include "../hang_watch.h"
 #include "nvn_depth_copy.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_pool_standin.h"
@@ -603,17 +604,17 @@ void wait_serial_blocking(uint64_t serial, Timeline which = Timeline::Render) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = present ? &g->present_timeline : &g->timeline;
     wi.pValues = &serial;
-    for (int tries = 1;; ++tries) {
-        if (g->dev->device_lost() || completed() >= serial) break;
-        const VkResult r = vkWaitSemaphores(g->dev->device(), &wi, 2000000000ull);
+    gfx::HangWatch hang(*g->dev, present ? "nvn wait_serial_blocking(present, no answer)" : "nvn wait_serial_blocking(no answer)");
+    for (uint64_t seen = 0;;) {
+        const uint64_t at = completed();
+        if (g->dev->device_lost() || at >= serial) break;
+        if (at != seen) hang.progress();
+        seen = at;
+        const VkResult r = vkWaitSemaphores(g->dev->device(), &wi, 1000000000ull);
         if (r == VK_SUCCESS) break;
         if (r == VK_TIMEOUT) {
-            if (tries == 5) NXLOG_W(kTag, "the graphics card has worked on submission %llu for 10 s", static_cast<unsigned long long>(serial));
-            if (tries < 60) continue;
-            // Two minutes: a driver that never reports the loss. Told like one, so that the player gets the report instead of a frozen window.
-            NXLOG_E(kTag, "the graphics card has not finished submission %llu in two minutes: taken as lost", static_cast<unsigned long long>(serial));
-            g->dev->note_device_lost(VK_ERROR_DEVICE_LOST, "nvn wait_serial_blocking(no answer)");
-            break;
+            if (hang.lost()) break;
+            continue;
         }
         if (!g->dev->note_device_lost(r, "nvn wait_serial_blocking(vkWaitSemaphores)"))
             NXLOG_E(kTag, "vkWaitSemaphores failed (%d)", static_cast<int>(r));
@@ -1670,11 +1671,18 @@ bool wait_serial(uint64_t serial, uint64_t timeout_ns) {
     wi.pValues = &serial;
     // A second at a time: after a device loss that another thread met, a driver may never signal the semaphore.
     VkResult r = VK_TIMEOUT;
+    gfx::HangWatch hang(*g->dev, "nvn wait_serial(no answer)");
+    uint64_t seen = 0;
     for (uint64_t left = timeout_ns; r == VK_TIMEOUT && left;) {
         const uint64_t slice = std::min<uint64_t>(left, 1000000000ull);
         r = vkWaitSemaphores(g->dev->device(), &wi, slice);
         if (left != UINT64_MAX) left -= slice;
-        if (r == VK_TIMEOUT && g->dev->device_lost()) return true;      // as at the top: nothing is waited for any more
+        if (r != VK_TIMEOUT) break;
+        // Work the render thread still holds is no fault of the card's.
+        const uint64_t at = read_completed();
+        if (at != seen || serial > g->flushed_pub.load()) hang.progress();
+        seen = at;
+        if (hang.lost()) return true;      // as at the top: nothing is waited for any more
     }
     if (r == VK_ERROR_DEVICE_LOST) g->dev->note_device_lost(r, "nvn wait_serial(vkWaitSemaphores)");
     read_completed();

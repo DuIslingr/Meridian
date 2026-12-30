@@ -382,6 +382,7 @@ void set_heap_size(::Ctx* c) {
         fail(c, "SetHeapSize (the part to give back is in use)", kernel::kInvalidMemoryState, size, old, 0);
         return;
     }
+    if (size < old) mem::note_release(mem::kHeapBase + size, old - size);
     if (size < old && !mem::heap_decommit(size, old - size)) {
         fail(c, "SetHeapSize (decommit)", kernel::kInvalidMemoryState, size, old, 0);
         return;
@@ -1041,6 +1042,7 @@ void unmap_physical_memory(::Ctx* c) {
                 return;
             }
     }
+    mem::note_release(addr, size);
     // Only a large unmap (a whole pool) hands its releases to the release thread: a small one releases at once, as before, so its pages
     // fault right after the call like the console's. kDeferGranules: 4 MiB.
     constexpr uint64_t kDeferGranules = 64;

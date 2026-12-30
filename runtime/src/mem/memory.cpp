@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -921,6 +922,12 @@ bool heap_write_watched() {
     return g_heap_size != 0 && g_section == nullptr && g_heap_watched;
 }
 
+namespace { std::atomic<void (*)(uint64_t, uint64_t)> g_release_watch{nullptr}; }
+void set_release_watch(void (*fn)(uint64_t, uint64_t)) { g_release_watch.store(fn); }
+void note_release(uint64_t addr, uint64_t size) {
+    if (auto* const fn = g_release_watch.load()) fn(addr, size);
+}
+
 void set_gpu_takes_sections(bool yes) { g_gpu_takes_sections.store(yes); }
 
 uint64_t heap_reserved() {
@@ -928,7 +935,20 @@ uint64_t heap_reserved() {
     return g_heap_size;
 }
 
+// The write tracker makes pages current before their protection changes, and that can wait for the graphics card. Before the heap lock, as in
+// protect(): every other thread that asks about the heap would stand still meanwhile. An empty or wrong range is reported further down.
+struct HeapPagesScope {
+    std::optional<ww::OsWriteScope> scope;
+    HeapPagesScope(uint64_t offset, uint64_t size) {
+        const uint64_t have = heap_reserved();
+        if (!size || offset > have || size > have - offset) return;
+        const uint64_t start = offset & ~(kPage - 1), end = align_up(offset + size, kPage);
+        scope.emplace(reinterpret_cast<void*>(kHeapBase + start), end - start);
+    }
+};
+
 bool heap_commit(uint64_t offset, uint64_t size) {
+    const HeapPagesScope pages(offset, size);
     HeapWriteLock lk(g_heap_mu);
     if (!g_heap_size) {
         NXLOG_W(kTag, "heap_commit: no heap");
@@ -948,7 +968,6 @@ bool heap_commit(uint64_t offset, uint64_t size) {
     // range, heap_committed()/is_mapped() said it was fine, and the first write faulted. Restore the protection first,
     // while g_heap_cls still says 1 (decommitted). g_real_bytes is untouched: the host was never charged twice.
     {
-        const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + start), end - start);
         for (uint64_t p = start / kPage; p < end / kPage;) {
             if (g_heap_cls[p] != 1) {
                 ++p;
@@ -973,7 +992,6 @@ bool heap_commit(uint64_t offset, uint64_t size) {
     uint64_t eager_end = end;
     if (g_eager_bytes) eager_end = std::min(end, std::max<uint64_t>(g_eager_bytes, kAllocGranularity));
     if (eager_end > start) {
-        const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + start), eager_end - start);   // MEM_COMMIT makes committed pages read-write again
         if (!commit_pages_locked(start / kPage, eager_end / kPage)) return false;
         // commit_pages_locked skips pages whose host pages are already charged, so a recommit after heap_decommit (which
         // leaves the real bit set behind the PAGE_NOACCESS it applied) has to restore the protection itself, like Windows.
@@ -1000,6 +1018,7 @@ bool heap_commit(uint64_t offset, uint64_t size) {
 }
 
 bool heap_decommit(uint64_t offset, uint64_t size) {
+    const HeapPagesScope pages(offset, size);
     HeapWriteLock lk(g_heap_mu);
     if (!g_heap_size) return false;
     if (size == 0) return true;
@@ -1015,7 +1034,6 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
     const uint64_t end = align_up(offset + size, kPage);
     const uint64_t hi_was = g_guest_hi.load(std::memory_order_relaxed);
     if (end >= hi_was) g_guest_hi.store(start, std::memory_order_release);   // the grant shrinks with the heap (first: no page is committed on touch any more)
-    const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + start), end - start);
     for (uint64_t p = start / kPage; p < end / kPage;) {
         if (!bit_test(p)) {   // never granted
             p++;

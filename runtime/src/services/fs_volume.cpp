@@ -129,6 +129,11 @@ private:
 // it asks. Nothing is refused here: a save that was good would be lost if a title does it all the same. The log says it.
 class OpenFiles {
 public:
+    // The save was unmounted, and its work folder is deleted: a file of it that stays open is written to nowhere.
+    void unmounted() { gone_.store(true); }
+    void written(const std::string& path) {
+        if (gone_.load(std::memory_order_relaxed)) note("%s is written after its save was unmounted: %s%s", path, "lost", "");
+    }
     void opened(const std::string& path, bool write) {
         std::lock_guard<std::mutex> lk(mu_);
         Count& c = m_[path];
@@ -160,6 +165,7 @@ private:
     }
     std::mutex mu_;
     std::map<std::string, Count> m_;
+    std::atomic<bool> gone_{false};
 };
 
 // Positioned I/O on a Win32 handle (several threads may call it at once).
@@ -209,6 +215,7 @@ public:
         if (static_cast<uint64_t>(offset) + size > static_cast<uint64_t>(cur) && !(mode_ & kModeAppend)) return rc::kNoAppend;
         const uint8_t* s = static_cast<const uint8_t*>(src);
         const uint64_t start = static_cast<uint64_t>(offset);
+        if (open_) open_->written(path_);
         const mem::ww::OsReadScope rs(s, size);   // WriteFile fails on a page the write tracker guarded (a deferred GPU result)
         while (size) {
             const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(size, 0x40000000));
@@ -887,6 +894,7 @@ Volume::Volume(const std::string& root, bool journal, bool read_only, uint64_t c
 
 Volume::~Volume() {
     if (!p_ || !p_->journal || p_->work.empty()) return;
+    p_->open->unmounted();
     std::error_code ec;
     // A decided commit that was not finished keeps its work folder: the next open rolls it forward. Otherwise the uncommitted
     // changes are dropped, as they are when a save is unmounted on the console without Commit.

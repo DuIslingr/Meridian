@@ -189,7 +189,7 @@ void command_buffer_gone(const CommandBuffer* cb) {
 }
 
 NVNboolean nvnCommandBufferInitialize(NVNcommandBuffer* c, NVNdevice* device) {
-    if (CommandBuffer* old = cb_of(c)) {   // initialised over a live one: the old one is replaced, as by Finalize
+    if (CommandBuffer* old = owned_host_of<CommandBuffer>(c)) {   // initialised over a live one: the old one is replaced, as by Finalize
         std::lock_guard<std::mutex> lk(old->lock);
         for (uint64_t h : old->handles) handle_release_unbacked(h);
         old->handles.clear();
@@ -204,7 +204,7 @@ NVNboolean nvnCommandBufferInitialize(NVNcommandBuffer* c, NVNdevice* device) {
 }
 
 void nvnCommandBufferFinalize(NVNcommandBuffer* c) {
-    CommandBuffer* cb = cb_of(c);
+    CommandBuffer* cb = owned_host_of<CommandBuffer>(c);
     if (!cb) return;
     {
         std::lock_guard<std::mutex> lk(cb->lock);

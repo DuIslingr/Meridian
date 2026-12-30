@@ -585,8 +585,10 @@ void load_from_mods_dir(
         std::set<std::filesystem::path> seen;
         for (const auto& root : cheat_roots_for_mod(mod_dir)) {
             std::vector<std::filesystem::path> files;
-            for (const auto& e : std::filesystem::directory_iterator(root, ec)) {
-                if (e.is_regular_file(ec) && to_lower(e.path().extension().string()) == ".txt") {
+            std::error_code dir_ec, file_ec;
+            for (std::filesystem::directory_iterator it(root, dir_ec), end; !dir_ec && it != end; it.increment(dir_ec)) {
+                const auto& e = *it;
+                if (e.is_regular_file(file_ec) && to_lower(e.path().extension().string()) == ".txt") {
                     files.push_back(e.path());
                 }
             }
@@ -659,8 +661,10 @@ static void load_from_config_locked(uint64_t main_base) {
         std::set<std::filesystem::path> seen;
         for (const auto& root : cheat_roots_for_mod(mod_dir)) {
             std::vector<std::filesystem::path> files;
-            for (const auto& e : std::filesystem::directory_iterator(root, ec)) {
-                if (e.is_regular_file(ec) && to_lower(e.path().extension().string()) == ".txt") {
+            std::error_code dir_ec, file_ec;
+            for (std::filesystem::directory_iterator it(root, dir_ec), end; !dir_ec && it != end; it.increment(dir_ec)) {
+                const auto& e = *it;
+                if (e.is_regular_file(file_ec) && to_lower(e.path().extension().string()) == ".txt") {
                     files.push_back(e.path());
                 }
             }

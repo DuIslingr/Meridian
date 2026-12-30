@@ -36,13 +36,24 @@
 #include <utility>
 #include <vector>
 
+#include <xmmintrin.h>
+
+#include "nxrt/log.h"
+
 namespace nxrt::audren {
 
 using CpuAddress = uint64_t;
 using DspAddress = uint64_t;
 
+// std::nearbyint in the default rounding mode, without the call into the C library: it runs for every sample.
+inline float RoundHalfToEven(float a) {
+    if (!(std::fabs(a) < 8388608.0f)) return a;            // no fraction left from 2^23 on; and what is no number stays as it is
+    return std::copysign(static_cast<float>(_mm_cvtss_si32(_mm_set_ss(a))), a);
+}
+
 [[noreturn]] inline void FatalImpl(const char* file, int line, const char* msg) {
-    std::fprintf(stderr, "audren fatal: %s (%s:%d)\n", msg, file, line);
+    NXLOG_E("AudioRenderer", "fatal: %s (%s:%d)", msg, file, line);
+    log_flush();
     std::abort();
 }
 // An update of the game's that names something outside our tables, or is cut short. AudioRenderSystem answers it with InvalidUpdateInfo (update)

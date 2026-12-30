@@ -2,6 +2,7 @@
 // Pipeline layouts, shader modules and pipelines (see nvn_pipeline.h). Pipelines nobody built ahead are built at their draw, in the
 // background while frames flow ([nvn] async_pipelines); a
 // VkPipelineCache persists between runs ([nvn] pipeline_cache, default "pipeline_cache.bin").
+#include "../../services/fs_volume.h"
 #include "nvn_pipeline.h"
 #include "nvn_pipe_journal.h"
 #include "vk_fault.h"
@@ -14,6 +15,7 @@
 #include <deque>
 #include <functional>
 #include <cstdio>
+#include <bit>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -190,6 +192,28 @@ void ensure_cache() {
             std::fclose(f);
         }
     }
+    if (!data.empty()) {
+        VkPhysicalDeviceProperties gpu = {};
+        vkGetPhysicalDeviceProperties(device().physical(), &gpu);
+        const CacheFile is = check_cache_file(&data, gpu);
+        if (is != CacheFile::Ok) {
+            NXLOG_W(kTag, "%s %s: not loaded, a new one is started", g_cache_path.c_str(), is == CacheFile::Damaged ? "is damaged" : "is of another graphics card or driver");
+            data.clear();
+        }
+    }
+    // A driver that crashes on the data all the same would do so at every start: the second time in a row it is left out. The file beside it is one
+    // byte long for each start that got to this point and not past it.
+    const std::string trying = g_cache_path + ".loading";
+    std::error_code tec;
+    if (!data.empty()) {
+        const uint64_t tried = std::filesystem::exists(trying, tec) ? std::filesystem::file_size(trying, tec) : 0;
+        if (!tec && tried >= 2) {
+            NXLOG_W(kTag, "%s ended the program while it was loaded, twice: not loaded, a new one is started", g_cache_path.c_str());
+            data.clear();
+        } else {
+            std::ofstream(trying, std::ios::binary | std::ios::app).put('x');
+        }
+    }
     g_cache_big.store(data.size() >= (64u << 20), std::memory_order_relaxed);
     VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     ci.initialDataSize = data.size();
@@ -201,6 +225,7 @@ void ensure_cache() {
     } else if (!data.empty()) {
         NXLOG_I(kTag, "pipeline cache loaded: %zu bytes from %s", data.size(), g_cache_path.c_str());
     }
+    if (!g_cache_path.empty()) std::filesystem::remove(trying, tec);
     if (!g_cache_path.empty() && config_get_bool("nvn", "pipeline_quarantine", true) && pipe_journal().open(g_cache_path))
         pipe_journal().watch({config_get_double("nvn", "compile_hang_s", 120), static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "compile_grow_mb", 3072))) << 20});
     g_cache_ready.store(true, std::memory_order_release);
@@ -265,6 +290,8 @@ void save_cache(int wait_ms = 300) {
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         if (!f) return;
+        const CacheFileHead head = cache_file_head(data.data(), n);
+        f.write(reinterpret_cast<const char*>(&head), sizeof head);
         f.write(data.data(), static_cast<std::streamsize>(n));
         f.close();                               // with what was still buffered: a full disk shows here
         if (!f) {
@@ -273,6 +300,7 @@ void save_cache(int wait_ms = 300) {
             return;
         }
     }
+    if (!services::fs::flush_to_disk(tmp)) return;         // before the rename: after a power cut the new name must not stand for an empty file
     if (n >= (64u << 20)) g_cache_big.store(true, std::memory_order_relaxed);
     std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
@@ -297,6 +325,48 @@ CacheRead read_pipeline_cache(const std::function<VkResult(size_t*, void*)>& get
     if (get(&n, out->data()) != VK_SUCCESS || !n) return CacheRead::Failed;
     out->resize(n);
     return CacheRead::Ok;
+}
+
+namespace {
+// Four words at a time: the file can have hundreds of MB.
+uint64_t cache_hash(const char* p, size_t n) {
+    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+    uint64_t h[4] = {n, 1, 2, 3};
+    const auto mix = [&](int i, uint64_t v) { h[i] = std::rotl((h[i] ^ v) * kMul, 29); };
+    for (; n >= 32; p += 32, n -= 32) {
+        uint64_t w[4];
+        std::memcpy(w, p, 32);
+        for (int i = 0; i < 4; ++i) mix(i, w[i]);
+    }
+    for (; n; ++p, --n) mix(static_cast<int>(n & 3), static_cast<unsigned char>(*p));
+    for (int i = 1; i < 4; ++i) mix(0, h[i]);
+    return h[0] ^ (h[0] >> 32);
+}
+}  // namespace
+
+CacheFileHead cache_file_head(const void* data, size_t size) {
+    CacheFileHead h = {};
+    std::memcpy(h.magic, "NXPCACHE", sizeof h.magic);
+    h.size = size;
+    h.hash = cache_hash(static_cast<const char*>(data), size);
+    return h;
+}
+
+CacheFile check_cache_file(std::vector<char>* data, const VkPhysicalDeviceProperties& gpu) {
+    CacheFileHead h = {};
+    if (data->size() >= sizeof h) std::memcpy(&h, data->data(), sizeof h);
+    if (!std::memcmp(h.magic, "NXPCACHE", sizeof h.magic)) {
+        const char* const body = data->data() + sizeof h;
+        const size_t n = data->size() - sizeof h;
+        if (n != h.size || cache_hash(body, n) != h.hash) return CacheFile::Damaged;
+        data->erase(data->begin(), data->begin() + sizeof h);
+    }
+    VkPipelineCacheHeaderVersionOne v = {};
+    if (data->size() < sizeof v) return CacheFile::Damaged;
+    std::memcpy(&v, data->data(), sizeof v);
+    if (v.headerSize < sizeof v || v.headerSize > data->size() || v.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) return CacheFile::Damaged;
+    if (v.vendorID != gpu.vendorID || v.deviceID != gpu.deviceID || std::memcmp(v.pipelineCacheUUID, gpu.pipelineCacheUUID, VK_UUID_SIZE)) return CacheFile::OtherDriver;
+    return CacheFile::Ok;
 }
 
 bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id) {

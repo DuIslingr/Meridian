@@ -1208,19 +1208,33 @@ int64_t file_mtime(const std::string& path) {
 
 }  // namespace
 
+namespace {
+// The header of an open pack, when this runtime reads it and the file is as long as it says.
+bool pack_head(HANDLE f, PackHeader* h) {
+    LARGE_INTEGER size = {};
+    return GetFileSizeEx(f, &size) && read_at(f, 0, h, sizeof *h) && !std::memcmp(h->magic, kPackMagic, sizeof h->magic) && h->version == kPackVersion &&
+           h->count <= 1000000 && h->index_offset >= sizeof *h &&
+           h->index_offset + uint64_t{h->count} * sizeof(PackDiskEntry) == static_cast<uint64_t>(size.QuadPart);
+}
+}  // namespace
+
 // open(), lock_ held: results_ and lines_ are in place.
 void ShaderCache::pack_open() {
     if (!pack_enabled()) return;
     const std::wstring path = widen(pack_path(dir_, "")), fresh = widen(pack_path(dir_, ".new"));
-    if (GetFileAttributesW(fresh.c_str()) != INVALID_FILE_ATTRIBUTES && !MoveFileExW(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+    bool fresh_ok = false;
+    if (HANDLE n = CreateFileW(fresh.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr); n != INVALID_HANDLE_VALUE) {
+        PackHeader nh = {};
+        fresh_ok = pack_head(n, &nh);
+        CloseHandle(n);
+        if (!fresh_ok) NXLOG_W("nvn", "shader pack: preload.pack.new is damaged and stays unused");       // the old one may be the only copy of its shaders
+    }
+    if (fresh_ok && !MoveFileExW(fresh.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
         NXLOG_W("nvn", "shader pack: preload.pack.new could not replace preload.pack (error %lu)", static_cast<unsigned long>(GetLastError()));
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     PackHeader h = {};
-    LARGE_INTEGER size = {};
-    const bool head_ok = GetFileSizeEx(f, &size) && read_at(f, 0, &h, sizeof h) && !std::memcmp(h.magic, kPackMagic, sizeof h.magic) &&
-                         h.version == kPackVersion && h.count <= 1000000 && h.index_offset >= sizeof h &&
-                         h.index_offset + uint64_t{h.count} * sizeof(PackDiskEntry) == static_cast<uint64_t>(size.QuadPart);
+    const bool head_ok = pack_head(f, &h);
     std::vector<PackDiskEntry> idx(head_ok ? h.count : 0);
     if (!head_ok || (h.count && !read_at(f, h.index_offset, idx.data(), static_cast<uint32_t>(idx.size() * sizeof(PackDiskEntry))))) {
         NXLOG_W("nvn", "shader pack: preload.pack is not a pack this runtime reads: the .spv files are read (and a new pack written)");
@@ -1362,7 +1376,18 @@ void ShaderCache::pack_build(size_t missing) {
     std::string raw, comp;
     size_t reused = 0, compressed = 0, skipped = 0;
     ZSTD_CCtx* cc = ZSTD_createCCtx();
-    for (const std::string& hash : pre_list_) {
+    if (cc) {
+        ZSTD_CCtx_setParameter(cc, ZSTD_c_compressionLevel, kPackLevel);
+        ZSTD_CCtx_setParameter(cc, ZSTD_c_checksumFlag, 1);          // a frame the disk damaged is noticed, and its .spv file read
+    }
+    // The old pack's other shaders come along: it may be the only place they are in.
+    std::vector<std::string> all = pre_list_;
+    {
+        const std::unordered_set<std::string> listed(pre_list_.begin(), pre_list_.end());
+        for (const auto& [hash, e] : pack_)
+            if (!listed.count(hash)) all.push_back(hash);
+    }
+    for (const std::string& hash : all) {
         if (!ok || !cc) break;
         if (pack_stop_.load(std::memory_order_relaxed)) {
             ok = false;
@@ -1383,8 +1408,8 @@ void ShaderCache::pack_build(size_t missing) {
         if (auto it = pack_.find(hash); it != pack_.end()) {          // still current in the old pack: its frame as it is
             comp.resize(it->second.csize);
             if (!read_at(pack_file_, it->second.offset, comp.data(), it->second.csize)) {
-                skipped++;
-                continue;
+                ok = false;                                           // the disk fails: no pack that lacks shaders the old one has
+                break;
             }
             e.usize = it->second.usize;
             reused++;
@@ -1394,7 +1419,7 @@ void ShaderCache::pack_build(size_t missing) {
                 continue;
             }
             comp.resize(ZSTD_compressBound(raw.size()));
-            const size_t n = ZSTD_compressCCtx(cc, comp.data(), comp.size(), raw.data(), raw.size(), kPackLevel);
+            const size_t n = ZSTD_compress2(cc, comp.data(), comp.size(), raw.data(), raw.size());
             if (ZSTD_isError(n)) {
                 skipped++;
                 continue;
@@ -1728,8 +1753,8 @@ bool ShaderCache::create_empty(const std::string& dir, const std::string& conver
         std::string made;
         if (stamp.empty() || !read_file(stamp_path, made) || made == stamp) return true;
         NXLOG_I("nvn", "shader cache %s: the shader converter changed, its shaders are translated again as they are needed", dir.c_str());
-        for (const auto& e : fs::directory_iterator(dir, ec))
-            if (e.path().extension() == ".spv" && e.path().stem().string().size() == 16) fs::remove(e.path(), ec2);
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+            if (it->path().extension() == ".spv" && it->path().stem().string().size() == 16) fs::remove(it->path(), ec2);
     }
     fs::create_directories(dir, ec);
     if (!stamp.empty()) std::ofstream(stamp_path, std::ios::binary | std::ios::trunc) << stamp;
