@@ -176,6 +176,7 @@ void writeback_expect(uint64_t serial);   // ... and one to look after: applied 
 struct PoolCopyRegion {
     VkBuffer buffer;
     VkBufferCopy region;
+    bool snapped = false;             // the pool's copy, not the pool
 };
 std::vector<PoolCopyRegion> plan_pool_copy(uint64_t addr, uint64_t bytes, BufRef first, bool to_pool,
                                      const std::function<BufRef(uint64_t, uint64_t)>& resolve);

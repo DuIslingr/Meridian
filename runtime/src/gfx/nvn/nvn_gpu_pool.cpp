@@ -638,7 +638,7 @@ std::vector<PoolCopyRegion> plan_pool_copy(uint64_t addr, uint64_t bytes, BufRef
         const uint64_t take = std::min<uint64_t>(remaining, part.avail);
         VkBufferCopy region{part.offset, done, take};
         if (to_pool) std::swap(region.srcOffset, region.dstOffset);
-        copies.push_back({part.buffer, region});
+        copies.push_back({part.buffer, region, part.snapped});
         done += take;
     }
     return copies;
@@ -2176,7 +2176,7 @@ void cap_patch(VkCommandBuffer cb) {
     left.swap(g_cap_left);
     g_cap_left.clear();
     if (!wb_merge_on() || !g_cur_frame) return;
-    struct Job { const CapLeft* l; const CapWas* w; VkBuffer dst; uint64_t d_lo, d_size, a, e; };
+    struct Job { const CapLeft* l; const CapWas* w; VkBuffer dst; uint64_t d_at, d_size, a, e; const CapWas* later; };      // byte a goes to d_at of dst
     static std::vector<Job> jobs[2];             // the copy the submission wrote comes last: it brings `before` up to date too
     static std::vector<std::pair<uint64_t, uint64_t>> done, parts;
     for (auto& j : jobs) j.clear();
@@ -2192,8 +2192,18 @@ void cap_patch(VkCommandBuffer cb) {
             ranges_without(lo, hi, done, parts);
             for (const auto& [a, e] : parts)
                 for_each_copy(*l.m, a, e, [&, a = a, e = e](VkBuffer dst, uint64_t d_lo, uint64_t d_hi) {
-                    jobs[dst == w.src].push_back({&l, &w, dst, d_lo, d_hi - d_lo, std::max(a, d_lo), std::min(e, d_hi)});
+                    const uint64_t x = std::max(a, d_lo);
+                    jobs[dst == w.src].push_back({&l, &w, dst, x - d_lo, d_hi - d_lo, x, std::min(e, d_hi), nullptr});
                 });
+            // What later submissions that still run remember of the word moves along, unless one before them changed it. Else, once this submission
+            // is done, the game's next value is held against an old one and taken for a word the GPU wrote.
+            for (const CapWas& n : g_cap_was) {
+                if (n.m != l.m || n.serial <= w.serial || n.serial >= cur) continue;
+                for (const auto& [a, e] : parts) {
+                    const uint64_t x = std::max(a, n.lo), y = std::min(e, n.hi);
+                    if (x < y) jobs[0].push_back({&l, &w, n.mem->buf.buffer, n.off + (x - n.lo), n.mem->buf.size, x, y, &n});
+                }
+            }
             done.emplace_back(lo, hi);
             std::sort(done.begin(), done.end());
         }
@@ -2204,9 +2214,9 @@ void cap_patch(VkCommandBuffer cb) {
         for (const Job& j : jobs[k]) {
             if (j.a >= j.e) continue;
             const bool ok = merge_words(*g_cur_frame, cb, k ? Merge::UntouchedBoth : Merge::Untouched, {j.l->buf, j.l->buf_size, j.l->src + (j.a - j.l->lo)},
-                                        {j.w->mem->buf.buffer, j.w->mem->buf.size, j.w->off + (j.a - j.w->lo)}, {j.dst, j.d_size, j.a - j.d_lo}, j.e - j.a);
+                                        {j.w->mem->buf.buffer, j.w->mem->buf.size, j.w->off + (j.a - j.w->lo)}, {j.dst, j.d_size, j.d_at}, j.e - j.a);
             if (ok && k) g_cap_patches += static_cast<int64_t>(j.e - j.a);
-            defer_destroy([keep = j.w->mem] { (void)keep; });
+            defer_destroy([keep = j.w->mem, also = j.later ? j.later->mem : nullptr] { (void)keep; (void)also; });
         }
         memory_barrier(cb);
     }
@@ -2233,7 +2243,8 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
     // GPU writes whose submission may still run: the pool does not have their bytes yet, the copies do
     static std::vector<std::pair<uint64_t, uint64_t>> excl, parts;
     excl.clear();
-    if (!g_cap_wr.empty()) cap_excl_for(&m, poll_completed(), first * kPageBytes, (last + 1) * kPageBytes, excl);
+    const uint64_t done = poll_completed();
+    if (!g_cap_wr.empty()) cap_excl_for(&m, done, first * kPageBytes, (last + 1) * kPageBytes, excl);
     for (uint64_t p = first; p <= last;) {
         if (page_valid(m, p)) { ++p; continue; }
         uint64_t q = p + 1;
@@ -2254,7 +2265,7 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         if (const uint64_t left = ranges_without(copy_lo, copy_hi, excl, parts)) {
             g_cap_excl += static_cast<int64_t>(left);
             wb_note_left_out(m, copy_lo, copy_hi, excl);
-            if (!m.unshared) g_cap_left.push_back({&m, u.buffer, 0, u.offset, copy_lo, copy_hi, completed_serial()});
+            if (!m.unshared) g_cap_left.push_back({&m, u.buffer, 0, u.offset, copy_lo, copy_hi, done});
         }
         for_each_copy(m, copy_lo, copy_hi, [&](VkBuffer dst, uint64_t c_lo, uint64_t c_hi) {
             for (const auto& part : parts) {
@@ -2951,7 +2962,6 @@ void mirror_capture_end(VkCommandBuffer cb) {
     g_cap_before_at = 0;
     std::vector<WbArena*> before_mem = std::move(g_cap_before_mem);
     g_cap_before_mem.clear();
-    if (!arena && before_mem.empty()) return;
     VkMemoryBarrier2 hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     hb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
     hb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -2960,7 +2970,8 @@ void mirror_capture_end(VkCommandBuffer cb) {
     VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     di.memoryBarrierCount = 1;
     di.pMemoryBarriers = &hb;
-    vkCmdPipelineBarrier2(cb, &di);
+    vkCmdPipelineBarrier2(cb, &di);          // for imported pools too: the CPU reads them once the submission has run
+    if (!arena && before_mem.empty()) return;
     const uint64_t ser = current_serial();
     {
         std::lock_guard<std::mutex> lk(g_wb_mu);
@@ -3033,13 +3044,15 @@ void wb_shutdown() {   // the device is idle
     g_wb_first.store(UINT64_MAX);
 }
 
+// Under capture a command works on the copy, whether the pool is imported or not: what a shader wrote earlier in the submission is only there until the
+// submission ends, and what a copy or a fill writes has to be there for the draws after it (Eden's buffer cache: one buffer for every use of an address).
 BufRef resolve_command(uint64_t gpu_address, uint64_t size, bool write, std::source_location from) {
-    if (g_mirror_on && size && pools_unshared()) {
+    if (g_mirror_on && size && mirror_capture_on()) {
         MemoryPool* mp = nullptr;
         PoolGpu* pg = nullptr;
         const BufRef at = resolve_in_pool(gpu_address, size, &mp, &pg, nullptr, false);
-        if (at.ok && pg && !pg->viewed)
-            if (Mirror* m = mirror_for(pg, mp); m && m->unshared) {
+        if (at.ok && pg)
+            if (mirror_for(pg, mp)) {
                 g_import_why = from.file_name();
                 g_import_line = static_cast<int>(from.line());
                 return mirror_capture_bind(gpu_address, size, write);
@@ -3049,16 +3062,17 @@ BufRef resolve_command(uint64_t gpu_address, uint64_t size, bool write, std::sou
 }
 
 BufRef resolve_storage_read(Frame& f, uint64_t gpu_address, uint64_t size, std::source_location from) {
-    if (g_mirror_on && size && pools_unshared()) {
+    if (g_mirror_on && size && mirror_capture_on()) {
         MemoryPool* mp = nullptr;
         PoolGpu* pg = nullptr;
         uint64_t poff = 0;
         const BufRef at = resolve_in_pool(gpu_address, size, &mp, &pg, &poff, false);
-        if (at.ok && pg && !pg->viewed)
-            if (Mirror* m = mirror_for(pg, mp); m && m->unshared) {
+        if (at.ok && pg)
+            if (Mirror* m = mirror_for(pg, mp)) {
                 const uint64_t done = poll_completed();
                 for (const CapWrite& w : g_cap_wr)   // a result there that the pool does not have yet: the copy does
                     if (w.m == m && w.serial > done && w.lo < poff + size && poff < w.hi) return resolve_command(gpu_address, size, false, from);
+                if (!m->unshared || pg->viewed) return resolve_buffer(gpu_address, size, from);
                 if (const UploadAlloc u = f.staging(size)) {
                     wb_read(u.ptr, pg->base + poff, static_cast<size_t>(size));   // zeros where the memory is gone
                     return BufRef{u.buffer, u.offset, size, true, true};

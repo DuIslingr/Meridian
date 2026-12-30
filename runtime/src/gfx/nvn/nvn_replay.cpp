@@ -561,6 +561,12 @@ void gpu_wrote(uint64_t addr, uint64_t size, int use) {
         g_mirror_stale = true;
     }
 }
+// A command wrote [addr, addr + size) through `b`: into the pool's copy, which goes back by itself, or into the pool.
+void command_wrote(const BufRef& b, uint64_t addr, uint64_t size, int use) {
+    if (!b.snapped) return gpu_wrote(addr, size, use);
+    note_gw(addr, size);
+    plain_write(addr, size);
+}
 const ProgLayout* g_pl = nullptr;
 VkPipeline g_pipe = VK_NULL_HANDLE;
 VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
@@ -3815,9 +3821,9 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     const int idx = b.nvn.index;
                     if (idx >= 0 && idx < 16 && S.ubo[d.nvn_stage][idx].addr) {
                         const GState::Bind& bind = S.ubo[d.nvn_stage][idx];
-                        const BufRef br0 = resolve_buffer(bind.addr, bind.size);
+                        const BufRef br0 = mirror_capture_on() ? mirror_capture_bind(bind.addr, bind.size, false) : resolve_buffer(bind.addr, bind.size);
                         const VkDeviceSize range = std::min<VkDeviceSize>(bind.size ? bind.size : br0.avail, br0.avail);
-                        const BufRef br = held_or_pool(bind.addr, range, kOutDispatch, true);
+                        const BufRef br = br0.snapped ? br0 : held_or_pool(bind.addr, range, kOutDispatch, true);
                         bi = {br.buffer, br.offset, range};
                     }
                     break;
@@ -8546,7 +8552,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     std::vector<PoolCopyRegion> copies;
     if (!br.ok) {
         copies = plan_pool_copy(address, buf_bytes, br, !to_texture, [to_texture](uint64_t addr, uint64_t size) {
-            return to_texture ? held_or_pool(addr, size, kOutBufferRead, true) : resolve_buffer(addr, size);
+            return to_texture ? held_or_pool(addr, size, kOutBufferRead, true) : resolve_command(addr, size, true);
         });
         if (copies.empty()) {
             log_once("copy-buf-tex-unmapped", "Buffer/texture transfer skipped: incomplete pool range");
@@ -8606,11 +8612,13 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         else vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, region_count, regions.data());
         if (tmp.buffer && !failed) {
             memory_barrier(F->cb);
-            for (const auto& copy : copies)
+            for (const auto& copy : copies) {
                 vkCmdCopyBuffer(F->cb, tmp.buffer, copy.buffer, 1, &copy.region);
+                command_wrote(BufRef{.snapped = copy.snapped}, address + copy.region.srcOffset, copy.region.size, kWriteImageCopy);
+            }
+        } else if (!tmp.buffer) {
+            command_wrote(br, address, buf_bytes, kWriteImageCopy);
         }
-        if (br.snapped) { note_gw(address, buf_bytes); plain_write(address, buf_bytes); }
-        else gpu_wrote(address, buf_bytes, kWriteImageCopy);
     }
     if (tmp.buffer) F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
     memory_barrier(F->cb);
@@ -9466,8 +9474,7 @@ void run_list(const CmdList& list, int depth) {
                 if (b.ok) {
                     if (total) {
                         vkCmdFillBuffer(F->cb, b.buffer, b.offset, total, p.value);
-                        if (b.snapped) { note_gw(p.address, p.size); plain_write(p.address, p.size); }
-                        else gpu_wrote(p.address, p.size, kWriteFill);
+                        command_wrote(b, p.address, p.size, kWriteFill);
                     }
                     done = total;
                 } else {
@@ -9475,13 +9482,13 @@ void run_list(const CmdList& list, int depth) {
                     if (b.buffer && b.buffer != dummy) {
                         while (done < total) {
                             const uint64_t rem = total - done;
-                            const BufRef s = (done == 0) ? b : resolve_buffer(p.address + done, rem);
+                            const BufRef s = (done == 0) ? b : resolve_command(p.address + done, rem, true);
                             const uint64_t take = std::min<uint64_t>(rem, s.avail) & ~3ull;
                             if (!s.buffer || s.buffer == dummy || !take) break;
                             vkCmdFillBuffer(F->cb, s.buffer, s.offset, take, p.value);
+                            command_wrote(s, p.address + done, take, kWriteFill);
                             done += take;
                         }
-                        if (done) gpu_wrote(p.address, done, kWriteFill);
                     }
                 }
                 // [nvn] trace: where a fill / copy lands. The light list's vertex shader multiplies its cube by the block bound
@@ -9502,8 +9509,7 @@ void run_list(const CmdList& list, int depth) {
                 if (s.ok && d.ok) {
                     VkBufferCopy c = {s.offset, d.offset, p.size};
                     vkCmdCopyBuffer(F->cb, s.buffer, d.buffer, 1, &c);
-                    if (d.snapped) { note_gw(p.dst, p.size); plain_write(p.dst, p.size); }
-                    else gpu_wrote(p.dst, p.size, kWriteCopy);
+                    command_wrote(d, p.dst, p.size, kWriteCopy);
                     done = p.size;
                 } else if (p.size) {
                     const VkBuffer dummy = dummy_buffer();
@@ -9511,14 +9517,14 @@ void run_list(const CmdList& list, int depth) {
                         while (done < p.size) {
                             const uint64_t rem = p.size - done;
                             const BufRef ss = (done == 0) ? s : held_or_pool(p.src + done, rem, kOutBufferRead, true);
-                            const BufRef dd = (done == 0) ? d : resolve_buffer(p.dst + done, rem);
+                            const BufRef dd = (done == 0) ? d : resolve_command(p.dst + done, rem, true);
                             const uint64_t take = std::min<uint64_t>({rem, ss.avail, dd.avail});
                             if (!ss.buffer || ss.buffer == dummy || !dd.buffer || dd.buffer == dummy || !take) break;
                             const VkBufferCopy c{ss.offset, dd.offset, take};
                             vkCmdCopyBuffer(F->cb, ss.buffer, dd.buffer, 1, &c);
+                            command_wrote(dd, p.dst + done, take, kWriteCopy);
                             done += take;
                         }
-                        if (done) gpu_wrote(p.dst, done, kWriteCopy);
                     }
                 }
                 if (g_trace) TRACE("copy buffer %llx -> %llx size %llu%s", static_cast<unsigned long long>(p.src),
