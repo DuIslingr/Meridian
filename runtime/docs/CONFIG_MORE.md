@@ -112,6 +112,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] replay_stats` | `0` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] resolve_memo` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] rt_check` | `false` | `runtime/src/gfx/nvn/nvn_gpu_texture.cpp` |
+| `[nvn] rt_readback_kb` | `4096` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] rt_sampler_clamp` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] rt_size_bt` | `false` | `runtime/src/gfx/nvn/api_texture.cpp` |
 | `[nvn] same_binds` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |

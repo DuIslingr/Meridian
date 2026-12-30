@@ -574,6 +574,124 @@ NXTEST(copies_between_depth_and_colour) {
     if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());
 }
 
+// What is drawn into a picture the CPU can read stands in the game's memory once the GPU is done, block-linear and in rows, from a pass and a copy.
+NXTEST(drawn_pictures_reach_the_games_memory) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    for (const int flags : {0, static_cast<int>(NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)}) {
+        NVNtextureBuilder b;
+        api.nvnTextureBuilderSetDevice(&b, s.app.device.get());
+        api.nvnTextureBuilderSetDefaults(&b);
+        api.nvnTextureBuilderSetFlags(&b, flags);
+        api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_2D);
+        api.nvnTextureBuilderSetSize2D(&b, 64, 32);
+        api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+        if (flags) api.nvnTextureBuilderSetStride(&b, 256);
+        const size_t size = api.nvnTextureBuilderGetStorageSize(&b), align = api.nvnTextureBuilderGetStorageAlignment(&b);
+        const size_t at = s.app.pool_main->take(size, std::max<size_t>(align, 4096));
+        api.nvnTextureBuilderSetStorage(&b, s.app.pool_main->obj.get(), static_cast<ptrdiff_t>(at));
+        NVNtexture t;
+        std::memset(&t, 0, sizeof t);
+        REQUIRE(api.nvnTextureInitialize(&t, &b));
+        const uint8_t* mem = s.app.pool_main->base() + at;
+        for (const float c : {1.0f, 0.0f}) {
+            s.begin();
+            set_target(s.app, s.c, &t, nullptr, 64, 32);
+            s.color(c, 1, 0, 1);
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            s.app.end_and_submit(*s.cb);
+            s.app.finish();
+            const std::vector<uint8_t> px(mem, mem + 64 * 32 * 4);
+            CHECK_EQ(count_other(px, c > 0 ? 0xff00ffffu : 0xff00ff00u), size_t{0});
+        }
+        api.nvnTextureFinalize(&t);
+    }
+    s.check_valid();
+}
+
+// A picture drawn in every submission stops going back to the game's memory, and does again once it was left alone for a while.
+NXTEST(a_picture_drawn_all_the_time_stops_going_back) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH), other = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    const auto* mem = reinterpret_cast<const uint8_t*>(api.nvnTextureGetTextureAddress(t->obj.get()));
+    const auto frame = [&](Tex& into, float red) {
+        s.begin();
+        set_target(s.app, s.c, into.obj.get(), nullptr, kW, kH);
+        s.color(red, 1, 0, 1);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        s.app.end_and_submit(*s.cb);
+        s.app.finish();
+        uint32_t px;
+        std::memcpy(&px, mem, 4);
+        return px;
+    };
+    for (int i = 0; i < 4; ++i) CHECK_EQ(frame(*t, i & 1 ? 1.0f : 0.0f), i & 1 ? 0xff00ffffu : 0xff00ff00u);
+    for (int i = 0; i < 20; ++i) frame(*t, 0.0f);
+    CHECK_EQ(frame(*t, 1.0f), 0xff00ff00u);                 // not every time any more
+    for (int i = 0; i < 70; ++i) frame(*other, 0.0f);
+    CHECK_EQ(frame(*t, 1.0f), 0xff00ffffu);
+    s.check_valid();
+}
+
+// DrawTexture: a part of a texture into a part of the target, with the scissor, the channel mask, blending and a mirrored source.
+NXTEST(draw_texture) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, 8, 8);
+    std::vector<uint32_t> src(64);
+    for (uint32_t i = 0; i < 64; ++i) src[i] = 0xff000000u | (i % 8 * 16) | (i / 8 * 16) << 8 | 0x400000u;
+    const NVNcopyRegion all{0, 0, 0, 8, 8, 1};
+    api.nvnTextureWriteTexels(t->obj.get(), nullptr, &all, src.data());
+    const uint64_t h = s.app.texture_handle(t->id, s.app.make_nearest_sampler());
+    auto target = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    s.begin();
+    set_target(s.app, s.c, target->obj.get(), nullptr, kW, kH);
+    api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+    // the regions are four floats: x0, y0, x1, y1
+    const auto draw = [&](const float (&dst)[4], const float (&from)[4]) {
+        api.nvnCommandBufferDrawTexture(s.c, h, reinterpret_cast<const NVNdrawTextureRegion*>(dst), reinterpret_cast<const NVNdrawTextureRegion*>(from));
+    };
+    const float whole[4] = {0, 0, 8, 8}, mirrored[4] = {8, 0, 0, 8}, one[4] = {0, 0, 8, 8}, two[4] = {8, 0, 16, 8}, big[4] = {16, 0, 32, 16}, below[4] = {0, 8, 8, 16},
+                none[4] = {4, 4, 4, 8};
+    draw(one, whole);
+    draw(two, mirrored);
+    draw(none, whole);
+    api.nvnCommandBufferSetScissor(s.c, 0, 0, 24, kH);
+    draw(big, whole);
+    api.nvnCommandBufferSetScissor(s.c, 0, 0, kW, kH);
+    NVNchannelMaskState m;
+    api.nvnChannelMaskStateSetDefaults(&m);
+    api.nvnChannelMaskStateSetChannelMask(&m, 0, false, true, false, false);
+    api.nvnCommandBufferBindChannelMaskState(s.c, &m);
+    draw(below, whole);
+    api.nvnChannelMaskStateSetDefaults(&m);
+    api.nvnCommandBufferBindChannelMaskState(s.c, &m);
+    s.color(1, 1, 1, 1);                                              // the game's next draw finds its own pipeline again
+    api.nvnCommandBufferSetScissor(s.c, 31, 15, 1, 1);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    const auto px = s.read(target->obj.get());
+    size_t wrong = 0;
+    for (int y = 0; y < kH; ++y)
+        for (int x = 0; x < kW; ++x) {
+            uint32_t want = 0;
+            if (x == 31 && y == 15) want = 0xffffffffu;
+            else if (x < 8 && y < 8) want = src[static_cast<size_t>(y * 8 + x)];
+            else if (x < 16 && y < 8) want = src[static_cast<size_t>(y * 8 + 15 - x)];
+            else if (x < 8) want = src[static_cast<size_t>((y - 8) * 8 + x)] & 0xff00u;
+            else if (x >= 16 && x < 24) want = src[static_cast<size_t>(y / 2 * 8 + (x - 16) / 2)];
+            if (texel(px, x, y) != want && !wrong++) std::printf("    %d,%d: %08x, want %08x\n", x, y, texel(px, x, y), want);
+        }
+    CHECK_EQ(wrong, size_t{0});
+    s.check_valid();
+}
+
 // Other shaders set on a program that recorded commands bind: those commands draw with the shaders it had.
 NXTEST(set_shaders_leaves_recorded_commands_alone) {
     NEED_SYNTH();
@@ -1016,7 +1134,8 @@ NXTEST(reading_a_storage_image_is_no_write) {
     api.nvnTexturePoolRegisterImage(s.app.tex_pool.get(), 300, img->obj.get(), nullptr);
     const NVNimageHandle h = api.nvnDeviceGetImageHandle(s.app.device.get(), 300);
     std::vector<std::unique_ptr<Tex>> t;
-    for (int i = 0; i < 9; ++i) t.push_back(s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH));
+    // compressible: such pictures do not go back to the game's memory, which has barriers of its own
+    for (int i = 0; i < 9; ++i) t.push_back(s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH, NVN_TEXTURE_FLAGS_COMPRESSIBLE));
     const auto draw = [&](NVNprogram* p, int target) {
         api.nvnCommandBufferBindProgram(s.c, p, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
         api.nvnCommandBufferBindImage(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, h);

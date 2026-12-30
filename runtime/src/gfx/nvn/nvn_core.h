@@ -265,6 +265,8 @@ void texture_registry_detach_gpu();   // sets Texture::gpu to null on every regi
 // Render thread: a command that is being recorded writes the storage of these textures as plain memory (a copy, a fill, an update).
 // The image all of these show was written by the card: none of them has to load the storage any more.
 void textures_sharing_are_current(const Texture* t);
+// No other texture with an image of its own lies over the storage of t.
+bool texture_alone(const Texture* t);
 // A shader may have written somewhere in [a, a + size): it was given that range and does store. True when a texture lies there that can show it.
 bool textures_shader_wrote(uint64_t a, uint64_t size);
 void textures_gpu_wrote(uint64_t a, uint64_t size, const Texture* by = nullptr);   // by: a texture that has what was written already

@@ -305,6 +305,17 @@ bool textures_shader_wrote(uint64_t a, uint64_t size) {
     return !hit.empty();
 }
 
+bool texture_alone(const Texture* t) {
+    const uint64_t a = reinterpret_cast<uint64_t>(t->mem), b = a + t->storage_size;
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto it = g_by_start.lower_bound(b); it != g_by_start.begin();) {
+        --it;
+        if (it->first + g_max_storage < a) break;
+        if (it->first + it->second->storage_size > a && it->second != t && it->second->gpu && it->second->gpu != t->gpu) return false;
+    }
+    return true;
+}
+
 void textures_sharing_are_current(const Texture* t) {
     std::lock_guard<std::mutex> lk(g_mu);
     const auto each = [&](auto range) {

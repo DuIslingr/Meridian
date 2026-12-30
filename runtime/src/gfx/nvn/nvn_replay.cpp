@@ -49,6 +49,7 @@
 #include "nvn_mask_clear.h"
 #include "nvn_count_sum.h"
 #include "nvn_depth_copy.h"
+#include "nvn_draw_texture.h"
 #include "nvn_atlas.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_tess_gen.h"
@@ -1551,7 +1552,102 @@ void note_rt_cpu_readback(Texture* t, uint32_t level, uint32_t layer) {
     g_rt_cpu_readback.push_back(be::Ref<Texture>::share(t));
 }
 
+// Larger pictures: the console draws into the game's memory, so a game may simply read there what was drawn (thumbnails, photos, save pictures).
+// Written back when a submission that drew into them ends: textures of one level and layer that are not compressed, in a pool the CPU can read.
+// One that is drawn again and again (an effect's buffer, seldom read by the CPU) goes back kRtBackOften times and then no more until nothing drew
+// into it for kRtBackIdle submissions. Never later than the submission that drew: the game may have put something else there by then.
+// [nvn] rt_readback_kb: the largest storage that is (0: only 1x1).
+constexpr uint32_t kRtBackOften = 8;
+constexpr uint64_t kRtBackIdle = 60;
+struct RtBack {
+    be::Ref<Texture> tex;
+    uint64_t drawn = 0;       // the last submission that drew into it
+    uint32_t times = 0;       // written back since it was last left alone
+};
+std::vector<RtBack> g_rt_back;
+void note_drawn_for_cpu(Texture* t) {
+    static const uint64_t limit = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::config_get_int("nvn", "rt_readback_kb", 4096))) << 10;
+    if (!t || !t->mem || t->overflow || t->vpool || !t->storage_size || t->storage_size > limit || !t->fmt || t->fmt->aspect != kAspectColor || t->fmt->compressed) return;
+    if (t->is_display || t->levels != 1 || t->layers != 1 || t->b.depth > 1 || t->b.samples > 1 || (t->b.width <= 1 && t->b.height <= 1)) return;
+    if ((t->b.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) || (t->b.target != NVN_TEXTURE_TARGET_2D && t->b.target != NVN_TEXTURE_TARGET_RECTANGLE)) return;
+    for (RtBack& r : g_rt_back) {
+        if (r.tex.get() != t) continue;
+        r.drawn = F->serial;
+        return;
+    }
+    const PoolHit hit = pool_lookup(reinterpret_cast<uint64_t>(t->mem));
+    if (!hit.pool || (hit.pool->flags & (NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE))) return;
+    g_rt_back.push_back({be::Ref<Texture>::share(t), F->serial, 0});
+}
+
+void write_drawn_back(Texture* t) {
+    if (t->destroyed.load() || !tex_gpu(t) || tex_scale(t) != 1.0f || tex_vk_format(t) != t->fmt->vk || !tex_copy_source_ok(t) || t->cpu_dirty.load() || !texture_alone(t)) return;
+    const TexLayout L = compute_texture_layout(t->b);
+    if (!L.valid || L.storage_size > t->storage_size) return;
+    const uint32_t bpp = t->fmt->bytes, w = static_cast<uint32_t>(t->b.width), h = static_cast<uint32_t>(t->b.height);
+    const uint64_t at = reinterpret_cast<uint64_t>(t->mem), size = t->storage_size;
+    const BufRef whole = resolve_command(at, size, true);
+    std::vector<PoolCopyRegion> pieces;
+    if (!whole.ok) {
+        pieces = plan_pool_copy(at, size, whole, true, [](uint64_t a, uint64_t n) { return resolve_command(a, n, true); });
+        if (pieces.empty() || !L.block_linear) return;
+    }
+    // Rows without gaps first: the copy out of the image knows neither blocks of GOBs nor pieces of memory.
+    const uint64_t row = L.block_linear ? (static_cast<uint64_t>(w) * bpp + 3) / 4 * 4 : L.pitch;
+    if (row % bpp || (!L.block_linear && row * h > size)) return;
+    gfx::Buffer rows;
+    if (device().create_buffer(row * h, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gfx::MemoryUse::GpuOnly, &rows,
+                               "nvn picture for the CPU") != VK_SUCCESS)
+        return;
+    F->defer([rows]() mutable { device().destroy_buffer(rows); });
+    tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy c = {};
+    c.bufferRowLength = static_cast<uint32_t>(row / bpp);
+    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.imageExtent = {w, h, 1};
+    vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rows.buffer, 1, &c);
+    memory_barrier(F->cb);
+    if (L.block_linear) {
+        std::vector<StoragePart> to;
+        if (whole.ok) to.push_back({0, size, whole.buffer, whole.offset});
+        else for (const PoolCopyRegion& p : pieces) to.push_back({p.region.srcOffset, p.region.size, p.buffer, p.region.dstOffset});
+        if (!rows_to_storage(*F, L, {0, 0, 0, 0, 0, static_cast<uint32_t>(row), h, 1}, rows.buffer, 0, row, row * h, to)) return;
+    } else {
+        std::vector<VkBufferCopy> each;              // what lies between the rows is not ours
+        for (uint32_t y = 0; y < h; ++y) each.push_back({y * row, whole.offset + y * row, static_cast<VkDeviceSize>(w) * bpp});
+        vkCmdCopyBuffer(F->cb, rows.buffer, whole.buffer, h, each.data());
+        memory_barrier(F->cb);
+    }
+    // The image is what the memory holds now: nothing to load again.
+    const auto wrote = [](uint64_t a, uint64_t n, bool own) {
+        note_gw(a, n);
+        if (!own && note_gpu_write(a, n, kWriteImageCopy)) {
+            g_dirty |= kVb | kDesc;
+            g_vb_dirty_mask = 0xFFFF;
+            g_mirror_stale = true;
+        }
+    };
+    if (whole.ok) wrote(at, size, whole.snapped);
+    else for (const PoolCopyRegion& p : pieces) wrote(at + p.region.srcOffset, p.region.size, p.snapped);
+    if (first_time_key("rt-back " + std::to_string(t->id)))
+        NXLOG_I(kTag, "texture %u (%s %ux%u) lies where the CPU can read it: what is drawn into it goes back to the game's memory", t->id, t->fmt->name, w, h);
+}
+
 void flush_rt_cpu_readback() {
+    if (!g_rt_back.empty() && F) {
+        bool any = false;
+        for (RtBack& r : g_rt_back) {
+            if (r.drawn == F->serial && r.times < kRtBackOften) {
+                if (!any) end_pass();
+                any = true;
+                write_drawn_back(r.tex.get());
+                ++r.times;
+            }
+            if (F->serial >= r.drawn + kRtBackIdle) r.tex = {};
+        }
+        std::erase_if(g_rt_back, [](const RtBack& r) { return !r.tex; });
+        if (any) invalidate_bound_state();
+    }
     if (g_rt_cpu_readback.empty() || !F) return;
     end_pass();
     if (!g_rt_rb_buf) {
@@ -1696,6 +1792,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         tex_transition(t, *F, cl);
         tex_mark_gpu_written(t, true);
         note_rt_cpu_readback(t, P.color[i].level, P.color[i].layer);
+        note_drawn_for_cpu(t);
         VkImageView v = tex_attachment_view(t, P.color[i].level, P.color[i].layer, P.color[i].layers, P.color[i].view_format, int_outputs_wanted());
         if (!v) continue;
         colors[i].imageView = v;
@@ -3169,7 +3266,10 @@ void prepare_textures(const ProgLayout& pl) {
     prepare_images(pl);
     // after the uploads above, and also when nothing had to be prepared: each write makes the image the newest again. An image that is only read stays
     // the processor's (Ryubing: ImageStore bindings only).
-    for (Texture* t : g_storage_written) tex_mark_gpu_written(t, true);
+    for (Texture* t : g_storage_written) {
+        tex_mark_gpu_written(t, true);
+        note_drawn_for_cpu(t);
+    }
 }
 
 // SPIR-V ImageFormat of a storage image -> VkFormat (UNDEFINED: Unknown or unmapped).
@@ -9287,6 +9387,7 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     tex_transition(s, *F, same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!same) tex_transition(d, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tev(d, "copy_texture_to_texture", reinterpret_cast<uint64_t>(s), 0);
+    note_drawn_for_cpu(d);
     for (int32_t i = 0; i < std::max(1, d->b.target != NVN_TEXTURE_TARGET_3D ? dr.d : 1); ++i) tex_sparse_before_copy(d, d_layer + static_cast<uint32_t>(i), ds.level);
     tex_mark_loaded(d, s);
     const VkImageLayout sl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -9366,6 +9467,95 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     memory_barrier(F->cb);
     counters().copies.fetch_add(1, std::memory_order_relaxed);
     gstamp("copy texture");
+}
+
+void do_draw_texture(const P_DrawTexture& p) {
+    if (!S.render_enable || S.rasterizer_discard || !S.ncolor || !S.color_tex[0]) return;
+    if (p.dst[0] == p.dst[2] || p.dst[1] == p.dst[3]) return;
+    TexResolved r;
+    const uint32_t tid = handle_texture_id(p.handle), sid = handle_sampler_id(p.handle);
+    if (TpoolSnap* tps = S.tpool ? g_tpool_snap.get(S.tpool.get()) : nullptr; tps && tid < tps->entries.size() && tps->entries[tid].used && tps->entries[tid].tex) {
+        r.tex = tps->entries[tid].tex.get();
+        r.view = tps->entries[tid].view;
+        r.has_view = tps->entries[tid].has_view;
+    }
+    VkSampler sampler = VK_NULL_HANDLE;
+    if (SpoolSnap* sps = S.spool ? g_spool_snap.get(S.spool.get()) : nullptr; sps && sid < sps->entries.size() && sps->entries[sid].used) sampler = sps->get_vk(sid);
+    if (!sampler) {
+        SamplerInfo plain;
+        plain.min_filter = NVN_MIN_FILTER_LINEAR, plain.mag_filter = NVN_MAG_FILTER_LINEAR;
+        plain.wrap_s = plain.wrap_t = plain.wrap_r = NVN_WRAP_MODE_CLAMP_TO_EDGE;
+        sampler = sampler_for(plain);
+    }
+    if (!r.tex || !tex_gpu(r.tex)) return;
+    DescriptorBinding b;
+    b.image.dim = 1;
+    b.image.component = ScalarType::Float;
+    const FormatInfo* vf = r.has_view && r.view.has_format ? format_info(r.view.format) : nullptr;
+    if (r.tex->b.target == NVN_TEXTURE_TARGET_3D || tex_samples(r.tex) > 1 || vk_format_is_integer(vf ? vf->vk : tex_vk_format(r.tex)) || is_color_feedback(r.tex) ||
+        shares_image(r.tex, S.depth_tex.get())) {
+        note_unsupported("DrawTexture of a volume, of a multisampled or integer texture, or of a texture that is drawn into");
+        return;
+    }
+    out_texture_read(r.tex);
+    if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != tex_sampled_layout(r.tex)) {
+        end_pass();
+        tex_ensure_current(r.tex, *F);
+        tex_transition(r.tex, *F, tex_sampled_layout(r.tex));
+    }
+    if (!ensure_pass() || !P.color_fmt[0] || vk_format_is_integer(P.color_fmt[0])) return;
+    DrawTexture d;
+    d.view = tex_sampled_view(r.tex, make_request(b, r));
+    d.sampler = sampler;
+    d.layout = tex_sampled_layout(r.tex);
+    const uint32_t level = r.has_view && r.view.has_levels ? static_cast<uint32_t>(r.view.min_level) : 0u;
+    const VkExtent3D e = tex_extent(r.tex, level);
+    for (int i = 0; i < 4; ++i) {
+        d.dst[i] = p.dst[i] / static_cast<float>(i & 1 ? P.game_extent.height : P.game_extent.width) * 2.0f - 1.0f;
+        d.src[i] = p.src[i] / static_cast<float>(i & 1 ? e.height : e.width);
+    }
+    d.viewport = {0, 0, static_cast<float>(P.extent.width), static_cast<float>(P.extent.height), 0, 1};
+    const VkRect2D sc = full_rect().rect;
+    const int32_t x0 = std::max(sc.offset.x, 0), y0 = std::max(sc.offset.y, 0);
+    const int32_t x1 = std::min<int32_t>(sc.offset.x + static_cast<int32_t>(sc.extent.width), static_cast<int32_t>(P.extent.width)),
+                  y1 = std::min<int32_t>(sc.offset.y + static_cast<int32_t>(sc.extent.height), static_cast<int32_t>(P.extent.height));
+    if (x1 <= x0 || y1 <= y0) return;
+    d.scissor = {{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
+    if (S.color.alpha_test != 0) {
+        d.alpha_func = (S.color.alpha_test - NVN_ALPHA_FUNC_NEVER) & 7;
+        d.alpha_ref = S.alpha_ref;
+    }
+    std::memcpy(d.blend_color, S.blend_color, sizeof d.blend_color);
+    d.color_formats = P.color_fmt;
+    d.color_count = P.ncolor;
+    d.depth_format = P.depth_fmt;
+    d.has_stencil = P.has_stencil;
+    d.samples = P.samples;
+    const BlendInfo& bi = S.blend[0];
+    const FormatInfo* tf = S.color_has_view[0] && S.color_view[0].has_format ? format_info(S.color_view[0].format) : S.color_tex[0]->fmt;
+    const auto factor = [&](int f, VkBlendFactor none, bool rgb) {
+        uint8_t v = static_cast<uint8_t>(f ? vk_blend_factor(f) : none);
+        if (rgb && tf && tf->channels == 3) v = opaque_dst_factor(v);
+        switch (v) {          // there is no second colour: (0, 0, 0, 1)
+            case VK_BLEND_FACTOR_SRC1_COLOR: return rgb ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
+            case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR: return rgb ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO;
+            case VK_BLEND_FACTOR_SRC1_ALPHA: return VK_BLEND_FACTOR_ONE;
+            case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA: return VK_BLEND_FACTOR_ZERO;
+            default: return static_cast<VkBlendFactor>(v);
+        }
+    };
+    d.blend.blendEnable = S.color.blend_enable_mask & 1;
+    if (d.blend.blendEnable) {
+        d.blend.srcColorBlendFactor = factor(bi.src_rgb, VK_BLEND_FACTOR_ONE, true);
+        d.blend.dstColorBlendFactor = factor(bi.dst_rgb, VK_BLEND_FACTOR_ZERO, true);
+        d.blend.srcAlphaBlendFactor = factor(bi.src_a, VK_BLEND_FACTOR_ONE, false);
+        d.blend.dstAlphaBlendFactor = factor(bi.dst_a, VK_BLEND_FACTOR_ZERO, false);
+        d.blend.colorBlendOp = bi.eq_rgb ? vk_blend_op(bi.eq_rgb) : VK_BLEND_OP_ADD;
+        d.blend.alphaBlendOp = bi.eq_a ? vk_blend_op(bi.eq_a) : VK_BLEND_OP_ADD;
+    }
+    d.blend.colorWriteMask = S.chmask.mask[0] & 0xf;
+    if (record_draw_texture(*F, d)) ++g_pass_draws, ++g_sub_draws;
+    forget_bound_pipeline();
 }
 
 void do_downsample(const P_Downsample& p) {
@@ -10095,7 +10285,7 @@ void run_list(const CmdList& list, int depth) {
             case Op::PopDebugGroup:
                 if (g_dbg_depth > 0 && vkCmdEndDebugUtilsLabelEXT) { vkCmdEndDebugUtilsLabelEXT(F->cb); --g_dbg_depth; }   // a pop whose push was in an earlier submission has nothing to close
                 break;
-            case Op::DrawTexture: note_unsupported("DrawTexture"); break;
+            case Op::DrawTexture: do_draw_texture(r.payload<P_DrawTexture>()); break;
             case Op::ClearColor: g_fb_valid.clear(); do_clear_color(r.payload<P_ClearColor>()); break;
             case Op::ClearDepthStencil: g_fb_valid.clear(); do_clear_depth_stencil(r.payload<P_ClearDepthStencil>()); break;
             case Op::ClearTexture: g_fb_valid.clear(); do_clear_texture(r.payload<P_ClearTexture>()); break;
@@ -10902,6 +11092,7 @@ void replay_abort_submit() {
     g_wm_last_addr = g_wm_last_size = 0;
     g_pending_reports.clear();
     g_rt_cpu_readback.clear();
+    g_rt_back.clear();
     g_pending_rep_lo = UINT64_MAX;
     g_pending_rep_hi = 0;
     g_vb_dirty_mask = 0xFFFF;
@@ -10942,6 +11133,7 @@ void replay_shutdown() {
     g_rep_scratch = gfx::Buffer();
     g_prims_generated = g_prims_xfb = 0;
     g_mask.shutdown();
+    draw_texture_shutdown();
     depth_copy_shutdown();
     g_mask_ready = false;
     flush_sub_counters();
@@ -10956,6 +11148,7 @@ void replay_shutdown() {
     P = Pass();
     g_pending.clear();
     g_rt_cpu_readback.clear();
+    g_rt_back.clear();
     if (g_rt_rb_buf) { device().destroy_buffer(g_rt_rb_buf); g_rt_rb_buf = gfx::Buffer(); }
     g_rt_rb_cursor = 0;
     out_reset();
