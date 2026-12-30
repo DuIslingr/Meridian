@@ -159,6 +159,22 @@ float master_volume() {
     return g_volume.load();
 }
 
+std::shared_ptr<AudioSink> make_own_sink() {
+    const std::string want = config_get_str("audio", "sink", "auto");
+    std::shared_ptr<AudioSink> s;
+    if (want == "paced") {
+        s = make_paced_sink(config_get_double("audio", "paced_ppm", 0.0));
+    } else if (want == "auto" || want == "xaudio2") {
+        std::function<std::shared_ptr<AudioSink>()> make;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            make = g_make_device;
+        }
+        s = make ? make() : make_xaudio2_sink();
+    }
+    return with_wav_dump(s ? s : std::make_shared<NullSink>());
+}
+
 void set_muted(bool m) { g_muted.store(m); }
 bool muted() { return g_muted.load(); }
 namespace {

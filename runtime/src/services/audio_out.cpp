@@ -7,7 +7,7 @@
 // OpenAudioOut and the Flush result.
 // Layouts and result codes: https://switchbrew.org/wiki/Audio_services and https://switchbrew.org/wiki/Error_codes (module 153).
 // Playback runs on one thread per started stream (Pro Audio priority, 1 ms timer, 1 ms poll), as the DSP does on hardware: every
-// appended buffer goes to the stream's OWN device (own_sink below, not the process-wide nxrt::audio::sink()) as soon as it is
+// appended buffer goes to the stream's OWN device (take_host below, not the process-wide nxrt::audio::sink()) as soon as it is
 // appended, and its tag is released when that device's clock has
 // played it, less [audio] out_latency_ms (default 30): the guest refills that much early, so the sink always holds the guest's queue
 // plus that margin and never starves between two guest buffers (XAudio2 pulls 10 ms at a time). A sink without a device clock (null),
@@ -105,9 +105,7 @@ uint32_t pick_out_channels(uint32_t asked) { return asked == 6 ? 6 : 2; }
 uint32_t pick_in_channels(uint32_t asked) { return asked == 1 || asked == 4 || asked == 6 ? asked : 2; }
 
 // ---- host sink ------------------------------------------------------------------------------------------------------------
-// One sink for every audout stream: opened on the first start with the work's rate and channel count, and opened again when
-// a stream asks for another format. It is audout's own device, not nxrt::audio::sink(), so a film's stream and the game's
-// cannot take each other's voice (2026-11-21).
+// Where one audout stream plays (take_host): opened on its first start, and again when the next stream asks for another format.
 struct HostSink {
     std::mutex mu;                                   // guards the fields below and every call into the sink
     std::shared_ptr<nxrt::audio::AudioSink> sink;    // the sink opened last
@@ -117,30 +115,28 @@ struct HostSink {
     uint64_t gen = 0;       // bumped on every (re)open, so a stream knows its positions belong to another opening
     std::chrono::steady_clock::time_point next_try{};   // after a failed open: when to try again (opening can take long, buffers come every few ms)
 };
-HostSink& host() {
-    static HostSink h;
+struct HostSinks {
+    std::mutex mu;
+    std::vector<std::shared_ptr<HostSink>> all;
+};
+HostSinks& hosts() {
+    static HostSinks h;
     return h;
 }
 
-// Caller holds host().mu. True when the sink is open for this format.
-// audout plays through a device handle of its own. The game's nn::audio OutputStream owns the process-wide sink
-// (xc2/src/x2_audio301.cpp) and reports its free space as its buffer size minus that queue; while both shared one voice, a
-// film that kept the queue deep left the game 0 free frames and its audio stopped, and the other way round the film's writes
-// pushed the game's frames out and the film skipped ahead (measured 2026-11-21). Two voices never contend.
-std::shared_ptr<nxrt::audio::AudioSink> own_sink() {
-    const std::string want = nxrt::config_get_str("audio", "sink", "auto");
-    std::shared_ptr<nxrt::audio::AudioSink> s;
-    if (want == "paced") s = nxrt::audio::make_paced_sink(nxrt::config_get_double("audio", "paced_ppm", 0.0));
-    else if (want != "null") s = nxrt::audio::make_xaudio2_sink();
-    if (!s) s = std::make_shared<nxrt::audio::NullSink>();
-    const std::string wav = nxrt::config_get_str("audio", "wav_dump", "");
-    if (!wav.empty()) s = nxrt::audio::make_wav_tee(s, wav);
-    return s;
+// A stream has a sink of its own, not the process-wide nxrt::audio::sink() and not another stream's: two that share a voice take turns, so both
+// play at half speed, and a film that keeps the queue deep leaves the game no room (measured). Sinks nobody uses are kept for the next stream.
+std::shared_ptr<HostSink> take_host() {
+    std::lock_guard<std::mutex> lk(hosts().mu);
+    for (const auto& h : hosts().all)
+        if (h.use_count() == 1) return h;
+    hosts().all.push_back(std::make_shared<HostSink>());
+    return hosts().all.back();
 }
 
-bool open_host_locked(uint32_t rate, uint32_t channels) {
-    HostSink& h = host();
-    if (!h.sink) h.sink = own_sink();
+// Caller holds h.mu. True when the sink is open for this format.
+bool open_host_locked(HostSink& h, uint32_t rate, uint32_t channels) {
+    if (!h.sink) h.sink = nxrt::audio::make_own_sink();
     auto cur = h.sink;
     const bool same = rate == h.rate && channels == h.channels;
     if (same && h.open_ok) {
@@ -168,11 +164,10 @@ struct HostMark {
     uint64_t end = 0;
 };
 
-HostMark play_host(uint32_t rate, uint32_t channels, const int16_t* pcm, uint32_t frames) {
-    std::lock_guard<std::mutex> lk(host().mu);
+HostMark play_host(HostSink& h, uint32_t rate, uint32_t channels, const int16_t* pcm, uint32_t frames) {
+    std::lock_guard<std::mutex> lk(h.mu);
     HostMark m;
-    if (!open_host_locked(rate, channels)) return m;
-    HostSink& h = host();
+    if (!open_host_locked(h, rate, channels)) return m;
     h.written += h.sink->write(pcm, frames);
     m.device = h.sink->has_device_clock();
     m.gen = h.gen;
@@ -181,9 +176,8 @@ HostMark play_host(uint32_t rate, uint32_t channels, const int16_t* pcm, uint32_
 }
 
 // The sink's play position (frames it has played since it was opened) while it is still the opening `gen` and has a device clock.
-bool host_played(uint64_t gen, uint64_t* pos) {
-    std::lock_guard<std::mutex> lk(host().mu);
-    HostSink& h = host();
+bool host_played(HostSink& h, uint64_t gen, uint64_t* pos) {
+    std::lock_guard<std::mutex> lk(h.mu);
     if (!h.open_ok || !h.sink || h.gen != gen || !h.sink->has_device_clock()) return false;
     const uint64_t q = h.sink->queued_frames();
     *pos = h.written > q ? h.written - q : 0;
@@ -223,7 +217,7 @@ struct Entry {
 // stops the thread first (on_close, the destructor).
 class Stream {
 public:
-    Stream(Dir dir, uint32_t rate, uint32_t channels) : dir_(dir), rate_(rate), channels_(channels) {}
+    Stream(Dir dir, uint32_t rate, uint32_t channels) : dir_(dir), rate_(rate), channels_(channels), host_(dir == Dir::Out ? take_host() : nullptr) {}
     ~Stream() {
         shutdown();
         g_buffers_queued.sub(static_cast<int64_t>(queue_.size()));
@@ -261,6 +255,7 @@ private:
     const Dir dir_;
     const uint32_t rate_;
     const uint32_t channels_;
+    const std::shared_ptr<HostSink> host_;      // out: where it plays
 
     std::mutex life_;                  // serialises start / stop / shutdown (the thread never takes it)
     std::mutex mu_;                    // guards everything below
@@ -301,8 +296,8 @@ uint32_t Stream::start() {
     std::lock_guard<std::mutex> lk(mu_);
     if (started_) return kResOperationFailed;
     if (dir_ == Dir::Out) {
-        std::lock_guard<std::mutex> hl(host().mu);
-        open_host_locked(rate_, channels_);
+        std::lock_guard<std::mutex> hl(host_->mu);
+        open_host_locked(*host_, rate_, channels_);
     }
     started_ = true;
     th_ = std::thread([this] { pace(); });
@@ -448,7 +443,7 @@ HostMark Stream::play(const Entry& e) {
     else std::memset(pcm_buf_.data(), 0, static_cast<size_t>(n));
     if (const float v = volume(); v != 1.0f)
         for (size_t i = 0; i < want; ++i) pcm_buf_[i] = static_cast<int16_t>(std::clamp(static_cast<float>(pcm_buf_[i]) * v, -32768.0f, 32767.0f));
-    return play_host(rate_, channels_, pcm_buf_.data(), e.frames);
+    return play_host(*host_, rate_, channels_, pcm_buf_.data(), e.frames);
 }
 
 // The stream thread. Each pass submits every buffer appended since the last pass, then releases the buffers at the front that have
@@ -528,7 +523,7 @@ void Stream::pace() {
                 const uint64_t gen = head.mark.gen, end = head.mark.end;
                 uint64_t pos = 0;
                 lk.unlock();
-                const bool ok = host_played(gen, &pos);
+                const bool ok = host_played(*host_, gen, &pos);
                 lk.lock();
                 if (!started_ || epoch_ != epoch) break;
                 if (ok) {
@@ -789,11 +784,8 @@ void audio_out_reset() {
     }
     for (auto& s : live) s->shutdown();
     {
-        std::lock_guard<std::mutex> lk(host().mu);
-        host().sink.reset();
-        host().rate = 0;
-        host().channels = 0;
-        host().open_ok = false;
+        std::lock_guard<std::mutex> lk(hosts().mu);      // a stream still held somewhere keeps its own until it goes
+        std::erase_if(hosts().all, [](const auto& h) { return h.use_count() == 1; });
     }
 }
 

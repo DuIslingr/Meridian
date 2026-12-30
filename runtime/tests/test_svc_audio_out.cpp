@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "nxrt/audio_sink.h"
+#include "nxrt/config.h"
 #include "nxrt/log.h"
 
 NXTEST_GROUP(svc_audio_out)
@@ -197,12 +198,49 @@ NXTEST(audout_play_two_buffers_release_and_count) {
     CHECK_EQ(out.call(6, nxsvc::Args().u64(0x1001)).get<uint8_t>(0), 0u);   // taken back: no longer contained
     CHECK(!wait_event(event, 0));                         // the event clears once every released tag is taken
 
-    // The device is NOT nxrt::audio::sink(): since 2026-11-21 audout plays through a device of its own (audio_out.cpp,
-    // own_sink) so a film's stream and the game's cannot take each other's voice. This test therefore cannot see the
+    // The device is NOT nxrt::audio::sink(): every audout stream plays through a device of its own (audio_out.cpp, take_host).
+    // This test therefore cannot see the
     // frames in the process-wide NullSink it installs above; what it verifies is the service's own accounting (the
     // played-sample count, the queue depth, the tag round trip and the event). The device path is covered by
     // test_svc_xaudio2.
     CHECK(out.call(2).ok());
+}
+
+// Two streams at once: each at full speed on a device of its own, and the next stream takes one that is free again.
+NXTEST(two_audio_outs_do_not_share_a_voice) {
+    nxsvc::Env env;
+    use_null_sink();
+    static std::vector<std::shared_ptr<nxrt::audio::NullSink>> devices;
+    devices.clear();
+    nxrt::audio::set_device_sink_factory([]() -> std::shared_ptr<nxrt::audio::AudioSink> {
+        devices.push_back(std::make_shared<nxrt::audio::NullSink>());
+        return devices.back();
+    });
+    nxrt::config_set("audio", "sink", "auto");
+    static int16_t samples[kFrames10ms * 2];
+    {
+        nxsvc::Session audout = nxsvc::connect("audout:u");
+        REQUIRE(audout.valid());
+        nxsvc::Session a, b;
+        REQUIRE(open_out(audout, kRate48k, 2, a).ok() && open_out(audout, kRate44k1, 6, b).ok());
+        REQUIRE(a.call(1).ok() && b.call(1).ok());
+        OutBuffer buf{0, reinterpret_cast<uint64_t>(samples), sizeof samples, sizeof samples, 0};
+        CHECK(a.call(3, nxsvc::Args().u64(1).buf_a(&buf, sizeof buf)).ok());
+        CHECK(b.call(3, nxsvc::Args().u64(2).buf_a(&buf, sizeof buf)).ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        REQUIRE(devices.size() == 2);
+        CHECK_EQ(devices[0]->rate, kRate48k);
+        CHECK_EQ(devices[1]->rate, kRate44k1);
+        CHECK_EQ(devices[0]->total_frames, kFrames10ms);
+        CHECK_EQ(devices[1]->total_frames, kFrames10ms / 3);       // six channels in the same bytes
+    }
+    nxsvc::Session audout = nxsvc::connect("audout:u"), c;
+    REQUIRE(open_out(audout, kRate48k, 2, c).ok());
+    REQUIRE(c.call(1).ok());
+    CHECK_EQ(devices.size(), size_t{2});
+    CHECK(c.call(2).ok());
+    nxrt::audio::set_device_sink_factory(nullptr);
+    nxrt::config_clear();
 }
 
 // Some games leave the descriptor's offset word uninitialised: the buffer plays from its start all the same.

@@ -82,6 +82,9 @@ void set_sink(std::shared_ptr<AudioSink> s);          // replaces the active sin
 // but a failure is a warning), paced (a simulated device), null (discard). With [audio] wav_dump set, the chosen sink is wrapped in
 // a WAV tee (make_wav_tee).
 std::shared_ptr<AudioSink> sink();
+// A new sink for a stream that must not share the one above, by the same settings. Never null; a device that is lost is opened again by the
+// owner. The system mixes the two.
+std::shared_ptr<AudioSink> make_own_sink();
 // Where "auto" and "xaudio2" get their device from (null function: make_xaudio2_sink). For tests.
 void set_device_sink_factory(std::function<std::shared_ptr<AudioSink>()> make);
 void set_device_retry_for_test(int ms);                // time between two looks for a device while there is none (3000); the next look is due now
