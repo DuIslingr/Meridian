@@ -3,7 +3,7 @@
 #   <port> [options for the game]          plays
 #   <port> --prepare [--game=<copy>]       builds it first, from a .nup file or a folder with exefs/ and romfs/; without --game from what is there
 # With RECOMPLAUNCHER_DATA set, everything that is made goes into that folder, and dump/, build/ and run/ are links into it (docs/RECOMPLAUNCHER.md).
-# The port's folder has game.sh (GAME, BUILD_ID, TITLE), build.sh, play.sh and defaults/.
+# The port's folder has game.sh, build.sh, play.sh and defaults/ (docs/RECOMPLAUNCHER.md).
 set -uo pipefail
 . ./game.sh
 TOP=$PWD
@@ -121,6 +121,9 @@ prepare() {
     else
       [ "$(head -c 4 "$copy" | od -An -tx1 | tr -d ' \n')" = 4e555001 ] || wrong "This is not a .nup file. Encrypted packages (.nsp, .xci) cannot be read."
     fi
+    if [ -n "${NEEDS_ADDON:-}" ] && [ -d "$copy" ] && [ ! -d "$copy/dlc/$NEEDS_ADDON/romfs" ]; then
+      wrong "The add-on data is missing, and the game does not start without it: dlc/$NEEDS_ADDON/romfs."
+    fi
     key=$(copy_key "$copy")
   elif [ ! -f dump/exefs/main ]; then
     wrong "Choose your copy of the game: a .nup file, or a folder with exefs and romfs."
@@ -157,6 +160,9 @@ if sys.version_info < (3, 14): import zstandard' 2>/dev/null ||
       fi
       id=$(build_id "$tmp/exefs/main"); rm -rf "${tmp:?}"
       [ "$id" = "$BUILD_ID" ] || wrong "This package holds another version of the game. $TITLE is made for $VERSION_TEXT."
+      if [ -n "${NEEDS_ADDON:-}" ] && ! grep -qi "dlc/$NEEDS_ADDON/romfs" <<< "$("$NX_PYTHON" -B "$MERIDIAN/tools/unpack_nup.py" "$copy")"; then
+        wrong "The add-on data ($NEEDS_ADDON) is not in this package, and the game does not start without it."
+      fi
       COPY=$copy
       if ours; then
         # Unpacked files of another copy go; those of this one, from a run that was cut off, are used.

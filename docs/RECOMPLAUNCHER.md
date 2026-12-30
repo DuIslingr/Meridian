@@ -7,7 +7,7 @@ on the player's computer the first time. `tools/port` does this for any port tha
 | File of the port | What is in it |
 |---|---|
 | `<port>` | the program players start, a few lines that source `meridian/tools/port/program.sh` |
-| `game.sh` | `GAME` (the program is `build/boot/<GAME>_boot`), `TITLE`, `VERSION_TEXT`, `BUILD_ID` of the game's `main`, `MODULES` |
+| `game.sh` | `GAME` (the program is `build/boot/<GAME>_boot`), `TITLE`, `VERSION_TEXT`, `BUILD_ID` of the game's `main`, `MODULES`; `NEEDS_ADDON`, the title id of add-on data the game cannot start without |
 | `build.sh` | builds from `dump/exefs` and `dump/romfs` into `build/` and `run/shader_cache/`, and prints a line `== ...` before each step |
 | `play.sh` | starts the built program |
 | `defaults/*.ini` | the settings a new install starts with; copied to `run/` once |
