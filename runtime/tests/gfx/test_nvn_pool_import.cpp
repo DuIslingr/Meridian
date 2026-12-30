@@ -960,6 +960,22 @@ NXTEST(unshared_pool_gets_results_and_captures_without_waiting) {
         const uint8_t* t = look(plain, 512);
         CHECK(t[7] == 0x31 && t[8] == 0x32 && t[9] == 0x11);
         CHECK(look(only, 512)[5] == 0x44 && mem[only + 5] == 0x11);
+        // no room left: the part is made in system memory, and in video memory again once there is room
+        gpu::run_on_render_thread([&] { gpu::mirror_trim(UINT64_MAX, 0); });
+        const size_t before = gpu::test_mirror_host_parts();
+        gpu::test_mirror_limit(0);
+        t = look(plain, 512);
+        CHECK(t[7] == 0x31 && t[8] == 0x32 && t[9] == 0x11);
+        CHECK(gpu::test_mirror_host_parts() > before);
+        gpu::run_on_render_thread([&] { CHECK(!gpu::mirror_bring_back()); });
+        gpu::test_mirror_limit(-1);
+        gpu::run_on_render_thread([&] { while (gpu::mirror_bring_back()) {} });
+        CHECK_EQ(gpu::test_mirror_host_parts(), size_t{0});
+        mem[plain + 9] = 0x33;
+        t = look(plain, 512);
+        CHECK(t[7] == 0x31 && t[8] == 0x32 && t[9] == 0x33);
+        CHECK_EQ(gpu::test_mirror_host_parts(), size_t{0});
+        CHECK(look(only, 512)[5] == 0x44 && mem[only + 5] == 0x11);
     }
     // A result over many pages and an unaligned range, read back through memory alone (nobody asks whether the submission is done).
     {

@@ -4888,6 +4888,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
             if (loc < S.attr_count) {
                 a = &S.attr[loc];
                 f = vertex_format(a->format);
+                if (f == VK_FORMAT_UNDEFINED && a->format) log_once("attr-format", "a vertex attribute has a format Vulkan cannot fetch (32-bit integers read as floats): the shader reads zeros");
             }
             if (f == VK_FORMAT_UNDEFINED) {
                 if (nmissing < kMaxVertexAttrs) missing[nmissing++] = {loc, in.type};
@@ -5270,7 +5271,7 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
         }
         if (flip_ff) ff = ff == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
         const VkBool32 rd = S.rasterizer_discard ? VK_TRUE : VK_FALSE;
-        const float lw = device().features().wide_lines ? std::max(1.0f, S.line_width) : 1.0f;
+        const float lw = device().features().wide_lines ? std::clamp(S.line_width, 1.0f, std::max(1.0f, device().properties().limits.lineWidthRange[1])) : 1.0f;
         if (!g_bound_dyn.raster_valid || cm != g_bound_dyn.cull_mode) {
             vkCmdSetCullMode(cb, cm);
             g_bound_dyn.cull_mode = cm;
@@ -6495,6 +6496,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             }
             const VkDeviceSize size = std::min<VkDeviceSize>(S.xfb[0].size ? S.xfb[0].size : xb.avail, xb.avail) & ~static_cast<VkDeviceSize>(3);
             vkCmdBindTransformFeedbackBuffersEXT(F->cb, 0, 1, &xb.buffer, &xb.offset, &size);
+            if (S.xfb[1].addr || S.xfb[2].addr || S.xfb[3].addr) log_once("xfb-buffers", "transform feedback into more than one buffer: only the first is written");
             VkBuffer cbuf = g_xfb_counter.buffer;
             const VkDeviceSize coff = static_cast<VkDeviceSize>(g_xfb_cur) * kXfbSlotBytes;
             if (g_xfb_have_counter && cbuf) vkCmdBeginTransformFeedbackEXT(F->cb, 0, 1, &cbuf, &coff);

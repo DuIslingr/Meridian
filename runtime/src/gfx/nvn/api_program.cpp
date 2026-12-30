@@ -239,8 +239,9 @@ NVNboolean nvnProgramSetSubroutineLinkage(NVNprogram* program, int count, const 
 
 // Assumed signature (see the header comment). The back end keeps no sample-shading state yet, so this only validates.
 void nvnProgramSetSampleShading(NVNprogram* program, int mode) {
-    (void)mode;
-    if (!host_of<Program>(program)) return;
+    if (!host_of<Program>(program) || !mode) return;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) NXLOG_W("nvn", "a program asks for sample shading (mode %d): its fragment shader runs once per pixel", mode);
 }
 
 // One argument and a number (the 231.40 driver reads x0 only): the sub-tile size is not modelled, 0 is "none asked for".

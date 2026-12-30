@@ -1659,13 +1659,14 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VmaAllocationCreateInfo ai = {};
     ai.usage = VMA_MEMORY_USAGE_AUTO;
-    if (use == MemoryUse::Upload) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    const bool upload = use == MemoryUse::Upload || use == MemoryUse::System;
+    if (upload) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     if (use == MemoryUse::GpuOnlyDedicated) ai.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;   // no block of a shared pool is held while it is made
     if (use == MemoryUse::Readback) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     // [gfx] upload_memory = system: upload buffers go to system memory instead of device-local host-visible memory (video
     // memory mapped through the resizable BAR), so the CPU's writes stay off the PCIe link and the GPU fetches the bytes itself.
     static const bool upload_system = config_get_str("gfx", "upload_memory", "auto") == "system";
-    const bool mapped = use == MemoryUse::Upload || use == MemoryUse::Readback;
+    const bool mapped = upload || use == MemoryUse::Readback;
     if (mapped) {
         const VkPhysicalDeviceMemoryProperties* mp = nullptr;
         vmaGetMemoryProperties(vma_, &mp);
@@ -1673,7 +1674,7 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
         vmaGetHeapBudgets(vma_, hb);
         uint64_t used[VK_MAX_MEMORY_HEAPS], budget[VK_MAX_MEMORY_HEAPS];
         for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; ++i) used[i] = hb[i].usage, budget[i] = hb[i].budget;
-        ai.memoryTypeBits = mapped_buffer_types(*mp, used, budget, size, upload_system && use == MemoryUse::Upload);
+        ai.memoryTypeBits = mapped_buffer_types(*mp, used, budget, size, use == MemoryUse::System || (upload_system && upload));
     }
     VmaAllocationInfo info = {};
     Buffer b;
@@ -1693,7 +1694,7 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     }
     if (r != VK_SUCCESS) return r;
     vk_gauge_buffers().add(1);
-    if (use == MemoryUse::Upload || use == MemoryUse::Readback) {      // S34: where host-visible buffers live (device-local host-visible = resizable BAR, else system memory)
+    if (mapped) {      // S34: where host-visible buffers live (device-local host-visible = resizable BAR, else system memory)
         static std::atomic<int> logged{0};
         VkMemoryPropertyFlags mp = 0;
         vmaGetAllocationMemoryProperties(vma_, b.allocation, &mp);

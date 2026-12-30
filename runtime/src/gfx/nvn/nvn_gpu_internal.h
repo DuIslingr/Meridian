@@ -227,6 +227,9 @@ void mirror_capture_end(VkCommandBuffer cb);
 uint64_t mirror_capture_no_chunk_escapes();           // render thread: cumulative kEscNoChunk escape counter
 bool vram_is_tight();                                 // the video memory is nearly used up, as of the last sample ([nvn] vram_step_down)
 bool relieve_memory(int step);                         // Device::set_memory_relief; step 1 waits for the GPU first (nvn_gpu.cpp)
+bool mirror_bring_back();                               // a part that had to go to system memory: made again in video memory by the next draw
+void test_mirror_limit(int64_t bytes);                  // tests: the limit of the copies (-1: the real one)
+size_t test_mirror_host_parts();
 uint64_t mirror_trim(uint64_t need, uint32_t idle_s);   // gives back parts of the pool copies unused for idle_s seconds; the bytes freed
 void vram_sample();                                   // thread-safe: reads the budget, at most twice a second
 bool reserve_drop();                                  // frees the pool copies' chunks made ahead; true when there were some
@@ -354,6 +357,8 @@ StorageWrites storage_writes(uint64_t addr, uint64_t size);
 StorageWrites storage_writes(const Texture* t, uint64_t at = 0, uint64_t len = ~0ull);     // of a part of its storage; through the mappings of a virtual pool
 void tex_mark_copied(Texture* t);        // a copy wrote it and the memory behind it alike
 void tex_recording_done(bool dropped);   // render thread: the commands recorded so far were submitted, or thrown away
+uint64_t tex_recording_id();                          // of what is being recorded now
+bool tex_recording_was_dropped(uint64_t id);
 // tex_note_early: t was just uploaded although no draw uses it yet. tex_confirm_early, before a draw looks at cpu_dirty: hashes the storage of such
 // a texture once; true (and cpu_dirty set) when the game has written it since.
 void tex_note_early(Texture* t);

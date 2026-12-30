@@ -187,6 +187,7 @@ struct NetGpu;   // the per-network GPU objects (below)
 struct Img {
     gfx::Image img;
     bool init = false;    // left UNDEFINED
+    uint64_t rec = 0;     // the recording that did
     std::string name;     // what ensure() made it for ("dlss sdk colour", ...), so it can be reused after a size change
 };
 
@@ -200,6 +201,8 @@ struct Cached {
     VkExtent3D extent = {};
     VkFormat format = VK_FORMAT_UNDEFINED;
     gfx::Image img;
+    bool init = false;
+    uint64_t rec = 0;
 };
 constexpr size_t kCacheMax = 20;   // the game's dynamic-resolution ladder, plus a couple of spares
 
@@ -238,6 +241,8 @@ void stash(NetGpu& n, Img& i) {
     c.extent = i.img.extent;
     c.format = i.img.format;
     c.img = i.img;
+    c.init = i.init;
+    c.rec = i.rec;
     n.cache.push_back(std::move(c));
     i.img = gfx::Image();
     i.init = false;
@@ -306,10 +311,13 @@ bool ensure(NetGpu& n, Img& i, VkExtent2D e, VkFormat fmt, const char* name) {
         const Cached& c = n.cache[k];
         if (c.extent.width == e.width && c.extent.height == e.height && c.format == fmt && c.name == name) {
             const gfx::Image hit = c.img;
+            const bool init = c.init;
+            const uint64_t rec = c.rec;
             n.cache.erase(n.cache.begin() + static_cast<long>(k));   // before stash, which changes the list
             stash(n, i);
             i.img = hit;
-            i.init = true;   // it was in GENERAL when it was stashed
+            i.init = init;
+            i.rec = rec;
             i.name = name;
             return true;
         }
@@ -333,9 +341,10 @@ bool ensure(NetGpu& n, Img& i, VkExtent2D e, VkFormat fmt, const char* name) {
 }
 
 void to_general(Frame& f, Img& i) {
-    if (i.init) return;
+    if (i.init && !gpu::tex_recording_was_dropped(i.rec)) return;
     gpu::image_barrier(f.cb, i.img.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
     i.init = true;
+    i.rec = gpu::tex_recording_id();
 }
 
 bool blit_dst_ok(VkFormat fmt) {

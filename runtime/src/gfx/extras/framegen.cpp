@@ -68,7 +68,6 @@ struct Fns {
 
 struct Pair {
     gfx::Image depth, motion;
-    bool init = false;
 };
 
 struct State {
@@ -275,8 +274,6 @@ sl::Resource resource(const gfx::Image& i) {
 Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in) {
     Pair& p = s.pair[s.cur];
     s.cur ^= 1u;
-    const bool fresh = !p.depth.image || p.depth.extent.width != in.size.width || p.depth.extent.height != in.size.height;
-    if (fresh) p.init = false;   // before the images: one can be made and the other not
     if (!ensure(s, p.depth, in.size, VK_FORMAT_R32_SFLOAT, "framegen depth") || !ensure(s, p.motion, in.size, VK_FORMAT_R16G16_SFLOAT, "framegen motion")) return nullptr;
     VkImageMemoryBarrier2 ib[2] = {};
     for (int i = 0; i < 2; ++i) {
@@ -285,14 +282,13 @@ Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in) {
         ib[i].srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
         ib[i].dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         ib[i].dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        ib[i].oldLayout = p.init ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        ib[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;      // written whole below
         ib[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
         ib[i].srcQueueFamilyIndex = ib[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         ib[i].image = i ? p.motion.image : p.depth.image;
         ib[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
     barrier(cb, ib, 2);
-    p.init = true;
     const int32_t w = static_cast<int32_t>(in.size.width), h = static_cast<int32_t>(in.size.height);
     VkImageBlit b = {};
     b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};

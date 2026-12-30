@@ -12,9 +12,11 @@
 // coverage to colour output), 4 samples, 5 raster samples, 8..23 sample locations: one byte per sample, x in the low nibble
 // and y in the high nibble, in sixteenths of a pixel.
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "nvn_impl.h"
+#include "nxrt/log.h"
 
 namespace nxrt::nvn {
 namespace {
@@ -242,6 +244,8 @@ MultisampleInfo decode(const NVNmultisampleState* s) {
     i.coverage_to_color_output = static_cast<int>(get_flag(s, kFlagC2COut, 3));
     i.sample_locations = get_flag(s, kFlagLocations, 1) != 0;
     i.sample_locations_grid = get_flag(s, kFlagGrid, 1) != 0;
+    static std::atomic<bool> said{false};
+    if (i.sample_locations && !said.exchange(true)) NXLOG_W("nvn", "the game sets its own sample positions: the standard ones are used");
     return i;
 }
 

@@ -1611,8 +1611,10 @@ bool reserve_drop() {
     return true;
 }
 
+int64_t g_test_mirror_cap = -1;
+uint64_t g_mirror_short = 0;                // render thread: bytes of parts that went to system memory since the last trim
 uint64_t mirror_room() {
-    const uint64_t cap = mirror_cap_bytes();
+    const uint64_t cap = g_test_mirror_cap >= 0 ? static_cast<uint64_t>(g_test_mirror_cap) : mirror_cap_bytes();
     return vram_is_tight() || g_mirror_bytes >= cap ? 0 : cap - g_mirror_bytes;
 }
 
@@ -1720,6 +1722,42 @@ const CapSpan* mirror_make_span(Mirror& m, uint64_t a, uint64_t b) {
 uint32_t g_chunk_clock = 0;                 // render thread: seconds, as of the submission's start
 constexpr uint32_t kIdleSeconds = 10;
 
+// Whether the part may hold results of the GPU that are nowhere else.
+bool chunk_only_copy(const Mirror& m, size_t ci) {
+    uint64_t lo = 0, hi = 0;
+    mirror_chunk_bounds(m, ci, &lo, &hi);
+    const auto a = m.only_mb.begin() + static_cast<ptrdiff_t>(lo >> 20), b = m.only_mb.begin() + static_cast<ptrdiff_t>((hi + 0xfffff) >> 20);
+    return std::find(a, b, 1) != b;
+}
+void chunk_drop(gfx::Buffer& c) {           // under g_cap_mu
+    forget_buffer_views(c.buffer);
+    defer_destroy([old = c]() mutable { device().destroy_buffer(old); });
+    c = gfx::Buffer{};
+}
+
+// As mirror_trim: a part in use that was put into system memory while video memory was short is dropped once there is room for it, and the next draw
+// makes it in video memory. One at a time, and only with room for another one, so that a full card does not move parts to and fro.
+bool mirror_bring_back() {
+    const uint64_t room = mirror_room();
+    for (Mirror* m : g_mirrors)
+        for (size_t ci = 0; ci < m->chunks.size(); ++ci) {
+            if (!m->chunks[ci].buffer || !m->chunk_host[ci] || room < 2 * m->chunks[ci].size || g_chunk_clock - m->chunk_used[ci] > 2 || chunk_only_copy(*m, ci)) continue;
+            std::lock_guard<std::mutex> lk(g_cap_mu);
+            chunk_drop(m->chunks[ci]);
+            m->chunk_host[ci] = 0;
+            return true;
+        }
+    return false;
+}
+
+void test_mirror_limit(int64_t bytes) { g_test_mirror_cap = bytes; }
+size_t test_mirror_host_parts() {
+    size_t n = 0;
+    for (const Mirror* m : g_mirrors)
+        for (size_t ci = 0; ci < m->chunks.size(); ++ci) n += m->chunks[ci].buffer && m->chunk_host[ci];
+    return n;
+}
+
 // Render thread, at the start of a submission, before anything of it is recorded. What goes is copied from the pool again when a draw wants it.
 uint64_t mirror_trim(uint64_t need, uint32_t idle_s) {
     std::vector<gfx::IdlePart> all;
@@ -1727,11 +1765,7 @@ uint64_t mirror_trim(uint64_t need, uint32_t idle_s) {
         const Mirror& m = *g_mirrors[mi];
         for (size_t ci = 0; ci < m.chunks.size(); ++ci) {
             if (!m.chunks[ci].buffer || m.chunk_host[ci]) continue;
-            uint64_t lo = 0, hi = 0;
-            mirror_chunk_bounds(m, ci, &lo, &hi);
-            const bool only = std::find(m.only_mb.begin() + static_cast<ptrdiff_t>(lo >> 20), m.only_mb.begin() + static_cast<ptrdiff_t>((hi + 0xfffff) >> 20), 1) !=
-                              m.only_mb.begin() + static_cast<ptrdiff_t>((hi + 0xfffff) >> 20);
-            all.push_back({mi, ci, m.chunks[ci].size, g_chunk_clock - m.chunk_used[ci], only});
+            all.push_back({mi, ci, m.chunks[ci].size, g_chunk_clock - m.chunk_used[ci], chunk_only_copy(m, ci)});
         }
     }
     uint64_t freed = 0;
@@ -1741,11 +1775,9 @@ uint64_t mirror_trim(uint64_t need, uint32_t idle_s) {
         std::lock_guard<std::mutex> lk(g_cap_mu);          // a game-thread capture looks at the lists
         for (const gfx::IdlePart& p : go) {
             gfx::Buffer& c = g_mirrors[p.pool]->chunks[p.part];
-            forget_buffer_views(c.buffer);
-            defer_destroy([old = c]() mutable { device().destroy_buffer(old); });
             freed += c.size;
             g_mirror_bytes -= std::min<uint64_t>(g_mirror_bytes, c.size);
-            c = gfx::Buffer{};
+            chunk_drop(c);
         }
     }
     g_st_live_bytes.store(static_cast<int64_t>(g_mirror_bytes), std::memory_order_relaxed);
@@ -1758,7 +1790,11 @@ uint64_t mirror_trim(uint64_t need, uint32_t idle_s) {
 
 void trim_tick() {
     static const auto t0 = std::chrono::steady_clock::now();
-    g_chunk_clock = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count());
+    const uint32_t was = std::exchange(g_chunk_clock, static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count()));
+    if (was != g_chunk_clock && mirror_capture_on()) {      // once a second: our own limit, which the driver's budget says nothing about
+        if (const uint64_t need = std::exchange(g_mirror_short, 0)) mirror_trim(need, kIdleSeconds);
+        mirror_bring_back();
+    }
     if (!g_vram_need.load(std::memory_order_relaxed)) return;
     if (const uint64_t need = g_vram_need.exchange(0, std::memory_order_relaxed)) {
         tex_drop_kept();
@@ -1784,13 +1820,14 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
             return VK_NULL_HANDLE;
         }
         use_host = true;
+        g_mirror_short += bytes;
     }
     const VkBufferUsageFlags usage = mirror_usage();
     // its own allocation: a chunk made here never waits for VMA to get a whole new block (up to 256 MiB) from the driver
-    const gfx::MemoryUse mem_use = use_host ? gfx::MemoryUse::Upload : gfx::MemoryUse::GpuOnlyDedicated;
+    const gfx::MemoryUse mem_use = use_host ? gfx::MemoryUse::System : gfx::MemoryUse::GpuOnlyDedicated;
     const bool ahead = !use_host && reserve_take(bytes, &c);
     if (!ahead && device().create_buffer(bytes, usage, mem_use, &c, "nvn pool mirror") != VK_SUCCESS) {
-        if (!use_host && mirror_capture_on() && device().create_buffer(bytes, usage, gfx::MemoryUse::Upload, &c, "nvn pool mirror (host)") == VK_SUCCESS) {
+        if (!use_host && mirror_capture_on() && device().create_buffer(bytes, usage, gfx::MemoryUse::System, &c, "nvn pool mirror (host)") == VK_SUCCESS) {
             use_host = true;
         } else {
             c = gfx::Buffer{};

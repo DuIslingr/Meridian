@@ -431,6 +431,7 @@ public:
         std::swprintf(name, 64, L"nxrt_save_%016llx", static_cast<unsigned long long>(h));
         m_ = CreateMutexW(nullptr, FALSE, name);
         if (m_) WaitForSingleObject(m_, INFINITE);
+        else NXLOG_W("fs", "no lock for the save folder (error %lu): another program that opens it could interfere", static_cast<unsigned long>(GetLastError()));
     }
     ~RootLock() {
         if (m_) {

@@ -73,7 +73,8 @@ struct ValidationStats {
     std::string first_error;              // text of the first error since the last reset
 };
 
-enum class MemoryUse { GpuOnly, Upload, Readback, GpuOnlyDedicated };   // host-visible memory is mapped persistently
+enum class MemoryUse { GpuOnly, Upload, Readback, GpuOnlyDedicated, System };   // host-visible memory is mapped persistently
+// System: as Upload, but never in video memory the CPU can reach (resizable BAR) while there is other memory: what goes there because video memory is short
 
 struct ImageDesc {
     VkImageType type = VK_IMAGE_TYPE_2D;

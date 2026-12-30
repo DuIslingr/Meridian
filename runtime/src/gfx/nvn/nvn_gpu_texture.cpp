@@ -157,6 +157,7 @@ struct SparseState {
     std::vector<VkSparseMemoryBind> opaque;
     uint64_t bytes = 0;                                 // device memory bound
     uint64_t tiles_uploaded = 0;
+    uint32_t failed_row = 0;                            // updates in a row with parts that could not be bound or filled
 };
 
 Texture::~Texture() {
@@ -483,9 +484,12 @@ bool sparse_alloc(SparseState& sp, VkDeviceSize bytes, VkDeviceMemory* mem, VkDe
 }
 
 // Binds the block (bx, by) of (layer, level) when it is not bound yet.
+uint64_t sparse_block_key(uint32_t layer, uint32_t level, uint32_t bx, uint32_t by) {
+    return (static_cast<uint64_t>(layer) << 48) | (static_cast<uint64_t>(level) << 40) | (static_cast<uint64_t>(by) << 20) | bx;
+}
 bool sparse_bind_block(TexGpu& g, uint32_t layer, uint32_t level, uint32_t bx, uint32_t by) {
     SparseState& sp = *g.sparse;
-    const uint64_t key = (static_cast<uint64_t>(layer) << 48) | (static_cast<uint64_t>(level) << 40) | (static_cast<uint64_t>(by) << 20) | bx;
+    const uint64_t key = sparse_block_key(layer, level, bx, by);
     if (sp.bound.count(key)) return true;
     VkDeviceMemory m;
     VkDeviceSize off;
@@ -522,7 +526,12 @@ bool sparse_flush_binds(TexGpu& g) {
     if (!sp.opaque.empty()) { bi.imageOpaqueBindCount = 1; bi.pImageOpaqueBinds = &ob; }
     VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence = VK_NULL_HANDLE;
-    if (vkCreateFence(vkdev(), &fi, nullptr, &fence) != VK_SUCCESS) return false;
+    const auto forget = [&] {          // these blocks have no memory: asked for again
+        for (const VkSparseImageMemoryBind& b : sp.binds)
+            sp.bound.erase(sparse_block_key(b.subresource.arrayLayer, b.subresource.mipLevel, static_cast<uint32_t>(b.offset.x) / sp.gran.width, static_cast<uint32_t>(b.offset.y) / sp.gran.height));
+        sp.binds.clear();
+    };
+    if (vkCreateFence(vkdev(), &fi, nullptr, &fence) != VK_SUCCESS) { forget(); return false; }
     if (on_render_thread()) submit_recorded();     // binds come after the submissions recorded before them, as without a batch
     VkResult r;
     {
@@ -531,6 +540,7 @@ bool sparse_flush_binds(TexGpu& g) {
     }
     if (r == VK_SUCCESS && !device().wait_fence(fence, "nvn sparse_flush_binds(vkWaitForFences)")) r = VK_ERROR_DEVICE_LOST;
     vkDestroyFence(vkdev(), fence, nullptr);
+    if (r != VK_SUCCESS) forget();
     sp.binds.clear();
     sp.opaque.clear();
     if (r != VK_SUCCESS) NXLOG_E(kTag, "vkQueueBindSparse failed (%d)", static_cast<int>(r));
@@ -1245,7 +1255,7 @@ void sparse_update(Texture* t, TexGpu& g, Frame& f) {
     }
 
     static const int64_t max_tiles = std::max<int64_t>(1, config_get_int("nvn", "sparse_tiles_per_frame", 256));
-    std::vector<std::pair<uint64_t, uint64_t>> later;
+    std::vector<std::pair<uint64_t, uint64_t>> later, lost;
     a2b_options opt{};
     opt.quality = static_cast<int>(config_get_int("nvn", "sparse_bc7_quality", 1));
     opt.threads = 0;
@@ -1351,6 +1361,7 @@ void sparse_update(Texture* t, TexGpu& g, Frame& f) {
         const uint32_t cw = std::min(w, lw - x0), ch = std::min(h, lh - y0);
         if (!sparse_bind_rect(g, layer, level, x0, y0, cw, ch) || !convert(raw.data(), w, h, lv.gob_blocks_y, level, layer, x0, y0, cw, ch)) {
             ++failed;
+            lost.emplace_back(off, off + kGuestTile);
             continue;
         }
         ++done;
@@ -1365,9 +1376,22 @@ void sparse_update(Texture* t, TexGpu& g, Frame& f) {
         texture_read_virtual(*t, static_cast<uint64_t>(layer) * stride + lv.tiled_offset, lv.tiled_size, lvbuf.data());   // unmapped parts are zeros
         const uint32_t w = lv.blocks_x * bw, h = lv.blocks_y * bh;
         const uint32_t lw = std::max(1u, g.base.width >> level), lh = std::max(1u, g.base.height >> level);
-        if (!convert(lvbuf.data(), w, h, lv.gob_blocks_y, level, layer, 0, 0, std::min(w, lw), std::min(h, lh))) ++failed;
+        if (!convert(lvbuf.data(), w, h, lv.gob_blocks_y, level, layer, 0, 0, std::min(w, lw), std::min(h, lh))) { ++failed; lost.emplace_back(at, at + lv.tiled_size); }
     }
-    if (!sparse_flush_binds(g)) return;
+    // Out of memory or of staging room: tried again with the next uses, but not for ever.
+    const auto put_back = [&](const std::vector<std::pair<uint64_t, uint64_t>>& r) {
+        if (r.empty()) return;
+        std::lock_guard<std::mutex> lk(t->sparse_mu);
+        t->sparse_dirty.insert(t->sparse_dirty.end(), r.begin(), r.end());
+        t->cpu_dirty.store(true);
+    };
+    constexpr uint32_t kSparseTries = 16;
+    if (!sparse_flush_binds(g)) {
+        if (++sp.failed_row <= kSparseTries) put_back(ranges);
+        return;
+    }
+    sp.failed_row = lost.empty() ? 0 : sp.failed_row + 1;
+    if (sp.failed_row <= kSparseTries) put_back(lost);
     if (!ups.empty()) {
         move_layout(f, g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         for (const Up& u : ups) vkCmdCopyBufferToImage(f.cb, u.st.buffer, g.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &u.r);
@@ -1377,11 +1401,7 @@ void sparse_update(Texture* t, TexGpu& g, Frame& f) {
     }
     sp.tiles_uploaded += static_cast<uint64_t>(done);
     g.uploaded = true;
-    if (!later.empty()) {
-        std::lock_guard<std::mutex> lk(t->sparse_mu);
-        t->sparse_dirty.insert(t->sparse_dirty.end(), later.begin(), later.end());
-        t->cpu_dirty.store(true);
-    }
+    put_back(later);
     static int logged = 0;
     if (logged++ < 40 || failed || logged % 50 == 0) {
         NXLOG_I(kTag, "texture %u: sparse upload: %lld tiles (%llu total), %zu whole levels, %llu unmapped, %llu zero and %llu filler skipped, %llu failed, %zu left; %llu MB bound",
@@ -2474,8 +2494,13 @@ bool tex_confirm_early(Texture* t) {
 }
 
 // The end of a recording or of a part of one: its commands went to the queue, or they were dropped.
+std::vector<uint64_t> g_rec_dropped;
+uint64_t tex_recording_id() { return g_rec_id; }
+bool tex_recording_was_dropped(uint64_t id) { return std::find(g_rec_dropped.begin(), g_rec_dropped.end(), id) != g_rec_dropped.end(); }
+
 void tex_recording_done(bool dropped) {
     if (dropped) {
+        g_rec_dropped.push_back(g_rec_id);
         std::lock_guard<std::mutex> lk(g_live_mu);
         for (const RecTouched& r : g_rec_touched) {
             if (!g_live_set.count(r.g) || r.g->rec_id != g_rec_id) continue;       // gone
@@ -3203,6 +3228,7 @@ VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint
     TexGpu* g = tex_or_null(t);
     if (!g) return VK_NULL_HANDLE;
     if (level >= g->levels) return bad_view(*t, "attachment level out of range");
+    if (!(g->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) return bad_view(*t, "a format that cannot be drawn into");
     const uint32_t total_layers = g->type == VK_IMAGE_TYPE_3D ? std::max<uint32_t>(1, g->base.depth >> level) : g->layers;
     const uint32_t n = layer_count > 1 ? layer_count : 1;
     if (layer >= total_layers || layer + n > total_layers) return bad_view(*t, "attachment layers out of range");
