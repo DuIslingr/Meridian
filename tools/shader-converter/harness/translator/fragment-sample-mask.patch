@@ -1,0 +1,18 @@
+A pixel shader whose header says that it writes the sample mask has it in the register before the depth: it is written out.
+--- a/Translation/EmitterContext.cs
++++ b/Translation/EmitterContext.cs
+@@ -432,6 +432,14 @@
+ 
+                 bool supportsBgra = TranslatorContext.GpuAccessor.QueryHostSupportsBgraFormat();
+ 
++                if (TranslatorContext.Definitions.OmapSampleMask)
++                {
++                    // The register in front of the depth.
++                    Operand src = Register(TranslatorContext.GetDepthRegister() - 1, RegisterType.Gpr);
++
++                    this.Store(StorageKind.Output, IoVariable.FragmentOutputSampleMask, null, Const(0), src);
++                }
++
+                 if (TranslatorContext.Definitions.OmapDepth)
+                 {
+                     Operand src = Register(TranslatorContext.GetDepthRegister(), RegisterType.Gpr);

@@ -1,0 +1,12 @@
+KIL, SYNC, BRK and CONT with a condition code fall through where it does not hold: the code behind them is reached, as behind BRA and EXIT.
+--- a/Decoders/Decoder.cs
++++ b/Decoders/Decoder.cs
+@@ -507,7 +507,7 @@
+         {
+             InstConditional condOp = new(op.RawOpCode);
+ 
+-            if ((op.Name == InstName.Bra || op.Name == InstName.Exit) && condOp.Ccc != Ccc.T)
++            if (op.Name is InstName.Bra or InstName.Exit or InstName.Kil or InstName.Sync or InstName.Brk or InstName.Cont && condOp.Ccc != Ccc.T)
+             {
+                 return false;
+             }

@@ -1,0 +1,18 @@
+#version 450
+// SPDX-License-Identifier: GPL-3.0-or-later
+// A storage buffer picked at run time, as the translator writes it: uniform block 0's x picks one of two descriptors in c[0]; the word is
+// loaded through every buffer whose address range (c[0], address and size) holds it. The answer and the buffer's length go to buffer 2.
+layout(local_size_x = 16) in;
+layout(set = 0, binding = 1) uniform cp_c0_t { vec4 data[4096]; } cp_c0;
+layout(set = 0, binding = 4) uniform cp_c3_t { uvec4 value; } cp_c3;
+layout(std430, set = 1, binding = 0) readonly buffer cp_s0_t { uint data[]; } cp_s0;
+layout(std430, set = 1, binding = 1) readonly buffer cp_s1_t { uint data[]; } cp_s1;
+layout(std430, set = 1, binding = 2) buffer cp_s2_t { uint data[]; } cp_s2;
+void main() {
+    uvec3 a = floatBitsToUint(cp_c0.data[49].xyz), b = floatBitsToUint(cp_c0.data[50].xyz), t = cp_c3.value.x != 0u ? b : a;
+    uint i = gl_GlobalInvocationID.x, lo = t.x + i * 4u, hi = t.y + uint(lo < t.x), v = 0u;
+    if (lo - a.x < a.z && hi - uint(lo < a.x) == a.y) v = cp_s0.data[(lo - a.x) >> 2];
+    else if (lo - b.x < b.z && hi - uint(lo < b.x) == b.y) v = cp_s1.data[(lo - b.x) >> 2];
+    cp_s2.data[i] = v;
+    cp_s2.data[16u + i] = t.z;
+}

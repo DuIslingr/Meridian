@@ -692,6 +692,23 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
     std::sort(out.bindings.begin(), out.bindings.end(), [](const DescriptorBinding& a, const DescriptorBinding& b) {
         return a.set != b.set ? a.set < b.set : a.binding < b.binding;
     });
+    // the words of c[0] it reads
+    std::unordered_set<uint32_t> c0_vars;
+    for (const Var& x : vars) {
+        const auto it = dec.find(x.id);
+        if (it == dec.end() || it->second.set < 0 || it->second.binding < 0) continue;
+        const DescriptorBinding* b = out.find(uint32_t(it->second.set), uint32_t(it->second.binding));
+        if (b && b->nvn.source == NvnSource::DriverConstants) c0_vars.insert(x.id);
+    }
+    for (const Chain& c : chains) {     // member 0 (vec4[]), the vector, the component
+        if (!c0_vars.count(c.base)) continue;
+        const auto vec = c.idx.size() > 1 ? constants.find(c.idx[1]) : constants.end(), comp = c.idx.size() > 2 ? constants.find(c.idx[2]) : constants.end();
+        if (vec == constants.end() || vec->second >= 4096 || (c.idx.size() > 2 && comp == constants.end())) out.c0_words.push_back(0xffff);
+        else for (uint32_t k = comp == constants.end() ? 0 : comp->second; k <= (comp == constants.end() ? 3 : comp->second); ++k)
+            out.c0_words.push_back(static_cast<uint16_t>(vec->second * 16 + k * 4));
+    }
+    std::sort(out.c0_words.begin(), out.c0_words.end());
+    out.c0_words.erase(std::unique(out.c0_words.begin(), out.c0_words.end()), out.c0_words.end());
     // built-in block members (gl_PerVertex.gl_ClipDistance, ...) an access chain reaches: the ones the shader uses, not just declares
     std::unordered_map<uint32_t, const Var*> io_vars;
     for (const Var& x : vars)
@@ -946,6 +963,17 @@ void apply_nvn2_compute_table(ShaderReflection& refl, const ShaderControl& c) {
 }
 }  // namespace
 
+C0Table c0_table_of(ShaderStage stage, const ShaderControl& c) {
+    if (stage == ShaderStage::Compute) {
+        if (!c.nvn2) return {0x210, 16, 0x310, 16};
+        const int ub0 = 0x10 + 4 * c.c0_push_words;
+        return {ub0, std::min<int>(c.c0_ubos, 16), ub0 + 0x10 * c.c0_ubos, std::min<int>(c.c0_ssbos, 16)};
+    }
+    const int k = stage == ShaderStage::Vertex ? 0 : stage == ShaderStage::TessControl ? 1 : stage == ShaderStage::TessEval ? 2
+                  : stage == ShaderStage::Geometry ? 3 : stage == ShaderStage::Fragment ? 4 : -1;
+    return k < 0 ? C0Table{} : C0Table{0, 0, 0x110 + 0x100 * k, 16};
+}
+
 int pool_binding_of(const DescriptorBinding& b) {
     if (b.nvn.source == NvnSource::SamplerPoolArray) return b.type == DescriptorType::Sampler ? int(kPoolSamplers) : -1;
     if (b.nvn.source != NvnSource::TexturePoolArray || b.type != DescriptorType::SampledImage) return -1;
@@ -1069,6 +1097,11 @@ bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<u
         if (!apply_harness(out.refl, list, &why)) return fail("resources record does not match the SPIR-V: " + why);
     }
     apply_nvn2_compute_table(out.refl, c);
+    const C0Table t = c0_table_of(out.stage, c);
+    for (const int w : out.refl.c0_words) {
+        const auto size_in = [&](int base, int n) { return w >= base && w < base + 0x10 * n && (w - base) % 0x10 == 8; };
+        out.c0_storage_table = out.c0_storage_table || w == 0xffff || size_in(t.uniforms, t.uniform_count) || size_in(t.storage, t.storage_count);
+    }
     return move_pool_arrays(out.spirv, out.refl, error);
 }
 

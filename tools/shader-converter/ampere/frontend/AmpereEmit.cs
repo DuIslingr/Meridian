@@ -1918,8 +1918,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 if (is1DTo2D) sources.Add(Const(0));
                 flags |= TextureFlags.Offset;
             }
-            if (urHandle != null) flags |= TextureFlags.Bindless;
-            SetBindingPair binding = urHandle != null ? default
+            if (urHandle != null || gprHandle) flags |= TextureFlags.Bindless;
+            SetBindingPair binding = urHandle != null || gprHandle ? default
                 : ctx.ResourceManager.GetTextureOrImageBinding(Instruction.TextureSample, type, TextureFormat.Unknown, flags, CbufSlotOf(ctx, bank), handle);
             ctx.TextureSample(type, flags, binding, mask, TexDests(rd, rd2, mask), sources.ToArray());
         }

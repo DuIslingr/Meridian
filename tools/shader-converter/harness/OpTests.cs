@@ -235,13 +235,14 @@ namespace SpirvHarness
             if (!SassDecoder.Decode(0x00000002040079a8, 0x00000000080e0004, 0).Operands.Any(o => o.Text != null && o.Text.Contains(".U32"))) throw new Exception("ATOMG: a 32-bit address taken for 64 bits");
 
             // Switch 1: words of Maxwell instructions (three behind each scheduling word), after a header of 0x50 bytes
-            byte[] MaxwellSpirv(ulong[] words, ShaderStage stage, byte[] control = null)
+            byte[] MaxwellSpirv(ulong[] words, ShaderStage stage, byte[] control = null, uint omap = 0, Action<StaticGpuAccessor> look = null)
             {
                 const ulong Exit = 0xe30000000007000f;
                 byte[] header = new byte[0x50];
                 BitConverter.GetBytes((stage == ShaderStage.Fragment ? 2u : 1u) | 3u << 5 | (uint)stage << 10).CopyTo(header, 0);
                 BitConverter.GetBytes(3u << 24).CopyTo(header, 2 * 4);     // control points
                 BitConverter.GetBytes(15u).CopyTo(header, 18 * 4);
+                BitConverter.GetBytes(omap).CopyTo(header, 19 * 4);                    // 1: the sample mask, 2: the depth
                 var code = new List<byte>(header);
                 ulong[] all = [.. words, Exit];
                 for (int k = 0; k < all.Length; k++)
@@ -250,13 +251,18 @@ namespace SpirvHarness
                     code.AddRange(BitConverter.GetBytes(all[k]));
                 }
                 var gpu = new StaticGpuAccessor(code.ToArray(), 0, 0, stage, control);
-                return Translator.CreateContext(0, gpu, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, TranslationFlags.None)).Translate().BinaryCode;
+                gpu.FindShapes(0x50);
+                byte[] module = Translator.CreateContext(0, gpu, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, TranslationFlags.None)).Translate().BinaryCode;
+                look?.Invoke(gpu);
+                return module;
             }
-            void Maxwell(string name, ulong[] words, params uint[] want)
+            void MaxwellMask(string name, ulong[] words, uint omap, params uint[] want)
             {
-                File.WriteAllBytes(Path.Combine(output, name + ".spv"), MaxwellSpirv(words, ShaderStage.Fragment));
+                File.WriteAllBytes(Path.Combine(output, name + ".spv"), MaxwellSpirv(words, ShaderStage.Fragment, null, omap,
+                    gpu => { if (gpu.Messages.Count != 0) throw new Exception($"{name}: {string.Join("; ", gpu.Messages)}"); }));
                 expected.Add(name + string.Concat(Enumerable.Range(0, 4).Select(k => " " + (k < want.Length ? want[k] : 0).ToString("x8"))));
             }
+            void Maxwell(string name, ulong[] words, params uint[] want) => MaxwellMask(name, words, 0, want);
             ulong MSet(int r, uint v) => 0x010000000007f000ul | (ulong)v << 20 | (uint)r;                                    // MOV32I
             ulong MMov(int r, int v) => 0x3898000000070000ul | 0xful << 39 | ((ulong)v & 0x7ffff) << 20 | (v < 0 ? 1ul << 56 : 0) | (uint)r;
             ulong MIadd(int d, int a, int b, bool negB, bool cc, bool x) =>
@@ -296,6 +302,113 @@ namespace SpirvHarness
                             for (int k = 0; k < 4; k++) { words.Add(MSet(10, amounts[k])); words.Add(MShf(k, left, type, wrap)); }
                             Maxwell($"maxwell_shf_{(left ? "l" : "r")}{type}{(wrap ? "w" : "")}_{amounts[0]}", words.ToArray(), amounts.Select(Want).ToArray());
                         }
+            // IADD3 with a carry, in and out: 64-bit sums and a difference. LEA the same, and its carry as a predicate.
+            const ulong CC = 1ul << 47;
+            ulong MIadd3(int d, int a, int b, int c, ulong more = 0) => 0x5cc0000000070000ul | (uint)d | (ulong)a << 8 | (ulong)b << 20 | (ulong)c << 39 | more;
+            const ulong Iadd3X = 1ul << 48, NegB = 1ul << 50;
+            ulong[] Words64(ulong a, ulong b) => [MSet(8, (uint)a), MSet(9, (uint)(a >> 32)), MSet(10, (uint)b), MSet(11, (uint)(b >> 32))];
+            foreach ((ulong a, ulong b, string name) in new[] { (0x1ffffffffUL, 0x300000001UL, "carry"), (0x500000000UL, 0x100000001UL, "borrow"), (0x500000007UL, 0x200000000UL, "zero") })
+            {
+                ulong sum = a + b, difference = a - b;
+                Maxwell($"maxwell_iadd3_x_{name}", [.. Words64(a, b), MIadd3(0, 8, 10, 255, CC), MIadd3(1, 9, 11, 255, Iadd3X), MIadd3(2, 8, 10, 255, CC | NegB), MIadd3(3, 9, 11, 255, Iadd3X | NegB)],
+                        (uint)sum, (uint)(sum >> 32), (uint)difference, (uint)(difference >> 32));
+                // (a << 4) + b, and b - (a << 4)
+                ulong MLea(int d, ulong more) => 0x5bd0000000070000ul | (uint)d | 8ul << 8 | 10ul << 20 | 4ul << 39 | more;
+                ulong MLeaHi(int d, ulong more) => 0x5bd8000000070000ul | (uint)d | 8ul << 8 | 11ul << 20 | 4ul << 28 | 9ul << 39 | 7ul << 48 | more;
+                const ulong NoPred = 7ul << 48, LeaNeg = 1ul << 45, LeaHiX = 1ul << 38, LeaHiNeg = 1ul << 37;
+                ulong lea = (a << 4) + b, back = b - (a << 4);
+                Maxwell($"maxwell_lea_x_{name}", [.. Words64(a, b), MLea(0, CC | NoPred), MLeaHi(1, LeaHiX), MLea(2, CC | NoPred | LeaNeg), MLeaHi(3, LeaHiX | LeaHiNeg)],
+                        (uint)lea, (uint)(lea >> 32), (uint)back, (uint)(back >> 32));
+                Maxwell($"maxwell_lea_predicate_{name}", [.. Words64(a, b), MLea(0, 1ul << 48), MSel(1, 1)], (uint)lea, ((a << 4 & 0xffffffff) + (b & 0xffffffff)) >> 32 != 0 ? 0u : 1);
+            }
+            // both signs of IADD: a + b + 1; the same mode of IMAD, whose .X adds the carry of the sum before it
+            const ulong Po = 3ul << 48;
+            ulong MImad(int d, ulong more) => 0x5a00000000070000ul | (uint)d | 8ul << 8 | 9ul << 20 | 10ul << 39 | more;
+            Maxwell("maxwell_plus_one", [MSet(8, 6), MSet(9, 7), MSet(10, 0xfffffffe), MIadd(0, 8, 9, false, false, false) | Po, MImad(1, 3ul << 51), MIadd(2, 8, 10, false, true, false), MImad(3, 1ul << 49)],
+                    14, 41, 4, 41);
+
+            // Conditions: KIL and SYNC that do not happen, the code behind them, and a KIL that does (what is there stays: 0)
+            ulong Kil(uint cc) => 0xe330000000070000ul | cc;
+            const uint IfZero = 10, IfNotZero = 13;
+            ulong[] nonzero = [MSet(8, 3), MSet(9, 4), MIadd(10, 8, 9, false, true, false), MSet(0, 1)];
+            Maxwell("maxwell_kil_not", [.. nonzero, Kil(IfZero), MSet(1, 5)], 1, 5);
+            Maxwell("maxwell_kil", [.. nonzero, Kil(IfNotZero), MSet(1, 5)], 0, 0);
+            // word k is at (k / 3 * 4 + 1 + k % 3) * 8; SSY names word 8: the first SYNC falls through, the second does not
+            ulong Word(int k) => (ulong)(k / 3 * 4 + 1 + k % 3) * 8;
+            ulong Sync(uint cc) => 0xf0f8000000070000ul | cc;
+            Maxwell("maxwell_sync_not", [0xe290000000070000ul | Word(8) - Word(0) - 8 << 20, .. nonzero, Sync(IfZero), MSet(1, 5), Sync(15), MSet(2, 6)], 1, 5, 6);
+
+            // I2F of a byte or half word: its sign after it is taken out. I2F and F2I of 64 bits.
+            const ulong Neg = 1ul << 45, Abs = 1ul << 49;
+            ulong MI2f(int d, int b, uint from, ulong more = 0, uint to = 2) => 0x5cb8000000070000ul | (uint)d | to << 8 | (from & 3) << 10 | (from & 4) << 11 | (ulong)b << 20 | more;
+            ulong MF2i(int d, int b, uint to, uint from = 2) => 0x5cb0000000070000ul | (uint)d | (to & 3) << 8 | (to & 4) << 10 | from << 10 | (ulong)b << 20 | 3ul << 39;
+            Maxwell("maxwell_i2f_small", [MSet(8, 0x80fe0005), MI2f(0, 8, 4, Abs | 2ul << 41), MI2f(1, 8, 0, Neg), MI2f(2, 8, 5, 2ul << 41), MI2f(3, 8, 5, Neg | 2ul << 41)], F(2), F(-5), F(-32514), F(32514));
+            Maxwell("maxwell_i2f_64", [.. Words64(unchecked((ulong)-30000001024L), 0x8000000000000000), MI2f(0, 8, 7), MI2f(1, 10, 3), MI2f(2, 8, 7, 0, 3)],
+                    F(-30000001024f), F(9223372036854775808f), Lo(-30000001024.0), Hi(-30000001024.0));
+            Maxwell("maxwell_f2i_64", [MSet(8, F(-3e10f)), MF2i(0, 8, 7), MSet(8, F(3e10f)), MF2i(2, 8, 3)],
+                    unchecked((uint)-30000001024L), unchecked((uint)(-30000001024L >> 32)), unchecked((uint)30000001024L), (uint)(30000001024L >> 32));
+            // HMUL2.FMZ and HFMA2.FMZ: 0 times infinity is 0
+            uint inf = 0x7c007c00;
+            Maxwell("maxwell_half_fmz", [MSet(8, inf), MSet(9, 0), MSet(10, 0x3c004000), 0x5d08000000070000ul | 8ul << 8 | 9ul << 20 | 2ul << 39, 0x5d00000000070001ul | 8ul << 8 | 9ul << 20 | 10ul << 39 | 2ul << 37],
+                    0, 0x3c004000);
+
+            // Memory: every pixel has 16 bytes of its own in the buffer that c[0][0x110] names. (The lanes of a quad are 0 to 3 of their group of four.)
+            ulong[] memory = [0x4c98078000070008ul | 0x44ul << 20, 0x4c98078000070009ul | 0x45ul << 20, 0xf0c8000000070004ul, 0x0400000000070404ul | 3ul << 20, MSet(5, 16), MXmad(4, 4, 5, 255, false, false),
+                              MIadd(8, 4, 8, false, false, false)];
+            const ulong E = 1ul << 48;
+            ulong MStore(int r) => 0xeed8000000070800ul | (uint)r | 1ul << 45 | 4ul << 48;
+            ulong MLoad(int r) => 0xeed0000000070800ul | (uint)r | 1ul << 45 | 4ul << 48;
+            ulong MAtom(int d, int a, uint op, int b, int offset = 0) => 0xed00000000070000ul | (uint)d | (ulong)a << 8 | (ulong)b << 20 | ((ulong)offset & 0xfffff) << 28 | E | (ulong)op << 52;
+            ulong MCas(int d, int b) => 0xeef0000000070800ul | (uint)d | (ulong)b << 20 | E;
+            const uint Inc = 3, Dec = 4;
+            Maxwell("maxwell_atom_inc", [.. memory, MSet(12, 2), MSet(13, 3), MStore(12), MAtom(0, 8, Inc, 13), MLoad(1), MAtom(2, 8, Inc, 13), MLoad(3)], 2, 3, 3, 0);
+            Maxwell("maxwell_atom_dec", [.. memory, MSet(12, 1), MSet(13, 3), MStore(12), MAtom(0, 8, Dec, 13), MLoad(1), MAtom(2, 8, Dec, 13), MLoad(3)], 1, 0, 0, 3);
+            Maxwell("maxwell_atom_dec_above", [.. memory, MSet(12, 9), MSet(13, 3), MStore(12), MAtom(0, 8, Dec, 13), MLoad(1), MSet(14, 8), MIadd(14, 4, 14, false, false, false), 0x4c98078000070010ul | 0x44ul << 20, 0x4c9807800007000ful | 0x45ul << 20,
+                                                MIadd(14, 14, 16, false, false, false), MAtom(2, 14, 0, 13, -8), MLoad(3)], 9, 3, 3, 6);
+            Maxwell("maxwell_atom_cas", [.. memory, MSet(12, 7), MSet(13, 9), MStore(12), MCas(0, 12), MLoad(1), MSet(13, 1), MCas(2, 12), MLoad(3)], 7, 9, 9, 9);
+
+            // The buffer is picked at run time: lanes 0 and 1 of a quad use the one c[0][0x110] names, the others that of c[0][0x120]. What the
+            // picked one gives back, the sum of both read apart, the right one read alone, and the picked one's size. (The tests' addresses, one
+            // of them just below 4 GB, are no multiples of 16.)
+            const ulong P0 = 7ul << 16, NotUsed = 255;
+            ulong MCb(int r, uint word, bool p0) => (0x4c98078000070000ul | (uint)r | (ulong)word << 20) & (p0 ? ~P0 : ~0ul);
+            ulong MLoadAt(int r, int a, bool p0) => (0xeed0000000070000ul | (uint)r | (ulong)a << 8 | 1ul << 45 | 4ul << 48) & (p0 ? ~P0 : ~0ul);
+            ulong MOver(int a, int b) => 0x5b68038000070007ul | (ulong)a << 8 | (ulong)b << 20;       // P0 = a > b, unsigned
+            Maxwell("maxwell_buffer_choice", [0xf0c8000000070004ul, 0x0400000000070404ul | 3ul << 20, MSet(5, 16), MXmad(4, 4, 5, 255, false, false), MOver(4, 5),
+                                              MCb(14, 0x44, false), MCb(15, 0x45, false), MCb(3, 0x46, false), MCb(16, 0x48, false), MCb(17, 0x49, false),
+                                              MCb(8, 0x44, false), MCb(9, 0x45, false), MCb(8, 0x48, true), MCb(9, 0x49, true), MCb(3, 0x4a, true),
+                                              MIadd(8, 4, 8, false, true, false), MIadd(9, (int)NotUsed, 9, false, false, true),
+                                              MIadd(14, 4, 14, false, true, false), MIadd(15, (int)NotUsed, 15, false, false, true),
+                                              MIadd(16, 4, 16, false, true, false), MIadd(17, (int)NotUsed, 17, false, false, true),
+                                              MSet(12, 77), MStore(12), MLoad(0), MLoadAt(1, 14, false), MLoadAt(2, 16, false), MIadd(1, 1, 2, false, false, false),
+                                              MLoadAt(2, 14, false), MLoadAt(2, 16, true)], 77, 77, 77, 64);
+
+            // The sample mask, in the register behind the colours: one sample, covered or not (what is there stays: 0)
+            MaxwellMask("maxwell_mask_on", [MSet(0, 7), MSet(4, 1)], 1, 7);
+            MaxwellMask("maxwell_mask_off", [MSet(0, 7), MSet(4, 0)], 1);
+
+            // Not run: the size of a cube array that is sampled, all three directions of a plain texture, and slopes (R12 and R13 for X, then Y)
+            ulong Tex(uint dim) => 0xc038000000070000ul | 8ul << 8 | 12ul << 20 | (ulong)dim << 28 | 15ul << 31 | 5ul << 36;
+            ulong Txq(ulong mask) => 0xdf48000000070004ul | 255ul << 8 | 1ul << 22 | mask << 31 | 5ul << 36;
+            foreach ((uint dim, uint ops) in new[] { (7u, 3u), (3u, 3u), (4u, 3u), (2u, 2u), (6u, 2u) })
+            {
+                byte[] module = MaxwellSpirv([MSet(4, 0), MSet(5, 0), MSet(6, 0), Tex(dim), Txq(7), MIadd(0, 5, 6, false, false, false)], ShaderStage.Fragment);
+                uint size = 0;
+                for (int at = 20; at < module.Length; at += (int)(BitConverter.ToUInt32(module, at) >> 16) * 4)
+                    if ((BitConverter.ToUInt32(module, at) & 0xffff) == 103) size = BitConverter.ToUInt32(module, at + 4);       // OpImageQuerySizeLod
+                uint parts = 0;
+                for (int at = 20; at < module.Length; at += (int)(BitConverter.ToUInt32(module, at) >> 16) * 4)
+                    if ((BitConverter.ToUInt32(module, at) & 0xffff) == 23 && BitConverter.ToUInt32(module, at + 4) == size) parts = BitConverter.ToUInt32(module, at + 12);
+                if (parts != ops) throw new Exception($"TXQ of a texture sampled as {dim}: a size of {parts} parts");
+                File.WriteAllBytes(Path.Combine(output, $"maxwell_txq_{dim}.spv"), module);
+            }
+            File.WriteAllBytes(Path.Combine(output, "maxwell_txd.spv"), MaxwellSpirv([MSet(8, F(0.5f)), MSet(9, F(0.25f)), MSet(12, F(1)), MSet(13, F(2)), MSet(14, F(3)), MSet(15, F(4)),
+                0xde00000000070000ul | 8ul << 8 | 12ul << 20 | 2ul << 28 | 15ul << 31 | 5ul << 36 | 7ul << 51], ShaderStage.Fragment));
+            // What is left out is named
+            var said = new List<string>();
+            MaxwellSpirv([0x50c8000000070000ul | 80ul << 20, 0x5c20000000070001ul | 1ul << 43 | 7ul << 39], ShaderStage.Fragment, null, 0, gpu => said.AddRange(gpu.Messages));
+            if (said.Count(m => m.Contains("not implemented")) != 2) throw new Exception("left out in silence: " + string.Join("; ", said));
+
             // PIXLD.COVMASK: one sample, covered
             Maxwell("maxwell_covmask", [MSet(1, 0), MSet(2, 0), MSet(3, 0), 0xefe8000000070000ul | 7ul << 45 | 1ul << 31 | 255ul << 8], 1);
             // A control shader whose outer levels are what control point 2 wrote: LANEID, INVOCATION_ID, AST a[0x80], the vertex, ALD.O, AST.P. Not run

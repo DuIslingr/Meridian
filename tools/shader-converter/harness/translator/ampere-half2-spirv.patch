@@ -1,6 +1,8 @@
 Ryujinx shader translator: SPIR-V for the packed half instructions (ampere-half2-instruction.patch): f16vec2 maths, Float16.
 Applied at build time by translator/Ryujinx.Graphics.Shader.csproj to a copy under the build
 folder. The Ryujinx code in the context lines is MIT.
+The size of a direction the texture does not have is 1, not an element past the end of the vector. An absolute integer is the larger of the
+value and its negative: NVIDIA drivers 610 to 621 hang on SAbs.
 --- a/CodeGen/Spirv/Instructions.cs
 +++ b/CodeGen/Spirv/Instructions.cs
 @@ -139,6 +139,9 @@
@@ -13,7 +15,24 @@ folder. The Ryujinx code in the context lines is MIT.
              Add(Instruction.VectorExtract,            GenerateVectorExtract);
              Add(Instruction.VoteAll,                  GenerateVoteAll);
              Add(Instruction.VoteAllEqual,             GenerateVoteAllEqual);
-@@ -495,12 +498,17 @@
+@@ -166,7 +169,15 @@
+ 
+         private static OperationResult GenerateAbsolute(CodeGenContext context, AstOperation operation)
+         {
+-            return GenerateUnary(context, operation, context.Delegates.GlslFAbs, context.Delegates.GlslSAbs);
++            if (operation.Inst.HasFlag(Instruction.FP32) || operation.Inst.HasFlag(Instruction.FP64))
++            {
++                return GenerateUnary(context, operation, context.Delegates.GlslFAbs, null);
++            }
++
++            // Not SAbs: some NVIDIA drivers (610 to 621) hang while compiling it.
++            SpvInstruction value = context.GetS32(operation.GetSource(0));
++
++            return new OperationResult(AggregateType.S32, context.GlslSMax(context.TypeS32(), value, context.SNegate(context.TypeS32(), value)));
+         }
+ 
+         private static OperationResult GenerateAdd(CodeGenContext context, AstOperation operation)
+@@ -495,12 +506,17 @@
  
          private static OperationResult GenerateDdx(CodeGenContext context, AstOperation operation)
          {
@@ -33,7 +52,7 @@ folder. The Ryujinx code in the context lines is MIT.
          }
  
          private static OperationResult GenerateDiscard(CodeGenContext context, AstOperation operation)
-@@ -1153,7 +1161,8 @@
+@@ -1153,7 +1169,8 @@
              SpvInstruction three = context.Constant(context.TypeU32(), 3);
  
              SpvInstruction threadId = GetScalarInput(context, IoVariable.SubgroupLaneId);
@@ -43,7 +62,20 @@ folder. The Ryujinx code in the context lines is MIT.
              shift = context.ShiftLeftLogical(context.TypeU32(), shift, context.Constant(context.TypeU32(), 1));
              SpvInstruction lutIdx = context.ShiftRightLogical(context.TypeU32(), mask, shift);
              lutIdx = context.BitwiseAnd(context.TypeU32(), lutIdx, three);
-@@ -1563,6 +1572,45 @@
+@@ -1517,6 +1534,12 @@
+                     dimensions++;
+                 }
+ 
++                if (texOp.Index >= dimensions)
++                {
++                    // The depth of a texture without one.
++                    return new OperationResult(AggregateType.S32, context.Constant(context.TypeS32(), 1));
++                }
++
+                 SpvInstruction resultType = dimensions == 1 ? context.TypeS32() : context.TypeVector(context.TypeS32(), dimensions);
+ 
+                 SpvInstruction result;
+@@ -1563,6 +1586,45 @@
              return new OperationResult(AggregateType.FP32, result);
          }
  

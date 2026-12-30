@@ -2,9 +2,11 @@
 // See nvn_shader_convert.h. The protocol is described in the translator's Serve.cs.
 #include "nvn_shader_convert.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 #include <nxrt/config.h>
@@ -188,17 +190,26 @@ void ShaderConverter::read_answers(int fd, int start) {
         r.row.resize(row);
         if (!recv_all(fd, r.spv.data(), spv) || !recv_all(fd, r.row.data(), row)) break;
         r.ok = ok == 1 && spv >= 20 && spv % 4 == 0 && get32(r.spv.data()) == 0x07230203;
-        if (!r.ok) {   // the columns "status" and "error"
+        // Column n of the row, counted from 0.
+        const auto column = [&](int n) -> std::optional<std::string> {
             size_t at = 0;
-            for (int col = 0; col < 9 && at != std::string::npos; ++col) at = r.row.find('\t', at + (col ? 1 : 0));
-            r.error = at == std::string::npos ? "the converter gave no SPIR-V" : r.row.substr(at + 1, r.row.find('\t', at + 1) - at - 1).substr(0, 300);
-        }
+            for (int col = 0; col < n && at != std::string::npos; ++col) at = r.row.find('\t', at + (col ? 1 : 0));
+            if (at == std::string::npos) return std::nullopt;
+            return r.row.substr(at + 1, r.row.find('\t', at + 1) - at - 1).substr(0, 300);
+        };
+        if (r.ok) r.notes = column(8).value_or("");
+        else r.error = column(9).value_or("the converter gave no SPIR-V");
         std::shared_ptr<Request> req;
         {
             std::lock_guard<std::mutex> lk(lock_);
             if (auto it = pending_.find(id); it != pending_.end()) req = it->second;
         }
         if (!req) continue;
+        if (!r.notes.empty()) {
+            static std::atomic<int> said{0};
+            if (const int n = said++; n < 60)
+                NXLOG_W("nvn", "shader %s may draw wrong: %s%s", req->hash.c_str(), r.notes.c_str(), n == 59 ? " (later ones are not listed)" : "");
+        }
         if (r.ok && on_result_) on_result_(req->hash, r);
         {
             std::lock_guard<std::mutex> lk(lock_);

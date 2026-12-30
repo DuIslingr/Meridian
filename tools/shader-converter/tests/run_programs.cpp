@@ -76,31 +76,44 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = f13.synchronization2 = VK_TRUE;
     VkPhysicalDeviceFeatures f{};
-    f.shaderFloat64 = f.shaderImageGatherExtended = VK_TRUE;
+    f.shaderFloat64 = f.shaderImageGatherExtended = f.fragmentStoresAndAtomics = VK_TRUE;
     const VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f13, 0, 1, &qci, 0, nullptr, 0, nullptr, &f};
     VK(vkCreateDevice(gpu, &dci, nullptr, &g_dev));
     VkQueue queue;
     vkGetDeviceQueue(g_dev, 0, 0, &queue);
 
-    // the converter's support buffer, all zero
-    const VkDescriptorSetLayoutBinding bind{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    const VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &bind};
-    VkDescriptorSetLayout set_layout;
-    VK(vkCreateDescriptorSetLayout(g_dev, &lci, nullptr, &set_layout));
-    const VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &set_layout, 0, nullptr};
+    // set 0: the converter's support buffer and the pixel shader's c[0] (18 a stage behind it), zero but for
+    // the descriptors of two storage buffers (address, size) at 0x110 and 0x120; set 1: its first two storage buffers (16 a stage)
+    const VkDescriptorSetLayoutBinding binds[] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                  {19, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                  {16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                  {17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    const VkDescriptorSetLayoutCreateInfo lci[] = {{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, binds},
+                                                   {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, binds + 2}};
+    VkDescriptorSetLayout set_layouts[2];
+    for (int k = 0; k < 2; ++k) VK(vkCreateDescriptorSetLayout(g_dev, &lci[k], nullptr, &set_layouts[k]));
+    const VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 2, set_layouts, 0, nullptr};
     VkPipelineLayout layout;
     VK(vkCreatePipelineLayout(g_dev, &plci, nullptr, &layout));
-    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1};
-    const VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &ps};
+    const VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
+    const VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 2, 2, ps};
     VkDescriptorPool dpool;
     VK(vkCreateDescriptorPool(g_dev, &dpci, nullptr, &dpool));
-    const VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 1, &set_layout};
-    VkDescriptorSet set;
-    VK(vkAllocateDescriptorSets(g_dev, &dai, &set));
-    void *support, *out;
+    const VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 2, set_layouts};
+    VkDescriptorSet sets[2];
+    VK(vkAllocateDescriptorSets(g_dev, &dai, sets));
+    void *support, *constants, *storage, *storage2, *out;
     const VkDescriptorBufferInfo bi{buffer(4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &support), 0, 4096};
-    const VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bi, nullptr};
-    vkUpdateDescriptorSets(g_dev, 1, &w, 0, nullptr);
+    const VkDescriptorBufferInfo ci{buffer(4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &constants), 0, 4096};
+    const uint32_t descriptors[] = {0xfffffff4, 1, 64, 0, 0x104, 2, 64, 0};
+    std::memcpy(static_cast<char*>(constants) + 0x110, descriptors, sizeof descriptors);
+    const VkDescriptorBufferInfo si2{buffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &storage2), 0, 4096};
+    const VkDescriptorBufferInfo si{buffer(4096, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &storage), 0, 4096};
+    const VkWriteDescriptorSet w[] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[0], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bi, nullptr},
+                                      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[0], 19, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &ci, nullptr},
+                                      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[1], 16, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &si, nullptr},
+                                      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[1], 17, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &si2, nullptr}};
+    vkUpdateDescriptorSets(g_dev, 4, w, 0, nullptr);
     const VkBuffer read = buffer(64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &out);
 
     const VkFormat format = VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -133,6 +146,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "expected.txt line %d is not a name and four values\n", row);
             return 1;
         }
+        std::memset(storage, 0, 4096);
+        std::memset(storage2, 0, 4096);
         const VkPipelineShaderStageCreateInfo stages[] = {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vertex, "main", nullptr},
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, module(dir + "/" + name + ".spv"), "main", nullptr}};
@@ -166,7 +181,7 @@ int main(int argc, char** argv) {
         const VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO, nullptr, 0, area, 1, 0, 1, &ai, nullptr, nullptr};
         vkCmdBeginRendering(cmd, &info);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 0, nullptr);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRendering(cmd);
         b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT, b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;

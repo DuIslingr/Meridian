@@ -2293,13 +2293,15 @@ VkBuffer constant_data_buffer(const ShaderInfo* s, VkDeviceSize* range) {
     return it->second.first.buffer;
 }
 
+float driver_max_point_size() { return std::min(2047.9375f, device().properties().limits.pointSizeRange[1]); }
+
 VkBuffer driver_constants_buffer(VkDeviceSize* range) {
     if (!g_driver_const_made) {
         g_driver_const_made = true;
         if (device().create_buffer(65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gfx::MemoryUse::Upload, &g_driver_const, "nvn c0") == VK_SUCCESS) {
             std::memset(g_driver_const.mapped, 0, 65536);
             // c[0]+0x610: the largest point size, which vertex shaders hold gl_PointSize against (min(size, c0[0x610])). The console's own.
-            const float max_point = std::min(2047.9375f, device().properties().limits.pointSizeRange[1]);
+            const float max_point = driver_max_point_size();
             std::memcpy(static_cast<uint8_t*>(g_driver_const.mapped) + 0x610, &max_point, 4);
         }
     }

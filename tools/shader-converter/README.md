@@ -48,3 +48,7 @@ Mesa's software one.
 
 It comes from `tools/shaders` of [xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp). Changed here: vector stores that use the
 zero register, doubles, packed byte conversions, the rounding of integers to floats, tensor products (HMMA) in packed 16-bit maths, image atomics without a result (SURED), `--serve`, `--version`, and the build as a native program.
+
+What the converter knows it cannot translate is named in the log and in the column `translator_messages` of `results.tsv`; such a shader may draw
+wrong. For Switch 1 shaders these are IADD and IMAD with .SAT, IMUL and IMAD with .CC, IMNMX.XLO/.XMED/.XHI, TEX and TXD with .LC, 64-bit CAS, and
+image atomics on floats, pairs of halves or 64 bits. For Switch 2 shaders: an image reached by a handle the shader works out.

@@ -2093,6 +2093,35 @@ NXTEST(copies_of_multisampled_textures_are_checked) {
 }
 
 // gl_NumWorkGroups of a Switch 1 shader comes from the driver's constant buffer.
+// A pixel shader that picks a storage buffer at run time; the pick, then only the buffer changes between draws.
+NXTEST(a_draw_picks_its_storage_buffer_at_run_time) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "choose.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const float red[64] = {1, 0}, green[64] = {0, 1}, both[64] = {1, 1};
+    const App::Buf a = s.app.make_buffer(256, red), b = s.app.make_buffer(256, green), c = s.app.make_buffer(256, both);
+    float on[64] = {1};
+    const App::Buf pick = s.app.make_buffer(256, on), none = s.app.make_buffer(256);
+    std::memset(none.ptr, 0, none.size);
+    for (const int step : {0, 1, 2}) {
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        const auto draw = [&](const App::Buf& p, const App::Buf& second, size_t size) {
+            api.nvnCommandBufferBindUniformBuffer(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, p.address, 256);
+            api.nvnCommandBufferBindStorageBuffer(s.c, NVN_SHADER_STAGE_FRAGMENT, 1, second.address, size);
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        };
+        api.nvnCommandBufferBindStorageBuffer(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, a.address, 128);
+        draw(none, b, 64);
+        if (step > 0) draw(pick, b, 64);
+        if (step > 1) draw(pick, c, 32);
+        CHECK_EQ(count_other(s.read(t->obj.get()), step == 0 ? 0xff8000ffu : step == 1 ? 0xff40ff00u : 0xff20ffffu), size_t{0});
+    }
+    s.check_valid();
+}
+
 NXTEST(compute_shaders_see_their_work_group_counts) {
     NEED_SYNTH();
     Scene s;

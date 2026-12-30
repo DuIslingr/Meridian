@@ -1,0 +1,52 @@
+KIL, and SYNC, BRK and CONT with several targets, obey their condition code.
+--- a/Instructions/InstEmitFlowControl.cs
++++ b/Instructions/InstEmitFlowControl.cs
+@@ -189,9 +189,23 @@
+ 
+         public static void Kil(EmitterContext context)
+         {
+-            context.GetOp<InstKil>();
++            InstKil op = context.GetOp<InstKil>();
+ 
+-            context.Discard();
++            if (op.Ccc == Ccc.T)
++            {
++                context.Discard();
++                return;
++            }
++
++            Operand cond = GetCondition(context, op.Ccc, IrConsts.False);
++
++            if (cond.Type != OperandType.Constant || cond.Value != IrConsts.False)
++            {
++                Operand lblSkip = Label();
++                context.BranchIfFalse(lblSkip, cond);
++                context.Discard();
++                context.MarkLabel(lblSkip);
++            }
+         }
+ 
+         public static void Pbk(EmitterContext context)
+@@ -263,7 +277,10 @@
+             }
+             else
+             {
+-                // TODO: Support CC here as well (condition).
++                // The predicate is checked before these by the caller, the condition code here.
++                InstConditional opCond = new(context.CurrOp.RawOpCode);
++                Operand cond = opCond.Ccc != Ccc.T ? GetCondition(context, opCond.Ccc, IrConsts.False) : null;
++
+                 foreach (SyncTarget target in targets.Values)
+                 {
+                     PushOpInfo pushOpInfo = target.PushOpInfo;
+@@ -271,7 +288,9 @@
+                     Operand label = context.GetLabel(pushOpInfo.Op.GetAbsoluteAddress());
+                     Operand local = pushOpInfo.Consumers[context.CurrBlock];
+ 
+-                    context.BranchIfTrue(label, context.ICompareEqual(local, Const(target.PushOpId)));
++                    Operand isTarget = context.ICompareEqual(local, Const(target.PushOpId));
++
++                    context.BranchIfTrue(label, cond != null ? context.BitwiseAnd(cond, isTarget) : isTarget);
+                 }
+             }
+         }

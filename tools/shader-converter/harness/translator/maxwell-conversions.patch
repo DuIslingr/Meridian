@@ -1,0 +1,158 @@
+I2F takes its byte or half word before the sign, and F2I and I2F have their 64-bit forms (register pairs).
+--- a/Instructions/InstEmitConversion.cs
++++ b/Instructions/InstEmitConversion.cs
+@@ -69,8 +69,9 @@
+             InstI2fR op = context.GetOp<InstI2fR>();
+ 
+             Operand src = GetSrcReg(context, op.SrcB);
++            Operand srcHigh = GetSrcReg(context, NextRegister(op.SrcB));
+ 
+-            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, op.ByteSel, op.Dest, op.AbsB, op.NegB);
++            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, srcHigh, op.ByteSel, op.Dest, op.AbsB, op.NegB);
+         }
+ 
+         public static void I2fI(EmitterContext context)
+@@ -78,8 +79,9 @@
+             InstI2fI op = context.GetOp<InstI2fI>();
+ 
+             Operand src = GetSrcImm(context, Imm20ToSInt(op.Imm20));
++            Operand srcHigh = Const(Imm20ToSInt(op.Imm20) >> 31);
+ 
+-            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, op.ByteSel, op.Dest, op.AbsB, op.NegB);
++            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, srcHigh, op.ByteSel, op.Dest, op.AbsB, op.NegB);
+         }
+ 
+         public static void I2fC(EmitterContext context)
+@@ -87,8 +89,9 @@
+             InstI2fC op = context.GetOp<InstI2fC>();
+ 
+             Operand src = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
++            Operand srcHigh = op.ISrcFmt is ISrcFmt.U64 or ISrcFmt.S64 ? GetSrcCbuf(context, op.CbufSlot, op.CbufOffset + 1) : Const(0);
+ 
+-            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, op.ByteSel, op.Dest, op.AbsB, op.NegB);
++            EmitI2F(context, op.ISrcFmt, op.DstFmt, src, srcHigh, op.ByteSel, op.Dest, op.AbsB, op.NegB);
+         }
+ 
+         public static void I2iR(EmitterContext context)
+@@ -172,11 +175,6 @@
+             bool absolute,
+             bool negate)
+         {
+-            if (dstType == IDstFmt.U64)
+-            {
+-                context.TranslatorContext.GpuAccessor.Log("Unimplemented 64-bits F2I.");
+-            }
+-
+             Instruction fpType = srcType.ToInstFPType();
+ 
+             bool isSignedInt = dstType is IDstFmt.S16 or IDstFmt.S32 or IDstFmt.S64;
+@@ -193,6 +191,12 @@
+                 _ => srcB,
+             };
+ 
++            if (dstType is IDstFmt.U64 or IDstFmt.S64)
++            {
++                EmitF2ILong(context, fpType, srcB, rd, isSignedInt);
++                return;
++            }
++
+             if (!isSignedInt)
+             {
+                 // Negative float to uint cast is undefined, so we clamp the value before conversion.
+@@ -231,11 +235,45 @@
+             // TODO: CC.
+         }
+ 
++        private static Operand FPConst(EmitterContext context, Instruction fpType, float value)
++        {
++            return fpType == Instruction.FP64 ? context.FP32ConvertToFP64(ConstF(value)) : ConstF(value);
++        }
++
++        // An integral value to 64 bits: its size word by word, then the sign.
++        private static void EmitF2ILong(EmitterContext context, Instruction fpType, Operand src, int rd, bool isSignedInt)
++        {
++            Operand zero = FPConst(context, fpType, 0f);
++            Operand size = isSignedInt ? context.FPAbsNeg(src, true, false, fpType) : context.FPMaximum(src, zero, fpType);
++            Operand highPart = context.FPFloor(context.FPMultiply(size, FPConst(context, fpType, 1f / 4294967296f), fpType), fpType);
++            Operand lowPart = context.FPAdd(size, context.FPNegate(context.FPMultiply(highPart, FPConst(context, fpType, 4294967296f), fpType), true, fpType), fpType);
++
++            Operand low = fpType == Instruction.FP64 ? context.FP64ConvertToU32(lowPart) : context.FP32ConvertToU32(lowPart);
++            Operand high = fpType == Instruction.FP64 ? context.FP64ConvertToU32(highPart) : context.FP32ConvertToU32(highPart);
++
++            if (isSignedInt)
++            {
++                Operand isNegative = context.FPCompareLess(src, zero, fpType);
++                (Operand negLow, Operand negHigh) = NegateLong(context, low, high);
++
++                low = context.ConditionalSelect(isNegative, negLow, low);
++                high = context.ConditionalSelect(isNegative, negHigh, high);
++            }
++
++            context.Copy(GetDest(rd), low);
++
++            if (rd != RegisterConsts.RegisterZeroIndex)
++            {
++                context.Copy(GetDest(rd + 1), high);
++            }
++        }
++
+         private static void EmitI2F(
+             EmitterContext context,
+             ISrcFmt srcType,
+             DstFmt dstType,
+             Operand src,
++            Operand srcHigh,
+             ByteSel byteSelection,
+             int rd,
+             bool absolute,
+@@ -252,10 +290,38 @@
+                 ISrcFmt.U8 or
+                 ISrcFmt.S8;
+ 
+-            // TODO: Handle S/U64.
++            Operand srcB = src;
+ 
+-            Operand srcB = context.IAbsNeg(src, absolute, negate);
++            if (srcType is ISrcFmt.U64 or ISrcFmt.S64)
++            {
++                Operand low = src;
++                Operand high = srcHigh;
++                Operand isNegative = isSignedInt ? context.ICompareLess(srcHigh, Const(0)) : Const(IrConsts.False);
+ 
++                if (isSignedInt)
++                {
++                    (Operand negLow, Operand negHigh) = NegateLong(context, low, high);
++
++                    low = context.ConditionalSelect(isNegative, negLow, low);
++                    high = context.ConditionalSelect(isNegative, negHigh, high);
++                }
++
++                // Two roundings when the result is a single: off by the last bit at most.
++                Instruction fpType = dstType == DstFmt.F64 ? Instruction.FP64 : Instruction.FP32;
++                Operand highFp = fpType == Instruction.FP64 ? context.IConvertU32ToFP64(high) : context.IConvertU32ToFP32(high);
++                Operand lowFp = fpType == Instruction.FP64 ? context.IConvertU32ToFP64(low) : context.IConvertU32ToFP32(low);
++                Operand size = context.FPAdd(context.FPMultiply(highFp, FPConst(context, fpType, 4294967296f), fpType), lowFp, fpType);
++
++                if (!absolute)
++                {
++                    size = context.ConditionalSelect(isNegative, context.FPNegate(size, true, fpType), size);
++                }
++
++                WriteFP(context, dstType, context.FPNegate(size, negate, fpType), rd);
++                return;
++            }
++
++            // The byte or half word first, then its sign.
+             if (isSmallInt)
+             {
+                 int size = srcType is ISrcFmt.U16 or ISrcFmt.S16 ? 16 : 8;
+@@ -265,6 +331,9 @@
+                     : context.BitfieldExtractU32(srcB, Const((int)byteSelection * 8), Const(size));
+             }
+ 
++            srcB = context.IAbsNeg(srcB, absolute, negate);
++            isSignedInt |= negate && isSmallInt;    // The negative of an unsigned byte is a negative number.
++
+             if (dstType == DstFmt.F64)
+             {
+                 srcB = isSignedInt

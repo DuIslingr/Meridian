@@ -20,6 +20,7 @@ struct ConvertedShader {
     std::string spv;     // SPIR-V, whole words
     std::string row;     // the shader's line for results.tsv, without the line end
     std::string error;   // why not (ok == false)
+    std::string notes;   // what the translator left out or found odd (ok == true); such a shader may draw wrong
     bool late = false;   // no answer in time; it still goes to on_result when it comes
 };
 

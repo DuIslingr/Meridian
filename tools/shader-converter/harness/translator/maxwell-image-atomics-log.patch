@@ -1,0 +1,33 @@
+Image atomics on floats, pairs of halves and 64 bits are named in the log: they come out as those of 32-bit integers.
+--- a/Instructions/InstEmitSurface.cs
++++ b/Instructions/InstEmitSurface.cs
+@@ -257,7 +257,13 @@
+                 sourcesList[xIndex] = context.ShiftRightS32(sourcesList[xIndex], Const(GetComponentSizeInBytesLog2(size)));
+             }
+ 
+-            // TODO: FP and 64-bit formats.
++            // SPIR-V's image atomics as emitted are those of 32-bit integers; only an exchange or compare does not mind.
++            if (size is SuatomSize.U64 or SuatomSize.S64 or SuatomSize.Sd64 or SuatomSize.F16x2FtzRn ||
++                (size == SuatomSize.F32FtzRn && !compareAndSwap && atomicOp != SuatomOp.Exch))
++            {
++                LogForm(context, size.ToString());
++            }
++
+             TextureFormat format = size is SuatomSize.Sd32 or SuatomSize.Sd64
+                 ? (isBindless ? TextureFormat.Unknown : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm))
+                 : GetTextureFormat(size);
+@@ -536,7 +542,13 @@
+                 sourcesList[xIndex] = context.ShiftRightS32(sourcesList[xIndex], Const(GetComponentSizeInBytesLog2(size)));
+             }
+ 
+-            // TODO: FP and 64-bit formats.
++            // SPIR-V's image atomics as emitted are those of 32-bit integers; only an exchange or compare does not mind.
++            if (size is SuatomSize.U64 or SuatomSize.S64 or SuatomSize.Sd64 or SuatomSize.F16x2FtzRn ||
++                (size == SuatomSize.F32FtzRn && (SuatomOp)atomicOp != SuatomOp.Exch))
++            {
++                LogForm(context, size.ToString());
++            }
++
+             TextureFormat format = size is SuatomSize.Sd32 or SuatomSize.Sd64
+                 ? (isBindless ? TextureFormat.Unknown : ShaderProperties.GetTextureFormatAtomic(context.TranslatorContext.GpuAccessor, imm))
+                 : GetTextureFormat(size);

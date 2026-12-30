@@ -71,11 +71,19 @@
     <ShaderPatch Include="maxwell-psetp.patch" File="Instructions/InstEmitPredicate.cs" />
     <ShaderPatch Include="maxwell-shift-edges.patch" File="Instructions/InstEmitShift.cs" />
     <ShaderPatch Include="maxwell-flo-sign.patch" File="Instructions/InstEmitBitfield.cs" />
+    <!-- Switch 1 forms that were left out without a word. -->
+    <ShaderPatch Include="maxwell-conditional-branches.patch" File="Decoders/Decoder.cs" />
+    <ShaderPatch Include="maxwell-conversions.patch" File="Instructions/InstEmitConversion.cs" />
+    <ShaderPatch Include="maxwell-condition-codes.patch" File="Instructions/InstEmitFlowControl.cs" />
+    <ShaderPatch Include="maxwell-imnmx-forms.patch" File="Instructions/InstEmitIntegerMinMax.cs" />
+    <ShaderPatch Include="maxwell-image-atomics-log.patch" File="Instructions/InstEmitSurface.cs" />
+    <ShaderPatch Include="maxwell-texture-gradients.patch" File="Instructions/InstEmitTexture.cs" />
+    <ShaderPatch Include="fragment-sample-mask.patch" File="Translation/EmitterContext.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <Compile Include="$(ShaderSrc)**/*.cs"
-             Exclude="$(ShaderSrc)Instructions/AttributeMap.cs;$(ShaderSrc)Instructions/InstEmitAttribute.cs;$(ShaderSrc)Instructions/InstEmitMemory.cs;$(ShaderSrc)Instructions/InstEmitIntegerArithmetic.cs;$(ShaderSrc)StructuredIr/AstOptimizer.cs;$(ShaderSrc)Instructions/InstEmitMove.cs;$(ShaderSrc)Translation/HelperFunctionManager.cs;$(ShaderSrc)Instructions/InstEmitWarp.cs;$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;$(ShaderSrc)CodeGen/Spirv/SpirvGenerator.cs;$(ShaderSrc)Instructions/InstEmitFloatArithmetic.cs;$(ShaderSrc)IntermediateRepresentation/IoVariable.cs;$(ShaderSrc)CodeGen/Spirv/IoMap.cs;$(ShaderSrc)CodeGen/Glsl/Instructions/IoMap.cs;$(ShaderSrc)CodeGen/Spirv/Declarations.cs;$(ShaderSrc)Instructions/InstEmit.cs;$(ShaderSrc)Decoders/RegisterConsts.cs;$(ShaderSrc)Translation/Optimizations/GlobalToStorage.cs;$(ShaderSrc)Translation/ResourceManager.cs;$(ShaderSrc)Translation/Optimizations/BindlessElimination.cs;$(ShaderSrc)Translation/Optimizations/Optimizer.cs;$(ShaderSrc)Translation/Transforms/TexturePass.cs;$(ShaderSrc)IntermediateRepresentation/Instruction.cs;$(ShaderSrc)StructuredIr/InstructionInfo.cs;$(ShaderSrc)CodeGen/Spirv/Instructions.cs;$(ShaderSrc)Translation/Optimizations/BranchElimination.cs;$(ShaderSrc)StructuredIr/GotoElimination.cs;$(ShaderSrc)StructuredIr/StructuredProgram.cs;$(ShaderSrc)Translation/TranslatorContext.cs;$(ShaderSrc)Translation/Optimizations/ConstantFolding.cs;$(ShaderSrc)Instructions/InstEmitPredicate.cs;$(ShaderSrc)Instructions/InstEmitShift.cs;$(ShaderSrc)Instructions/InstEmitBitfield.cs" />
+             Exclude="$(ShaderSrc)Instructions/AttributeMap.cs;$(ShaderSrc)Instructions/InstEmitAttribute.cs;$(ShaderSrc)Instructions/InstEmitMemory.cs;$(ShaderSrc)Instructions/InstEmitIntegerArithmetic.cs;$(ShaderSrc)StructuredIr/AstOptimizer.cs;$(ShaderSrc)Instructions/InstEmitMove.cs;$(ShaderSrc)Translation/HelperFunctionManager.cs;$(ShaderSrc)Instructions/InstEmitWarp.cs;$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;$(ShaderSrc)CodeGen/Spirv/SpirvGenerator.cs;$(ShaderSrc)Instructions/InstEmitFloatArithmetic.cs;$(ShaderSrc)IntermediateRepresentation/IoVariable.cs;$(ShaderSrc)CodeGen/Spirv/IoMap.cs;$(ShaderSrc)CodeGen/Glsl/Instructions/IoMap.cs;$(ShaderSrc)CodeGen/Spirv/Declarations.cs;$(ShaderSrc)Instructions/InstEmit.cs;$(ShaderSrc)Decoders/RegisterConsts.cs;$(ShaderSrc)Translation/Optimizations/GlobalToStorage.cs;$(ShaderSrc)Translation/ResourceManager.cs;$(ShaderSrc)Translation/Optimizations/BindlessElimination.cs;$(ShaderSrc)Translation/Optimizations/Optimizer.cs;$(ShaderSrc)Translation/Transforms/TexturePass.cs;$(ShaderSrc)IntermediateRepresentation/Instruction.cs;$(ShaderSrc)StructuredIr/InstructionInfo.cs;$(ShaderSrc)CodeGen/Spirv/Instructions.cs;$(ShaderSrc)Translation/Optimizations/BranchElimination.cs;$(ShaderSrc)StructuredIr/GotoElimination.cs;$(ShaderSrc)StructuredIr/StructuredProgram.cs;$(ShaderSrc)Translation/TranslatorContext.cs;$(ShaderSrc)Translation/Optimizations/ConstantFolding.cs;$(ShaderSrc)Instructions/InstEmitPredicate.cs;$(ShaderSrc)Instructions/InstEmitShift.cs;$(ShaderSrc)Instructions/InstEmitBitfield.cs;$(ShaderSrc)Decoders/Decoder.cs;$(ShaderSrc)Instructions/InstEmitConversion.cs;$(ShaderSrc)Instructions/InstEmitFlowControl.cs;$(ShaderSrc)Instructions/InstEmitIntegerMinMax.cs;$(ShaderSrc)Instructions/InstEmitSurface.cs;$(ShaderSrc)Instructions/InstEmitTexture.cs;$(ShaderSrc)Translation/EmitterContext.cs" />
     <Compile Include="$(PatchedDir)Translation/HelperFunctionManager.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitMove.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitWarp.cs" />
@@ -83,6 +91,13 @@
     <Compile Include="$(PatchedDir)Translation/Optimizations/ConstantFolding.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitShift.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitBitfield.cs" />
+    <Compile Include="$(PatchedDir)Decoders/Decoder.cs" />
+    <Compile Include="$(PatchedDir)Instructions/InstEmitConversion.cs" />
+    <Compile Include="$(PatchedDir)Instructions/InstEmitFlowControl.cs" />
+    <Compile Include="$(PatchedDir)Instructions/InstEmitIntegerMinMax.cs" />
+    <Compile Include="$(PatchedDir)Instructions/InstEmitSurface.cs" />
+    <Compile Include="$(PatchedDir)Instructions/InstEmitTexture.cs" />
+    <Compile Include="$(PatchedDir)Translation/EmitterContext.cs" />
     <Compile Include="$(PatchedDir)CodeGen/Spirv/SpirvGenerator.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitFloatArithmetic.cs" />
     <Compile Include="$(PatchedDir)IntermediateRepresentation/IoVariable.cs" />
@@ -110,6 +125,7 @@
     <Compile Include="$(PatchedDir)Instructions/InstEmitIntegerArithmetic.cs" />
     <!-- Ampere front end: SassInst -> Ryujinx IR (partial InstEmit and translator internals, hence in this assembly). -->
     <Compile Include="$(MSBuildThisFileDirectory)../../ampere/frontend/*.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)MaxwellTextureShapes.cs" />
     <EmbeddedResource Include="$(ShaderSrc)CodeGen/Glsl/HelperFunctions/*.glsl"
                       LogicalName="Ryujinx.Graphics.Shader.CodeGen.Glsl.HelperFunctions.%(Filename)%(Extension)" />
   </ItemGroup>

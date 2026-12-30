@@ -8,6 +8,8 @@ import tempfile
 
 # storage buffers and images need the "resources" record a translated shader comes with
 RESOURCES = {
+    'choose.comp': 'cb0=s0b1 cb3=s0b4 sb[c0+0xc4]=s1b0 sb[c0+0xc8]=s1b1 sb[c0+0xcc]=s1b2',
+    'choose.frag': 'cb0=s0b19 cb3=s0b22 sb[c0+0x144]=s1b16 sb[c0+0x148]=s1b17',
     'fill.comp': 'sb[c0+0xc4]=s1b0',
     'counts.comp': 'sb[c0+0xc4]=s1b0',
     'add_by_address.comp': 'cb3=s0b4 sb[c3+0x4]=s1b0 sb[c3+0x6]=s1b1',

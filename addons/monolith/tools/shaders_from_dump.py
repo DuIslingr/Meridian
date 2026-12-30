@@ -179,6 +179,13 @@ def main(argv):
             print("ERROR: only %d of %d shaders could be converted" % (len(rows), count), flush=True)
             return 5
         made = len(rows)
+        # what the converter left out or found odd, by message: such shaders may draw wrong
+        at, notes = head.split("\t").index("translator_messages") if "translator_messages" in head.split("\t") else -1, {}
+        for line in rows.values() if at >= 0 else ():
+            for note in filter(None, line.split("\t")[at].split(" | ")):
+                notes[note] = notes.get(note, 0) + 1
+        for note, n in sorted(notes.items(), key=lambda kv: -kv[1])[:20]:
+            print("NOTE: %d shaders: %s" % (n, note), flush=True)
         try:
             with open(os.path.join(cache, STAMP), encoding="utf-8") as f:
                 same = f.read().strip() == version

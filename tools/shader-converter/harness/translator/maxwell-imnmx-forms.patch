@@ -1,0 +1,55 @@
+IMNMX.XLO, .XMED and .XHI are named in the log: they are not implemented.
+--- a/Instructions/InstEmitIntegerMinMax.cs
++++ b/Instructions/InstEmitIntegerMinMax.cs
+@@ -17,7 +17,7 @@
+             Operand srcB = GetSrcReg(context, op.SrcB);
+             Operand srcPred = GetPredicate(context, op.SrcPred, op.SrcPredInv);
+ 
+-            EmitImnmx(context, srcA, srcB, srcPred, op.Dest, op.Signed, op.WriteCC);
++            EmitImnmx(context, srcA, srcB, srcPred, op.Dest, op.Signed, op.WriteCC, op.XMode);
+         }
+ 
+         public static void ImnmxI(EmitterContext context)
+@@ -28,7 +28,7 @@
+             Operand srcB = GetSrcImm(context, Imm20ToSInt(op.Imm20));
+             Operand srcPred = GetPredicate(context, op.SrcPred, op.SrcPredInv);
+ 
+-            EmitImnmx(context, srcA, srcB, srcPred, op.Dest, op.Signed, op.WriteCC);
++            EmitImnmx(context, srcA, srcB, srcPred, op.Dest, op.Signed, op.WriteCC, op.XMode);
+         }
+ 
+         public static void ImnmxC(EmitterContext context)
+@@ -39,7 +39,7 @@
+             Operand srcB = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
+             Operand srcPred = GetPredicate(context, op.SrcPred, op.SrcPredInv);
+ 
+-            EmitImnmx(context, srcA, srcB, srcPred, op.Dest, op.Signed, op.WriteCC);
++            EmitImnmx(context, srcA, srcB, srcPred, op.Dest, op.Signed, op.WriteCC, op.XMode);
+         }
+ 
+         private static void EmitImnmx(
+@@ -49,8 +49,14 @@
+             Operand srcPred,
+             int rd,
+             bool isSignedInt,
+-            bool writeCC)
++            bool writeCC,
++            XMode xMode)
+         {
++            if (xMode != 0)
++            {
++                LogForm(context, xMode.ToString());
++            }
++
+             Operand resMin = isSignedInt
+                 ? context.IMinimumS32(srcA, srcB)
+                 : context.IMinimumU32(srcA, srcB);
+@@ -64,8 +70,6 @@
+             context.Copy(GetDest(rd), res);
+ 
+             SetZnFlags(context, res, writeCC);
+-
+-            // TODO: X flags.
+         }
+     }
+ }

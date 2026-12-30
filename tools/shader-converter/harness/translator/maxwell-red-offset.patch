@@ -1,7 +1,79 @@
 RED's 20-bit offset is signed, as ATOM's is (xspe sm53-ldst.lisp, Eden atomic_operations_global_memory.cpp).
+ATOM and ATOMS .INC and .DEC (they start again at 0 and at the value), and .CAS: the value to compare with is in Rb, the new one in the register
+behind it (NAK, xspe). The upper word of a negative offset.
 --- a/Instructions/InstEmitMemory.cs
 +++ b/Instructions/InstEmitMemory.cs
-@@ -134,7 +134,7 @@
+@@ -56,6 +56,69 @@
+             context.Copy(GetDest(op.Dest), res);
+         }
+ 
++        // The compare value is in Rb and the new one in the register behind it (NAK: the hardware has this layout only).
++        public static void AtomCas(EmitterContext context)
++        {
++            InstAtomCas op = context.GetOp<InstAtomCas>();
++            ulong opCode = context.CurrOp.RawOpCode;
++
++            if (op.BcRz != 0 || ((opCode >> 49) & 1) != 0)
++            {
++                context.TranslatorContext.GpuAccessor.Log("Shader instruction AtomCas is not implemented for 64 bits or separate registers.");
++                return;
++            }
++
++            (Operand addrLow, Operand addrHigh) = Get40BitsAddress(
++                context,
++                new Register(op.SrcA, RegisterType.Gpr),
++                op.E,
++                Imm20ToSInt((int)(opCode >> 28) & 0xfffff));
++
++            Operand res = context.AtomicCompareAndSwap(
++                StorageKind.GlobalMemory,
++                addrLow,
++                addrHigh,
++                GetSrcReg(context, op.SrcB),
++                GetSrcReg(context, NextRegister(op.SrcB)));
++
++            context.Copy(GetDest(op.Dest), res);
++        }
++
++        public static void AtomsCas(EmitterContext context)
++        {
++            if (context.TranslatorContext.Definitions.Stage != ShaderStage.Compute)
++            {
++                context.TranslatorContext.GpuAccessor.Log($"AtomsCas instruction is not valid on \"{context.TranslatorContext.Definitions.Stage}\" stage.");
++                return;
++            }
++
++            InstAtomsCas op = context.GetOp<InstAtomsCas>();
++            ulong opCode = context.CurrOp.RawOpCode;
++
++            if (op.AtomsBcRz != 0 || ((opCode >> 52) & 0xf) != 4)
++            {
++                context.TranslatorContext.GpuAccessor.Log("Shader instruction AtomsCas is not implemented for 64 bits or separate registers.");
++                return;
++            }
++
++            int sOffset = ((int)(opCode >> 30) << 10) >> 10;
++            Operand offset = context.IAdd(context.ShiftRightU32(GetSrcReg(context, op.SrcA), Const(2)), Const(sOffset));
++
++            Operand res = context.AtomicCompareAndSwap(
++                StorageKind.SharedMemory,
++                Const(context.ResourceManager.SharedMemoryId),
++                offset,
++                GetSrcReg(context, op.SrcB),
++                GetSrcReg(context, NextRegister(op.SrcB)));
++
++            context.Copy(GetDest(op.Dest), res);
++        }
++
++        private static int NextRegister(int index)
++        {
++            return index == RegisterConsts.RegisterZeroIndex ? index : index + 1;
++        }
++
+         public static void Ldc(EmitterContext context)
+         {
+             InstLdc op = context.GetOp<InstLdc>();
+@@ -134,7 +197,7 @@
          {
              InstRed op = context.GetOp<InstRed>();
  
@@ -10,3 +82,62 @@ RED's 20-bit offset is signed, as ATOM's is (xspe sm53-ldst.lisp, Eden atomic_op
  
              EmitAtomicOp(context, StorageKind.GlobalMemory, (AtomOp)op.RedOp, op.RedSize, addrLow, addrHigh, GetDest(op.SrcB));
          }
+@@ -297,6 +360,18 @@
+                     }
+ 
+                     break;
++                case AtomOp.Inc:
++                case AtomOp.Dec:
++                    if (type is AtomSize.S32 or AtomSize.U32)
++                    {
++                        res = EmitAtomicWrap(context, storageKind, op == AtomOp.Inc, e0, e1, value);
++                    }
++                    else
++                    {
++                        context.TranslatorContext.GpuAccessor.Log($"Invalid reduction type: {type}.");
++                    }
++
++                    break;
+                 default:
+                     context.TranslatorContext.GpuAccessor.Log($"Invalid atomic operation: {op}.");
+                     break;
+@@ -305,6 +380,26 @@
+             return res;
+         }
+ 
++        // INC and DEC count up to the value and start again at 0, or down to 0 and start again at the value; SPIR-V has neither on memory.
++        // Each try loads the word again: a local must not be assigned twice.
++        private static Operand EmitAtomicWrap(EmitterContext context, StorageKind storageKind, bool increment, Operand e0, Operand e1, Operand value)
++        {
++            Operand loop = Label();
++
++            context.MarkLabel(loop);
++
++            Operand old = context.Load(storageKind, e0, e1);
++            Operand wraps = increment
++                ? context.ICompareGreaterOrEqualUnsigned(old, value)
++                : context.BitwiseOr(context.ICompareEqual(old, Const(0)), context.ICompareGreaterUnsigned(old, value));
++            Operand next = context.ConditionalSelect(wraps, increment ? Const(0) : value, context.IAdd(old, Const(increment ? 1 : -1)));
++            Operand seen = context.AtomicCompareAndSwap(storageKind, e0, e1, old, next);
++
++            context.BranchIfTrue(loop, context.ICompareNotEqual(seen, old));
++
++            return old;
++        }
++
+         private static void EmitLoad(
+             EmitterContext context,
+             StorageKind storageKind,
+@@ -536,6 +631,12 @@
+                 Operand carry = context.ICompareLessUnsigned(addrLow, offs);
+ 
+                 addrHigh = context.IAdd(addrHigh, context.ConditionalSelect(carry, Const(1), Const(0)));
++
++                if (offset < 0)
++                {
++                    // The upper word of a negative offset is all ones.
++                    addrHigh = context.IAdd(addrHigh, Const(-1));
++                }
+             }
+ 
+             return (addrLow, addrHigh);

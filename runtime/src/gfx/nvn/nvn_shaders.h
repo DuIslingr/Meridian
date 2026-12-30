@@ -174,6 +174,7 @@ struct ShaderReflection {
     uint32_t out_components = 0xffffffffu;   // fragment: the colour components it may store, 4 bits per Location (spirv_output_components)
     bool uses_support_buffer = false;
     bool flat_inputs = false;           // fragment: some input is not interpolated
+    std::vector<uint16_t> c0_words;     // the bytes of c[0] it reads a word at, sorted; 0xffff: at a place it works out
     bool limits_depth_refs = false;     // patched by limit_depth_refs (nvn_spirv_depth_ref.h)
 
     const DescriptorBinding* find(uint32_t set, uint32_t binding) const;
@@ -230,6 +231,10 @@ int pool_binding_of(const DescriptorBinding& b);    // its binding in kPoolSet; 
 extern bool g_limit_depth_refs;      // the driver keeps 24-bit depth as floats (set before any shader is read)
 bool move_pool_arrays(std::vector<uint32_t>& spirv, ShaderReflection& refl, std::string* error = nullptr);
 
+// Where c[0] keeps its buffer descriptors for a stage, 0x10 bytes each: address (2 words), size, 0.
+struct C0Table { int uniforms = 0, uniform_count = 0, storage = 0, storage_count = 0; };
+C0Table c0_table_of(ShaderStage stage, const ShaderControl& c);
+
 // ---- Ryujinx's support buffer ---------------------------------------------------------------------------------------
 // Set 0, binding 0 of every stage (std140), declared by every translated shader. Layout copied from Ryujinx
 // (Ryujinx.Graphics.Shader/SupportBuffer.cs; filling rules from Ryujinx.Graphics.Gpu/Memory/SupportBufferUpdater.cs),
@@ -273,6 +278,9 @@ struct ShaderInfo {
     // SPIR-V declares every c[k] as vec4[4096]; bind at least const_size rounded up to 16.
     std::vector<uint8_t> constants;
     uint32_t local_size[3] = {1, 1, 1};  // compute: from control +0x748 (equals the SPIR-V's LocalSize)
+    // It compares an address with, or asks for the length of, the storage buffers c[0] describes (a size word in ShaderReflection::c0_words):
+    // the buffer is picked at run time, and c[0] has to hold the real addresses and sizes. Other shaders get zeros there.
+    bool c0_storage_table = false;
     // Not computed by this port (the original fills them from nvn_spirv_patch.cpp, which is not ported). masks_known
     // stays false and the replay must compute them on use.
     bool masks_known = false;

@@ -1,14 +1,226 @@
 64-bit subtraction: IADD.CC then IADD.X with a negated operand. The hardware's rule, as Mesa's NAK checked it on a card (test_op_iadd2x) and xspe
 (sm53-int.lisp) has it: .X adds the complement plus the carry, and the carry of a - b is a >= b, also for b = 0.
 XMAD.X adds its third operand as well as the carry (uam: the encoding has all three; xspe computes the same).
+IADD.PO, IADD3.CC/.X, IMAD.PO/.X, LEA.CC/.X and the predicate of LEA. xspe has the sums; the complement of a negated upper word is
+IADD.X's rule, which NAK's tests on a card have for LEA.X and IADD3.X of the next generation as well. Forms left out are named in the log.
 --- a/Instructions/InstEmitIntegerArithmetic.cs
 +++ b/Instructions/InstEmitIntegerArithmetic.cs
-@@ -323,8 +323,19 @@
+@@ -17,7 +17,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcReg(context, op.SrcB);
+ 
+-            EmitIadd(context, srcA, srcB, op.Dest, op.AvgMode, op.X, op.WriteCC);
++            EmitIadd(context, srcA, srcB, op.Dest, op.AvgMode, op.X, op.WriteCC, op.Sat);
+         }
+ 
+         public static void IaddI(EmitterContext context)
+@@ -27,7 +27,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcImm(context, Imm20ToSInt(op.Imm20));
+ 
+-            EmitIadd(context, srcA, srcB, op.Dest, op.AvgMode, op.X, op.WriteCC);
++            EmitIadd(context, srcA, srcB, op.Dest, op.AvgMode, op.X, op.WriteCC, op.Sat);
+         }
+ 
+         public static void IaddC(EmitterContext context)
+@@ -37,7 +37,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
+ 
+-            EmitIadd(context, srcA, srcB, op.Dest, op.AvgMode, op.X, op.WriteCC);
++            EmitIadd(context, srcA, srcB, op.Dest, op.AvgMode, op.X, op.WriteCC, op.Sat);
+         }
+ 
+         public static void Iadd32i(EmitterContext context)
+@@ -47,7 +47,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcImm(context, op.Imm32);
+ 
+-            EmitIadd(context, srcA, srcB, op.Dest, op.AvgMode, op.X, op.WriteCC);
++            EmitIadd(context, srcA, srcB, op.Dest, op.AvgMode, op.X, op.WriteCC, op.Sat);
+         }
+ 
+         public static void Iadd3R(EmitterContext context)
+@@ -58,7 +58,7 @@
+             Operand srcB = GetSrcReg(context, op.SrcB);
+             Operand srcC = GetSrcReg(context, op.SrcC);
+ 
+-            EmitIadd3(context, op.Lrs, srcA, srcB, srcC, op.Apart, op.Bpart, op.Cpart, op.Dest, op.NegA, op.NegB, op.NegC);
++            EmitIadd3(context, op.Lrs, srcA, srcB, srcC, op.Apart, op.Bpart, op.Cpart, op.Dest, op.NegA, op.NegB, op.NegC, op.X, op.WriteCC);
+         }
+ 
+         public static void Iadd3I(EmitterContext context)
+@@ -69,7 +69,7 @@
+             Operand srcB = GetSrcImm(context, Imm20ToSInt(op.Imm20));
+             Operand srcC = GetSrcReg(context, op.SrcC);
+ 
+-            EmitIadd3(context, Lrs.None, srcA, srcB, srcC, HalfSelect.B32, HalfSelect.B32, HalfSelect.B32, op.Dest, op.NegA, op.NegB, op.NegC);
++            EmitIadd3(context, Lrs.None, srcA, srcB, srcC, HalfSelect.B32, HalfSelect.B32, HalfSelect.B32, op.Dest, op.NegA, op.NegB, op.NegC, op.X, op.WriteCC);
+         }
+ 
+         public static void Iadd3C(EmitterContext context)
+@@ -80,7 +80,7 @@
+             Operand srcB = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
+             Operand srcC = GetSrcReg(context, op.SrcC);
+ 
+-            EmitIadd3(context, Lrs.None, srcA, srcB, srcC, HalfSelect.B32, HalfSelect.B32, HalfSelect.B32, op.Dest, op.NegA, op.NegB, op.NegC);
++            EmitIadd3(context, Lrs.None, srcA, srcB, srcC, HalfSelect.B32, HalfSelect.B32, HalfSelect.B32, op.Dest, op.NegA, op.NegB, op.NegC, op.X, op.WriteCC);
+         }
+ 
+         public static void ImadR(EmitterContext context)
+@@ -91,7 +91,7 @@
+             Operand srcB = GetSrcReg(context, op.SrcB);
+             Operand srcC = GetSrcReg(context, op.SrcC);
+ 
+-            EmitImad(context, srcA, srcB, srcC, op.Dest, op.AvgMode, op.ASigned, op.BSigned, op.Hilo);
++            EmitImad(context, srcA, srcB, srcC, op.Dest, op.AvgMode, op.ASigned, op.BSigned, op.Hilo, op.X, op.WriteCC, op.Sat);
+         }
+ 
+         public static void ImadI(EmitterContext context)
+@@ -102,7 +102,7 @@
+             Operand srcB = GetSrcImm(context, Imm20ToSInt(op.Imm20));
+             Operand srcC = GetSrcReg(context, op.SrcC);
+ 
+-            EmitImad(context, srcA, srcB, srcC, op.Dest, op.AvgMode, op.ASigned, op.BSigned, op.Hilo);
++            EmitImad(context, srcA, srcB, srcC, op.Dest, op.AvgMode, op.ASigned, op.BSigned, op.Hilo, op.X, op.WriteCC, op.Sat);
+         }
+ 
+         public static void ImadC(EmitterContext context)
+@@ -113,7 +113,7 @@
+             Operand srcB = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
+             Operand srcC = GetSrcReg(context, op.SrcC);
+ 
+-            EmitImad(context, srcA, srcB, srcC, op.Dest, op.AvgMode, op.ASigned, op.BSigned, op.Hilo);
++            EmitImad(context, srcA, srcB, srcC, op.Dest, op.AvgMode, op.ASigned, op.BSigned, op.Hilo, op.X, op.WriteCC, op.Sat);
+         }
+ 
+         public static void ImadRc(EmitterContext context)
+@@ -124,7 +124,7 @@
+             Operand srcB = GetSrcReg(context, op.SrcC);
+             Operand srcC = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
+ 
+-            EmitImad(context, srcA, srcB, srcC, op.Dest, op.AvgMode, op.ASigned, op.BSigned, op.Hilo);
++            EmitImad(context, srcA, srcB, srcC, op.Dest, op.AvgMode, op.ASigned, op.BSigned, op.Hilo, op.X, op.WriteCC, op.Sat);
+         }
+ 
+         public static void Imad32i(EmitterContext context)
+@@ -135,7 +135,7 @@
+             Operand srcB = GetSrcImm(context, op.Imm32);
+             Operand srcC = GetSrcReg(context, op.Dest);
+ 
+-            EmitImad(context, srcA, srcB, srcC, op.Dest, op.AvgMode, op.ASigned, op.BSigned, op.Hilo);
++            EmitImad(context, srcA, srcB, srcC, op.Dest, op.AvgMode, op.ASigned, op.BSigned, op.Hilo, false, op.WriteCC, false);
+         }
+ 
+         public static void ImulR(EmitterContext context)
+@@ -145,7 +145,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcReg(context, op.SrcB);
+ 
+-            EmitImad(context, srcA, srcB, Const(0), op.Dest, AvgMode.NoNeg, op.ASigned, op.BSigned, op.Hilo);
++            EmitImad(context, srcA, srcB, Const(0), op.Dest, AvgMode.NoNeg, op.ASigned, op.BSigned, op.Hilo, false, op.WriteCC, false);
+         }
+ 
+         public static void ImulI(EmitterContext context)
+@@ -155,7 +155,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcImm(context, Imm20ToSInt(op.Imm20));
+ 
+-            EmitImad(context, srcA, srcB, Const(0), op.Dest, AvgMode.NoNeg, op.ASigned, op.BSigned, op.Hilo);
++            EmitImad(context, srcA, srcB, Const(0), op.Dest, AvgMode.NoNeg, op.ASigned, op.BSigned, op.Hilo, false, op.WriteCC, false);
+         }
+ 
+         public static void ImulC(EmitterContext context)
+@@ -165,7 +165,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
+ 
+-            EmitImad(context, srcA, srcB, Const(0), op.Dest, AvgMode.NoNeg, op.ASigned, op.BSigned, op.Hilo);
++            EmitImad(context, srcA, srcB, Const(0), op.Dest, AvgMode.NoNeg, op.ASigned, op.BSigned, op.Hilo, false, op.WriteCC, false);
+         }
+ 
+         public static void Imul32i(EmitterContext context)
+@@ -175,7 +175,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcImm(context, op.Imm32);
+ 
+-            EmitImad(context, srcA, srcB, Const(0), op.Dest, AvgMode.NoNeg, op.ASigned, op.BSigned, op.Hilo);
++            EmitImad(context, srcA, srcB, Const(0), op.Dest, AvgMode.NoNeg, op.ASigned, op.BSigned, op.Hilo, false, op.WriteCC, false);
+         }
+ 
+         public static void IscaddR(EmitterContext context)
+@@ -225,7 +225,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcReg(context, op.SrcB);
+ 
+-            EmitLea(context, srcA, srcB, op.Dest, op.NegA, op.ImmU5);
++            EmitLea(context, srcA, srcB, op.Dest, op.NegA, op.ImmU5, op.X, op.WriteCC, op.DestPred);
+         }
+ 
+         public static void LeaI(EmitterContext context)
+@@ -235,7 +235,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcImm(context, Imm20ToSInt(op.Imm20));
+ 
+-            EmitLea(context, srcA, srcB, op.Dest, op.NegA, op.ImmU5);
++            EmitLea(context, srcA, srcB, op.Dest, op.NegA, op.ImmU5, op.X, op.WriteCC, op.DestPred);
+         }
+ 
+         public static void LeaC(EmitterContext context)
+@@ -245,7 +245,7 @@
+             Operand srcA = GetSrcReg(context, op.SrcA);
+             Operand srcB = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
+ 
+-            EmitLea(context, srcA, srcB, op.Dest, op.NegA, op.ImmU5);
++            EmitLea(context, srcA, srcB, op.Dest, op.NegA, op.ImmU5, op.X, op.WriteCC, op.DestPred);
+         }
+ 
+         public static void LeaHiR(EmitterContext context)
+@@ -256,7 +256,7 @@
+             Operand srcB = GetSrcReg(context, op.SrcB);
+             Operand srcC = GetSrcReg(context, op.SrcC);
+ 
+-            EmitLeaHi(context, srcA, srcB, srcC, op.Dest, op.NegA, op.ImmU5);
++            EmitLeaHi(context, srcA, srcB, srcC, op.Dest, op.NegA, op.ImmU5, op.X, op.WriteCC, op.DestPred);
+         }
+ 
+         public static void LeaHiC(EmitterContext context)
+@@ -267,7 +267,7 @@
+             Operand srcB = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
+             Operand srcC = GetSrcReg(context, op.SrcC);
+ 
+-            EmitLeaHi(context, srcA, srcB, srcC, op.Dest, op.NegA, op.ImmU5);
++            EmitLeaHi(context, srcA, srcB, srcC, op.Dest, op.NegA, op.ImmU5, op.X, op.WriteCC, op.DestPred);
+         }
+ 
+         public static void XmadR(EmitterContext context)
+@@ -321,10 +321,39 @@
+             int rd,
+             AvgMode avgMode,
              bool extended,
-             bool writeCC)
+-            bool writeCC)
++            bool writeCC,
++            bool saturate)
          {
 -            srcA = context.INegate(srcA, avgMode == AvgMode.NegA);
 -            srcB = context.INegate(srcB, avgMode == AvgMode.NegB);
++            if (saturate)
++            {
++                LogForm(context, "SAT");
++            }
++
++            if (avgMode == AvgMode.PlusOne)
++            {
++                if (extended)
++                {
++                    LogForm(context, "PO.X");
++                }
++
++                // Both signs mean a + b + 1: a carry that is always there.
++                EmitSum(context, srcA, srcB, rd, Const(IrConsts.True), writeCC, false);
++                return;
++            }
++
 +            // The upper word of a 64-bit subtraction takes the complement of the negated operand plus the carry, not its negative.
 +            Operand negated = avgMode == AvgMode.NegA ? srcA : avgMode == AvgMode.NegB ? srcB : null;
 +
@@ -25,20 +237,318 @@ XMAD.X adds its third operand as well as the carry (uam: the encoding has all th
  
              Operand res = context.IAdd(srcA, srcB);
  
-@@ -335,6 +346,12 @@
+@@ -335,7 +364,11 @@
  
              SetIaddFlags(context, res, srcA, srcB, writeCC, extended);
  
+-            // TODO: SAT.
 +            if (writeCC && !extended && negated != null)
 +            {
 +                // Taking 0 away is adding 2^32: a carry the sum of the two words does not show.
 +                context.Copy(GetCF(), context.BitwiseOr(GetCF(), context.ICompareEqual(negated, Const(0))));
 +            }
-+
-             // TODO: SAT.
  
              context.Copy(GetDest(rd), res);
-@@ -643,7 +660,7 @@
+         }
+@@ -352,7 +385,9 @@
+             int rd,
+             bool negateA,
+             bool negateB,
+-            bool negateC)
++            bool negateC,
++            bool extended,
++            bool writeCC)
+         {
+             Operand Extend(Operand src, HalfSelect part)
+             {
+@@ -377,11 +412,46 @@
+                 return src;
+             }
+ 
+-            srcA = context.INegate(Extend(srcA, partA), negateA);
+-            srcB = context.INegate(Extend(srcB, partB), negateB);
+-            srcC = context.INegate(Extend(srcC, partC), negateC);
++            // A carry out of any of the sums counts; taking 0 away has one as well (EmitIadd). With .X a negated operand is its complement.
++            Operand carryOut = Const(IrConsts.False);
+ 
+-            Operand res = context.IAdd(srcA, srcB);
++            Operand Negate(Operand src, bool negate)
++            {
++                if (!negate)
++                {
++                    return src;
++                }
++
++                if (extended)
++                {
++                    return context.BitwiseNot(src);
++                }
++
++                if (writeCC)
++                {
++                    carryOut = context.BitwiseOr(carryOut, context.ICompareEqual(src, Const(0)));
++                }
++
++                return context.INegate(src);
++            }
++
++            Operand Add(Operand a, Operand b, bool countCarry = true)
++            {
++                Operand sum = context.IAdd(a, b);
++
++                if (writeCC && countCarry)
++                {
++                    carryOut = context.BitwiseOr(carryOut, context.ICompareLessUnsigned(sum, a));
++                }
++
++                return sum;
++            }
++
++            srcA = Negate(Extend(srcA, partA), negateA);
++            srcB = Negate(Extend(srcB, partB), negateB);
++            srcC = Negate(Extend(srcC, partC), negateC);
++
++            Operand res = Add(srcA, srcB, mode == Lrs.None);
+ 
+             if (mode != Lrs.None)
+             {
+@@ -391,7 +461,10 @@
+                 }
+                 else if (mode == Lrs.RightShift)
+                 {
+-                    res = context.ShiftRightU32(res, Const(16));
++                    // The carry of the sum is bit 16 of the result.
++                    Operand carry = context.ICompareLessUnsigned(res, srcA);
++
++                    res = context.BitwiseOr(context.ShiftRightU32(res, Const(16)), context.BitwiseAnd(carry, Const(0x10000)));
+                 }
+                 else
+                 {
+@@ -399,11 +472,20 @@
+                 }
+             }
+ 
+-            res = context.IAdd(res, srcC);
++            res = Add(res, srcC);
+ 
+-            context.Copy(GetDest(rd), res);
++            if (extended)
++            {
++                res = Add(res, context.BitwiseAnd(GetCF(), Const(1)));
++            }
++
++            if (writeCC)
++            {
++                context.Copy(GetCF(), carryOut);
++                SetZnFlags(context, res, setCC: true, extended: extended);
++            }
+ 
+-            // TODO: CC, X, corner cases.
++            context.Copy(GetDest(rd), res);
+         }
+ 
+         private static void EmitImad(
+@@ -415,8 +497,16 @@
+             AvgMode avgMode,
+             bool signedA,
+             bool signedB,
+-            bool high)
++            bool high,
++            bool extended,
++            bool writeCC,
++            bool saturate)
+         {
++            if (saturate || writeCC)
++            {
++                LogForm(context, saturate ? "SAT" : "CC");
++            }
++
+             srcB = context.INegate(srcB, avgMode == AvgMode.NegA);
+             srcC = context.INegate(srcC, avgMode == AvgMode.NegB);
+ 
+@@ -452,7 +542,15 @@
+                 res = context.IAdd(res, srcC);
+             }
+ 
+-            // TODO: CC, X, SAT, and more?
++            if (avgMode == AvgMode.PlusOne)
++            {
++                res = context.IAdd(res, Const(1));
++            }
++
++            if (extended)
++            {
++                res = context.IAdd(res, context.BitwiseAnd(GetCF(), Const(1)));
++            }
+ 
+             context.Copy(GetDest(rd), res);
+         }
+@@ -468,6 +566,14 @@
+         {
+             srcA = context.ShiftLeft(srcA, Const(shift));
+ 
++            if (avgMode == AvgMode.PlusOne)
++            {
++                EmitSum(context, srcA, srcB, rd, Const(IrConsts.True), writeCC, false);
++                return;
++            }
++
++            Operand negated = avgMode == AvgMode.NegA ? srcA : avgMode == AvgMode.NegB ? srcB : null;
++
+             srcA = context.INegate(srcA, avgMode == AvgMode.NegA);
+             srcB = context.INegate(srcB, avgMode == AvgMode.NegB);
+ 
+@@ -475,19 +581,109 @@
+ 
+             SetIaddFlags(context, res, srcA, srcB, writeCC, false);
+ 
++            if (writeCC && negated != null)
++            {
++                context.Copy(GetCF(), context.BitwiseOr(GetCF(), context.ICompareEqual(negated, Const(0))));
++            }
++
+             context.Copy(GetDest(rd), res);
+         }
+ 
+-        public static void EmitLea(EmitterContext context, Operand srcA, Operand srcB, int rd, bool negateA, int shift)
++        private static void LogForm(EmitterContext context, string form)
+         {
+-            srcA = context.ShiftLeft(srcA, Const(shift));
+-            srcA = context.INegate(srcA, negateA);
++            context.TranslatorContext.GpuAccessor.Log($"Shader instruction {context.CurrOp.Name}.{form} is not implemented.");
++        }
+ 
++        // a + b + carryIn, a condition or null, with the flags if asked for. Returns the carry out: a condition.
++        private static Operand EmitSum(
++            EmitterContext context,
++            Operand srcA,
++            Operand srcB,
++            int rd,
++            Operand carryIn,
++            bool writeCC,
++            bool extended)
++        {
+             Operand res = context.IAdd(srcA, srcB);
++            Operand carryOut = context.ICompareLessUnsigned(res, srcA);
++
++            if (carryIn != null)
++            {
++                res = context.IAdd(res, context.BitwiseAnd(carryIn, Const(1)));
++                carryOut = context.BitwiseOr(carryOut, context.BitwiseAnd(carryIn, context.ICompareEqual(res, Const(0))));
++            }
++
++            if (writeCC)
++            {
++                // V = (d ^ a) & ~(a ^ b) < 0
++                Operand sameSign = context.BitwiseNot(context.BitwiseExclusiveOr(srcA, srcB));
++
++                context.Copy(GetVF(), context.ICompareLess(context.BitwiseAnd(context.BitwiseExclusiveOr(res, srcA), sameSign), Const(0)));
++                context.Copy(GetCF(), carryOut);
++                SetZnFlags(context, res, setCC: true, extended: extended);
++            }
+ 
+             context.Copy(GetDest(rd), res);
+ 
+-            // TODO: CC, X.
++            return carryOut;
++        }
++
++        // The sum of LEA: .X adds the carry flag, and the predicate is the carry out. A second word of the shifted and negated operand is its
++        // complement (NAK's OpLeaX, checked there on a newer card; IADD.X has the same rule on this one).
++        private static void EmitLeaSum(
++            EmitterContext context,
++            Operand srcA,
++            Operand srcB,
++            int rd,
++            Operand negationCarry,
++            bool extended,
++            bool writeCC,
++            int destPred)
++        {
++            Operand carryOut = EmitSum(context, srcA, srcB, rd, extended ? GetCF() : null, writeCC, extended);
++
++            if (negationCarry != null && (writeCC || destPred != RegisterConsts.PredicateTrueIndex))
++            {
++                carryOut = context.BitwiseOr(carryOut, negationCarry);
++
++                if (writeCC)
++                {
++                    context.Copy(GetCF(), carryOut);
++                }
++            }
++
++            if (destPred != RegisterConsts.PredicateTrueIndex)
++            {
++                context.Copy(Register(destPred, RegisterType.Predicate), carryOut);
++            }
++        }
++
++        public static void EmitLea(
++            EmitterContext context,
++            Operand srcA,
++            Operand srcB,
++            int rd,
++            bool negateA,
++            int shift,
++            bool extended,
++            bool writeCC,
++            int destPred)
++        {
++            srcA = context.ShiftLeft(srcA, Const(shift));
++
++            Operand negationCarry = null;
++
++            if (negateA && extended)
++            {
++                srcA = context.BitwiseNot(srcA);
++            }
++            else if (negateA)
++            {
++                negationCarry = context.ICompareEqual(srcA, Const(0));
++                srcA = context.INegate(srcA);
++            }
++
++            EmitLeaSum(context, srcA, srcB, rd, negationCarry, extended, writeCC, destPred);
+         }
+ 
+         private static void EmitLeaHi(
+@@ -497,13 +693,20 @@
+             Operand srcC,
+             int rd,
+             bool negateA,
+-            int shift)
++            int shift,
++            bool extended,
++            bool writeCC,
++            int destPred)
+         {
+             Operand aLow = context.ShiftLeft(srcA, Const(shift));
+             Operand aHigh = shift == 0 ? Const(0) : context.ShiftRightU32(srcA, Const(32 - shift));
+             aHigh = context.BitwiseOr(aHigh, context.ShiftLeft(srcC, Const(shift)));
+ 
+-            if (negateA)
++            if (negateA && extended)
++            {
++                aHigh = context.BitwiseNot(aHigh);
++            }
++            else if (negateA)
+             {
+                 // Perform 64-bit negation by doing bitwise not of the value,
+                 // then adding 1 and carrying over from low to high.
+@@ -516,11 +719,7 @@
+                 aHigh = context.IAdd(aHigh, aLowCOut);
+             }
+ 
+-            Operand res = context.IAdd(aHigh, srcB);
+-
+-            context.Copy(GetDest(rd), res);
+-
+-            // TODO: CC, X.
++            EmitLeaSum(context, aHigh, srcB, rd, null, extended, writeCC, destPred);
+         }
+ 
+         public static void EmitXmad(
+@@ -643,7 +842,7 @@
              if (extended)
              {
                  // Add with carry.

@@ -46,7 +46,7 @@ namespace SpirvHarness
     {
         // Raise this when the same shader block comes out differently than before (a fix in the translator): installs whose
         // cache was made by another version convert their dump again.
-        const int TranslationVersion = 5;
+        const int TranslationVersion = 6;
 
         const uint ComputeMagic = 0x12345679;
         static readonly TimeSpan Timeout = TimeSpan.FromSeconds(60);
@@ -149,6 +149,7 @@ namespace SpirvHarness
             for (int attempt = 1; attempt <= (glsl || NoRetry ? 1 : 2); attempt++)
             {
                 StaticGpuAccessor gpu = new(code, constOff, constSize, stage, ctrl) { DrawParametersFromBuiltIns = !compute };
+                gpu.FindShapes(start + (compute ? 0 : 0x50));
                 TranslationFlags flags = (compute ? TranslationFlags.Compute : TranslationFlags.None) |
                                          (attempt == 2 || Debug ? TranslationFlags.DebugMode : TranslationFlags.None);
                 TranslationOptions options = new(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv, TargetApi.Vulkan, flags);
@@ -218,6 +219,7 @@ namespace SpirvHarness
                 StaticGpuAccessor gpu = new(code, constOff, constSize, stage, ctrl) { DrawParametersFromBuiltIns = true };
                 if (refl != null) foreach (var h in refl.BufferTextureHandles(nvnStage, ctrl)) gpu.BufferTextures.Add(h);
                 else foreach (var h in BufferFetchHandles(insts, compute)) gpu.BufferTextures.Add(h);
+                foreach (var (at, shape) in SampledShapes(insts)) gpu.Shapes.TryAdd(at, shape);
                 TranslationFlags flags = (compute ? TranslationFlags.Compute : TranslationFlags.None) |
                                          (attempt == 2 || Debug ? TranslationFlags.DebugMode : TranslationFlags.None);
                 TranslationOptions options = new(glsl ? TargetLanguage.Glsl : TargetLanguage.Spirv, TargetApi.Vulkan, flags);
@@ -385,6 +387,30 @@ namespace SpirvHarness
                 int bank = (int)imms[0].ImmBits, handle = (int)imms[1].ImmBits;
                 if (bank == 2) { yield return (-1, handle); yield return (2, handle); }
                 else yield return (bank, handle);
+            }
+        }
+
+        // The shapes in which a program samples its textures, by constant bank and handle: what a query of the size is about (TXQ does not say).
+        static IEnumerable<((int Slot, int Handle), SamplerType)> SampledShapes(IReadOnlyList<SassInst> insts)
+        {
+            foreach (SassInst i in insts)
+            {
+                if (i.Opcode is not ("TEX" or "TLD" or "TLD4" or "TXD" or "TMML")) continue;
+                string dim = i.Operands.FirstOrDefault(x => x.Kind == OperandKind.Other && x.Text is "1D" or "2D" or "3D" or "CUBE" or "ARRAY_1D" or "ARRAY_2D" or "ARRAY_CUBE")?.Text;
+                var imms = i.Operands.Where(x => x.Kind == OperandKind.Imm).ToList();
+                if (dim == null || imms.Count < 2 || i.Mods.Contains("B")) continue;
+                SamplerType shape = dim switch      // 1D textures are sampled as 2D ones
+                {
+                    "3D" => SamplerType.Texture3D,
+                    "CUBE" => SamplerType.TextureCube,
+                    "ARRAY_CUBE" => SamplerType.TextureCube | SamplerType.Array,
+                    "ARRAY_1D" or "ARRAY_2D" => SamplerType.Texture2D | SamplerType.Array,
+                    _ => SamplerType.Texture2D,
+                };
+                if (i.Mods.Contains("MS")) shape |= SamplerType.Multisample;
+                int bank = (int)imms[0].ImmBits, handle = (int)imms[1].ImmBits;
+                if (bank == 2) yield return ((-1, handle), shape);
+                yield return ((bank, handle), shape);
             }
         }
 

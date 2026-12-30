@@ -65,6 +65,42 @@ NXTEST(buffers_by_an_address_in_a_uniform_block) {
     CHECK_EQ(k.app.validation().errors, 0ull);
 }
 
+// The shader compares addresses with the descriptors in c[0] to find which of two buffers it was told to read.
+NXTEST(a_storage_buffer_picked_at_run_time) {
+    if (!synth("choose.comp")) { nxtest::skip("a shader cache of this machine is configured"); return; }
+    Compute k;
+    REQUIRE(k.init());
+    auto choose = k.app.make_program({synth("choose.comp")});
+    REQUIRE(choose != nullptr);
+    auto& api = k.app.api;
+    const App::Buf a = k.words(256, 1000), b = k.words(256, 5000), out = k.words(512), one = k.words(64, 1), zero = k.words(64, 0);
+    k.begin();
+    api.nvnCommandBufferBindProgram(k.c, choose.get(), NVN_SHADER_STAGE_COMPUTE_BIT);
+    const auto run = [&](const App::Buf& pick, uint64_t second, size_t size, uint64_t to) {
+        api.nvnCommandBufferBindUniformBuffer(k.c, NVN_SHADER_STAGE_COMPUTE, 0, pick.address, 256);
+        api.nvnCommandBufferBindStorageBuffer(k.c, NVN_SHADER_STAGE_COMPUTE, 0, a.address, 256);
+        api.nvnCommandBufferBindStorageBuffer(k.c, NVN_SHADER_STAGE_COMPUTE, 1, second, size);
+        api.nvnCommandBufferBindStorageBuffer(k.c, NVN_SHADER_STAGE_COMPUTE, 2, to, 128);
+        api.nvnCommandBufferDispatchCompute(k.c, 1, 1, 1);
+        api.nvnCommandBufferBarrier(k.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT);
+    };
+    run(zero, b.address, 512, out.address);
+    run(one, b.address, 512, out.address + 256);
+    run(one, b.address + 16, 32, out.address + 512);      // eight words: the shader finds nothing behind them
+    k.run();
+    CHECK_EQ(Compute::get(out, 0), 1000u);
+    CHECK_EQ(Compute::get(out, 15), 1015u);
+    CHECK_EQ(Compute::get(out, 16), 256u);
+    CHECK_EQ(Compute::get(out, 64), 5000u);
+    CHECK_EQ(Compute::get(out, 79), 5015u);
+    CHECK_EQ(Compute::get(out, 80), 512u);
+    CHECK_EQ(Compute::get(out, 128), 5004u);
+    CHECK_EQ(Compute::get(out, 135), 5011u);
+    CHECK_EQ(Compute::get(out, 136), 0u);
+    CHECK_EQ(Compute::get(out, 144), 32u);
+    CHECK_EQ(k.app.validation().errors, 0ull);
+}
+
 NXTEST(storage_buffers_between_the_steps) {
     if (!synth("add.comp")) { nxtest::skip("a shader cache of this machine is configured"); return; }
     Compute k;

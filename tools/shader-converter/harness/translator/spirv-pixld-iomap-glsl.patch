@@ -5,9 +5,18 @@ logged "Pixld is not implemented" and left the destination register unwritten, w
 Lowering: MY_INDEX reads gl_SampleID (BuiltIn SampleId; 0 when the pipeline is not multisampled), COVMASK the samples the primitive
 covers (gl_SampleMaskIn, uam), the other modes (COVERED, OFFSET, CENTROID_OFFSET) write 0 and log. Applied at build time by translator/Ryujinx.Graphics.Shader.csproj to a
 copy under the build folder; the checkout in third_party stays untouched. The Ryujinx code in the context lines is MIT.
+The sample mask as an output (see fragment-sample-mask.patch).
 --- a/CodeGen/Glsl/Instructions/IoMap.cs
 +++ b/CodeGen/Glsl/Instructions/IoMap.cs
-@@ -41,9 +41,12 @@
+@@ -28,6 +28,7 @@
+                 IoVariable.FragmentCoord => ("gl_FragCoord", AggregateType.Vector4 | AggregateType.FP32),
+                 IoVariable.FragmentOutputColor => GetFragmentOutputColorVariableName(definitions, location),
+                 IoVariable.FragmentOutputDepth => ("gl_FragDepth", AggregateType.FP32),
++                IoVariable.FragmentOutputSampleMask => ("gl_SampleMask", AggregateType.Array | AggregateType.S32),
+                 IoVariable.FrontColorDiffuse => ("gl_FrontColor", AggregateType.Vector4 | AggregateType.FP32), // Deprecated.
+                 IoVariable.FrontColorSpecular => ("gl_FrontSecondaryColor", AggregateType.Vector4 | AggregateType.FP32), // Deprecated.
+                 IoVariable.FrontFacing => ("gl_FrontFacing", AggregateType.Bool),
+@@ -41,9 +42,12 @@
                  IoVariable.PointSize => ("gl_PointSize", AggregateType.FP32),
                  IoVariable.Position => ("gl_Position", AggregateType.Vector4 | AggregateType.FP32),
                  IoVariable.PrimitiveId => GetPrimitiveIdVariableName(definitions.Stage, isOutput),

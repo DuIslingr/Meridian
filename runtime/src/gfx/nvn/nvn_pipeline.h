@@ -258,6 +258,7 @@ bool xfb_geometry(const ShaderInfo* gs);
 // Persistent buffers every draw may bind: the driver constants (c[0]) image and a shader's constant data (c[1]).
 VkBuffer constant_data_buffer(const ShaderInfo* s, VkDeviceSize* range);
 VkBuffer driver_constants_buffer(VkDeviceSize* range);
+float driver_max_point_size();       // c[0]+0x610, the largest point size a vertex shader may ask for
 
 // ---- texture and sampler pools as descriptor arrays (kPoolSet, nvn_shaders.h) -------------------------------------------------------
 // One set layout for every program that samples through the pools: kPoolSamplers (4096 samplers), kPoolTex2D and kPoolTexCube (65536

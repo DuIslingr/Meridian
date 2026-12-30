@@ -89,6 +89,12 @@ namespace SpirvHarness
             if (!Program.IsNvn2(ctrl) && ctrl != null && ctrl.Length >= 0x758) _sharedSize = BitConverter.ToInt32(ctrl, 0x754);
         }
 
+        /// Switch 1: the shapes, from the program's instructions (`start`: the first scheduling word).
+        public void FindShapes(int start)
+        {
+            foreach ((int handle, SamplerType shape) in MaxwellTextureShapes.Find(_code.AsSpan(start, (_code.Length - start) & ~7))) Shapes[(-1, handle)] = shape;
+        }
+
         /// CUDA kernels: the work group, static shared memory and stack frame come from the kernel descriptor, not a control section.
         public void SetCompute(int x, int y, int z, int sharedBytes, int frameBytes)
         {
@@ -127,6 +133,8 @@ namespace SpirvHarness
 
         public void Log(string message)
         {
+            // About the format this class makes up (QueryTextureFormat), not one the game has.
+            if (message.StartsWith("Unsupported format for texture")) return;
             lock (Messages) Messages.Add(message);
         }
 
@@ -184,12 +192,16 @@ namespace SpirvHarness
         public SamplerType QuerySamplerType(int handle, int cbufSlot = -1)
         {
             DrawTimeQueries.Add("samplerType");
-            return BufferTextures.Contains((cbufSlot, handle)) ? SamplerType.TextureBuffer : SamplerType.Texture2D;
+            return BufferTextures.Contains((cbufSlot, handle)) ? SamplerType.TextureBuffer
+                : Shapes.TryGetValue((cbufSlot, handle), out SamplerType shape) ? shape : SamplerType.Texture2D;
         }
 
         // Texture handles (constant bank slot as the translator passes it, handle word) that the GLSLC reflection declares as buffer
         // samplers (samplerBuffer / isamplerBuffer / usamplerBuffer): their 1D fetches become texelFetch on a texel buffer.
         public readonly HashSet<(int Slot, int Handle)> BufferTextures = new();
+
+        // The shapes in which the program itself samples its textures (slot and handle as above).
+        public readonly Dictionary<(int Slot, int Handle), SamplerType> Shapes = new();
 
         public bool QueryTextureCoordNormalized(int handle, int cbufSlot = -1)
         {
@@ -202,6 +214,9 @@ namespace SpirvHarness
             DrawTimeQueries.Add("textureFormat");
             return TextureFormat.R8G8B8A8Unorm;
         }
+
+        // The runtime binds a storage buffer at its exact address (a buffer picked at run time: its offset is the address less the base).
+        public int QueryHostStorageBufferOffsetAlignment() => 1;
 
         public bool QueryHasUnalignedStorageBuffer()
         {

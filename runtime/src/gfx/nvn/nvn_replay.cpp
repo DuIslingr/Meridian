@@ -3887,6 +3887,20 @@ void storage_copies_back() {
     g_storage_copies.clear();
 }
 
+// The descriptors of the buffers bound to a stage, as the console keeps them in c[0] (ShaderInfo::c0_storage_table). `c0`: `size` bytes.
+void fill_c0_table(uint8_t* c0, size_t size, const ShaderInfo& s, int nvn_stage) {
+    const C0Table t = c0_table_of(s.stage, s.control);
+    const auto fill = [&](int base, int n, const GState::Bind* binds) {
+        for (int i = 0; i < n && size_t(base) + 0x10 * (size_t(i) + 1) <= size; ++i) {
+            const uint32_t d[4] = {static_cast<uint32_t>(binds[i].addr), static_cast<uint32_t>(binds[i].addr >> 32),
+                                   static_cast<uint32_t>(std::min<uint64_t>(binds[i].size, 0xffffffffu)), 0};
+            if (binds[i].addr) std::memcpy(c0 + base + 0x10 * i, d, sizeof d);
+        }
+    };
+    fill(t.uniforms, t.uniform_count, &S.ubo[nvn_stage][0]);
+    fill(t.storage, t.storage_count, &S.ssbo[nvn_stage][0]);
+}
+
 VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push0 = nullptr) {
     const std::vector<uint32_t>& sidx = pl.set_binding_idx[set];
     const size_t nb = sidx.size();
@@ -3949,6 +3963,16 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     VkDeviceSize range = 0;
                     VkBuffer buf = driver_constants_buffer(&range);
                     if (buf) bi = {buf, 0, range};
+                    if (d.shader->c0_storage_table) {
+                        constexpr VkDeviceSize kBytes = 0x700;       // the largest point size at 0x610 is the last word NVN keeps
+                        if (UploadAlloc u = F->upload(kBytes, std::max<VkDeviceSize>(device().properties().limits.minUniformBufferOffsetAlignment, 256))) {
+                            std::memset(u.ptr, 0, kBytes);
+                            const float max_point = driver_max_point_size();
+                            std::memcpy(u.ptr + 0x610, &max_point, 4);
+                            fill_c0_table(u.ptr, kBytes, *d.shader, d.nvn_stage);
+                            bi = {u.buffer, u.offset, kBytes};
+                        }
+                    }
                     break;
                 }
                 case NvnSource::PushConstants: {                     // graphics push constant slot n (Op::PushConstants)
@@ -8016,8 +8040,8 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     g_storage_copies.clear();
     g_ssbo_stored.clear();
     // NVN2 compute c[0]: the work-group counts at 0x4 (x, y, z; the linearised group index of ee541a5d reads x and y there), the push
-    // constant words from 0x10 (control +0xa9), then the resource table, whose descriptor words stay 0: storage buffers are bound at their
-    // exact address, so the translated code's base - (c[0] word & ~alignment) offset must see 0 there.
+    // constant words from 0x10 (control +0xa9), then the resource table, whose descriptor words stay 0 but for a shader that picks its buffer
+    // at run time (c0_storage_table): buffers are bound at their exact address.
     g_cs_c0 = UploadAlloc();
     // A Switch 1 shader finds the counts at 0x200 and nothing else there.
     if (std::any_of(cs->refl.bindings.begin(), cs->refl.bindings.end(),
@@ -8029,6 +8053,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
             std::memset(g_cs_c0.ptr, 0, static_cast<size_t>(n));
             const uint32_t groups[3] = {x, y, z};
             std::memcpy(g_cs_c0.ptr + (nvn2 ? 4 : 0x200), groups, sizeof groups);
+            if (cs->c0_storage_table) fill_c0_table(g_cs_c0.ptr, static_cast<size_t>(n), *cs, kCompute);
             if (nvn2) std::memcpy(g_cs_c0.ptr + 0x10, S.push_cmp, std::min<size_t>(4u * cs->control.c0_push_words, sizeof S.push_cmp));
             if (indirect) {                  // the card copies them from where the dispatch reads them
                 const VkBufferCopy counts = {ind.offset, g_cs_c0.offset + (nvn2 ? 4 : 0x200), sizeof groups};

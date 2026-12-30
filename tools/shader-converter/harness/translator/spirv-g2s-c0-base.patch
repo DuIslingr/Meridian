@@ -2,9 +2,72 @@ Ryujinx shader translator: when a global address is the sum of two constant-buff
 second one, so "c[1][0x20] + c[0][0x40]" (an offset from the shader's constant data plus the storage descriptor) became a
 storage buffer bound from c[1]. A c[0] (driver reserved) addend is now preferred over one from another bank. The Ryujinx
 code in the context lines is MIT.
---- a/Translation/Optimizations/GlobalToStorage.cs	2026-10-29 05:10:51.674910200 -0500
-+++ b/Translation/Optimizations/GlobalToStorage.cs	2026-10-29 05:10:51.776837200 -0500
-@@ -1046,6 +1046,14 @@
+A base picked at run time with the offset added after the choice: the buffers are looked for behind the sum too.
+--- a/Translation/Optimizations/GlobalToStorage.cs
++++ b/Translation/Optimizations/GlobalToStorage.cs
+@@ -651,6 +651,11 @@
+                 }
+             }
+ 
++            if (targetCbs.Count == 0)
++            {
++                FindDescriptorsBehindSums(block, operation.GetSource(0), targetCbs);
++            }
++
+             targetCbs.Sort();
+ 
+             if (targetCbs.Count == 0)
+@@ -813,6 +818,49 @@
+             return nameBuilder.ToString();
+         }
+ 
++        // The base was picked first and an offset added after it: every buffer descriptor of the driver's constant buffer that the sum may
++        // hold. The access compares its address with each, so one too many does no harm.
++        private static void FindDescriptorsBehindSums(BasicBlock block, Operand address, List<uint> targetCbs)
++        {
++            Queue<(BasicBlock, Operand)> pending = new();
++            HashSet<INode> visited = [];
++
++            pending.Enqueue((block, address));
++
++            while (pending.TryDequeue(out (BasicBlock Block, Operand Value) next))
++            {
++                Operand value = Utils.FindLastOperation(next.Value, next.Block);
++
++                if (value.Type == OperandType.ConstantBuffer)
++                {
++                    if (value.GetCbufSlot() == DriverReservedCb && (value.GetCbufOffset() & 1) == 0)
++                    {
++                        uint targetCb = PackCbSlotAndOffset(value.GetCbufSlot(), value.GetCbufOffset());
++
++                        if (!targetCbs.Contains(targetCb))
++                        {
++                            targetCbs.Add(targetCb);
++                        }
++                    }
++                }
++                else if (value.AsgOp is PhiNode phi)
++                {
++                    if (visited.Add(phi))
++                    {
++                        for (int index = 0; index < phi.SourcesCount; index++)
++                        {
++                            pending.Enqueue((phi.GetBlock(index), phi.GetSource(index)));
++                        }
++                    }
++                }
++                else if (value.AsgOp is Operation { Inst: Instruction.Add } sum && visited.Add(sum))
++                {
++                    pending.Enqueue((next.Block, sum.GetSource(0)));
++                    pending.Enqueue((next.Block, sum.GetSource(1)));
++                }
++            }
++        }
++
+         private static bool TryGenerateStorageOp(
+             ResourceManager resourceManager,
+             TargetLanguage targetLanguage,
+@@ -1046,6 +1094,14 @@
              // because constant buffer are always encoded as the second operand,
              // so the second operand will always be the one from the last instruction.
  

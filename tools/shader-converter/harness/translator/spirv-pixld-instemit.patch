@@ -5,9 +5,10 @@ logged "Pixld is not implemented" and left the destination register unwritten, w
 Lowering: MY_INDEX reads gl_SampleID (BuiltIn SampleId; 0 when the pipeline is not multisampled), COVMASK the samples the primitive
 covers (gl_SampleMaskIn, uam), the other modes (COVERED, OFFSET, CENTROID_OFFSET) write 0 and log. Applied at build time by translator/Ryujinx.Graphics.Shader.csproj to a
 copy under the build folder; the checkout in third_party stays untouched. The Ryujinx code in the context lines is MIT.
+ATOM.CAS and ATOMS.CAS are in InstEmitMemory.cs (maxwell-red-offset.patch). CS2R writes its register.
 --- a/Instructions/InstEmit.cs
 +++ b/Instructions/InstEmit.cs
-@@ -1,5 +1,7 @@
+@@ -1,24 +1,12 @@
  using Ryujinx.Graphics.Shader.Decoders;
 +using Ryujinx.Graphics.Shader.IntermediateRepresentation;
  using Ryujinx.Graphics.Shader.Translation;
@@ -15,14 +16,46 @@ copy under the build folder; the checkout in third_party stays untouched. The Ry
  
  namespace Ryujinx.Graphics.Shader.Instructions
  {
-@@ -196,9 +198,30 @@
+     static partial class InstEmit
+     {
+-        public static void AtomCas(EmitterContext context)
+-        {
+-            context.GetOp<InstAtomCas>();
+-
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction AtomCas is not implemented.");
+-        }
+-
+-        public static void AtomsCas(EmitterContext context)
+-        {
+-            context.GetOp<InstAtomsCas>();
+-
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction AtomsCas is not implemented.");
+-        }
+-
+         public static void B2r(EmitterContext context)
+         {
+             context.GetOp<InstB2r>();
+@@ -56,9 +44,11 @@
+ 
+         public static void Cs2r(EmitterContext context)
+         {
+-            context.GetOp<InstCs2r>();
++            InstCs2r op = context.GetOp<InstCs2r>();
+ 
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction Cs2r is not implemented.");
++            // The clocks: the register must hold something.
++            context.TranslatorContext.GpuAccessor.Log($"Shader instruction Cs2r reads {op.SReg} as 0: not implemented.");
++            context.Copy(Register(op.Dest, RegisterType.Gpr), Const(0));
+         }
+ 
+         public static void FchkR(EmitterContext context)
+@@ -196,9 +186,30 @@
  
          public static void Pixld(EmitterContext context)
          {
 -            context.GetOp<InstPixld>();
 +            InstPixld op = context.GetOp<InstPixld>();
- 
--            context.TranslatorContext.GpuAccessor.Log("Shader instruction Pixld is not implemented.");
++
 +            Operand value;
 +
 +            if (op.PixMode == PixMode.MyIndex && context.TranslatorContext.Definitions.Stage == ShaderStage.Fragment)
@@ -43,7 +76,8 @@ copy under the build folder; the checkout in third_party stays untouched. The Ry
 +
 +                value = Const(0);
 +            }
-+
+ 
+-            context.TranslatorContext.GpuAccessor.Log("Shader instruction Pixld is not implemented.");
 +            context.Copy(InstEmitHelper.GetDest(op.Dest), value);
          }
  
