@@ -10,6 +10,7 @@
 // the fiber function (the game passes it to InitializeFiber), so guest pushes and calls behave as they would on the console.
 // Registers per fiber after Duck912/kar-ns2-recomp dbfed221c (GPL-3.0; Kirby Air Riders resumes its job fibers on any worker).
 #include "nxrt/abi.h"
+#include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
@@ -210,6 +211,7 @@ HostFiber* current_or_convert(Ctx* c) {
 VOID CALLBACK fiber_entry(void* param) {
     auto* f = static_cast<HostFiber*>(param);
     arrived(f);
+    crash_guard_stack();
     Ctx* c = f->ctx;
     NXLOG_I("fiber", "fiber 0x%llx starts (entry 0x%llx, arg 0x%llx, sp 0x%llx)", (unsigned long long)f->guest,
             (unsigned long long)f->fn, (unsigned long long)f->arg, (unsigned long long)f->stack_top);

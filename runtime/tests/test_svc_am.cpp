@@ -19,6 +19,7 @@
 #include "nxrt/kernel.h"
 #include "nxrt/services_api.h"
 #include "svc_test_util.h"
+#include "../src/services/services_internal.h"
 
 NXTEST_GROUP(svc_am)
 
@@ -104,6 +105,9 @@ NXTEST(am_common_state_getters) {
     // Boot mode is Normal (0); the cpu boost request is accepted.
     CHECK_EQ(common.call(8).get<uint8_t>(0), 0u);
     CHECK_EQ(common.call(66, nxsvc::Args().u32(1)).result, 0u);
+    CHECK_EQ(services::apm_cpu_boost_mode(), 1u);
+    CHECK_EQ(common.call(67).result, 0u);
+    CHECK_EQ(services::apm_cpu_boost_mode(), 0u);
 }
 
 NXTEST(am_message_queue_sequence) {
@@ -480,6 +484,45 @@ NXTEST(am_swkbd_text_check_utf8) {
     CHECK_EQ(acc.call(11, nxsvc::Args().i64(0).buf_b(buf, sizeof buf)).result, 0u);
     const uint8_t want[12] = {0, 0, 0, 0, 'J', 'o', 's', 'h', 0, 0, 0, 0};   // SwkbdResult Ok, then UTF-8
     CHECK(std::memcmp(buf, want, sizeof want) == 0);
+    clear_config();
+}
+
+// The same library version with the shorter config: the result is UTF-8, the text to check is UTF-16.
+NXTEST(am_swkbd_text_check_of_the_short_config) {
+    nxsvc::Env env;
+    config_set("applet", "swkbd_text", "Jo");
+    nxsvc::Session proxy = open_proxy();
+    REQUIRE(proxy.valid());
+    nxsvc::Session creator = proxy.sub(proxy.call(11));
+    nxsvc::Session kb = creator.sub(creator.call(0, nxsvc::Args().u32(0x11).u32(0)));
+    REQUIRE(kb.valid());
+    std::vector<uint8_t> common(0x20, 0), cfg(0x4C8, 0);
+    const uint32_t version = 0x140010, max_len = 12;
+    std::memcpy(common.data() + 8, &version, 4);
+    std::memcpy(cfg.data() + 0x3AC, &max_len, 4);
+    cfg[0x3BD] = 1;                                   // use_utf8
+    cfg[0x3D0] = 1;                                   // use_text_check
+    CHECK_EQ(kb.call(100, nxsvc::Args().hmove(make_storage(creator, common))).result, 0u);
+    CHECK_EQ(kb.call(100, nxsvc::Args().hmove(make_storage(creator, cfg))).result, 0u);
+    CHECK_EQ(kb.call(10).result, 0u);
+    nxsvc::Reply check = kb.call(104);
+    REQUIRE(check.ok());
+    nxsvc::Session cs = kb.sub(check);
+    nxsvc::Session acc = cs.sub(cs.call(0));
+    uint8_t buf[14] = {0xEE};
+    CHECK_EQ(acc.call(11, nxsvc::Args().i64(0).buf_b(buf, sizeof buf)).result, 0u);
+    const uint8_t want[14] = {6, 0, 0, 0, 0, 0, 0, 0, 'J', 0, 'o', 0, 0, 0};
+    CHECK(std::memcmp(buf, want, sizeof want) == 0);
+    std::vector<uint8_t> verdict(0x7D8, 0);
+    CHECK_EQ(kb.call(103, nxsvc::Args().hmove(make_storage(creator, verdict))).result, 0u);
+    nxsvc::Reply out = kb.call(101);
+    REQUIRE(out.ok());
+    nxsvc::Session os = kb.sub(out);
+    nxsvc::Session res = os.sub(os.call(0));
+    uint8_t text[8] = {0xEE};
+    CHECK_EQ(res.call(11, nxsvc::Args().i64(0).buf_b(text, sizeof text)).result, 0u);
+    const uint8_t done[8] = {0, 0, 0, 0, 'J', 'o', 0, 0};
+    CHECK(std::memcmp(text, done, sizeof done) == 0);
     clear_config();
 }
 

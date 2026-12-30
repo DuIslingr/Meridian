@@ -90,6 +90,7 @@ Rules:
 | `svc` | `unknown_log_limit` | `100` | `NXRT_SVC_UNKNOWN_LOG_LIMIT` | `src/kernel/svc.cpp` | Each unknown SVC number is logged for its first N calls, then every 1000th call. Read on the first unknown SVC. |
 | `process` | `entropy_seed` | (random) | `NXRT_PROCESS_ENTROPY_SEED` | `src/kernel/svc_info.cpp` | Seed for GetInfo RandomEntropy, subtypes 0 to 3. Unset: drawn once per process; set it for a run that has to repeat. |
 | `process` | `system_resource_size` | `0` | `NXRT_PROCESS_SYSTEM_RESOURCE_SIZE` | `src/kernel/svc_info.cpp` | Value returned by GetInfo SystemResourceSize. |
+| `process` | `remote_memory_size` | `0` | `NXRT_PROCESS_REMOTE_MEMORY_SIZE` | `src/kernel/svc_info.cpp` | Switch 2: bytes of remote memory (GetInfo type 31), which the program may map beside its own memory. For a game that needs it; 512 MiB is known to be enough for one. |
 | `process` | `program_id` | `0` | `NXRT_PROCESS_PROGRAM_ID` | `src/kernel/svc_info.cpp` | Value returned by GetInfo ProgramId. |
 | `process` | `pid` | `0x51` | `NXRT_PROCESS_PID` | `src/kernel/svc_info.cpp` | Process id returned by GetProcessId. The InitialProcessIdRange query uses the built-in `0x51` and ignores this key. |
 | `threads` | `host_stack_mb` | `64` | `NXRT_THREADS_HOST_STACK_MB` | `src/kernel/thread.cpp` | Host stack reservation per guest thread, in MiB. Values below 1: 64. |
@@ -530,6 +531,7 @@ unknown_log_limit = 100
 pid = 0x51
 ; entropy_seed = 0x1234567890ABCDEF
 system_resource_size = 0
+remote_memory_size = 0
 program_id = 0
 
 [threads]

@@ -860,7 +860,7 @@ uint64_t physical_limit() {
     // resource size only switches VAMM on (nxnative's XC2 NS2 profile: sys_resource 0x6000000 = the 96 MB the NPDM declares,
     // app_pool 0x240000000 = 9 GiB, mem_map_limit on = "the map stops at the pool"). Bounding by the system resource made a
     // 1.6 GB mapping fail and the game abort in ThreadManagerImplByHorizon::GetThreadAvailableCoreMask (HANDOVER 90).
-    return svc_total_memory();
+    return svc_total_memory() + svc_remote_memory();
 }
 bool granule_free(uint64_t g) {   // nothing of the host's (or another window's) in the granule
     MEMORY_BASIC_INFORMATION mi{};

@@ -1201,6 +1201,18 @@ std::shared_ptr<ipc::Service> make_resolver() {
             rsp.push(static_cast<uint32_t>(0));
             return 0;
         });
+        // GetNameInfoRequest and its form with options: no name, in the words of their neighbours 6 and 12
+        cmd(s, "sfdnsres", 7, "GetNameInfoRequest", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+            rsp.push(static_cast<uint32_t>(0));
+            rsp.push(static_cast<int32_t>(kEaiNoName));
+            return 0;
+        });
+        cmd(s, "sfdnsres", 13, "GetNameInfoRequestWithOptions", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+            rsp.push(static_cast<int32_t>(kEaiNoName));
+            rsp.push(static_cast<uint32_t>(0));
+            rsp.push(static_cast<uint32_t>(0));
+            return 0;
+        });
         // ResolverSetOptionRequest: (i32 ret, u32 bsd_errno), accepted
         cmd(s, "sfdnsres", 14, "ResolverSetOptionRequest", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
             rsp.push(static_cast<int32_t>(0));

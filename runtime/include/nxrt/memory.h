@@ -14,8 +14,9 @@ namespace nxrt::mem {
 
 // ---- address-space layout (documented constants; every value is above what a Windows process with HIGHENTROPYVA off uses) ----
 constexpr uint64_t kMainBase = 0x7100000000ull;     // main module image (the game): its lifted address, identity mapped
-constexpr uint64_t kRemoteBase = 0x7200000000ull;   // Switch 2 remote region (svcGetInfo 29/30): reserved address space
-constexpr uint64_t kRemoteSize = 0x100000000ull;   // 4 GiB
+// Switch 2 remote region (svcGetInfo 29/30): address space the SDK hands out itself. One game takes about 7.5 GiB of it (Eden fd4e5a855c).
+constexpr uint64_t kRemoteBase = 0x6100000000ull;
+constexpr uint64_t kRemoteSize = 0x1000000000ull;   // 64 GiB, up to the main module
 constexpr uint64_t kNroBase = 0x7300000000ull;      // modules the game loads while it runs (ro.h): recomp/nxrecomp/nro.py gives each its place
 constexpr uint64_t kNroSize = 0x100000000ull;      // 4 GiB
 constexpr uint64_t kHleBase = 0x7400000000ull;      // placeholder addresses for host functions (never mapped): see dispatch.h

@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -34,6 +35,12 @@ std::atomic<uint32_t> g_mouse_buttons{0};
 std::atomic<int> g_mouse_x{0}, g_mouse_y{0};   // relative to the window
 SDL_Window* g_window = nullptr;
 char g_title[192] = {};   // the last title set on the window (window_title()); the overlay's title note reads it back
+// The window's thread, and the title another thread asked for (the overlay runs on the render thread). SDL sets a title on the thread it is
+// called on; on Windows that waits for the window's thread, which may be waiting for the render thread.
+std::thread::id g_window_thread;
+std::mutex g_title_mu;    // g_title and g_title_next
+std::string g_title_next;
+std::atomic<bool> g_title_waits{false};
 
 struct OpenPad {
     SDL_JoystickID id;
@@ -552,7 +559,12 @@ bool create_window(const WindowDesc& desc) {
         NXLOG_E(kTag, "SDL_CreateWindow failed: %s", SDL_GetError());
         return false;
     }
-    std::snprintf(g_title, sizeof g_title, "%s", desc.title ? desc.title : "nxrt");
+    g_window_thread = std::this_thread::get_id();
+    {
+        std::lock_guard<std::mutex> lk(g_title_mu);
+        std::snprintf(g_title, sizeof g_title, "%s", desc.title ? desc.title : "nxrt");
+        g_title_waits = false;
+    }
     int pw = 0, ph = 0;
     current_pixel_size(&pw, &ph);
     NXLOG_I(kTag, "window %dx%d, pixels %dx%d, density %.2f%s", desc.width, desc.height, pw, ph,
@@ -582,11 +594,20 @@ void* native_hwnd() {
 
 void set_window_title(const char* title) {
     if (!g_window || !title) return;
-    SDL_SetWindowTitle(g_window, title);
-    std::snprintf(g_title, sizeof g_title, "%s", title);
+    const bool here = std::this_thread::get_id() == g_window_thread;
+    {
+        std::lock_guard<std::mutex> lk(g_title_mu);
+        std::snprintf(g_title, sizeof g_title, "%s", title);
+        if (!here) g_title_next = title;
+        g_title_waits = !here;
+    }
+    if (here) SDL_SetWindowTitle(g_window, title);
 }
 
-const char* window_title() { return g_title; }
+std::string window_title() {
+    std::lock_guard<std::mutex> lk(g_title_mu);
+    return g_title;
+}
 
 void pixel_size(int* w, int* h) { current_pixel_size(w, h); }
 
@@ -861,6 +882,15 @@ bool relative_mouse_is_raw() {
 
 int pump_events(bool wait, int timeout_ms) {
     if (!g_inited) return 0;
+    if (g_title_waits.load(std::memory_order_acquire) && g_window && std::this_thread::get_id() == g_window_thread) {
+        std::string title;
+        {
+            std::lock_guard<std::mutex> lk(g_title_mu);
+            title.swap(g_title_next);
+            g_title_waits = false;
+        }
+        SDL_SetWindowTitle(g_window, title.c_str());
+    }
     SDL_Event ev;
     int handled = 0;
     bool have = false;

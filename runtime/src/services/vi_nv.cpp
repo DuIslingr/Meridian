@@ -387,7 +387,7 @@ uint32_t binder_call(int32_t binder, uint32_t code, const ipc::Buffer& parcel, c
             if (!l->connected) status = kBqNoInit;
             l->connected = false;
             break;
-        case 17:   // GetBufferHistory: status, then a count of 0
+        case 17:   // GetBufferHistory: status, a count of 0, and the status again (one reader takes the first word, another the last)
             history = true;
             break;
         default:
@@ -398,6 +398,7 @@ uint32_t binder_call(int32_t binder, uint32_t code, const ipc::Buffer& parcel, c
     if (history) {
         out.u32(status);
         out.u32(0);
+        out.u32(status);
     } else {
         out.u32(status);
     }
@@ -626,9 +627,21 @@ void setup_app_display(ipc::Service& s) {
     });
     s.add_cmd(2460, "GetIndirectLayerImageRequiredMemoryInfo", [](ipc::Request& r, ipc::Response& rsp) -> uint32_t {
         const int64_t w = r.arg<int64_t>(0), h = r.arg<int64_t>(8);
+        if (w <= 0 || h <= 0 || w > 0x4000 || h > 0x4000) return kViOperationFailed;
         const int64_t block = 0x20000;
         rsp.push<int64_t>((w * h * 4 + block - 1) / block * block);
         rsp.push<int64_t>(0x1000);
+        return 0;
+    });
+    // An applet's picture for a game that draws it itself (width, height, handle of the picture, applet resource user id): nothing to see
+    // yet, so all of it is transparent, and the game's own screen shows.
+    s.add_cmd(2450, "GetIndirectLayerImageMap", [](ipc::Request& r, ipc::Response& rsp) -> uint32_t {
+        const int64_t w = r.arg<int64_t>(0), h = r.arg<int64_t>(8);
+        if (w <= 0 || h <= 0 || w > 0x4000 || h > 0x4000) return kViOperationFailed;
+        const ipc::Buffer out = r.out_buf(0);
+        if (out.addr) std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(out.addr)), 0, static_cast<size_t>(out.size));
+        rsp.push<int64_t>(static_cast<int64_t>(out.size));
+        rsp.push<int64_t>(w * 4);
         return 0;
     });
     s.add_cmd(5202, "GetDisplayVsyncEvent", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {

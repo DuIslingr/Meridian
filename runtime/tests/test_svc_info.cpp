@@ -64,6 +64,22 @@ NXTEST(info_core_and_priority_masks) {
     CHECK_EQ(r.x1, 0x0FFFFFFFF0000000ull);
 }
 
+// The Switch 2 remote region: 64 GiB below the main module, clear of the alias region, and open to maps.
+NXTEST(info_remote_region) {
+    Result r = call(kSvcGetInfo, 29);
+    CHECK_EQ(r.rc, 0u);
+    CHECK_EQ(r.x1, nxrt::mem::kRemoteBase);
+    const uint64_t base = r.x1;
+    r = call(kSvcGetInfo, 30);
+    CHECK_EQ(r.rc, 0u);
+    CHECK_EQ(r.x1, 0x1000000000ull);
+    CHECK(base + r.x1 <= nxrt::mem::kMainBase);
+    CHECK(base >= nxrt::mem::alias_base() + nxrt::mem::kAliasSize);
+    r = call(kSvcGetInfo, 31);
+    CHECK_EQ(r.rc, 0u);
+    CHECK_EQ(r.x1, 0u);
+}
+
 NXTEST(info_alias_and_heap_regions) {
     Result r = call(kSvcGetInfo, 2);
     CHECK_EQ(r.rc, 0u);

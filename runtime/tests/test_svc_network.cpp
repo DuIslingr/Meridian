@@ -235,6 +235,12 @@ NXTEST(sfdnsres_lookups_fail) {
     nxsvc::Reply r = dns.call(6, nxsvc::Args());               // GetAddrInfoRequest: (bsd_errno, gai_error, size)
     CHECK_EQ(r.result, 0u);
     CHECK_EQ(r.get<int32_t>(4), -2);                           // EAI_NONAME
+    r = dns.call(7);                                           // GetNameInfoRequest: (bsd_errno, gai_error)
+    CHECK_EQ(r.result, 0u);
+    CHECK_EQ(r.get<int32_t>(4), -2);
+    r = dns.call(13);                                          // with options: gai_error first
+    CHECK_EQ(r.result, 0u);
+    CHECK_EQ(r.get<int32_t>(0), -2);
     CHECK_EQ(dns.call(8, nxsvc::Args().with_pid()).get<uint32_t>(0), 1u);   // GetCancelHandleRequest: first handle
 }
 

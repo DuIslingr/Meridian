@@ -166,6 +166,8 @@ std::shared_ptr<ipc::Service> make_license_async_context() {
 // The local user has no network service account. GetAccountId answers the id ScarletNX and Ryujinx make for a user (uid[0] ^ uid[1]);
 // the network calls behind it fail (EnsureIdTokenCacheAsync's context).
 void add_manager_shared(ipc::Service& s, const Uid& u) {
+    // For signing in to a server of the game's: there is no account to do it with, which the game is told as in LoadIdTokenCache below.
+    s.add_cmd(150, "CreateAuthorizationRequest", [](ipc::Request&, ipc::Response&) -> uint32_t { return kNsaRegistrationRequired; });
     s.add_cmd(0, "CheckAvailability", [](ipc::Request&, ipc::Response&) -> uint32_t { return 0; });
     s.add_cmd(1, "GetAccountId", [u](ipc::Request&, ipc::Response& rsp) -> uint32_t {
         rsp.push<uint64_t>(u.hi ^ u.lo);

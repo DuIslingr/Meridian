@@ -29,6 +29,10 @@
 #include <unistd.h>
 #endif
 
+#ifdef _WIN32
+namespace nxrt { bool test_crash_grow_stack(uintptr_t bottom, uintptr_t& limit); }   // crash.cpp
+#endif
+
 NXTEST_GROUP(crash)
 
 namespace {
@@ -473,6 +477,38 @@ NXTEST(child_guest_trap_terminates_and_logs) {
     remove_temp(report);
     remove_temp(log);
 }
+
+#ifdef _WIN32
+// A stack that could not grow for want of memory gets more, with the guard below it. On memory laid out like a stack: Wine commits real ones whole.
+NXTEST(stack_grows_by_hand) {
+    constexpr size_t kSize = 2 << 20, kPage = 0x1000;
+    uint8_t* const mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSize, MEM_RESERVE, PAGE_READWRITE));
+    REQUIRE(mem != nullptr);
+    const auto protect = [&](size_t off) {
+        MEMORY_BASIC_INFORMATION m{};
+        VirtualQuery(mem + off, &m, sizeof m);
+        return m.State == MEM_COMMIT ? m.Protect : 0;
+    };
+    // the top 128 KiB in use; of the guard below it one page was hit, two are left
+    const size_t used = kSize - 0x20000, low = used - 3 * kPage;
+    REQUIRE(VirtualAlloc(mem + low, kSize - low, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+    DWORD old = 0;
+    REQUIRE(VirtualProtect(mem + low, 2 * kPage, PAGE_READWRITE | PAGE_GUARD, &old));
+    const uintptr_t bottom = reinterpret_cast<uintptr_t>(mem);
+    uintptr_t limit = bottom + used;
+    CHECK(nxrt::test_crash_grow_stack(bottom, limit));
+    const size_t now = static_cast<size_t>(limit - bottom);
+    CHECK_EQ(now, low - 0x10000);
+    CHECK_EQ(protect(low), static_cast<DWORD>(PAGE_READWRITE));                       // the old guard is stack
+    CHECK_EQ(protect(now), static_cast<DWORD>(PAGE_READWRITE));
+    CHECK_EQ(protect(now - kPage), static_cast<DWORD>(PAGE_READWRITE | PAGE_GUARD));
+    int more = 0;
+    while (more < 1000 && nxrt::test_crash_grow_stack(bottom, limit)) ++more;
+    CHECK(more > 5 && more < 20);                                                     // a stack that is used up stays an overflow
+    CHECK(limit > bottom + 0x20000);
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
+#endif
 
 NXTEST(child_stack_overflow_terminates_with_report) {
     for (const char* mode : {"crash_stackoverflow", "crash_stackoverflow_thread", "crash_stackoverflow_fiber"}) {

@@ -163,7 +163,7 @@ uint64_t select_alias_base() {
     MEMORY_BASIC_INFORMATION blocker{};
     if (host_range_free(kAliasBase, kAliasSize, &blocker)) return kAliasBase;
     static constexpr uint64_t kPreferred[] = {
-        0x4000000000ull, 0x3000000000ull, 0x1000000000ull, 0x5000000000ull,
+        0x4000000000ull, 0x3000000000ull, 0x1000000000ull,      // clear of the remote region
     };
     for (uint64_t cand : kPreferred) {
         if (cand + kAliasSize <= kMainBase && host_range_free(cand, kAliasSize)) {

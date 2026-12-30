@@ -72,6 +72,7 @@ DWORD WINAPI host_thread_main(LPVOID param) {
     t->host_tid = GetCurrentThreadId();
     log_set_thread_name(t->name.c_str());
     diag_register_thread(t->name.c_str(), &t->ctx, t->id);
+    crash_guard_stack();
     NXLOG_D("thread", "%s (id 0x%llx) starts at 0x%llx, core mask %llx prio %d", t->name.c_str(), (unsigned long long)t->id,
             (unsigned long long)t->entry, (unsigned long long)t->core_mask, t->prio);
     fp_mode_sync(&t->ctx, "at the thread's start", true);

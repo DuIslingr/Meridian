@@ -479,6 +479,10 @@ std::shared_ptr<Service> make_hwopus() {
         s.add_cmd(7, "GetWorkBufferSizeForMultiStreamEx", size);
         s.add_cmd(8, "GetWorkBufferSizeExEx", size);
         s.add_cmd(9, "GetWorkBufferSizeForMultiStreamExEx", size);
+        s.add_cmd(100, "GetClientSession", [](Request&, Response& rsp) -> uint32_t {      // Switch 2 (hwopus_session.cpp)
+            rsp.push_object(make_hwopus_client_session());
+            return 0;
+        });
     });
 }
 
@@ -1213,6 +1217,32 @@ std::shared_ptr<Service> make_mifare_user() { return make_iface("nn::nfc::mifare
 // ---- olsc:u -----------------------------------------------------------------------------------------------------------------------
 // IOlscServiceForApplication (10.0.0+), online save data backup, which is off: Ryubing Olsc/IOlscServiceForApplication.cs (MIT)
 // for the commands, results and the setting values (1 enabled, 2 not; Ryubing marks the values as not determined).
+// ---- btm:u, bt --------------------------------------------------------------------------------------------------------------------
+// Bluetooth low energy for a game's own accessories (Pokemon Let's Go opens it for its ball). There are none: the events never fire. (That
+// the two are needed, and by what, is from Skyline and Strato; the commands and their names from Switchbrew.)
+std::shared_ptr<Service> make_btm_user() {
+    return make_iface("nn::btm::IBtmUser", [](Service& s) {
+        s.add_cmd(0, "GetCore", [](Request&, Response& rsp) -> uint32_t {
+            struct Ev { ServiceEvent scan{false}, connection{false}, discovery{false}, mtu{false}; };
+            auto ev = std::make_shared<Ev>();
+            rsp.push_object(make_iface("nn::btm::IBtmUserCore", [ev](Service& core) {
+                const auto event = [&core, ev](uint32_t id, const char* name, ServiceEvent Ev::*which) {
+                    core.add_cmd(id, name, [ev, which](Request&, Response& r) -> uint32_t {
+                        r.out_copy.push_back((ev.get()->*which).new_handle());
+                        r.push<uint8_t>(1);
+                        return 0;
+                    });
+                };
+                event(0, "AcquireBleScanEvent", &Ev::scan);
+                event(17, "AcquireBleConnectionEvent", &Ev::connection);
+                event(26, "AcquireBleServiceDiscoveryEvent", &Ev::discovery);
+                event(33, "AcquireBleMtuConfigEvent", &Ev::mtu);
+            }));
+            return 0;
+        });
+    });
+}
+
 std::shared_ptr<Service> make_olsc() {
     struct Olsc {
         std::mutex mu;
@@ -1477,6 +1507,8 @@ void register_misc() {
     add("htc:tenv", [] { return make_tma("nn::htc::tenv::IServiceManager", htc_tenv_cmds()); });
     add("htcs", [] { return make_tma("nn::tma::IHtcsManager", htcs_cmds()); });
     add("olsc:u", [] { return make_olsc(); });
+    add("btm:u", [] { return make_btm_user(); });
+    add("bt", [] { return make_iface("nn::bluetooth::IBluetoothUser", [](Service&) {}); });
 }
 
 // Process-wide state back to its start-up value: the clock requests, and the events (cleared).

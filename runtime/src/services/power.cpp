@@ -234,6 +234,8 @@ std::shared_ptr<ipc::Service> make_psm() {
 }  // namespace
 
 uint32_t apm_current_configuration() { return current_config(); }
+void apm_set_cpu_boost_mode(uint32_t mode) { st().cpu_boost_mode = mode; }
+uint32_t apm_cpu_boost_mode() { return st().cpu_boost_mode; }
 
 void register_power() {
     add("apm", [] { return make_apm_manager("apm", true); });

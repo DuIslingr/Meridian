@@ -52,6 +52,8 @@ struct CrashOptions {
 // Installs SetUnhandledExceptionFilter (+ a vectored handler for stack overflow and guest traps 0xE0000001/2). Idempotent.
 void crash_install(const CrashOptions& opt = {});
 void crash_uninstall();
+// Keeps part of the calling thread's (or fiber's) stack for the handlers, should it overflow. Each guest thread and fiber calls it when it starts.
+void crash_guard_stack();
 // Builds the report text for an exception without terminating (also used by the self-test).
 // Layout (every section is always present, with "(none)" when it has nothing):
 //   HOST EXCEPTION 0x<code> at host address 0x<addr> on thread <name> (tid N)

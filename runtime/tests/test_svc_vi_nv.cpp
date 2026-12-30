@@ -5,6 +5,7 @@
 #include "nxrt/gpu_clock.h"
 #include "svc_test_util.h"
 
+#include <algorithm>
 #include <cstring>
 
 NXTEST_GROUP(svc_vi_nv)
@@ -148,8 +149,22 @@ NXTEST(vi_nv_binder_connect_query_dequeue) {
     std::memset(reply, 0, sizeof reply);
     c = driver.call(0, nxsvc::Args().u32(static_cast<uint32_t>(binder)).u32(17).u32(0).buf_a(history.data(), history.size()).buf_b(reply, sizeof reply));
     CHECK_EQ(c.result, 0u);
+    CHECK_EQ(get32(reply), 12u);                     // status, count, status
     CHECK_EQ(get32(reply + 16), 0u);
     CHECK_EQ(get32(reply + 20), 0u);
+    CHECK_EQ(get32(reply + 24), 0u);
+}
+
+NXTEST(vi_nv_indirect_layer_picture_is_transparent) {
+    nxsvc::Env env;
+    nxsvc::Session app = open_app_display();
+    std::vector<uint8_t> picture(8 * 4 * 4, 0xEE);
+    nxsvc::Reply r = app.call(2450, nxsvc::Args().i64(8).i64(4).u64(1).u64(0).buf_b(picture.data(), picture.size()));
+    CHECK_EQ(r.result, 0u);
+    CHECK_EQ(r.get<int64_t>(8), 32);
+    CHECK(std::all_of(picture.begin(), picture.end(), [](uint8_t b) { return b == 0; }));
+    CHECK(app.call(2460, nxsvc::Args().i64(0).i64(4)).result != 0u);
+    CHECK_EQ(app.call(2460, nxsvc::Args().i64(1280).i64(720)).result, 0u);
 }
 
 NXTEST(vi_nv_vsync_event_signals) {

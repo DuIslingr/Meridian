@@ -370,10 +370,54 @@ DWORD WINAPI overflow_thread(LPVOID) {
     return 0;
 }
 
+constexpr ULONG kHandlerStack = 64 * 1024;      // kept for the handlers on an overflowing stack
+
+#ifdef _WIN32
+constexpr DWORD kGrowWaitMs = 5000;
+constexpr uintptr_t kPageSize = 0x1000;
+
+// Windows also reports a stack overflow when a stack has plenty of its address space left and the page file has no room for the next page. That
+// is over as soon as another program gives memory back, so the thread waits for it. (Idea and the way to put the guard back: the Metroid Prime
+// fork of nxrt, 12ff1f82 and 0ed965e5.) The guard hit is gone by then: some more of the stack is committed and a new guard set at its low end.
+// False: the stack is really used up, or there was no memory for `wait_ms`.
+// `bottom`: the start of the stack's address space; `limit`: its lowest ordinary page, moved.
+bool grow_stack(uintptr_t bottom, uintptr_t& limit, DWORD wait_ms) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<void*>(bottom), &mbi, sizeof mbi) || mbi.State != MEM_RESERVE) return false;
+    const uintptr_t low = bottom + mbi.RegionSize;                    // the lowest committed page
+    constexpr uintptr_t kGuard = kHandlerStack + kPageSize, kMore = 64 * 1024;
+    if (mbi.RegionSize < 2 * (kGuard + kMore)) return false;
+    const uintptr_t want = low - kGuard - kMore;
+    for (DWORD waited = 0; !VirtualAlloc(reinterpret_cast<void*>(want), kGuard + kMore, MEM_COMMIT, PAGE_READWRITE); waited += 20) {
+        if (waited >= wait_ms) return false;
+        Sleep(20);
+    }
+    // What is left of the old guard is ordinary stack now.
+    DWORD old = 0;
+    for (uintptr_t p = low; p < limit + kGuard && VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT; p += mbi.RegionSize)
+        if (mbi.Protect & PAGE_GUARD) VirtualProtect(reinterpret_cast<void*>(p), mbi.RegionSize, PAGE_READWRITE, &old);
+    if (!VirtualProtect(reinterpret_cast<void*>(want), kGuard, PAGE_READWRITE | PAGE_GUARD, &old)) return false;
+    limit = want + kGuard;
+    return true;
+}
+bool grow_this_stack(DWORD wait_ms) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(&mbi, &mbi, sizeof mbi)) return false;
+    NT_TIB* const tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+    uintptr_t limit = reinterpret_cast<uintptr_t>(tib->StackLimit);
+    if (!grow_stack(reinterpret_cast<uintptr_t>(mbi.AllocationBase), limit, wait_ms)) return false;
+    tib->StackLimit = reinterpret_cast<void*>(limit);
+    return true;
+}
+#endif
+
 LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
     if (g_in_handler) second_exception();
+#ifdef _WIN32
+    if (grow_this_stack(kGrowWaitMs)) return EXCEPTION_CONTINUE_EXECUTION;
+#endif
     g_in_handler = true;
     for (DWORD waited = 0; g_ov_taken.exchange(true); waited += 10) {
         if (waited >= kOverflowWaitMs) {
@@ -399,6 +443,15 @@ LONG WINAPI crash_vectored(EXCEPTION_POINTERS* ep) {
 
 }  // namespace
 
+void crash_guard_stack() {
+    ULONG guarantee = kHandlerStack;
+    SetThreadStackGuarantee(&guarantee);
+}
+
+#ifdef _WIN32
+bool test_crash_grow_stack(uintptr_t bottom, uintptr_t& limit) { return grow_stack(bottom, limit, 0); }
+#endif
+
 void crash_install(const CrashOptions& opt) {
     std::lock_guard<std::mutex> lk(g_install_mu);
     g_path_given = opt.report_path != nullptr;
@@ -409,8 +462,7 @@ void crash_install(const CrashOptions& opt) {
     g_user = opt.user;
     if (g_installed) return;
     g_prev_filter = SetUnhandledExceptionFilter(crash_filter);
-    ULONG guarantee = 64 * 1024;  // stack reserved for the handlers if the thread overflows
-    SetThreadStackGuarantee(&guarantee);
+    crash_guard_stack();
     g_veh = AddVectoredExceptionHandler(0, crash_vectored);
     g_installed = true;
 }

@@ -541,6 +541,112 @@ NXTEST(misc_htc_tma_refuses) {
 }
 
 // 24 Opus decoders at once, as on the console; a closed one makes room. A rate or a number of channels that Opus does not have is refused.
+// hwopus command 100, the Switch 2 SDK's session: packets and samples in the game's memory, a list of tasks, a ring of reports.
+NXTEST(misc_hwopus_client_session) {
+    nxsvc::Env env;
+    nxsvc::Session hw = nxsvc::connect("hwopus");
+    nxsvc::Session client = hw.sub(hw.call(100));
+    REQUIRE(client.valid());
+    uint8_t par[0x120] = {};
+    const uint64_t kind = 1;
+    const int32_t rate = 48000, channels = 2;
+    const int64_t ns = 20000000;
+    std::memcpy(par, &kind, 8);
+    std::memcpy(par + 8, &rate, 4);
+    std::memcpy(par + 12, &channels, 4);
+    std::memcpy(par + 16, &ns, 8);
+    nxsvc::Reply r = client.call(0, nxsvc::Args().buf_x(par, sizeof par));
+    CHECK_EQ(r.result, 0u);
+    const uint32_t instance = r.get<uint32_t>(0);
+    CHECK(instance > 0x9000 && instance % 64 == 0);
+    CHECK_EQ(client.call(2, nxsvc::Args().u32(1).buf_x(par, sizeof par)).get<uint32_t>(0), instance);
+    CHECK_EQ(client.call(1, nxsvc::Args().u32(2)).get<uint32_t>(0), 128u);
+    CHECK_EQ(client.call(3, nxsvc::Args().u32(2).u32(1)).get<uint32_t>(0), 128u);
+    CHECK_EQ(client.call(1, nxsvc::Args().u32(0)).result, 153u | 900u << 9);
+
+    const auto align4k = [](uint32_t v) { return (v + 4095) & ~4095u; };
+    uint32_t l[24] = {};
+    enum { Version, ManagerSize, ManagerOff, InstSize, InstOff, QueueSize, QueueOff, TransferSize, IoSize, IoOff, DoneSize, DoneOff, ProcSize, InstStride, InstCount, InStride, OutStride, IoCount };
+    l[Version] = 1; l[ManagerSize] = 128; l[InstOff] = 128; l[InstStride] = instance; l[InstCount] = 1; l[InstSize] = instance;
+    l[QueueOff] = align4k(128 + instance); l[QueueSize] = 4096; l[TransferSize] = l[QueueOff] + 4096;
+    l[IoCount] = 2; l[InStride] = 0x600; l[OutStride] = 3840; l[IoSize] = 2 * (0x600 + 3840);
+    l[DoneOff] = 12288; l[DoneSize] = 4096; l[ProcSize] = 16384;
+    const uint64_t mem = nxrt::mem::alloc_kernel(l[TransferSize] + l[ProcSize], 4096);
+    REQUIRE(mem != 0);
+    const uint64_t proc = mem + l[TransferSize];
+    auto tm = std::make_shared<nxrt::kernel::KTransferMemory>();
+    tm->addr = mem;
+    tm->size = l[TransferSize];
+    const uint32_t th = nxrt::kernel::handle_add(tm);
+    const auto open = [&](uint64_t properties) {
+        return client.call(10, nxsvc::Args().bytes(l, sizeof l).u64(l[TransferSize]).u64(proc).u64(l[ProcSize]).u64(properties).hcopy(th).hcopy(0xFFFF8001u));
+    };
+    CHECK_EQ(open(0).result, 153u | 900u << 9);
+    l[DoneOff] = 0;                                   // over the slots
+    CHECK_EQ(open(1).result, 153u | 42u << 9);
+    l[DoneOff] = 12288;
+    r = open(1);
+    CHECK_EQ(r.result, 0u);
+    REQUIRE(r.ok() && r.copy.size() == 1u);
+    const uint32_t tag = r.get<uint32_t>(0);
+    uint32_t done = r.copy[0];
+    nxsvc::Session m = client.sub(r);
+    REQUIRE(m.valid());
+
+    struct Task { uint16_t tag, instance, io, seq; uint32_t bytes; uint8_t reset, notify; uint16_t zero; };
+    struct Report { uint16_t tag, instance, io, seq; int64_t ns; uint32_t bytes, result; uint8_t rest[40]; };
+    // a packet of one empty CELT frame of 20 ms, stereo (its TOC byte alone), which is silence
+    uint8_t* const slot0 = reinterpret_cast<uint8_t*>(proc);
+    uint8_t* const slot1 = slot0 + 0x600 + 3840;
+    const uint8_t packet[9] = {0, 0, 0, 1, 0, 0, 0, 0, 0xFC};
+    std::memcpy(slot0, packet, sizeof packet);
+    std::memset(slot0 + 0x600, 0xAA, 3840);
+    std::memset(slot1, 0, 9);                         // a packet of no bytes: an error in the report, not of the call
+    Task t[2] = {{static_cast<uint16_t>(tag), 0, 0, 7, 9, 0, 0, 0}, {static_cast<uint16_t>(tag), 0, 1, 8, 9, 0, 1, 0}};
+    CHECK_EQ(m.call(10, nxsvc::Args().buf_a(t, sizeof t)).result, 153u | 900u << 9);      // no decoder yet
+    CHECK_EQ(m.call(0, nxsvc::Args().u32(0).buf_x(par, sizeof par)).result, 0u);
+    int32_t idx = -1;
+    CHECK(nxrt::kernel::wait_synchronization(&done, 1, 0, &idx) != 0u);
+    CHECK_EQ(m.call(10, nxsvc::Args().buf_a(t, sizeof t)).result, 0u);
+    CHECK_EQ(nxrt::kernel::wait_synchronization(&done, 1, 0, &idx), 0u);
+    const uint8_t* ring = slot0 + 12288;
+    uint32_t producer;
+    std::memcpy(&producer, ring + 4, 4);
+    CHECK_EQ(producer, 2u);
+    Report rep[2];
+    std::memcpy(rep, ring + 0x80, sizeof rep);
+    CHECK_EQ(rep[0].seq, 7u);
+    CHECK_EQ(rep[0].result, 0u);
+    CHECK_EQ(rep[0].bytes, 3840u);
+    CHECK(std::all_of(slot0 + 0x600, slot0 + 0x600 + 3840, [](uint8_t b) { return b == 0; }));
+    CHECK_EQ(rep[1].seq, 8u);
+    CHECK_EQ(rep[1].result, 111u | 17u << 9);
+    CHECK_EQ(m.call(10, nxsvc::Args().buf_a(t, sizeof(Task))).result, 153u | 8u << 9);   // the reports are not read yet
+    CHECK_EQ(m.call(1, nxsvc::Args().u32(0)).result, 153u | 8u << 9);
+    const uint32_t consumer = 2;
+    std::memcpy(slot0 + 12288 + 0x44, &consumer, 4);
+    CHECK_EQ(m.call(10, nxsvc::Args().buf_a(t, sizeof(Task))).result, 0u);
+    std::memcpy(&producer, ring + 4, 4);
+    CHECK_EQ(producer, 0u);                           // round the ring of three
+    std::memcpy(slot0 + 12288 + 0x44, &producer, 4);
+    CHECK_EQ(m.call(1, nxsvc::Args().u32(0)).result, 0u);
+    nxrt::kernel::handle_close(th);
+}
+
+NXTEST(misc_btm_user) {
+    nxsvc::Env env;
+    nxsvc::Session s = nxsvc::connect("btm:u");
+    nxsvc::Session core = s.sub(s.call(0));
+    REQUIRE(core.valid());
+    for (uint32_t id : {0u, 17u, 26u, 33u}) {
+        nxsvc::Reply r = core.call(id);
+        CHECK_EQ(r.result, 0u);
+        CHECK_EQ(r.copy.size(), size_t{1});
+        CHECK_EQ(r.get<uint8_t>(0), 1u);
+    }
+    CHECK(nxsvc::connect("bt").valid());
+}
+
 NXTEST(misc_hwopus_24_decoders) {
     nxsvc::Env env;
     nxsvc::Session s = nxsvc::connect("hwopus");

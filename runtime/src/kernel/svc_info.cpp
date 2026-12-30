@@ -53,6 +53,13 @@ uint64_t entropy_seed() {
 }
 
 }  // namespace
+// Memory a Switch 2 program gets beside its own, which the totals (6 and 21) leave out. One game's network code reads through a null pointer
+// without it. What a console answers is not known.
+uint64_t svc_remote_memory() {
+    static const uint64_t n = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("process", "remote_memory_size", 0)));
+    return n;
+}
+
 uint64_t svc_total_memory() {
     const int64_t mb = config_get_int("memory", "app_memory_mb", 0);
     if (mb > 0) return static_cast<uint64_t>(mb) << 20;
@@ -163,10 +170,11 @@ uint32_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint64_t& out) {
             out = 1;
             return kernel::kOk;
         // Switch 2 kernels (switchbrew SVC, InfoType 29-33, 36-38). The remote region is an address range the SDK builds a
-        // 64 KiB-aligned allocator over; nxrt keeps it in the free span below the HLE thunks.
+        // 64 KiB-aligned allocator over; nxrt keeps it in the free span below the main module.
         case 29: if (sub != 0) return kInvalidCombination; out = mem::kRemoteBase; return kernel::kOk;   // RemoteRegionAddress
         case 30: if (sub != 0) return kInvalidCombination; out = mem::kRemoteSize; return kernel::kOk;   // RemoteRegionSize
-        case 31: case 32: out = 0; return kernel::kOk;                       // RemoteMemoryUsage / RemoteMemoryUsagePeak
+        case 31: out = svc_remote_memory(); return kernel::kOk;              // the remote memory the process has (0: none; Eden 32ba5b4a2e)
+        case 32: out = 0; return kernel::kOk;                                // RemoteMemoryUsagePeak
         case 33: out = 0x1000; return kernel::kOk;                           // ProcessPageSize
         case 36: out = 1ull << 39; return kernel::kOk;                       // AddressSpaceSize (39-bit)
         case 37: case 38: out = 0; return kernel::kOk;                       // ShadowStackRegionAddress / Size: none

@@ -432,8 +432,14 @@ ServicePtr make_common_state_getter() {
             rsp.out_copy.push_back(never_event().new_handle());
             return 0;
         });
-        s.add_cmd(66, "SetCpuBoostMode", ignored("SetCpuBoostMode"));
-        s.add_cmd(67, "CancelCpuBoostMode", ignored("CancelCpuBoostMode"));
+        s.add_cmd(66, "SetCpuBoostMode", [](Request& req, Response&) -> uint32_t {          // for apm, which keeps it
+            apm_set_cpu_boost_mode(req.arg<uint32_t>(0));
+            return 0;
+        });
+        s.add_cmd(67, "CancelCpuBoostMode", [](Request&, Response&) -> uint32_t {
+            apm_set_cpu_boost_mode(0);
+            return 0;
+        });
         s.add_cmd(68, "GetBuiltInDisplayType", ignored("GetBuiltInDisplayType", 4));
         s.add_cmd(91, "GetCurrentPerformanceConfiguration", [](Request&, Response& rsp) -> uint32_t {   // apm's, of the mode in effect
             rsp.push<uint32_t>(apm_current_configuration());
@@ -753,6 +759,7 @@ struct AppletState {
     ServiceEvent interactive_out_event{false};             // signalled while interactive_out is not empty
     ServiceEvent cmd170_event{false};                      // ILibraryAppletAccessor 170 (22.0.0+): never signalled
     bool utf8 = false;                                     // software keyboard: the config's use_utf8
+    bool check_utf8 = false;                               // the encoding of the text the game is asked to check
     bool text_check = false;                               // software keyboard: the config's use_text_check
     std::u16string text;                                   // software keyboard: the text answered
     swkbdui::Request req;                                  // software keyboard: what the prompt shows
@@ -815,10 +822,10 @@ void swkbd_answer(AppletState& a, bool ok) {
     }
     auto out = std::make_shared<Bytes>(8 + kSwkbdStringSize, uint8_t{0});
     // The text check uses the config's encoding, like the final result: with use_utf8 the game reads UTF-8 here too (and answers in
-    // UTF-8). UTF-16 "Josh" read as UTF-8 is "J" then NULs, which the game's name check refuses.
-    const uint64_t size = a.utf8 ? utf16_to_utf8(a.text).size() + 1 : (a.text.size() + 1) * 2;
+    // UTF-8). UTF-16 "Josh" read as UTF-8 is "J" then NULs, which the game's name check refuses. (One exception: swkbd_start.)
+    const uint64_t size = a.check_utf8 ? utf16_to_utf8(a.text).size() + 1 : (a.text.size() + 1) * 2;
     std::memcpy(out->data(), &size, 8);
-    put_text(out->data() + 8, kSwkbdStringSize, a.text, a.utf8);
+    put_text(out->data() + 8, kSwkbdStringSize, a.text, a.check_utf8);
     a.interactive_out.push_back(out);
     a.interactive_out_event.signal();
 }
@@ -867,6 +874,9 @@ void swkbd_start(const std::shared_ptr<AppletState>& ap) {
         r.password = read_at<uint32_t>(*cfg, kCfgPasswordMode, 0) != 0;
         a.utf8 = read_at<uint8_t>(*cfg, l.use_utf8, 0) != 0;
         a.text_check = read_at<uint8_t>(*cfg, l.use_text_check, 0) != 0;
+        // Version 0x140010 with the older, shorter config: the result and the game's answer are UTF-8, the question is UTF-16 (Eden
+        // 1842e9f5f6, from a game whose name check went wrong).
+        a.check_utf8 = a.utf8 && !(version == 0x140010 && cfg->size() != kCfgPackedSize);
         r.ok_text = read_u16_text(*cfg, kCfgOkText, 9);
         r.header = read_u16_text(*cfg, kCfgHeaderText, 65);
         r.sub = read_u16_text(*cfg, kCfgSubText, 129);
@@ -1156,6 +1166,11 @@ ServicePtr make_library_applet_accessor(uint32_t full_id, uint32_t mode) {
             return 0;
         });
         s.add_cmd(150, "RequestForAppletToGetForeground", ignored("RequestForAppletToGetForeground"));
+        // The applet's picture for a game that draws it itself (a keyboard inside its own screen): any handle but 0; vi 2450 gives the picture.
+        s.add_cmd(160, "GetIndirectLayerConsumerHandle", [](Request&, Response& rsp) -> uint32_t {
+            rsp.push<uint64_t>(1);
+            return 0;
+        });
         // Switch 2: one input bool, no output (sdk proxy at 0x75001bd560). Name and meaning unknown; accepted.
         s.add_cmd(90, "Cmd90", ignored("ILibraryAppletAccessor Cmd90"));
         // 22.0.0+: an event handle, asked for by nn::applet::CreateLibraryApplet of SDK 22 right after the accessor is made (Fortune's
