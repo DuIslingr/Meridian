@@ -743,8 +743,8 @@ static VkShaderModule dual_source_module(const ShaderInfo* fs) {
     auto it = g_dual_src.find(fs);
     if (it != g_dual_src.end()) return it->second;
     VkShaderModule m = VK_NULL_HANDLE;
-    std::vector<uint32_t> patched;
-    if (spirv_dual_source_output(fs->spirv, patched)) {
+    std::vector<uint32_t> patched, two;
+    if (spirv_dual_source_output(spirv_outputs_to_private(fs->spirv, two, 3) ? two : fs->spirv, patched)) {      // the outputs of the first target alone
         m = create_module(patched, *fs);
     } else {
         NXLOG_W(kTag, "%s: dual-source blending is on but the fragment shader has no second output; the unpatched module is used", fs->hash.c_str());
@@ -1284,7 +1284,9 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     if (want_int_out) {
         if (spirv_outputs_to_uint(cur, tmp)) { cur = std::move(tmp); changed = true; }
     } else if (key.dual_src) {
+        if (spirv_outputs_to_private(cur, tmp, 3)) { cur = std::move(tmp); changed = true; }
         if (spirv_dual_source_output(cur, tmp)) { cur = std::move(tmp); changed = true; }
+        else NXLOG_W(kTag, "%s: dual-source blending is on but the fragment shader has no second output", fs->hash.c_str());
     } else if (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536) {
         if (extras::hdr_tonemap_variant(cur, fs->hash, tmp)) { cur = std::move(tmp); changed = true; }
     }

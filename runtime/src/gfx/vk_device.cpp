@@ -31,6 +31,7 @@
 #include "nxrt/log.h"
 #include "nxrt/platform.h"
 #include "vk_gauges.h"
+#include "vk_driver_notes.h"
 #include "vk_fault.h"
 #include "vk_memory.h"
 #include "extras/framegen.h"
@@ -963,7 +964,23 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_eal = add_ext(VK_AMD_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXTENSION_NAME, &aeal);
     VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT afbl = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
-    const bool x_fbl = add_ext(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, &afbl);
+    DriverIdentity driver;
+    {
+        VkPhysicalDeviceDriverProperties dp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
+        vkGetPhysicalDeviceProperties2(physical_, &p2);
+#ifdef _WIN32
+        constexpr bool windows = true;
+#else
+        constexpr bool windows = false;
+#endif
+        driver = {dp.driverID, p2.properties.deviceName, driver_version_of(dp.driverID, p2.properties.driverVersion, dp.driverInfo, windows)};
+        for (const char* note : driver_notes(driver)) NXLOG_W(kTag, "this graphics driver (%s %s) has a known fault: %s", dp.driverName, dp.driverInfo, note);
+    }
+    // [gfx] feedback_loop_layout: auto = where the driver is known to be fine with it
+    const std::string fbl_mode = config_get_str("gfx", "feedback_loop_layout", "auto");
+    const bool x_fbl = (fbl_mode == "auto" ? feedback_layout_trusted(driver) : config_get_bool("gfx", "feedback_loop_layout", true)) &&
+                       add_ext(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, &afbl);
     // VK_EXT_device_fault: when the GPU drops the device, the driver can say what it was executing and at which address,
     // instead of only the -4 the submit returned (nvn_gpu.cpp device_fault_text). The feature struct goes into the
     // availability chain with the others, so nothing is enabled that the physical device does not report (issue 10).
@@ -1393,12 +1410,28 @@ bool out_of_memory(VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r 
 
 // Runs `make` (VkResult(const VmaAllocationCreateInfo&)) for device-local memory, then after each step of relief, then for any memory the resource
 // can use: slower for the GPU, but the picture is whole.
-template <class Make> VkResult make_device_local(VmaAllocationCreateInfo ai, Device::MemoryRelief relief, const char* name, Make&& make) {
+template <class Make> VkResult make_device_local(VmaAllocationCreateInfo ai, bool budget, Device::MemoryRelief relief, const char* name, Make&& make) {
     const VmaAllocationCreateInfo any = ai;
     ai.requiredFlags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     const auto attempt = [&](const VmaAllocationCreateInfo& a) { return fault_hit(Fault::DeviceMemory) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : make(a); };
-    VkResult r = attempt(ai);
-    for (int step = 0; step < 2 && out_of_memory(r) && relief; ++step)
+    // Drivers seldom refuse what goes over the budget: they move something else out, often a render target. So a first try stays within it, and what can
+    // be given back goes before the memory runs over (once a second: a game that needs more than there is gets it all the same).
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    int first_step = 0;
+    if (budget) {
+        VmaAllocationCreateInfo within = ai;
+        within.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+        r = attempt(within);
+        static std::atomic<int64_t> next_ms{0};
+        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (out_of_memory(r) && relief && now >= next_ms.load(std::memory_order_relaxed)) {
+            next_ms.store(now + 1000, std::memory_order_relaxed);
+            relief(0);
+            first_step = 1;
+        }
+    }
+    if (r != VK_SUCCESS) r = attempt(ai);
+    for (int step = first_step; step < 2 && out_of_memory(r) && relief; ++step)
         if (relief(step)) r = attempt(ai);
     if (r == VK_SUCCESS) return r;
     const bool short_of = out_of_memory(r);
@@ -1470,7 +1503,7 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
         ai.pool = nullptr;
     }
     if (r != VK_SUCCESS)
-        r = make_device_local(ai, impl_->memory_relief.load(std::memory_order_acquire), d.name,
+        r = make_device_local(ai, features_.memory_budget, impl_->memory_relief.load(std::memory_order_acquire), d.name,
                               [&](const VmaAllocationCreateInfo& a) { return vmaCreateImage(vma_, &ci, &a, &handle, &alloc, nullptr); });
     if (r != VK_SUCCESS) {
         if (why) *why = "vmaCreateImage failed (" + std::to_string(r) + ")";
@@ -1559,7 +1592,7 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     const auto make = [&](const VmaAllocationCreateInfo& a) { return vmaCreateBuffer(vma_, &bi, &a, &b.buffer, &b.allocation, &info); };
     VkResult r;
     if (use == MemoryUse::GpuOnly) {
-        r = make_device_local(ai, impl_->memory_relief.load(std::memory_order_acquire), name, make);
+        r = make_device_local(ai, features_.memory_budget, impl_->memory_relief.load(std::memory_order_acquire), name, make);
     } else if (use == MemoryUse::GpuOnlyDedicated) {      // a copy that is only worth having in video memory: its maker does without
         ai.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         r = fault_hit(Fault::DeviceMemory) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : make(ai);

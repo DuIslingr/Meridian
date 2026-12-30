@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "nxrt/config.h"
+#include "surface_format.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
@@ -542,11 +543,9 @@ struct Renderer::Impl {
                 NXLOG_W(kTag, "HDR output was chosen but the surface does not offer it any more (HDR switched off in the desktop settings?): the picture is shown as SDR");
         }
         if (got == extras::OutputKind::Sdr8) {
-            for (VkFormat want : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM}) {
-                bool found = false;
-                for (auto& f : fmts) if (f.format == want && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { chosen = f; found = true; break; }
-                if (found) break;
-            }
+            chosen = pick_sdr_format(fmts);
+            if (chosen.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || chosen.format == VK_FORMAT_B8G8R8A8_SRGB || chosen.format == VK_FORMAT_R8G8B8A8_SRGB)
+                NXLOG_W(kTag, "this screen offers no plain 8-bit format: format %d, colour space %d is used, the colours may be off", static_cast<int>(chosen.format), static_cast<int>(chosen.colorSpace));
         }
         VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         capture_supported = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
@@ -589,7 +588,8 @@ struct Renderer::Impl {
         ci.imageArrayLayers = 1;
         ci.imageUsage = usage;
         ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        ci.preTransform = caps.currentTransform;
+        // The picture is never turned here. On a turned screen `currentTransform` would promise that it was.
+        ci.preTransform = caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
         ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         ci.presentMode = to_vk(active);
         ci.clipped = VK_TRUE;
@@ -860,8 +860,9 @@ bool Renderer::begin_frame(FrameInfo* out, void (*before_wait)()) {
             s.dirty = true;     // finish this frame, rebuild before the next
             s.st.out_of_date++;
         } else if (r != VK_SUCCESS) {
-            s.dev->note_device_lost(r, "Renderer::begin_frame(vkAcquireNextImageKHR)");
-            NXLOG_E(kTag, "vkAcquireNextImageKHR failed (%d)", static_cast<int>(r));
+            if (!s.dev->note_device_lost(r, "Renderer::begin_frame(vkAcquireNextImageKHR)")) s.dirty = true;      // some errors stay until there is a new swapchain
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1) < 20) NXLOG_E(kTag, "vkAcquireNextImageKHR failed (%d)", static_cast<int>(r));
             s.st.skipped++;
             return false;
         }

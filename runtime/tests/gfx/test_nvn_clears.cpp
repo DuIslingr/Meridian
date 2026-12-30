@@ -543,3 +543,40 @@ NXTEST(depth_clears_that_begin_a_pass) {
     if (good != px.size()) std::printf("    depth-stencil texel %08x\n", px[0]);
     check_validation(app);
 }
+
+// A clear of an array of depth layers next to a colour target of one layer, whole and with a part of the stencil: it reaches every layer.
+NXTEST(depth_clears_reach_every_layer) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    constexpr int kLayers = 4;
+    auto color = app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    auto obj = std::make_unique<NVNtexture>();
+    std::memset(obj.get(), 0, sizeof(NVNtexture));
+    NVNtextureBuilder b;
+    api.nvnTextureBuilderSetDevice(&b, app.device.get());
+    api.nvnTextureBuilderSetDefaults(&b);
+    api.nvnTextureBuilderSetFlags(&b, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_2D_ARRAY);
+    api.nvnTextureBuilderSetSize3D(&b, kW, kH, kLayers);
+    api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_DEPTH24_STENCIL8);
+    const size_t off = app.pool_main->take(api.nvnTextureBuilderGetStorageSize(&b), api.nvnTextureBuilderGetStorageAlignment(&b));
+    api.nvnTextureBuilderSetStorage(&b, app.pool_main->obj.get(), static_cast<ptrdiff_t>(off));
+    REQUIRE(color && api.nvnTextureInitialize(obj.get(), &b));
+    NVNtexture* ds = obj.get();
+    for (const bool with_color : {false, true}) {
+        for (int layer = 0; layer < kLayers; ++layer) {
+            const auto px = run(app, ds, layer, [&](NVNcommandBuffer* c) {
+                const NVNtexture* colors[] = {color->obj.get()};
+                api.nvnCommandBufferSetScissor(c, 0, 0, kW, kH);
+                api.nvnCommandBufferSetRenderTargets(c, with_color ? 1 : 0, with_color ? colors : nullptr, nullptr, ds, nullptr);
+                api.nvnCommandBufferClearDepthStencil(c, 0.0f, 1, 0xa5, 0xff);
+                api.nvnCommandBufferClearDepthStencil(c, 1.0f, 1, 0x3c, 0x0f);       // depth whole, the low half of the stencil
+            });
+            const size_t wrong = wrong_texels(px, [](int, int) { return 0xffffffacu; });
+            CHECK_EQ(wrong, size_t(0));
+            if (wrong) std::printf("    layer %d, %s a colour target: %08x\n", layer, with_color ? "with" : "without", px.empty() ? 0u : px[0]);
+        }
+    }
+    check_validation(app);
+}

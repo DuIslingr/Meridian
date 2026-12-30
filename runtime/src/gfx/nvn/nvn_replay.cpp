@@ -4672,6 +4672,12 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
                                     uses_src1(static_cast<VkBlendFactor>(key.blend_src_a[i])) || uses_src1(static_cast<VkBlendFactor>(key.blend_dst_a[i]))))
             key.dual_src = 1;
     }
+    if (key.dual_src && key.color_count > 1) {       // Vulkan has a second source for the first target only (maxFragmentDualSrcAttachments)
+        for (uint32_t i = 1; i < 8; ++i) {
+            if (key.write_mask[i]) log_once("dual-source-targets", "a draw that blends with a second source has more than one target: only the first is written");
+            key.write_mask[i] = key.blend_enable[i] = 0;
+        }
+    }
     key.sdr_tone_map = replay_hdr_sdr_tone_map(xfb, fs_stage) ? 1 : 0;
     key.xfb = xfb ? 1 : 0;
     key.depth_format = P.depth_fmt != VK_FORMAT_S8_UINT ? P.depth_fmt : VK_FORMAT_UNDEFINED;
@@ -8185,8 +8191,26 @@ void forget_bound_pipeline() {
     g_restart_valid = false;
 }
 
+// What a ClearDepthStencil clears: vkCmdClearAttachments has no stencil write mask, so a masked stencil clear is a draw.
+struct DepthPart {
+    bool depth;
+    float depth_value;
+    uint32_t stencil_mask, stencil;
+    bool draws() const { return stencil_mask != 0 && stencil_mask != 0xff; }
+    VkImageAspectFlags aspects(VkImageAspectFlags has) const {
+        return has & ((depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | (stencil_mask ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u));
+    }
+};
+// [nvn] msaa_clear_draw: clears of multisampled targets are draws. auto: with NVIDIA's own driver, where several such clears in a command buffer locked
+// up Maxwell and later cards (Dolphin 7f88711186, 134daf3b00; since when it is repaired nobody says).
+bool msaa_clears_drawn(uint32_t samples) {
+    static const bool on = config_get_str("nvn", "msaa_clear_draw", "auto") == "auto" ? driver_id() == VK_DRIVER_ID_NVIDIA_PROPRIETARY
+                                                                                      : config_get_bool("nvn", "msaa_clear_draw", false);
+    return on && samples > 1;
+}
+
 bool clear_texture_part(Texture* t, uint32_t level, uint32_t first, uint32_t count, VkRect2D rect, uint32_t mask, uint32_t kind, const uint32_t value[4],
-                        VkFormat view_format = VK_FORMAT_UNDEFINED, bool keep_format = true);   // further down
+                        VkFormat view_format = VK_FORMAT_UNDEFINED, bool keep_format = true, const DepthPart* part = nullptr);   // further down
 
 void do_clear_color(const P_ClearColor& p) {
     if (g_trace) {   // the value (as floats for kind 0, else as words) and the rectangle the clear covers (the scissor when one is set)
@@ -8221,18 +8245,18 @@ void do_clear_color(const P_ClearColor& p) {
         }
         if (!ensure_pass() || !P.color_fmt[p.target]) return;
     }
-    if (p.mask != 0xf) {
+    if (p.mask != 0xf || msaa_clears_drawn(P.samples)) {
         // vkCmdClearAttachments ignores the colour write mask: a masked clear is a draw with that mask
         if (!g_mask_ready) { g_mask_ok = g_mask.init(device()); g_mask_ready = true; }
         const VkClearRect cr = full_rect();
         if (g_mask_ok && g_mask.record(F->cb, P.color_fmt, P.ncolor, P.depth_fmt, P.has_stencil, p.target, p.mask, p.kind, p.value, cr.rect, P.samples)) {
             static bool noted = false;
-            if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: ClearColor with a partial channel mask (first): rt%u mask %x, drawn with that colour write mask", p.target, p.mask); }
+            if (!noted && p.mask != 0xf) { noted = true; NXLOG_I("nvn.replay", "replay: ClearColor with a partial channel mask (first): rt%u mask %x, drawn with that colour write mask", p.target, p.mask); }
             counters().clears.fetch_add(1, std::memory_order_relaxed);
             forget_bound_pipeline();
             return;
         }
-        note_unsupported("ClearColor with a partial channel mask (all channels are cleared)");
+        if (p.mask != 0xf) note_unsupported("ClearColor with a partial channel mask (all channels are cleared)");
     }
     VkClearAttachment ca = {};
     ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -8248,7 +8272,7 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
     if (!S.render_enable) return;
     if (!S.depth_tex) return;
     DepthClear dc = {{p.depth, static_cast<uint32_t>(p.stencil)}, false};
-    if (tex_gpu(S.depth_tex.get())) {
+    if (tex_gpu(S.depth_tex.get()) && !msaa_clears_drawn(static_cast<uint32_t>(vk_sample_count(S.depth_tex->b.samples)))) {
         const VkImageAspectFlags has = tex_aspect(S.depth_tex.get());
         if ((p.depth_mask || !(has & VK_IMAGE_ASPECT_DEPTH_BIT)) && ((p.stencil_mask & 0xff) == 0xff || !(has & VK_IMAGE_ASPECT_STENCIL_BIT))) g_depth_clear = &dc;
     }
@@ -8263,19 +8287,33 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
     if (p.depth_mask && P.depth_fmt != VK_FORMAT_S8_UINT) ca.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
     if (p.stencil_mask && P.has_stencil) ca.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
     if (!ca.aspectMask) return;
-    if (p.stencil_mask && p.stencil_mask != 0xff && P.has_stencil && !P.depth_ro) {
+    // As for colour: a clear covers all layers of the depth target, also when the pass has fewer, and one that is a draw reaches one layer only.
+    if (const Target tg = P.depth; !P.depth_ro && (tg.layers > P.layers || (tg.layers > 1 && p.stencil_mask && (p.stencil_mask & 0xff) != 0xff && P.has_stencil))) {
+        const DepthPart part = {(ca.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, p.depth, P.has_stencil ? static_cast<uint32_t>(p.stencil_mask) & 0xffu : 0u, static_cast<uint32_t>(p.stencil)};
+        const VkRect2D rect = full_rect().rect;
+        const Ref<Texture> keep = Ref<Texture>::share(tg.tex);
+        end_pass();
+        const bool done = clear_texture_part(tg.tex, tg.level, tg.layer, tg.layers, rect, 0xf, 0, nullptr, tg.view_format, false, &part);
+        memory_barrier(F->cb);
+        if (done) {
+            counters().clears.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (!ensure_pass()) return;
+    }
+    if (((p.stencil_mask && p.stencil_mask != 0xff && P.has_stencil) || msaa_clears_drawn(P.samples)) && !P.depth_ro) {
         // vkCmdClearAttachments has no stencil write mask: a masked stencil clear is a draw with that write mask (depth goes along)
         if (!g_mask_ready) { g_mask_ok = g_mask.init(device()); g_mask_ready = true; }
         const VkClearRect cr = full_rect();
         if (g_mask_ok && g_mask.record_depth_stencil(F->cb, P.color_fmt, P.ncolor, P.depth_fmt, true, P.samples, p.depth_mask != 0, p.depth, p.stencil_mask,
                                                     static_cast<uint32_t>(p.stencil), cr.rect)) {
             static bool noted = false;
-            if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: ClearDepthStencil with a partial stencil mask (first): mask %x, drawn with that stencil write mask", p.stencil_mask); }
+            if (!noted && p.stencil_mask && p.stencil_mask != 0xff) { noted = true; NXLOG_I("nvn.replay", "replay: ClearDepthStencil with a partial stencil mask (first): mask %x, drawn with that stencil write mask", p.stencil_mask); }
             counters().clears.fetch_add(1, std::memory_order_relaxed);
             forget_bound_pipeline();
             return;
         }
-        note_unsupported("ClearDepthStencil with a partial stencil mask (the whole stencil is cleared)");
+        if (p.stencil_mask && p.stencil_mask != 0xff) note_unsupported("ClearDepthStencil with a partial stencil mask (the whole stencil is cleared)");
     }
     ca.clearValue.depthStencil = {p.depth, static_cast<uint32_t>(p.stencil)};
     VkClearRect r = full_rect();
@@ -8297,7 +8335,7 @@ SubRes sub_of(const TextureViewInfo& v, bool has_view) {
 // ClearTexture of a rectangle or of some channels: vkCmdClearColorImage knows neither, so the levels' layers are rendered to, one pass each.
 // False (nothing was recorded): the texture cannot be an attachment.
 bool clear_texture_part(Texture* t, uint32_t level, uint32_t first, uint32_t count, VkRect2D rect, uint32_t mask, uint32_t kind, const uint32_t value[4],
-                        VkFormat view_format, bool keep_format) {
+                        VkFormat view_format, bool keep_format, const DepthPart* part) {
     if (!tex_is_attachment(t) && !tex_make_renderable(t, *F)) return false;
     if (!tex_view_ready(t, view_format)) tex_make_viewable(t, *F);
     const bool depth = tex_is_depth(t);
@@ -8306,7 +8344,8 @@ bool clear_texture_part(Texture* t, uint32_t level, uint32_t first, uint32_t cou
         if (!(views[i] = tex_attachment_view(t, level, first + i, 1, view_format, keep_format))) return false;
     const VkFormat fmt = tex_attachment_format(t, view_format, keep_format);
     const bool stencil = (tex_aspect(t) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
-    const bool draw = !depth && mask != 0xf;
+    const bool drawn = msaa_clears_drawn(static_cast<uint32_t>(vk_sample_count(t->b.samples)));
+    const bool draw = part ? part->draws() || drawn : !depth && (mask != 0xf || drawn);
     if (draw) {
         if (!g_mask_ready) { g_mask_ok = g_mask.init(device()); g_mask_ready = true; }
         if (!g_mask_ok) return false;
@@ -8333,12 +8372,16 @@ bool clear_texture_part(Texture* t, uint32_t level, uint32_t first, uint32_t cou
             ri.pColorAttachments = &at;
         }
         vkCmdBeginRendering(F->cb, &ri);
-        if (draw) {
+        if (draw && part) {
+            done &= g_mask.record_depth_stencil(F->cb, nullptr, 0, fmt, stencil, static_cast<uint32_t>(vk_sample_count(t->b.samples)), part->depth, part->depth_value, part->stencil_mask,
+                                                part->stencil, rect);
+        } else if (draw) {
             done &= g_mask.record(F->cb, &fmt, 1, VK_FORMAT_UNDEFINED, false, 0, mask, kind, value, rect, static_cast<uint32_t>(vk_sample_count(t->b.samples)));
         } else {
             VkClearAttachment ca = {};
-            ca.aspectMask = tex_aspect(t);
-            if (depth) std::memcpy(&ca.clearValue.depthStencil.depth, value, 4);
+            ca.aspectMask = part ? part->aspects(tex_aspect(t)) : tex_aspect(t);
+            if (part) ca.clearValue.depthStencil = {part->depth_value, part->stencil};
+            else if (depth) std::memcpy(&ca.clearValue.depthStencil.depth, value, 4);
             else std::memcpy(ca.clearValue.color.uint32, value, 16);
             const VkClearRect cr = {rect, 0, 1};
             vkCmdClearAttachments(F->cb, 1, &ca, 1, &cr);

@@ -605,16 +605,19 @@ void upgrade_main() {
     }
 }
 
+// AMD's own Windows driver announces pipeline libraries, but players of other ports crashed in it while it linked or loaded them (2.0.373 and
+// others), and quickly linked pipelines drew white fringes around blended surfaces. LittleHeadchii's port ended with them off on that driver
+// as well (1c63b2b2, 834026ac, GPL-3.0). A player's own setting is taken as it is.
+bool libraries_wanted() {
+    return device().features().graphics_pipeline_library && config_get_bool("nvn", "gpl", driver_id() != VK_DRIVER_ID_AMD_PROPRIETARY);
+}
+
 void init_once() {
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_inited) return;
     g_inited = true;
     g_stop = false;
-    // AMD's own Windows driver announces pipeline libraries, but players of other ports crashed in it while it linked or loaded them (2.0.373 and
-    // others), and quickly linked pipelines drew white fringes around blended surfaces. LittleHeadchii's port ended with them off on that driver
-    // as well (1c63b2b2, 834026ac, GPL-3.0). A player's own setting is taken as it is.
-    const bool wanted = config_get_bool("nvn", "gpl", driver_id() != VK_DRIVER_ID_AMD_PROPRIETARY);
-    g_enabled = wanted && device().features().graphics_pipeline_library;
+    g_enabled = libraries_wanted();
     g_lto = config_get_bool("nvn", "gpl_lto", false);
     g_cold = config_get_bool("nvn", "gpl_cold", true);
     {
@@ -1171,6 +1174,7 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
     PrepareResult& r = res ? *res : local;
     r = PrepareResult{};
     if (!device().features().graphics_pipeline_library) { r.error = "the GPU or driver does not support pipeline libraries"; return false; }
+    if (!libraries_wanted()) { r.error = "pipeline libraries are off ([nvn] gpl), so there is nothing to prepare"; return false; }
     if (!shader_cache().is_open()) { r.error = "no shader cache is open"; return false; }
     std::string file = o.programs_file;
     if (file.empty()) file = (std::filesystem::path(shader_cache().dir()).parent_path() / "programs.bin").string();
