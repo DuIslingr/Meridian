@@ -103,6 +103,16 @@ namespace Nx.Shaders.Ampere
                 c.Op = "ATOMS"; c.Mod(87, 4, AtomOp); c.Mod(73, 3, AtomTypeS);
                 c.Dst = 1; c.Add(c.R(16), MemOp(c, c.I(24, 8), Stride(c), -1, c.S(40, 24)), c.R(32));
             });
+            // 0x98c: the same with a uniform register (64..69) in the address (ScarletNX, sm86.decode)
+            Op12(0x98c, c =>
+            {
+                c.Op = "ATOMS"; c.Mod(87, 4, AtomOp); c.Mod(73, 3, AtomTypeS);
+                c.Dst = 1; c.Add(c.R(16), MemOp(c, c.I(24, 8), Stride(c), c.I(64, 6), c.S(40, 24)), c.R(32));
+            });
+            // CCTL 0x98f [NAK]: cache control
+            Op12(0x98f, c => { c.Op = "CCTL"; c.Dst = 0; });
+            // PIXLD 0x925 [NAK]: 78..81 what of the pixel
+            Op12(0x925, c => { c.Op = "PIXLD"; c.Mod(78, 3, "COUNT", "COVMASK", "CENTROID_OFFSET", "MY_INDEX", "INNER_COVERAGE", "?5", "?6", "?7"); c.Dst = 1; c.Add(c.R(16)); });
             // ATOMS.POPC.INC.32 0xf8c [oracle 62619a57fc0feb43@003a0]: increment by the popcount of the lanes hitting the address;
             // no data source, URZ printed: "ATOMS.POPC.INC.32 RZ, [R3.X4+URZ]"
             Op12(0xf8c, c =>

@@ -81,6 +81,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
                         return;
                 }
                 IrOperand skip = null;
+                // REDUX writes a register of the whole warp: lanes whose predicate does not hold take no part, but they do get the result.
+                if (i.Opcode == "REDUX" && !i.PredIsUniform) { EmitReduxAmpere(ctx, i, guard); return; }
                 if (guard != null)
                 {
                     skip = Label();
@@ -283,12 +285,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IReadOnlyList<Op> o = i.Operands;
             string op = i.Opcode;
             // Uniform-datapath forms share the semantics of their vector counterparts; operands carry the register file.
-            if (op.Length > 1 && op[0] == 'U' && op is "UMOV" or "UIADD3" or "UIMAD" or "USHF" or "ULEA" or "ULOP3" or "USEL" or "UPRMT" or "UPOPC" or "UFLO" or "UISETP" or "UPLOP3" or "UBREV" or "USGXT" or "UIMNMX")
+            if (op.Length > 1 && op[0] == 'U' && op is "UMOV" or "UIADD3" or "UIMAD" or "USHF" or "ULEA" or "ULOP3" or "USEL" or "UPRMT" or "UPOPC" or "UFLO" or "UISETP" or "UPLOP3" or "UBREV" or "USGXT" or "UBMSK" or "UIMNMX")
                 op = op[1..];
             switch (op)
             {
                 // no-ops for a single invocation: scheduling, reconvergence and error barriers
-                case "NOP": case "DEPBAR": case "BSSY": case "BSYNC": case "BREAK": case "WARPSYNC": case "ERRBAR": case "YIELD": case "CCTL":
+                case "NOP": case "DEPBAR": case "BSSY": case "BSYNC": case "BREAK": case "WARPSYNC": case "ERRBAR": case "YIELD": case "CCTL": case "NANOSLEEP":
                     return;
                 case "EXIT":
                     if (ctx.PrepareForReturn()) ctx.Return();
@@ -452,6 +454,26 @@ namespace Ryujinx.Graphics.Shader.Instructions
                         Dst(ctx, o[0], Has(i, "U32") ? ctx.BitfieldExtractU32(a, Const(0), bits) : ctx.BitfieldExtractS32(a, Const(0), bits));
                         return;
                     }
+                case "BMSK":
+                    {
+                        // BMSK Rd, position, width: a mask of `width` bits from `position` on. From 32 on nothing (position) or everything (width),
+                        // or with .W wrapped (Mesa's NAK, OpBMsk)
+                        IrOperand at = Src(ctx, o[1]), bits = Src(ctx, o[2]);
+                        bool wrap = Has(i, "W");
+                        bits = wrap ? ctx.BitwiseAnd(bits, Const(31)) : ctx.IMinimumU32(bits, Const(32));
+                        IrOperand m = ctx.ShiftLeft(ctx.BitfieldExtractU32(Const(-1), Const(0), bits), ctx.BitwiseAnd(at, Const(31)));
+                        Dst(ctx, o[0], wrap ? m : ctx.ConditionalSelect(ctx.ICompareLessUnsigned(at, Const(32)), m, Const(0)));
+                        return;
+                    }
+                case "PIXLD":
+                    {
+                        // the sample this invocation runs for (0 without multisampling), or the samples the primitive covers, as for Switch 1
+                        bool fragment = ctx.TranslatorContext.Definitions.Stage == ShaderStage.Fragment;
+                        if (!Has(i, "MY_INDEX") && !Has(i, "COVMASK")) throw Unsup("pixel value");
+                        Dst(ctx, o[0], !fragment ? Const(0) : Has(i, "MY_INDEX") ? ctx.Load(StorageKind.Input, IoVariable.SampleId)
+                                                                                 : ctx.Load(StorageKind.Input, IoVariable.SampleMaskIn, null, Const(0)));
+                        return;
+                    }
                 case "PRMT": EmitPrmtAmpere(ctx, i); return;
 
                 // ---- constants and memory
@@ -489,7 +511,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 // ---- warp
                 case "SHFL": EmitShflAmpere(ctx, i); return;
                 case "VOTE": case "VOTEU": EmitVoteAmpere(ctx, i); return;
-                case "REDUX": EmitReduxAmpere(ctx, i); return;
+                case "REDUX": EmitReduxAmpere(ctx, i, null); return;
                 case "MATCH": EmitMatchAmpere(ctx, i); return;
             }
             throw Unsup();
@@ -969,11 +991,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         static void EmitI2fAmpere(EmitterContext ctx, SassInst i)
         {
-            if (Has(i, "F16")) throw Unsup();
+            // .F16: into the low half. Every integer a half can tell apart is a float as well, so to nearest there is one rounding.
+            bool f16 = Has(i, "F16");
+            if (f16 && (Has(i, "RP") || Has(i, "RM") || Has(i, "RZ"))) throw Unsup("rounding of an integer to a half");
             IReadOnlyList<Op> o = i.Operands;
             if (Has(i, "U64") || Has(i, "S64"))
             {
-                if (Has(i, "F64")) throw Unsup("64-bit integer to a double");
+                if (f16 || Has(i, "F64")) throw Unsup("64-bit integer to a double");
                 // I2F.U64/S64 Rd, Ra (pair): hi * 2^32 + lo in FP64 (exact below 2^53), one rounding to f32; .RP/.RM/.RZ step the
                 // round-to-nearest result one ulp when it went the wrong way.
                 if (o[1].Kind != OperandKind.Reg || o[1].Abs || o[1].Neg) throw Unsup("64-bit source form");
@@ -1005,7 +1029,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (o[1].Abs) v = ctx.IAbsolute(v);
             if (o[1].Neg) v = ctx.INegate(v);
             if (Has(i, "F64")) DstD(ctx, o[0], unsigned ? ctx.IConvertU32ToFP64(v) : ctx.IConvertS32ToFP64(v));
-            else Dst(ctx, o[0], bits < 32 ? ctx.IConvertS32ToFP32(v) : IntToFloat(ctx, i, v, unsigned));   // up to 16 bits every value is a float
+            else
+            {
+                IrOperand r = bits < 32 ? ctx.IConvertS32ToFP32(v) : IntToFloat(ctx, i, v, unsigned);   // up to 16 bits every value is a float
+                Dst(ctx, o[0], f16 ? ctx.PackHalf2x16(r, ConstF(0)) : r);
+            }
         }
 
         /// A 32-bit integer as a float in the instruction's rounding: a compiler divides integers with I2F.RP, MUFU.RCP and F2I.TRUNC, and
@@ -1189,6 +1217,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             IReadOnlyList<Op> o = i.Operands;
             int k = 1;
+            if ((i.Lo & 0x1ff) == 0x035)
+            {
+                // HFMA2.MMA: only a product with RZ, a zero with the sign of both, plus two halves; no other modifier (ScarletNX, sm86.sail)
+                static bool Zero(Op x) => x.Kind == OperandKind.Reg && x.Reg == 255;
+                if (!Zero(o[1]) && !Zero(o[2]) || (((i.Hi >> 9) & 0x7ffff) & ~4UL) != 0) throw Unsup("HFMA2.MMA of a product, or with modifiers");
+                IrOperand zero = ConstF(o[1].Neg != o[2].Neg ? -0.0f : 0.0f);
+                k = 3;
+                IrOperand[] plus = HalfPair(ctx, o, ref k);
+                Dst(ctx, o[0], ctx.PackHalf2x16(ctx.FPAdd(zero, plus[0]), ctx.FPAdd(zero, plus[1])));
+                return;
+            }
             IrOperand[] a = HalfPair(ctx, o, ref k);
             IrOperand[] b = HalfPair(ctx, o, ref k);
             IrOperand[] r = new IrOperand[2];
@@ -1673,7 +1712,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
         /// Every such instruction in the games' blocks here has the bit set, but for a size query, which takes no sampler.
         static IrOperand UrHandle(EmitterContext ctx, SassInst i, Op ur)
         {
-            bool pair = ((i.Hi >> 27) & 1) == 0 && ur.Reg < 62 && (i.Lo & 0xfff) is (0xf60 or 0xf63 or 0xf6c);
+            bool pair = ((i.Hi >> 27) & 1) == 0 && ur.Reg < 62 && (i.Lo & 0xfff) is (0xf60 or 0xf63 or 0xf69 or 0xf6c);
             if (!pair) return ctx.Copy(Src(ctx, ur));
             return ctx.BitwiseOr(ctx.BitwiseAnd(Raw(ctx, ur, 0), Const(0xfffff)), ctx.ShiftLeft(Raw(ctx, ur, 1), Const(20)));
         }
@@ -1808,6 +1847,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (Has(i, "NDV") && !fetch) { /* no derivatives across the quad: plain sample on the host */ }
 
             SetBindingPair binding = bindless ? default : ctx.ResourceManager.GetTextureOrImageBinding(Instruction.TextureSample, type, TextureFormat.Unknown, flags, CbufSlotOf(ctx, bank), handle);
+            SampleInto(ctx, i, type, flags, binding, mask, rd, rd2, sources);
+        }
+
+        /// The access itself, into the registers of TEX or TLD4.
+        static void SampleInto(EmitterContext ctx, SassInst i, SamplerType type, TextureFlags flags, SetBindingPair binding, int mask, Op rd, Op rd2, List<IrOperand> sources)
+        {
             if (!Has(i, "F16"))
             {
                 ctx.TextureSample(type, flags, binding, mask, TexDests(rd, rd2, mask), sources.ToArray());
@@ -1946,7 +1991,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool dc = Has(i, "DC"), ptp = Has(i, "PTP"), aoffi = Has(i, "AOFFI") || ptp, scr = Has(i, "SCR");
             foreach (string m in i.Mods)
             {
-                if (m is not ("SCR" or "R" or "G" or "B" or "A" or "DC" or "AOFFI" or "PTP" or "NODEP" or "EF" or "EL" or "LU" or "EU" or "NA")) throw Unsup($"modifier {m}");
+                if (m is not ("SCR" or "R" or "G" or "B" or "A" or "DC" or "AOFFI" or "PTP" or "F16" or "RN" or "NODEP" or "EF" or "EL" or "LU" or "EU" or "NA")) throw Unsup($"modifier {m}");
             }
             int comp = dc ? 0 : (int)(i.Hi >> 23) & 3;     // bits 87 and 88; the letter B is also the spelling of a handle in a register
             (SamplerType type, bool array) = DimOf(dim ?? "2D");
@@ -1990,7 +2035,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             else sources.Add(Const(comp));
             SetBindingPair binding = urHandle != null || gprHandle ? default
                 : ctx.ResourceManager.GetTextureOrImageBinding(Instruction.TextureSample, type, TextureFormat.Unknown, flags, CbufSlotOf(ctx, bank), handle);
-            ctx.TextureSample(type, flags, binding, mask, TexDests(rd, rd2, mask), sources.ToArray());
+            SampleInto(ctx, i, type, flags, binding, mask, rd, rd2, sources);
         }
 
         static void EmitTxqAmpere(EmitterContext ctx, SassInst i)
@@ -2000,22 +2045,24 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IReadOnlyList<Op> o = i.Operands;
             bool bindless = IsBindlessTex(i);
             bool samples = o.Count > 3 && o[3].Text == "TEX_HEADER_TEXTURE_TYPE";
+            Op ur = o.Count > 4 && o[4].Kind == OperandKind.UReg ? o[4] : null;       // 0xf6f: the handle is URn; Ra is the mip level alone
+            if (ur != null && (o.Count < 6 || o[5].ImmBits != 0)) throw Unsup("uniform handle offset");
             if (o.Count < (bindless ? 4 : 6) || o[3].Text != "TEX_HEADER_DIMENSION" && !samples) throw Unsup(o.Count > 3 ? o[3].Text : "form");
             Op rd2 = o[0], rd = o[1], ra = o[2];
-            int bank = bindless ? 0 : (int)o[4].ImmBits, handle = bindless ? 0 : (int)o[5].ImmBits;
+            int bank = bindless || ur != null ? 0 : (int)o[4].ImmBits, handle = bindless || ur != null ? 0 : (int)o[5].ImmBits;
             int maskAt = bindless ? 4 : 6, mask = o.Count > maskAt ? (int)o[maskAt].ImmBits & 0xf : 0xf;
             int slot = CbufSlotOf(ctx, bank);
             SamplerType type;
             SetBindingPair binding = default;
             TextureFlags flags = TextureFlags.None;
             List<IrOperand> sources = new();
-            if (bindless)
+            if (bindless || ur != null)
             {
                 // TXQ.B: Ra = handle, Ra+1 = mip level (Ryujinx's Maxwell TXQ.B, Eden-NS2's "handle/mip register pair"); the type is
                 // Ryujinx's guess for a bindless query: 3D when the depth is asked for, else 2D.
                 type = samples ? SamplerType.Texture2D | SamplerType.Multisample : (mask & 4) != 0 ? SamplerType.Texture3D : SamplerType.Texture2D;
                 flags = TextureFlags.Bindless;
-                sources.Add(ra.Reg >= 255 ? Const(0) : ctx.Copy(Gpr(ra.Reg)));
+                sources.Add(ur != null ? UrHandle(ctx, i, ur) : ra.Reg >= 255 ? Const(0) : ctx.Copy(Gpr(ra.Reg)));
             }
             else
             {
@@ -2387,23 +2434,22 @@ namespace Ryujinx.Graphics.Shader.Instructions
         /// Value of `v` in lane `lane` (an IDX shuffle over the whole warp).
         static IrOperand ReadLane(EmitterContext ctx, IrOperand v, IrOperand lane) => ctx.Shuffle(v, lane);
 
-        static void EmitReduxAmpere(EmitterContext ctx, SassInst i)
+        static void EmitReduxAmpere(EmitterContext ctx, SassInst i, IrOperand guard)
         {
             // REDUX.AND|OR|XOR|SUM|MIN|MAX[.S32] URd, Ra: Ra reduced over the active lanes into a uniform register. Every lane reads every
-            // lane (32 IDX shuffles) and keeps the active ones (ballot), so it is right under any active mask.
+            // lane (32 IDX shuffles) and keeps the active ones (ballot), so it is right under any active mask. A guard takes lanes out; with
+            // none left the result is the operation's neutral value.
             IReadOnlyList<Op> o = i.Operands;
             IrOperand v = Src(ctx, o[1]);
-            IrOperand mask = EmitBallot(ctx, Const(IrConsts.True));
+            IrOperand mask = EmitBallot(ctx, guard ?? Const(IrConsts.True));
             bool s = Has(i, "S32");
             Func<IrOperand, IrOperand, IrOperand> f =
                 Has(i, "SUM") ? ctx.IAdd : Has(i, "AND") ? ctx.BitwiseAnd : Has(i, "OR") ? ctx.BitwiseOr : Has(i, "XOR") ? ctx.BitwiseExclusiveOr
                 : Has(i, "MIN") ? (s ? ctx.IMinimumS32 : ctx.IMinimumU32) : Has(i, "MAX") ? (s ? ctx.IMaximumS32 : ctx.IMaximumU32) : throw Unsup();
-            // start from the first active lane's value, then fold in the other active lanes
-            IrOperand first = ctx.FindLSB(mask);
-            IrOperand acc = ReadLane(ctx, v, first);
+            IrOperand acc = Const(Has(i, "AND") ? -1 : Has(i, "MIN") ? (s ? int.MaxValue : -1) : Has(i, "MAX") && s ? int.MinValue : 0);
             for (int l = 0; l < 32; l++)
             {
-                IrOperand take = ctx.BitwiseAnd(ctx.ICompareNotEqual(ctx.BitwiseAnd(mask, Const(1 << l)), Const(0)), ctx.ICompareNotEqual(first, Const(l)));
+                IrOperand take = ctx.ICompareNotEqual(ctx.BitwiseAnd(mask, Const(1 << l)), Const(0));
                 acc = ctx.ConditionalSelect(take, f(acc, ReadLane(ctx, v, Const(l))), acc);
             }
             Dst(ctx, o[0], acc);

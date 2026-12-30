@@ -34,6 +34,12 @@ namespace Nx.Shaders.Ampere
                 c.Op = "HFMA2"; c.Mod(c.B(78), "F32"); c.Mod(c.B(80), "FTZ"); c.Mod(!c.B(80) && c.B(76), "FMZ"); c.Mod(c.B(77), "SAT"); c.Mod(c.B(79), "RELU"); HalfSetup(c);
                 c.Dst = 1; c.Add(c.R(16), c.SrcA()); var (b, d) = c.SrcBC(); c.Add(b, d); if (c.B(79) && !(IsPT(c, 87) && !c.B(90))) c.Add(c.P(87, 90)); // RELU predicate [probe]
             });
+            // HFMA2.MMA 0x035 (ScarletNX, sm86.sail): the compiler loads two half constants with it, as a product with RZ
+            Op9(0x035, c =>
+            {
+                c.Op = "HFMA2"; c.Mod("MMA"); HalfSetup(c); c.CNeg = 75; c.CAbs = -1; c.Swz = null;
+                c.Dst = 1; c.Add(c.R(16), c.SrcA()); var (b, d) = c.SrcBC(); c.Add(b, d);
+            });
             // HMUL2 0x032
             Op9(0x032, c =>
             {

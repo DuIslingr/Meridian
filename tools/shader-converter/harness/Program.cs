@@ -231,6 +231,7 @@ namespace SpirvHarness
                         spv = glsl ? Encoding.UTF8.GetBytes(sp.Code) : sp.BinaryCode;
                         if (!glsl && spv != null && sp.Info.Images.Count > 0) spv = AddImageWithoutFormatCapabilities(spv);
                         if (!glsl && spv != null) spv = AddMissingBuiltInCapabilities(spv);
+                        if (!glsl && spv != null && StrongBuffers(insts)) spv = MarkBuffersCoherent(spv);
                         r.SpvBytes = spv?.Length ?? 0;
                         r.Status = spv == null ? "no-output" : attempt == 1 ? "ok" : "ok-retry";
                         r.Resources = DescribeResources(sp.Info);
@@ -290,6 +291,7 @@ namespace SpirvHarness
                         spv = glsl ? Encoding.UTF8.GetBytes(sp.Code) : sp.BinaryCode;
                         if (!glsl && spv != null && sp.Info.Images.Count > 0) spv = AddImageWithoutFormatCapabilities(spv);
                         if (!glsl && spv != null) spv = AddWorkgroupSizeSpecConstants(spv);
+                        if (!glsl && spv != null && StrongBuffers(insts)) spv = MarkBuffersCoherent(spv);
                         r.SpvBytes = spv?.Length ?? 0;
                         r.Status = spv == null ? "no-output" : attempt == 1 ? "ok" : "ok-retry";
                         r.Resources = DescribeResources(sp.Info);
@@ -424,6 +426,31 @@ namespace SpirvHarness
             Array.Copy(spv, result, 20);
             Buffer.BlockCopy(extra, 0, result, 20, extra.Length * 4);
             Array.Copy(spv, 20, result, 20 + extra.Length * 4, spv.Length - 20);
+            return result;
+        }
+
+        // LDG and STG with .STRONG.GPU or .STRONG.SYS: other work groups see the value (nx-native 62f70c77). The mark is on the instruction, which has
+        // lost its buffer's name; all buffers of such a shader get it. The compiler's plain accesses are .STRONG.SM.
+        static bool StrongBuffers(IReadOnlyList<Nx.Shaders.Ampere.SassInst> insts) =>
+            insts.Any(i => i.Opcode is "LDG" or "STG" && i.Mods.Contains("STRONG") && (i.Mods.Contains("GPU") || i.Mods.Contains("SYS")));
+
+        internal static byte[] MarkBuffersCoherent(byte[] spv)
+        {
+            const uint OpVariable = 59, StorageBuffer = 12, OpDecorate = 71, Coherent = 23;
+            uint[] w = new uint[spv.Length / 4];
+            Buffer.BlockCopy(spv, 0, w, 0, spv.Length);
+            int at = -1;
+            var extra = new List<uint>();
+            for (int i = 5; i < w.Length && w[i] >> 16 != 0; i += (int)(w[i] >> 16))
+            {
+                if ((w[i] & 0xffff) == OpDecorate && at < 0) at = i;
+                if ((w[i] & 0xffff) == OpVariable && w[i + 3] == StorageBuffer) extra.AddRange([(3u << 16) | OpDecorate, w[i + 2], Coherent]);
+            }
+            if (at < 0 || extra.Count == 0) return spv;
+            byte[] result = new byte[spv.Length + extra.Count * 4];
+            Array.Copy(spv, result, at * 4);
+            Buffer.BlockCopy(extra.ToArray(), 0, result, at * 4, extra.Count * 4);
+            Array.Copy(spv, at * 4, result, (at + extra.Count) * 4, spv.Length - at * 4);
             return result;
         }
 

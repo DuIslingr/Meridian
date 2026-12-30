@@ -30,6 +30,8 @@ namespace SpirvHarness
                 Insts.Add(new(Insts.Count * 16, 0, 0, 7, false, false, op, mods.Split('.', StringSplitOptions.RemoveEmptyEntries), operands, 1, 0));
                 return this;
             }
+            /// The last instruction runs only where predicate p holds (or, with `not`, does not).
+            public Code If(int p, bool not = false) { Insts[^1] = Insts[^1] with { Pred = p, PredNeg = not }; return this; }
             public Code Set(int r, uint v) => Add("MOV", "", R(r), I(v));
             public Code Double(int r, double d) => Set(r, Lo(d)).Set(r + 1, Hi(d));
             /// An instruction as the console has it, at its place in the program.
@@ -192,6 +194,19 @@ namespace SpirvHarness
                             }
             Test("sgxt", New().Set(8, 0x89abcdef).Add("SGXT", "U32", R(0), R(8), I(40)).Add("SGXT", "", R(1), R(8), I(8)).Add("SGXT", "", R(2), R(8), I(0)).Add("SGXT", "W", R(3), R(8), I(36)),
                  0x89abcdef, 0xffffffef, 0, 0xffffffff);
+            Test("bmsk", New().Set(8, 28).Set(9, 40).Add("BMSK", "", R(0), I(4), I(8)).Add("BMSK", "", R(1), R(8), R(9)).Add("BMSK", "", R(2), R(9), R(8)).Add("BMSK", "W", R(3), R(9), I(35)),
+                 0xff0, 0xf0000000, 0, 0x700);
+            Test("i2f_f16", New().Set(8, 3).Set(9, 0xfffffff6).Set(10, 2049).Set(11, 70000).Add("I2F", "F16.U32", R(0), R(8)).Add("I2F", "F16", R(1), R(9)).Add("I2F", "F16", R(2), R(10)).Add("I2F", "F16", R(3), R(11)),
+                 0x4200, 0xc900, 0x6800, 0x7c00);
+            // HFMA2.MMA R0, -RZ, RZ, 0x3c00c000 and R1 = the same with a constant of -0 in the low half
+            Test("hfma2_mma", New().Word(0x3c00c000ff007435 | 0ul, 0x00000000000001ff, "HFMA2.MMA").Word(0x3c008000ff017435, 0x00000000000001ff, "HFMA2.MMA"), 0x3c00c000, 0x3c008000);
+            // REDUX with a predicate: a uniform register for the whole warp, made of the lanes it holds for (none: the neutral value)
+            static O UR(int n) => new(OperandKind.UReg, Reg: n);
+            Code Lanes() => New().Add("S2R", "", R(8), SR("SR_LANEID")).Add("LOP3", "LUT", R(8), R(8), I(1), R(255), I(0xc0), P(7)).Add("ISETP", "EQ.U32.AND", P(0), P(1), R(8), I(0), P(7))
+                                      .Add("ISETP", "EQ.U32.AND", P(2), P(7), R(8), I(7), P(7));
+            Test("redux_predicate", Lanes().Add("REDUX", "MAX", UR(0), R(8)).If(0).Add("REDUX", "MIN", UR(1), R(8)).If(0, true).Add("REDUX", "MIN", UR(2), R(8)).If(2).Add("REDUX", "MAX.S32", UR(3), R(8)).If(2)
+                                         .Add("MOV", "", R(0), UR(0)).Add("MOV", "", R(1), UR(1)).Add("MOV", "", R(2), UR(2)).Add("MOV", "", R(3), UR(3)), 0, 1, 0xffffffff, 0x80000000);
+            Test("nanosleep", New().Set(0, 5).Word(0x0000000000007b5d, 0, "NANOSLEEP").Word(0x000000000000798f, 0, "CCTL"), 5);
             Test("flo", New().Set(8, 0xfffff0ff).Add("FLO", "", R(0), R(8)).Add("FLO", "SH", R(1), R(8)).Add("FLO", "U32", R(2), R(8)).Add("FLO", "U32.SH", R(3), R(8)), 11, 20, 31, 0);
             Test("fmnmx", New().Set(8, F(-3)).Set(9, F(2)).Set(10, F(float.NaN)).Add("FMNMX", "", R(0), R(8), R(9), P(7)).Add("FMNMX", "XORSIGN", R(1), R(8), R(8), P(7))
                                .Add("FMNMX", "", R(2), R(8), R(10), P(7)).Add("FMNMX", "NAN", R(3), R(8), R(10), P(7)), F(-3), F(3), F(-3), 0x7fc00000);
@@ -204,6 +219,10 @@ namespace SpirvHarness
                 if (!got.Contains(text)) throw new Exception($"decoded {got}, not {text}");
             }
             Decodes(0x000000060408723c, 0x0000000000001808, "HMMA.16816.F32");
+            Decodes(0x0000000000007925, 0x000000000000c000, "PIXLD.MY_INDEX");
+            Decodes(0x000010040800798c, 0x0000000000000005, "R8+UR5+0x10");
+            if (SassDecoder.Decode(0x0000050008007f6f, 0x0000000000000f00, 0).Operands.All(o => o.Kind != OperandKind.UReg || o.Reg != 5)) throw new Exception("TXQ with a uniform handle");
+            if (SassDecoder.Decode(0x0000050008007f69, 0x0000000000000f00, 0).Operands.All(o => o.Kind != OperandKind.UReg || o.Reg != 5)) throw new Exception("TMML with a uniform handle");
             Decodes(0x000000060408723c, 0x0000000000000808, "HMMA.16816.F16");
             Decodes(0x000000060408723c, 0x0000000000001008, "HMMA.1688.F32");
             if (SassDecoder.Decode(0x00000002040079a8, 0x00000000080e0044, 0).Operands.Any(o => o.Text != null && o.Text.Contains(".U32"))) throw new Exception("ATOMG: a 64-bit address taken for 32 bits");
@@ -322,6 +341,9 @@ namespace SpirvHarness
             Form("tld4_b_cube", 0x364, 3, Rgba, "96");
             Form("tld4_b_array", 0x364, 5, Rgba, "96");
             Form("tld4_b_array_dc", 0x364, 5, Rgba | 1ul << 14, "97");                 // OpImageDrefGather
+            Form("tld4_b_f16", 0x364, 1, Rgba | 1ul << 15, "96", "12");                // OpExtInst: two halves in a register
+            Form("tmml_ur_2d", 0xf69, 1, 2 | 3ul << 8 | 1ul << 27, "105");
+            Form("txq_ur", 0xf6f, 0, 2 | 0xful << 8 | 1ul << 27, "103");               // OpImageQuerySizeLod
             Form("tmml_b_2d", 0x36a, 1, 2 | 3ul << 8, "105");                          // OpImageQueryLod
             Form("txd_b_2d", 0x36d, 1, Rgba, "88");                                    // OpImageSampleExplicitLod
             Form("txq_b_samples", 0x370, 2, 2 | 4ul << 8, "107");                      // OpImageQuerySamples: bits 62 and 63 are the query

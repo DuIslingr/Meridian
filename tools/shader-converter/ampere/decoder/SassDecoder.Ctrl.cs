@@ -80,6 +80,7 @@ namespace Nx.Shaders.Ampere
                 c.Add(c.R(24));
             });
             // REDUX 0x3c4 [NAK]
+            Op9(0x15d, c => { c.Op = "NANOSLEEP"; c.Dst = 0; });     // a pause in a waiting loop
             Op12(0x3c4, c => { c.Op = "REDUX"; c.Mod(78, 3, "AND", "OR", "XOR", "SUM", "MIN", "MAX", "?6", "?7"); c.Mod(c.B(73), "S32"); c.Dst = 1; c.Add(c.UR(16), c.R(24)); }); // [probe] findings/redux_72.tsv
             // VOTE 0x806 / VOTEU 0x886 [NAK]: op 72..74; Rd omitted when RZ/URZ [oracle]
             Op12(0x806, c =>

@@ -22,7 +22,7 @@ namespace Nx.Shaders.Ampere
         }
 
         /// TEX/TLD/TLD4/TXD 0xf60/0xf66/0xf63/0xf6c (the last after ScarletNX 065230218): the handle is a uniform register (40..45) plus an 8-bit immediate (46..53) [probe].
-        static bool IsUrHandle(Ctx c) => (c.Lo & 0xfff) is 0xf60 or 0xf63 or 0xf66 or 0xf6c;
+        static bool IsUrHandle(Ctx c) => (c.Lo & 0xfff) is 0xf60 or 0xf63 or 0xf66 or 0xf69 or 0xf6c or 0xf6f;
 
         static void TexMask(Ctx c)
         {
@@ -68,6 +68,7 @@ namespace Nx.Shaders.Ampere
             Op12(0xf63, c => TexCommon(c, "TLD4", false, tld4Mods));
             Op12(0xb69, c => TexCommon(c, "TMML", false, tmmlMods));
             Op12(0x36a, c => TexCommon(c, "TMML", true, tmmlMods));
+            Op12(0xf69, c => TexCommon(c, "TMML", false, tmmlMods));      // these two in Lichii 6e289d8935, 04593ac9a6
             Op12(0xb6c, c => TexCommon(c, "TXD", false, txdMods));
             Op12(0x36d, c => TexCommon(c, "TXD", true, txdMods));
             Op12(0xf6c, c => TexCommon(c, "TXD", false, txdMods));
@@ -81,7 +82,7 @@ namespace Nx.Shaders.Ampere
                 TexHandle(c, bl);
                 TexMask(c);
             };
-            Op12(0xb6f, txq); Op12(0x370, txq);
+            Op12(0xb6f, txq); Op12(0x370, txq); Op12(0xf6f, txq);
 
             // surfaces: bound SULD 0xb97 / SUST 0xb9b [oracle], bindless 0x998/0x99a, 0x99c/0x99e [NAK]
             Op12(0xb97, c => Surface(c, true, false));
