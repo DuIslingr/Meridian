@@ -22,6 +22,7 @@
 #endif
 #include <algorithm>
 
+#include "nxrt/config.h"
 #include "nvn_core.h"
 #include "nvn_enums.h"
 #include "nvn_gpu.h"
@@ -1182,3 +1183,19 @@ NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {
     free_page_aligned(mem);
 }
 #endif
+
+// A game's start code sets defaults ("auto" and the like) after the back end is up: they must still count.
+namespace late {
+NXTEST_GROUP(gfx_nvn_pool_late_setting)
+
+NXTEST(a_capture_setting_made_after_the_back_end_started_counts) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    nxrt::config_set("nvn", "mirror_capture", "1");
+    CHECK(gpu::mirror_capture_on());
+    teardown(r);
+}
+}  // namespace late

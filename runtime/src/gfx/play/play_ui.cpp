@@ -1321,9 +1321,13 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
         if (fps_top && (choices.empty() || choices.back() != fps_top)) choices.push_back(fps_top);
         // a saved limit above the top one (or none) runs at the top one, so that is what the page shows
         int fidx = fps_top ? static_cast<int>(choices.size()) - 1 : 0;
+        const double set_hz = nxrt::present_interval_hz_override(), ini_hz = config_get_double("nvn", "present_interval_hz", 60.0);
+        const int runs_at = static_cast<int>(std::lround(set_hz > 0 ? set_hz : ini_hz > 0 ? ini_hz : 60.0));
         std::vector<std::string> flabels;
         for (size_t i = 0; i < choices.size(); ++i) {
             if (choices[i] == d.fps_cap) fidx = static_cast<int>(i);
+            // "auto" has no entry in this list: the rate the game runs at then
+            if (fps_top && d.fps_cap < 0 && choices[i] == runs_at) fidx = static_cast<int>(i);
             char b[48];
             fps_label_text(choices[i], b, sizeof b);
             flabels.emplace_back(b);

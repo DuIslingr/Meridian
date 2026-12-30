@@ -272,6 +272,7 @@ NXTEST(gamepad_hotplug_virtual_pad) {
     Session s;
     REQUIRE(s.ok);
 
+    pump_until([&] { drain_all(); return false; }, 1000);      // a real pad is found a moment after the start
     const size_t before = input::gamepad_count();
     input::queue_clear();
 

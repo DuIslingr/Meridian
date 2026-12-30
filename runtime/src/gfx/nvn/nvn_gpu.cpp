@@ -28,6 +28,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -140,7 +141,9 @@ struct Gpu {
     uint32_t batch_max = 1;
     // submit_batch = frame: the batch is not flushed when the render thread runs out of work; it goes with the present, in the present's
     // own vkQueueSubmit2 (take_batch_for_present), or earlier when a thread waits for one of its serials (flush_wanted).
-    bool frame_batch = false;
+    // True until decide_batch: a thread that waits early asks for its flush, which costs nothing.
+    std::atomic<bool> frame_batch{true};
+    bool batch_decided = false;           // render thread
     std::atomic<uint64_t> flushed_pub{0};          // `flushed`, readable from any thread
     std::atomic<bool> flush_wanted{false};         // a thread waits for (or polls) a serial still in the batch
     std::atomic<uint64_t> flush_want_serial{0};    // the highest serial a thread asked to be flushed (want_flush): a flush that does not reach it keeps flush_wanted
@@ -1230,6 +1233,27 @@ void drop_commands(Slot& s) {
     s.gp_labels.clear();
 }
 
+// [nvn] submit_batch: auto = frame where each kernel submission walks the imported pools again (flush_batch): under Wine, and on Linux with an
+// AMD GPU that uses the game's memory itself (the integrated ones; the others work on copies, pools_unshared); 1 elsewhere.
+// frame: one kernel submission per frame, the present's; N: flush every N submissions and whenever the render thread idles.
+// Asked at the first submission: whether the pools are copied depends on settings a game's start code may make after the back end is up.
+void decide_batch() {
+    if (std::exchange(g->batch_decided, true)) return;
+    std::string b = nxrt::config_get_str("nvn", "submit_batch", "auto");
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    const bool wine = nt && GetProcAddress(nt, "wine_get_version");
+#ifdef _WIN32
+    const bool walks = false;
+#else
+    const bool walks = g->dev->properties().vendorID == 0x1002 && !pools_unshared();
+#endif
+    const std::string how = b == "auto" ? (wine ? "auto, Wine" : walks ? "auto, AMD on Linux with imported memory" : "auto") : b;
+    if (b == "auto") b = wine || walks ? "frame" : "1";
+    g->frame_batch = b == "frame";
+    g->batch_max = g->frame_batch ? kSlots / 2 : static_cast<uint32_t>(std::clamp<int64_t>(std::atoll(b.c_str()), 1, kSlots / 2));
+    NXLOG_I(kTag, "submit_batch %s (%s)", g->frame_batch ? "frame" : std::to_string(g->batch_max).c_str(), how.c_str());
+}
+
 // Queues what the slot recorded for the next batch (or, unsignalled, submits it on its own).
 uint64_t finish_recording(Slot& s, uint64_t serial, bool unsignalled, std::chrono::steady_clock::time_point t0) {
     if (!unsignalled) {
@@ -1237,6 +1261,7 @@ uint64_t finish_recording(Slot& s, uint64_t serial, bool unsignalled, std::chron
         g->submitted = serial;
         g->last_submitted.store(serial);
         g->recording = 0;
+        decide_batch();
         g->batch.push_back(&s);
         if (g->batch.size() >= g->batch_max) flush_batch();
         g->ctr.submit_replay_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
@@ -1858,23 +1883,6 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     gp->limiter = limiter;
     gp->keep_aspect.store(keep_aspect, std::memory_order_relaxed);
     g = gp;
-    {   // [nvn] submit_batch: auto = frame where each kernel submission walks the imported pools again (flush_batch): under Wine, and on Linux with an
-        // AMD GPU that uses the game's memory itself (the integrated ones; the others work on copies, pools_unshared); 1 elsewhere.
-        // frame: one kernel submission per frame, the present's; N: flush every N submissions and whenever the render thread idles.
-        std::string b = nxrt::config_get_str("nvn", "submit_batch", "auto");
-        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
-        const bool wine = nt && GetProcAddress(nt, "wine_get_version");
-#ifdef _WIN32
-        const bool walks = false;
-#else
-        const bool walks = dev.properties().vendorID == 0x1002 && !pools_unshared();
-#endif
-        const std::string how = b == "auto" ? (wine ? "auto, Wine" : walks ? "auto, AMD on Linux with imported memory" : "auto") : b;
-        if (b == "auto") b = wine || walks ? "frame" : "1";
-        gp->frame_batch = b == "frame";
-        gp->batch_max = gp->frame_batch ? kSlots / 2 : static_cast<uint32_t>(std::clamp<int64_t>(std::atoll(b.c_str()), 1, kSlots / 2));
-        NXLOG_I(kTag, "submit_batch %s (%s)", gp->frame_batch ? "frame" : std::to_string(gp->batch_max).c_str(), how.c_str());
-    }
     if (!dev.features().timeline_semaphore) {
         NXLOG_E(kTag, "the GPU has no timeline semaphores: the NVN back end cannot run");
         g = nullptr;
