@@ -26,7 +26,7 @@ namespace Nx.Shaders.Ampere
             // FADD [NAK] 0x021
             Op9(0x021, c => { c.Op = "FADD"; c.Src2Slot = 2; FloatMods(c, false, false); c.ImmK = ImmKind.F32; c.Dst = 1; c.Add(c.R(16), c.SrcA(), c.Src2()); });
             // FMNMX [NAK] 0x009
-            Op9(0x009, c => { c.Op = "FMNMX"; c.Mod(c.B(80), "FTZ"); c.ImmK = ImmKind.F32; c.Dst = 1; c.Add(c.R(16), c.SrcA(), c.Src2(), c.P(87, 90)); });
+            Op9(0x009, c => { c.Op = "FMNMX"; c.Mod(c.B(80), "FTZ"); c.Mod(c.B(81), "NAN"); c.Mod(c.B(82), "XORSIGN"); c.ImmK = ImmKind.F32; c.Dst = 1; c.Add(c.R(16), c.SrcA(), c.Src2(), c.P(87, 90)); });
             // FSEL 0x008 [oracle] (same layout as SEL)
             Op9(0x008, c => { c.Op = "FSEL"; c.ImmK = ImmKind.F32; c.Dst = 1; c.Add(c.R(16), c.SrcA(), c.Src2(), c.P(87, 90)); });
             // FSET [NAK] 0x00a; nvdisasm always spells .BF on SM86 [oracle]

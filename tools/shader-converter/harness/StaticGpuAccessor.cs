@@ -75,13 +75,14 @@ namespace SpirvHarness
                     _sharedSize = Math.Max(0x8000, Math.Max(BitConverter.ToInt32(ctrl, 0x50), BitConverter.ToInt32(ctrl, 0x64)));
                 }
                 if (stage == ShaderStage.TessellationEvaluation)
-                    (_tessPatchType, _tessSpacing, _tessCw) = TessFromNvn2Control(ctrl, Messages);
+                    (_tessPatchType, _tessSpacing, _tessCw) = TessFromControl(ctrl, 0x58, Messages);
             }
             else if (ctrl != null && ctrl.Length >= 0x754)
             {
                 _localX = Math.Max(1, BitConverter.ToInt32(ctrl, 0x748));
                 _localY = Math.Max(1, BitConverter.ToInt32(ctrl, 0x74c));
                 _localZ = Math.Max(1, BitConverter.ToInt32(ctrl, 0x750));
+                if (stage == ShaderStage.TessellationEvaluation) (_tessPatchType, _tessSpacing, _tessCw) = TessFromControl(ctrl, 0x738, Messages);
             }
             // Shared memory bytes: control +0x754 (0 exactly for the compute shaders without shared memory). Without
             // it the translator declares its default, 0xc000, past the 32 KB Metal allows (docs/nvn/DEBUG.md #23).
@@ -102,9 +103,11 @@ namespace SpirvHarness
         // gl_TessCoord.xy, computes z = 1 - x - y). (Geometry blocks keep their input primitive at +0x58 the same way.)
         // Ryujinx gets the same three values from the Maxwell register SetTessellationParameters, which the driver fills from
         // these. The winding goes in as GL states it: Ryujinx's SPIR-V back end inverts it for Vulkan's upper-left domain origin.
-        static (TessPatchType, TessSpacing, bool) TessFromNvn2Control(byte[] ctrl, List<string> messages)
+        // A Switch 1 block has the same three at +0x738, +0x73c and +0x744 (ScarletNX, nvn_object.c tess_of); the point mode between them (+0x740)
+        // has no field in Ryujinx's state.
+        static (TessPatchType, TessSpacing, bool) TessFromControl(byte[] ctrl, int at, List<string> messages)
         {
-            uint prim = BitConverter.ToUInt32(ctrl, 0x58), spacing = BitConverter.ToUInt32(ctrl, 0x5c), order = BitConverter.ToUInt32(ctrl, 0x64);
+            uint prim = BitConverter.ToUInt32(ctrl, at), spacing = BitConverter.ToUInt32(ctrl, at + 4), order = BitConverter.ToUInt32(ctrl, at + 12);
             TessPatchType pt = prim switch
             {
                 0x0007 => TessPatchType.Quads,
@@ -118,7 +121,7 @@ namespace SpirvHarness
                 _ => TessSpacing.EqualSpacing,
             };
             if (prim is not (0x4 or 0x7 or 0x8e7a) || spacing is not (0x202 or 0x8e7b or 0x8e7c) || order is not (0x900 or 0x901))
-                lock (messages) messages.Add($"tessellation layout not recognised: control +0x58 0x{prim:x} +0x5c 0x{spacing:x} +0x64 0x{order:x}");
+                lock (messages) messages.Add($"tessellation layout not recognised: control +0x{at:x} 0x{prim:x} 0x{spacing:x} 0x{order:x}");
             return (pt, sp, order == 0x900);
         }
 

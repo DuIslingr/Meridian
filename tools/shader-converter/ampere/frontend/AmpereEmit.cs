@@ -375,7 +375,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 case "FMNMX":
                     {
                         IrOperand a = FSrc(ctx, o[1]), b = FSrc(ctx, o[2]);
-                        Dst(ctx, o[0], ctx.ConditionalSelect(Src(ctx, o[3]), ctx.FPMinimum(a, b), ctx.FPMaximum(a, b)));
+                        IrOperand r = ctx.ConditionalSelect(Src(ctx, o[3]), ctx.FPMinimum(a, b), ctx.FPMaximum(a, b));
+                        // .NAN: not a number when either is none. .XORSIGN: the sign is that of a product (Mesa's NAK, OpFMnMx).
+                        if (Has(i, "NAN")) r = ctx.ConditionalSelect(ctx.BitwiseOr(ctx.IsNan(a), ctx.IsNan(b)), Const(0x7fc00000), r);
+                        if (Has(i, "XORSIGN")) r = ctx.BitwiseOr(ctx.BitwiseAnd(r, Const(0x7fffffff)), ctx.BitwiseAnd(ctx.BitwiseExclusiveOr(a, b), Const(int.MinValue)));
+                        Dst(ctx, o[0], r);
                         return;
                     }
                 case "FSETP": EmitFsetpAmpere(ctx, i, setp: true); return;
@@ -435,14 +439,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     {
                         IrOperand a = Src(ctx, o[1]);
                         // .SH: the shift that brings the found bit to bit 31 (31 - msb), all ones when none: Ryujinx's Maxwell
-                        // FLO.SH, FindLSB of the reversed value.
-                        if (Has(i, "SH")) Dst(ctx, o[0], ctx.FindLSB(ctx.BitfieldReverse(a)));
+                        // FLO.SH, FindLSB of the reversed value. A negative number's highest 0 counts, as without .SH.
+                        if (Has(i, "SH")) Dst(ctx, o[0], ctx.FindLSB(ctx.BitfieldReverse(Has(i, "U32") ? a : ctx.BitwiseExclusiveOr(a, ctx.ShiftRightS32(a, Const(31))))));
                         else Dst(ctx, o[0], Has(i, "U32") ? ctx.FindMSBU32(a) : ctx.FindMSBS32(a));
                         return;
                     }
                 case "SGXT":
                     {
+                        // a width of 32 and more is the whole word, or with .W wraps
                         IrOperand a = Src(ctx, o[1]), bits = Src(ctx, o[2]);
+                        bits = Has(i, "W") ? ctx.BitwiseAnd(bits, Const(31)) : ctx.IMinimumU32(bits, Const(32));
                         Dst(ctx, o[0], Has(i, "U32") ? ctx.BitfieldExtractU32(a, Const(0), bits) : ctx.BitfieldExtractS32(a, Const(0), bits));
                         return;
                     }
@@ -759,49 +765,62 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         static void EmitShfAmpere(EmitterContext ctx, SassInst i)
         {
-            // SHF.L|R.U32|S32[.HI][.W] Rd, lo, shift, hi: funnel shift of the 64-bit {hi:lo}.
-            if (Has(i, "U64") || Has(i, "S64")) throw Unsup("64-bit funnel shift");
+            // SHF.L|R.U32|S32|U64|S64[.HI][.W] Rd, lo, shift, hi: the 64-bit {hi:lo} shifted, its low word or (.HI) its high one. .W wraps the
+            // amount at the width of the type, else it stops there: 32 gives the other word (Mesa's NAK, OpShf and its hardware test).
             IReadOnlyList<Op> o = i.Operands;
             IrOperand lo = Src(ctx, o[1]), hiw = Src(ctx, o[3]);
             bool left = Has(i, "L"), high = Has(i, "HI"), signed = Has(i, "S32");
+            bool wide = Has(i, "U64") || Has(i, "S64");
+            signed |= Has(i, "S64");
+            int width = wide ? 64 : 32;
             Op shOp = o[2];
             IrOperand r;
             if (shOp.Kind == OperandKind.Imm)
             {
-                int s = (int)shOp.ImmBits;
-                s = Has(i, "W") ? s & 31 : Math.Min(s, 32);
+                uint amount = (uint)shOp.ImmBits;
+                int s = Has(i, "W") ? (int)amount & (width - 1) : (int)Math.Min(amount, (uint)width);
+                IrOperand gone = signed && !left ? ctx.ShiftRightS32(hiw, Const(31)) : Const(0);
+                IrOperand Up(IrOperand v, int n) => n == 0 ? v : n >= 32 ? Const(0) : ctx.ShiftLeft(v, Const(n));
+                IrOperand Down(IrOperand v, int n) => n == 0 ? v : n >= 32 ? gone : signed ? ctx.ShiftRightS32(v, Const(n)) : ctx.ShiftRightU32(v, Const(n));
                 if (left)
                 {
-                    r = high ? (s == 0 ? hiw : s == 32 ? lo : ctx.BitwiseOr(ctx.ShiftLeft(hiw, Const(s)), ctx.ShiftRightU32(lo, Const(32 - s))))
-                             : (s == 32 ? Const(0) : ctx.ShiftLeft(lo, Const(s)));
-                }
-                else if (high)
-                {
-                    r = s == 32 ? (signed ? ctx.ShiftRightS32(hiw, Const(31)) : Const(0)) : signed ? ctx.ShiftRightS32(hiw, Const(s)) : ctx.ShiftRightU32(hiw, Const(s));
+                    r = !high ? Up(lo, s) : s == 0 ? hiw : s >= 32 ? Up(lo, s - 32) : ctx.BitwiseOr(ctx.ShiftLeft(hiw, Const(s)), ctx.ShiftRightU32(lo, Const(32 - s)));
                 }
                 else
                 {
-                    r = s == 0 ? lo : s == 32 ? hiw : ctx.BitwiseOr(ctx.ShiftRightU32(lo, Const(s)), ctx.ShiftLeft(hiw, Const(32 - s)));
+                    r = high ? Down(hiw, s) : s == 0 ? lo : s >= 32 ? Down(hiw, s - 32) : ctx.BitwiseOr(ctx.ShiftRightU32(lo, Const(s)), ctx.ShiftLeft(hiw, Const(32 - s)));
                 }
             }
             else
             {
-                // Register shift: amount masked to 0..31 (exact for .W; without .W amounts >= 32 differ, not seen in practice).
-                IrOperand s = ctx.BitwiseAnd(Src(ctx, shOp), Const(31));
-                IrOperand zero = ctx.ICompareEqual(s, Const(0));
+                IrOperand amount = Src(ctx, shOp);
+                bool wrap = Has(i, "W");
+                IrOperand s = wrap ? ctx.BitwiseAnd(amount, Const(width - 1)) : ctx.IMinimumU32(amount, Const(width));
                 IrOperand inv = ctx.ISubtract(Const(32), s);
+                bool reaches32 = wide || !wrap;
+                // a shift by 32 is undefined on the host, so what it would give is chosen, not worked out
+                IrOperand Far(IrOperand far, IrOperand near) => reaches32 ? ctx.ConditionalSelect(ctx.ICompareGreaterOrEqualUnsigned(s, Const(32)), far, near) : near;
+                IrOperand Near(IrOperand word, IrOperand joined) => ctx.ConditionalSelect(ctx.ICompareEqual(s, Const(0)), word, joined);
+                IrOperand gone = signed && !left ? ctx.ShiftRightS32(hiw, Const(31)) : Const(0);
+                IrOperand Rest(IrOperand word)
+                {
+                    if (!wide) return word;
+                    IrOperand rest = ctx.ISubtract(s, Const(32));
+                    IrOperand far = left ? ctx.ShiftLeft(word, rest) : signed ? ctx.ShiftRightS32(word, rest) : ctx.ShiftRightU32(word, rest);
+                    return wrap ? far : ctx.ConditionalSelect(ctx.ICompareEqual(s, Const(64)), gone, far);
+                }
                 if (left)
                 {
-                    r = high ? ctx.ConditionalSelect(zero, hiw, ctx.BitwiseOr(ctx.ShiftLeft(hiw, s), ctx.ShiftRightU32(lo, inv)))
-                             : ctx.ShiftLeft(lo, s);
+                    r = high ? Far(Rest(lo), Near(hiw, ctx.BitwiseOr(ctx.ShiftLeft(hiw, s), ctx.ShiftRightU32(lo, inv))))
+                             : Far(gone, ctx.ShiftLeft(lo, s));
                 }
                 else if (high)
                 {
-                    r = signed ? ctx.ShiftRightS32(hiw, s) : ctx.ShiftRightU32(hiw, s);
+                    r = Far(gone, signed ? ctx.ShiftRightS32(hiw, s) : ctx.ShiftRightU32(hiw, s));
                 }
                 else
                 {
-                    r = ctx.ConditionalSelect(zero, lo, ctx.BitwiseOr(ctx.ShiftRightU32(lo, s), ctx.ShiftLeft(hiw, inv)));
+                    r = Far(Rest(hiw), Near(lo, ctx.BitwiseOr(ctx.ShiftRightU32(lo, s), ctx.ShiftLeft(hiw, inv))));
                 }
             }
             Dst(ctx, o[0], r);
@@ -1316,10 +1335,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // .CENTROID samples at the covered centroid of a multisampled pixel; Ryujinx's Maxwell IPA decodes the sample mode (Msi)
             // and ignores it, so the input is read as at the pixel centre, which equals centroid without multisampling (Mario Kart
             // World: nearly every fragment shader).
-            if (Has(i, "OFFSET") || Has(i, "SAT")) throw Unsup("interpolation mode");
+            // .OFFSET samples beside the centre: two signed 4.12 fixed numbers of pixels, x in the low half (Mesa's NAK,
+            // nak_nir_lower_fs_inputs.c). What IPA.PASS gives is linear on the screen, so its slopes lead there.
+            bool offset = Has(i, "OFFSET");
+            if (offset && Has(i, "CONSTANT")) throw Unsup("interpolation mode");
             (int reg, int imm) = AttrAddress(o[1]);
             if (reg != 255) throw Unsup("indexed attribute");
-            if (o.Count > 2 && !(o[2].Kind == OperandKind.Reg && o[2].Reg == 255)) throw Unsup("offset register");
+            if (!offset && o.Count > 2 && !(o[2].Kind == OperandKind.Reg && o[2].Reg == 255)) throw Unsup("offset register");
+            if (o[0].Reg >= 255) return;
+            IrOperand by = offset ? ctx.Copy(Src(ctx, o[2])) : null;
             if (imm is >= AttributeConsts.UserAttributeBase and < AttributeConsts.UserAttributeEnd && Has(i, "CONSTANT"))
             {
                 ulong f = (ulong)(o[0].Reg & 0xff) | (255UL << 8) | ((ulong)imm << 20) | (255UL << 39);
@@ -1329,6 +1353,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
             if (imm > 0x3ff) throw Unsup("attribute offset");
             ulong g = (ulong)(o[0].Reg & 0xff) | (255UL << 8) | (255UL << 20) | (255UL << 39) | ((ulong)imm << 28) | ((ulong)IpaOp.Pass << 54) | (7UL << 47);
             RunMaxwell(ctx, i, "11100000", g);
+            IrOperand v = Gpr(o[0].Reg);
+            if (offset)
+            {
+                IrOperand centre = ctx.Copy(v);
+                IrOperand Part(int at, Instruction slope) => ctx.FPMultiply(ctx.FPMultiply(ctx.IConvertS32ToFP32(ctx.BitfieldExtractS32(by, Const(at), Const(16))), ConstF(1f / 4096)),
+                                                                            ctx.Add(slope, Local(), centre));
+                ctx.Copy(v, ctx.FPAdd(centre, ctx.FPAdd(Part(0, Instruction.Ddx), Part(16, Instruction.Ddy))));
+            }
+            if (Has(i, "SAT")) ctx.Copy(v, ctx.FPSaturate(v));
         }
 
         static void EmitOutAmpere(EmitterContext ctx, SassInst i)
@@ -1534,10 +1567,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
         static void EmitAtomgAmpere(EmitterContext ctx, SassInst i)
         {
             // ATOMG.E.op[.size].STRONG.GPU Pd, Rd, [addr], Rb
-            if (Has(i, "CAS") || (IsWideOrFloatAtom(i) && !IsFloatAdd32(i))) throw Unsup("atomic type");
+            if (IsWideOrFloatAtom(i) && !IsFloatAdd32(i)) throw Unsup("atomic type");
             IReadOnlyList<Op> o = i.Operands;
             int k = IsPredKind(o[0]) ? 1 : 0;
             (IrOperand lo, IrOperand hi) = GlobalAddress(ctx, i, o[k + 1]);
+            if (Has(i, "CAS"))
+            {
+                // ATOMG.E.CAS Pd, Rd, [addr], Rb, Rc: the word becomes Rc when it is Rb (Mesa's NAK, sm70_encode.rs OpAtom)
+                Dst(ctx, o[k], ctx.AtomicCompareAndSwap(StorageKind.GlobalMemory, lo, hi, Src(ctx, o[k + 2]), Src(ctx, o[k + 3])));
+                if (k == 1) Dst(ctx, o[0], Const(IrConsts.True));
+                return;
+            }
             AtomSize size = Has(i, "S32") ? AtomSize.S32 : AtomSize.U32;
             IrOperand res = IsFloatAdd32(i) ? EmitGlobalFloatAdd(ctx, lo, hi, Src(ctx, o[k + 2]))
                                             : EmitAtomicOp(ctx, StorageKind.GlobalMemory, AtomOpOf(i), size, lo, hi, Src(ctx, o[k + 2]));
@@ -1638,6 +1678,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return ctx.BitwiseOr(ctx.BitwiseAnd(Raw(ctx, ur, 0), Const(0xfffff)), ctx.ShiftLeft(Raw(ctx, ur, 1), Const(20)));
         }
 
+        /// The predicate destination of a texture access (bits 81..83) says that something of it is missing (Mesa's NAK, from_nir.rs: `fault`).
+        /// On the host every texture is there whole.
+        static void NotMissing(EmitterContext ctx, Op missing)
+        {
+            if (missing != null) Dst(ctx, missing, Const(IrConsts.False));
+        }
+
+        /// The handle of a ".B" form: the first register of Rb, and of Ra for TXD (Mesa's NAK, nak_nir_lower_tex.c).
+        static IrOperand RegHandle(EmitterContext ctx, Op group) => group == null || group.Reg >= 255 ? Const(0) : ctx.Copy(Gpr(group.Reg));
+
         static int CbufSlotOf(EmitterContext ctx, int bank) => bank == AmpereTextureBank ? TextureOperation.DefaultCbufSlot : bank;
 
         /// Destination registers for a 4-bit component mask: the first two enabled components go to Rd, Rd+1, the next
@@ -1657,7 +1707,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         static void EmitTexAmpere(EmitterContext ctx, SassInst i, bool fetch)
         {
-            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out _, false, out Op urHandle);
+            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out Op missing, true, out Op urHandle);
+            NotMissing(ctx, missing);
             if (rd.Reg >= 255 && rd2.Reg >= 255) return;
             foreach (string m in i.Mods)
             {
@@ -1778,12 +1829,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // TXD Rd2, Rd, Ra, Rb, bank, handle, dim[, mask]. Ra = [coords..., packed (array index in bits 0..15, AOFFI offsets
             // 4 bits each from bit 16)], as Maxwell TXD (Ryujinx EmitTxd). Rb = the gradients per coordinate, d/dx then d/dy
             // (s: dx dy, t: dx dy, ...): seen in 22f0d8d9, whose Rb is built as [P1.s-P0.s, P2.s-P0.s, P1.t-P0.t, P2.t-P0.t].
-            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out _, false, out Op urHandle);
-            if (IsBindlessTex(i)) throw Unsup("bindless handle");   // where TXD.B's handle register is has not been seen
+            // TXD.B has the handle in front of Ra's coordinates.
+            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out Op missing, true, out Op urHandle);
+            NotMissing(ctx, missing);
+            bool gprHandle = IsBindlessTex(i);
             if (rd.Reg >= 255 && rd2.Reg >= 255) return;
             foreach (string m in i.Mods)
             {
-                if (m is not ("AOFFI" or "NODEP" or "EF" or "EL" or "LU" or "EU" or "NA")) throw Unsup($"modifier {m}");
+                if (m is not ("AOFFI" or "NODEP" or "EF" or "EL" or "LU" or "EU" or "NA") && !(m == "B" && gprHandle)) throw Unsup($"modifier {m}");
             }
             if (rb == null) throw Unsup("missing Rb");
             bool aoffi = Has(i, "AOFFI");
@@ -1794,6 +1847,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IrOperand RbN() => bReg >= 255 ? ConstF(0) : ctx.Copy(Gpr(bReg++));
             List<IrOperand> sources = new();
             if (urHandle != null) sources.Add(UrHandle(ctx, i, urHandle));
+            else if (gprHandle) sources.Add(RaN());
             for (int c = 0; c < coords; c++) sources.Add(RaN());
             bool is1DTo2D = false;
             if (Sample1DAs2D && (type & SamplerType.Mask) == SamplerType.Texture1D)
@@ -1828,13 +1882,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // TMML[.NDV] Rd2, Rd, Ra, [Rb], bank, handle, dim[, mask]: the LOD the sample would use, as Ryujinx's Maxwell TMML:
             // Ra = [array index, coords...]; components x/y = the computed and the clamped LOD in 8.8 fixed point (GLSL's
             // textureQueryLod order swapped), z/w = 0. Destinations split like TEX (Rd, Rd+1 then Rd2, Rd2+1).
-            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out Op residency, true);
-            // Every texture is fully resident on the host (sparse textures are whole images): the residency predicate is true.
-            if (residency != null) Dst(ctx, residency, Const(IrConsts.True));
+            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out Op residency, true, out Op urHandle);
+            NotMissing(ctx, residency);
             if (rd.Reg >= 255 && rd2.Reg >= 255) return;
             foreach (string m in i.Mods)
             {
-                if (m is not ("NDV" or "NODEP" or "EF" or "EL" or "LU" or "EU" or "NA")) throw Unsup($"modifier {m}");
+                if (m is not ("NDV" or "NODEP" or "EF" or "EL" or "LU" or "EU" or "NA") && !(m == "B" && IsBindlessTex(i))) throw Unsup($"modifier {m}");
             }
             (SamplerType type, bool array) = DimOf(dim);
             int coords = (type & SamplerType.Mask) switch { SamplerType.Texture1D => 1, SamplerType.Texture2D => 2, _ => 3 };
@@ -1849,8 +1902,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 type = SamplerType.Texture2D | (type & SamplerType.Array);
             }
             if (array) sources.Add(arrayIndex);
+            TextureFlags flags = TextureFlags.None;
+            if (urHandle != null || IsBindlessTex(i))
+            {
+                sources.Insert(0, urHandle != null ? UrHandle(ctx, i, urHandle) : RegHandle(ctx, rb));
+                flags = TextureFlags.Bindless;
+            }
             IrOperand[] src = sources.ToArray();
-            SetBindingPair binding = ctx.ResourceManager.GetTextureOrImageBinding(Instruction.Lod, type, TextureFormat.Unknown, TextureFlags.None, CbufSlotOf(ctx, bank), handle);
+            SetBindingPair binding = flags != TextureFlags.None ? default
+                : ctx.ResourceManager.GetTextureOrImageBinding(Instruction.Lod, type, TextureFormat.Unknown, flags, CbufSlotOf(ctx, bank), handle);
             IrOperand[] dests = TexDests(rd, rd2, mask);
             int k = 0;
             for (int comp = 0; comp < 4; comp++)
@@ -1858,24 +1918,28 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 if ((mask & (1 << comp)) == 0) continue;
                 IrOperand d = dests[k++];
                 if (comp >= 2) { ctx.Copy(d, Const(0)); continue; }
-                IrOperand lod = ctx.Lod(type, TextureFlags.None, binding, comp ^ 1, src);
+                IrOperand lod = ctx.Lod(type, flags, binding, comp ^ 1, src);
                 ctx.Copy(d, ctx.FP32ConvertToS32(ctx.FPMultiply(lod, ConstF(256.0f))));
             }
         }
 
         static void EmitFswzaddAmpere(EmitterContext ctx, SassInst i)
         {
-            // FSWZADD Rd, Ra, Rb, ops: per quad lane l, Rd = Ra op_l Rb with op_l = bits 32 + 2l..33 + 2l (0 a+b, 1 b-a, 2 a-b,
-            // 3 b): Ryujinx's Maxwell SwizzleAdd (same per-lane op table). The neighbour value comes from a SHFL before it.
+            // FSWZADD Rd, Ra, Rb, ops: per quad lane l, Rd = Ra op_l Rb with op_l = bits 38 - 2l..39 - 2l (0 a+b, 1 a-b, 2 b-a, 3 b).
+            // The neighbour value comes from a SHFL before it. SwizzleAdd takes Maxwell's codes, where 1 is b-a and 2 a-b (Mesa's codegen,
+            // nv50_ir_emit_gv100.cpp: "NP/PN swapped vs SM60").
             IReadOnlyList<Op> o = i.Operands;
             int ops = (int)((i.Lo >> 32) & 0xff);
+            int apart = (ops ^ ops >> 1) & 0x55;    // the lanes with a 1 or a 2
+            ops ^= apart | apart << 1;
             Dst(ctx, o[0], ctx.FPSwizzleAdd(Src(ctx, o[1]), Src(ctx, o[2]), ops));
         }
 
         static void EmitTld4Ampere(EmitterContext ctx, SassInst i)
         {
-            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out _, false, out Op urHandle);
-            if (IsBindlessTex(i)) throw Unsup("bindless handle");   // where TLD4.B's handle register is has not been seen
+            (Op rd2, Op rd, Op ra, Op rb, int bank, int handle, string dim, int mask) = TexOperands(i, out Op missing, true, out Op urHandle);
+            NotMissing(ctx, missing);
+            bool gprHandle = IsBindlessTex(i);
             if (rd.Reg >= 255 && rd2.Reg >= 255) return;
             // AOFFI: one pair of offsets, packed in a register of Rb. PTP (GLSL textureGatherOffsets): a pair for each of the four texels, in two
             // registers, as Ryujinx reads the Maxwell form.
@@ -1884,16 +1948,26 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 if (m is not ("SCR" or "R" or "G" or "B" or "A" or "DC" or "AOFFI" or "PTP" or "NODEP" or "EF" or "EL" or "LU" or "EU" or "NA")) throw Unsup($"modifier {m}");
             }
-            int comp = Has(i, "G") ? 1 : Has(i, "B") ? 2 : Has(i, "A") ? 3 : 0;
+            int comp = dc ? 0 : (int)(i.Hi >> 23) & 3;     // bits 87 and 88; the letter B is also the spelling of a handle in a register
             (SamplerType type, bool array) = DimOf(dim ?? "2D");
-            if ((type & SamplerType.Mask) != SamplerType.Texture2D || array && (!scr || dc)) throw Unsup("gather shape");
+            bool cube = (type & SamplerType.Mask) == SamplerType.TextureCube;
+            if (!cube && (type & SamplerType.Mask) != SamplerType.Texture2D || scr && (cube || gprHandle || array && dc)) throw Unsup("gather shape");
             IrOperand Ra(int k) => ra.Reg >= 255 ? Const(0) : ctx.Copy(Gpr(ra.Reg + k));
             IrOperand Rb(int k) => rb == null || rb.Reg >= 255 ? Const(0) : ctx.Copy(Gpr(rb.Reg + k));
             List<IrOperand> sources = new();
             TextureFlags flags = TextureFlags.Gather;
             if (urHandle != null) { sources.Add(UrHandle(ctx, i, urHandle)); flags |= TextureFlags.Bindless; }
             int rbk = 0;
-            if (array)
+            if (gprHandle) { sources.Add(Rb(rbk++)); flags |= TextureFlags.Bindless; }
+            if (!scr)
+            {
+                // Ra = [array index, coordinates], Rb = [handle, offsets, depth reference], as TEX (Mesa's NAK, nak_nir_lower_tex.c)
+                int rak = 0;
+                IrOperand arr = array ? Ra(rak++) : null;
+                for (int c = 0; c < (cube ? 3 : 2); c++) sources.Add(Ra(rak++));
+                if (array) { sources.Add(ctx.BitwiseAnd(arr, Const(0xffff))); type |= SamplerType.Array; }
+            }
+            else if (array)
             {
                 // TLD4.SCR on ARRAY_2D: Ra = [array index (U16), x], Rb = [y, (AOFFI offsets)] (b7fef02a: "F2I.U16 R20; TLD4.SCR.R
                 // R16, R14, R20, R18, ARRAY_2D" with x in R21 and y in R18, the AOFFI forms with offsets in R19 / R1 / R7)
@@ -1914,17 +1988,19 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             if (dc) { dcv = Rb(rbk++); sources.Insert(dcIndex, dcv); type |= SamplerType.Shadow; }
             else sources.Add(Const(comp));
-            SetBindingPair binding = urHandle != null ? default
+            SetBindingPair binding = urHandle != null || gprHandle ? default
                 : ctx.ResourceManager.GetTextureOrImageBinding(Instruction.TextureSample, type, TextureFormat.Unknown, flags, CbufSlotOf(ctx, bank), handle);
             ctx.TextureSample(type, flags, binding, mask, TexDests(rd, rd2, mask), sources.ToArray());
         }
 
         static void EmitTxqAmpere(EmitterContext ctx, SassInst i)
         {
-            // TXQ Rd2, Rd, Ra(lod), TEX_HEADER_DIMENSION, bank, handle, mask
+            // TXQ Rd2, Rd, Ra(lod), TEX_HEADER_DIMENSION|TEX_HEADER_TEXTURE_TYPE, bank, handle, mask: the size and the mip levels, or the
+            // number of samples as component 2
             IReadOnlyList<Op> o = i.Operands;
             bool bindless = IsBindlessTex(i);
-            if (o.Count < (bindless ? 4 : 6) || o[3].Text != "TEX_HEADER_DIMENSION") throw Unsup(o.Count > 3 ? o[3].Text : "form");
+            bool samples = o.Count > 3 && o[3].Text == "TEX_HEADER_TEXTURE_TYPE";
+            if (o.Count < (bindless ? 4 : 6) || o[3].Text != "TEX_HEADER_DIMENSION" && !samples) throw Unsup(o.Count > 3 ? o[3].Text : "form");
             Op rd2 = o[0], rd = o[1], ra = o[2];
             int bank = bindless ? 0 : (int)o[4].ImmBits, handle = bindless ? 0 : (int)o[5].ImmBits;
             int maskAt = bindless ? 4 : 6, mask = o.Count > maskAt ? (int)o[maskAt].ImmBits & 0xf : 0xf;
@@ -1937,14 +2013,14 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 // TXQ.B: Ra = handle, Ra+1 = mip level (Ryujinx's Maxwell TXQ.B, Eden-NS2's "handle/mip register pair"); the type is
                 // Ryujinx's guess for a bindless query: 3D when the depth is asked for, else 2D.
-                type = (mask & 4) != 0 ? SamplerType.Texture3D : SamplerType.Texture2D;
+                type = samples ? SamplerType.Texture2D | SamplerType.Multisample : (mask & 4) != 0 ? SamplerType.Texture3D : SamplerType.Texture2D;
                 flags = TextureFlags.Bindless;
                 sources.Add(ra.Reg >= 255 ? Const(0) : ctx.Copy(Gpr(ra.Reg)));
             }
             else
             {
                 type = ctx.TranslatorContext.GpuAccessor.QuerySamplerType(handle, slot);
-                binding = ctx.ResourceManager.GetTextureOrImageBinding(Instruction.TextureQuerySize, type, TextureFormat.Unknown, TextureFlags.None, slot, handle);
+                binding = ctx.ResourceManager.GetTextureOrImageBinding(samples ? Instruction.TextureQuerySamples : Instruction.TextureQuerySize, type, TextureFormat.Unknown, TextureFlags.None, slot, handle);
             }
             int lodReg = bindless ? ra.Reg + 1 : ra.Reg;
             IrOperand lod = ra.Reg >= 255 || lodReg >= 255 ? Const(0) : ctx.Copy(Gpr(lodReg));
@@ -1954,6 +2030,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             for (int c = 0; c < 4; c++)
             {
                 if ((mask & (1 << c)) == 0) continue;
+                if (samples)
+                {
+                    ctx.Copy(dests[n++], c != 2 ? Const(0) : (type & SamplerType.Multisample) == 0 ? Const(1) : ctx.TextureQuerySamples(type, flags, binding, sources.ToArray()));
+                    continue;
+                }
                 // A component past the sampler type's size vector (depth of a 2D texture) reads as 1 (inferred); index 3 is
                 // the mip count. Compute texture types are not known, so the accessor's 2D default meets depth queries.
                 int dims = ((type & SamplerType.Mask) == SamplerType.TextureCube ? 2 : type.Dimensions) + (type.HasFlag(SamplerType.Array) ? 1 : 0);

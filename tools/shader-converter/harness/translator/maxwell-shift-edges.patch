@@ -1,0 +1,77 @@
+SHF at the edges: amounts of 32 and more, and of 0 (Mesa's NAK, src/nouveau/compiler/nak/ir.rs OpShf and its hardware test). MIT upstream
+context.
+--- a/Instructions/InstEmitShift.cs
++++ b/Instructions/InstEmitShift.cs
+@@ -123,48 +123,42 @@
+             {
+                 srcB = context.BitwiseAnd(srcB, Const(maxShiftConst - 1));
+             }
++            else
++            {
++                srcB = context.IMinimumU32(srcB, Const(maxShiftConst));
++            }
+ 
+-            Operand res;
++            // The word the result comes from, and the one whose bits come in: {C:A} shifted by B, its high word to the left, its low word to
++            // the right.
++            Operand word = left ? srcC : srcA;
++            Operand other = left ? srcA : srcC;
++            Operand inverse = context.ISubtract(Const(32), srcB);
++            Operand res = left
++                ? context.BitwiseOr(context.ShiftLeft(word, srcB), context.ShiftRightU32(other, inverse))
++                : context.BitwiseOr(context.ShiftRightU32(word, srcB), context.ShiftLeft(other, inverse));
+ 
+-            if (left)
+-            {
+-                // res = (C << B) | (A >> (32 - B))
+-                res = context.ShiftLeft(srcC, srcB);
+-                res = context.BitwiseOr(res, context.ShiftRightU32(srcA, context.ISubtract(Const(32), srcB)));
++            // Shifts by 32 are undefined on the host
++            res = context.ConditionalSelect(context.ICompareEqual(srcB, Const(0)), word, res);
+ 
+-                if (isLongShift)
++            if (!isLongShift)
++            {
++                if (!mask)
+                 {
+-                    // res = B >= 32 ? A << (B - 32) : res
+-                    Operand lowerShift = context.ShiftLeft(srcA, context.ISubtract(srcB, Const(32)));
+-
+-                    Operand shiftGreaterThan31 = context.ICompareGreaterOrEqualUnsigned(srcB, Const(32));
+-                    res = context.ConditionalSelect(shiftGreaterThan31, lowerShift, res);
++                    res = context.ConditionalSelect(context.ICompareEqual(srcB, Const(32)), other, res);
+                 }
+             }
+             else
+             {
+-                // res = (A >> B) | (C << (32 - B))
+-                res = context.ShiftRightU32(srcA, srcB);
+-                res = context.BitwiseOr(res, context.ShiftLeft(srcC, context.ISubtract(Const(32), srcB)));
++                Operand rest = context.ISubtract(srcB, Const(32));
++                Operand far = left ? context.ShiftLeft(other, rest) : signedShift ? context.ShiftRightS32(other, rest) : context.ShiftRightU32(other, rest);
+ 
+-                if (isLongShift)
++                if (!mask)
+                 {
+-                    // res = B >= 32 ? C >> (B - 32) : res
+-                    Operand upperShift = signedShift
+-                        ? context.ShiftRightS32(srcC, context.ISubtract(srcB, Const(32)))
+-                        : context.ShiftRightU32(srcC, context.ISubtract(srcB, Const(32)));
+-
+-                    Operand shiftGreaterThan31 = context.ICompareGreaterOrEqualUnsigned(srcB, Const(32));
+-                    res = context.ConditionalSelect(shiftGreaterThan31, upperShift, res);
++                    Operand gone = !left && signedShift ? context.ShiftRightS32(other, Const(31)) : Const(0);
++                    far = context.ConditionalSelect(context.ICompareEqual(srcB, Const(64)), gone, far);
+                 }
+-            }
+-
+-            if (!mask)
+-            {
+-                // Clamped shift value.
+-                Operand isLessThanMax = context.ICompareLessUnsigned(srcB, Const(maxShiftConst));
+ 
+-                res = context.ConditionalSelect(isLessThanMax, res, Const(0));
++                res = context.ConditionalSelect(context.ICompareGreaterOrEqualUnsigned(srcB, Const(32)), far, res);
+             }
+ 
+             context.Copy(GetDest(rd), res);

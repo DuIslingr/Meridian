@@ -1,0 +1,12 @@
+A bit field of no width is 0; C# shifts by 32 are shifts by 0, so the fold gave the whole word. MIT upstream context.
+--- a/Translation/Optimizations/ConstantFolding.cs
++++ b/Translation/Optimizations/ConstantFolding.cs
+@@ -266,7 +266,7 @@
+             int lsb = operation.GetSource(1).Value;
+             int length = operation.GetSource(2).Value;
+ 
+-            return value.Extract(lsb, length);
++            return length == 0 ? 0 : value.Extract(lsb, length);
+         }
+ 
+         private static void UnpackHalf2x16(Operation operation)

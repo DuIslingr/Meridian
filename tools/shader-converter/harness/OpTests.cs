@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Small fragment programs of Ampere instructions with the results they must leave in R0 to R3, for tests/run_programs.cpp, which runs them:
-// spirv_harness --op-tests <folder> writes <name>.spv and expected.txt (name, four words).
+// spirv_harness --op-tests <folder> writes <name>.spv and expected.txt (name, four words; "quad_..." is R0 in the four pixels of a quad).
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -160,6 +160,42 @@ namespace SpirvHarness
             Test("frnd_f16", New().Set(8, halves).Add("FRND", "F16", R(0), R(8)).Add("FRND", "F16.FLOOR", R(1), upper).Add("FRND", "F16.CEIL", R(2), R(8)).Add("FRND", "F32.F16.TRUNC", R(3), upper),
                  H(2), H(-4), H(3), F(-3));
 
+            // Slopes. Every pixel of the quad holds a value of its own; FSWZADD adds or subtracts by the pixel's two bits, the first pixel's on top.
+            // The value of a pixel is its lane squared, from SHFL.BFLY the neighbour's; 0x66 and 0x5a are what the compiler writes for dFdx, dFdy.
+            ulong Fswzadd(int d, int a, uint ops) => 0x7822ul | (ulong)d << 16 | (ulong)a << 24 | (ulong)ops << 32;
+            string FswzaddName = SassDecoder.Decode(Fswzadd(0, 8, 0x66), 9, 0) is var fi ? fi.Opcode + string.Concat(fi.Mods.Select(m => "." + m)) : "";
+            Code Quad() => New().Add("S2R", "", R(4), SR("SR_LANEID")).Add("LOP3", "LUT", R(4), R(4), I(3), I(0), I(0xc0), P(7)).Add("I2F", "U32", R(9), R(4)).Add("FMUL", "", R(9), R(9), R(9));
+            foreach (uint ops in new uint[] { 0x99, 0xa5, 0x66, 0x5a, 0x55, 0xaa, 0xcc, 0xf0, 0x1b })
+                Test($"quad_fswzadd_{ops:x}", Quad().Add("FADD", "", R(8), R(9), new O(OperandKind.FImm, ImmBits: F(0.5f))).Word(Fswzadd(0, 8, ops), 9, FswzaddName),
+                     Enumerable.Range(0, 4).Select(l => (a: l * l + 0.5f, b: (float)(l * l), op: ops >> (6 - 2 * l) & 3)).Select(v => F(v.op == 0 ? v.a + v.b : v.op == 1 ? v.a - v.b : v.op == 2 ? v.b - v.a : v.b)).ToArray());
+            Test("quad_dfdx", Quad().Add("SHFL", "BFLY", P(7), R(8), R(9), I(1), I(0x1c03)).Word(Fswzadd(0, 8, 0x66), 9, FswzaddName), F(1), F(1), F(5), F(5));
+            Test("quad_dfdy", Quad().Add("SHFL", "BFLY", P(7), R(8), R(9), I(2), I(0x1c03)).Word(Fswzadd(0, 8, 0x5a), 9, FswzaddName), F(4), F(8), F(4), F(8));
+
+            // Shifts at the edges, the amount as a constant and from a register
+            ulong pair = 0x89abcdef01234567;
+            foreach (string type in new[] { "U32", "S32", "U64", "S64" })
+                foreach (string way in new[] { "L", "L.HI", "R", "R.HI" })
+                    foreach (string wrap in new[] { "", ".W" })
+                        foreach (uint[] amounts in new[] { new uint[] { 0, 1, 31, 32 }, new uint[] { 33, 63, 64, 255 } })
+                            foreach (bool register in new[] { false, true })
+                            {
+                                uint Want(uint n)
+                                {
+                                    uint width = type.EndsWith("64") ? 64u : 32u;
+                                    n = wrap != "" ? n & (width - 1) : Math.Min(n, width);
+                                    ulong v = way[0] == 'L' ? n > 63 ? 0 : pair << (int)n : type[0] == 'S' ? (ulong)((long)pair >> (int)Math.Min(n, 63)) : n > 63 ? 0 : pair >> (int)n;
+                                    return way.EndsWith("HI") ? (uint)(v >> 32) : (uint)v;
+                                }
+                                Code c = New().Set(8, (uint)pair).Set(9, (uint)(pair >> 32));
+                                for (int k = 0; k < 4; k++) c.Set(10, amounts[k]).Add("SHF", way[0] + "." + type + way[1..] + wrap, R(k), R(8), register ? R(10) : I(amounts[k]), R(9));
+                                Test($"shf_{type}_{way.Replace(".", "_")}{wrap.Replace(".", "_")}_{amounts[0]}{(register ? "_r" : "")}", c, amounts.Select(Want).ToArray());
+                            }
+            Test("sgxt", New().Set(8, 0x89abcdef).Add("SGXT", "U32", R(0), R(8), I(40)).Add("SGXT", "", R(1), R(8), I(8)).Add("SGXT", "", R(2), R(8), I(0)).Add("SGXT", "W", R(3), R(8), I(36)),
+                 0x89abcdef, 0xffffffef, 0, 0xffffffff);
+            Test("flo", New().Set(8, 0xfffff0ff).Add("FLO", "", R(0), R(8)).Add("FLO", "SH", R(1), R(8)).Add("FLO", "U32", R(2), R(8)).Add("FLO", "U32.SH", R(3), R(8)), 11, 20, 31, 0);
+            Test("fmnmx", New().Set(8, F(-3)).Set(9, F(2)).Set(10, F(float.NaN)).Add("FMNMX", "", R(0), R(8), R(9), P(7)).Add("FMNMX", "XORSIGN", R(1), R(8), R(8), P(7))
+                               .Add("FMNMX", "", R(2), R(8), R(10), P(7)).Add("FMNMX", "NAN", R(3), R(8), R(10), P(7)), F(-3), F(3), F(-3), 0x7fc00000);
+
             // Words: the size of HMMA is bits 75 and 78 (76 is the result's type); the width of ATOMG's address is bit 70 (90 is the operation's).
             void Decodes(ulong lo, ulong hi, string text)
             {
@@ -174,7 +210,7 @@ namespace SpirvHarness
             if (!SassDecoder.Decode(0x00000002040079a8, 0x00000000080e0004, 0).Operands.Any(o => o.Text != null && o.Text.Contains(".U32"))) throw new Exception("ATOMG: a 32-bit address taken for 64 bits");
 
             // Switch 1: words of Maxwell instructions (three behind each scheduling word), after a header of 0x50 bytes
-            byte[] MaxwellSpirv(ulong[] words, ShaderStage stage)
+            byte[] MaxwellSpirv(ulong[] words, ShaderStage stage, byte[] control = null)
             {
                 const ulong Exit = 0xe30000000007000f;
                 byte[] header = new byte[0x50];
@@ -188,7 +224,7 @@ namespace SpirvHarness
                     if (k % 3 == 0) code.AddRange(new byte[8]);
                     code.AddRange(BitConverter.GetBytes(all[k]));
                 }
-                var gpu = new StaticGpuAccessor(code.ToArray(), 0, 0, stage, null);
+                var gpu = new StaticGpuAccessor(code.ToArray(), 0, 0, stage, control);
                 return Translator.CreateContext(0, gpu, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, TranslationFlags.None)).Translate().BinaryCode;
             }
             void Maxwell(string name, ulong[] words, params uint[] want)
@@ -208,6 +244,33 @@ namespace SpirvHarness
             // 0xffff * 0xffff + 0x1ffff has a carry, which goes to 3 * 5 + 7; a constant below 0
             Maxwell("maxwell_xmad_x", [MSet(8, 0xffff), MSet(9, 0x1ffff), MSet(10, 3), MSet(11, 5), MSet(12, 7), MXmad(0, 8, 8, 9, true, false), MXmad(1, 10, 11, 12, false, true),
                                        MMov(2, -2), MMov(3, 5)], 0, 23, 0xfffffffe, 5);
+            // PSETP: the second result is made of the first operand's opposite. False and false: no, and no as well (T AND F).
+            ulong MSel(int r, int p) => 0x38a0000000070000ul | (uint)r | 1ul << 20 | (ulong)p << 39 | 255ul << 8;      // p ? RZ : 1
+            ulong MPsetp(int a, bool na, int b, bool nb, int op) => 0x5090000000070000ul | 1 | 0ul << 3 | (ulong)a << 12 | (na ? 1ul << 15 : 0) | (ulong)b << 29 | (nb ? 1ul << 32 : 0) | (ulong)op << 24 | 7ul << 39;
+            foreach (int op in new[] { 0, 1, 2 })
+                for (int ab = 0; ab < 4; ab++)
+                {
+                    bool a = (ab & 1) != 0, b = (ab & 2) != 0;
+                    bool Op(bool x, bool y) => op == 0 ? x && y : op == 1 ? x || y : x != y;
+                    Maxwell($"maxwell_psetp_{op}{ab}", [MSet(2, 0), MSet(3, 0), MPsetp(7, !a, 7, !b, op), MSel(0, 0), MSel(1, 1)], Op(a, b) ? 0u : 1, Op(!a, b) ? 0u : 1);
+                }
+            // SHF.L and SHF.R of {R9:R8}: none (32), U64 or S64
+            ulong MShf(int d, bool left, int type, bool wrap) => (left ? 0x5bf8000000070000ul : 0x5cf8000000070000ul) | (uint)d | 8ul << 8 | 10ul << 20 | 9ul << 39 | (ulong)type << 37 | (wrap ? 1ul << 50 : 0);
+            foreach (int type in new[] { 0, 2, 3 })
+                foreach (bool left in new[] { true, false })
+                    foreach (bool wrap in new[] { false, true })
+                        foreach (uint[] amounts in new[] { new uint[] { 0, 1, 31, 32 }, new uint[] { 33, 63, 64, 255 } })
+                        {
+                            uint Want(uint n)
+                            {
+                                uint width = type != 0 ? 64u : 32u;
+                                n = wrap ? n & (width - 1) : Math.Min(n, width);
+                                return left ? n > 63 ? 0 : (uint)(pair << (int)n >> 32) : type == 3 ? (uint)((long)pair >> (int)Math.Min(n, 63)) : n > 63 ? 0 : (uint)(pair >> (int)n);
+                            }
+                            var words = new List<ulong> { MSet(8, (uint)pair), MSet(9, (uint)(pair >> 32)) };
+                            for (int k = 0; k < 4; k++) { words.Add(MSet(10, amounts[k])); words.Add(MShf(k, left, type, wrap)); }
+                            Maxwell($"maxwell_shf_{(left ? "l" : "r")}{type}{(wrap ? "w" : "")}_{amounts[0]}", words.ToArray(), amounts.Select(Want).ToArray());
+                        }
             // PIXLD.COVMASK: one sample, covered
             Maxwell("maxwell_covmask", [MSet(1, 0), MSet(2, 0), MSet(3, 0), 0xefe8000000070000ul | 7ul << 45 | 1ul << 31 | 255ul << 8], 1);
             // A control shader whose outer levels are what control point 2 wrote: LANEID, INVOCATION_ID, AST a[0x80], the vertex, ALD.O, AST.P. Not run
@@ -217,6 +280,53 @@ namespace SpirvHarness
                 MSet(2, 2), MIadd(2, 2, 0, false, false, false), MIadd(2, 2, 1, true, false, false),
                 0xefd8000000070003ul | 0x80ul << 20 | 1ul << 32 | 255ul << 8 | 2ul << 39,
                 0xeff0000000070003ul | 1ul << 31 | 255ul << 8 | 255ul << 39], ShaderStage.TessellationControl));
+
+            // Evaluation shaders whose control section names lines, corners and triangles: the module says the same
+            foreach ((uint shape, uint spacing, uint order, uint[] modes) in new[] { (0x8e7au, 0x202u, 0x901u, new uint[] { 25, 1 }), (7u, 0x8e7bu, 0x900u, new uint[] { 24, 3 }), (4u, 0x8e7cu, 0x901u, new uint[] { 22, 2 }) })
+            {
+                byte[] control = new byte[0x848];
+                BitConverter.GetBytes(shape).CopyTo(control, 0x738);
+                BitConverter.GetBytes(spacing).CopyTo(control, 0x73c);
+                BitConverter.GetBytes(order).CopyTo(control, 0x744);
+                byte[] module = MaxwellSpirv([MSet(0, 0)], ShaderStage.TessellationEvaluation, control);
+                var found = new HashSet<uint>();
+                for (int at = 20; at < module.Length; at += (int)(BitConverter.ToUInt32(module, at) >> 16) * 4)
+                    if ((BitConverter.ToUInt32(module, at) & 0xffff) == 16) found.Add(BitConverter.ToUInt32(module, at + 8));     // OpExecutionMode
+                if (!modes.All(found.Contains)) throw new Exception($"tessellation 0x{shape:x} 0x{spacing:x}: modes {string.Join(",", found)}");
+                File.WriteAllBytes(Path.Combine(output, $"maxwell_evaluation_{shape:x}.spv"), module);
+            }
+
+            // Forms of Ampere that need textures, memory or an attribute: translated and checked by tests/run.sh, not run. Each word is put
+            // together from its fields: destination R0 and R2, Ra R8, Rb R12, mask of the components, predicates T, the shape.
+            void Form(string name, uint op, uint shape, ulong hi, params string[] needs)
+            {
+                ulong lo = op | 7ul << 12 | 0ul << 16 | 8ul << 24 | 12ul << 32 | (ulong)shape << 61;
+                Code c = New();
+                for (int r = 8; r < 16; r++) c.Set(r, 0);
+                c.Insts.Add(SassDecoder.Decode(lo, hi | 7ul << 17, c.Insts.Count * 16));
+                c.Add("EXIT", "");
+                byte[] header = new byte[0x100];
+                BitConverter.GetBytes(5u << 10).CopyTo(header, 0);
+                BitConverter.GetBytes(15u).CopyTo(header, 18 * 4);
+                BitConverter.GetBytes(0xffffffffu).CopyTo(header, 6 * 4);      // the first generic attributes, perspective
+                var gpu = new StaticGpuAccessor(header, 0, 0, ShaderStage.Fragment, null);
+                var sp = AmpereTranslator.CreateContext(gpu, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, TranslationFlags.None), c.Insts, out var program).Translate();
+                if (program.Unsupported.Count != 0 || sp.BinaryCode == null) throw new Exception(name + ": " + string.Join(";", program.Unsupported));
+                var ops = new HashSet<string>();
+                for (int at = 20; at < sp.BinaryCode.Length; at += (int)(BitConverter.ToUInt32(sp.BinaryCode, at) >> 16) * 4) ops.Add((BitConverter.ToUInt32(sp.BinaryCode, at) & 0xffff).ToString());
+                foreach (string need in needs) if (!ops.Contains(need)) throw new Exception($"{name}: no instruction {need} in the module");
+                File.WriteAllBytes(Path.Combine(output, name + ".spv"), sp.BinaryCode);
+            }
+            const ulong Rgba = 2 | 0xful << 8;
+            Form("tld4_b_2d", 0x364, 1, Rgba | 2ul << 23, "96");                       // OpImageGather
+            Form("tld4_b_cube", 0x364, 3, Rgba, "96");
+            Form("tld4_b_array", 0x364, 5, Rgba, "96");
+            Form("tld4_b_array_dc", 0x364, 5, Rgba | 1ul << 14, "97");                 // OpImageDrefGather
+            Form("tmml_b_2d", 0x36a, 1, 2 | 3ul << 8, "105");                          // OpImageQueryLod
+            Form("txd_b_2d", 0x36d, 1, Rgba, "88");                                    // OpImageSampleExplicitLod
+            Form("txq_b_samples", 0x370, 2, 2 | 4ul << 8, "107");                      // OpImageQuerySamples: bits 62 and 63 are the query
+            Form("ipa_offset", 0x326, 0, 0x20 | 2ul << 12, "210", "211");              // the slopes
+
             File.WriteAllLines(Path.Combine(output, "expected.txt"), expected);
             Console.WriteLine($"{expected.Count} programs written to {output}");
             return 0;

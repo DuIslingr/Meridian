@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Runs the programs of `spirv_harness --op-tests <folder>` on the GPU and compares what they leave in R0 to R3, bit by bit:
 //   run_programs <folder> <vertex.spv>
-// A program is a fragment shader that writes R0 to R3 to a 1x1 RGBA32F image. tests/run.sh builds and starts everything.
+// A program is a fragment shader that writes R0 to R3 to a 2x2 RGBA32F image: the first pixel counts, or for a name that begins with
+// "quad_" R0 of all four. tests/run.sh builds and starts everything.
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <cstdio>
@@ -100,10 +101,10 @@ int main(int argc, char** argv) {
     const VkDescriptorBufferInfo bi{buffer(4096, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &support), 0, 4096};
     const VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bi, nullptr};
     vkUpdateDescriptorSets(g_dev, 1, &w, 0, nullptr);
-    const VkBuffer read = buffer(16, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &out);
+    const VkBuffer read = buffer(64, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &out);
 
     const VkFormat format = VK_FORMAT_R32G32B32A32_SFLOAT;
-    const VkImageCreateInfo imci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, format, {1, 1, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+    const VkImageCreateInfo imci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, format, {2, 2, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT,
                                  VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                  VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
     VkImage image;
@@ -137,8 +138,8 @@ int main(int argc, char** argv) {
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, module(dir + "/" + name + ".spv"), "main", nullptr}};
         const VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         const VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
-        const VkViewport vp{0, 0, 1, 1, 0, 1};
-        const VkRect2D area{{0, 0}, {1, 1}};
+        const VkViewport vp{0, 0, 2, 2, 0, 1};
+        const VkRect2D area{{0, 0}, {2, 2}};
         const VkPipelineViewportStateCreateInfo vs{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &vp, 1, &area};
         VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         rs.lineWidth = 1;
@@ -170,14 +171,15 @@ int main(int argc, char** argv) {
         vkCmdEndRendering(cmd);
         b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT, b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-        const VkBufferImageCopy copy{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {1, 1, 1}};
+        const VkBufferImageCopy copy{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {2, 2, 1}};
         vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, read, 1, &copy);
         VK(vkEndCommandBuffer(cmd));
         const VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
         VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
         VK(vkQueueWaitIdle(queue));
         uint32_t got[4];
-        std::memcpy(got, out, 16);
+        const bool quad = name.starts_with("quad_");
+        for (int k = 0; k < 4; ++k) std::memcpy(&got[k], static_cast<const uint32_t*>(out) + (quad ? k * 4 : k), 4);
         ++count;
         if (std::memcmp(got, want, 16) != 0) {
             ++failed;

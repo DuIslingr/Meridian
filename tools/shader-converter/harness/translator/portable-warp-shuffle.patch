@@ -70,7 +70,7 @@ NVIDIA SHFL clamp and five-bit operands; safe invalid source (MIT upstream conte
              Operand mask = Argument(2);
  
              Operand clamp = context.BitwiseAnd(mask, Const(0x1f));
-@@ -332,13 +334,23 @@
+@@ -332,13 +334,26 @@
  
              context.Copy(Argument(3), valid);
  
@@ -87,15 +87,18 @@ NVIDIA SHFL clamp and five-bit operands; safe invalid source (MIT upstream conte
 +
 +        private static Operand GenerateSafeShuffleSource(EmitterContext context, Operand source, Operand valid, int subgroupSize)
 +        {
-+            // Keep the original native-32 path; avoid out-of-subgroup reads otherwise.
-+            Operand safe = context.ConditionalSelect(valid, source, GenerateLoadSubgroupLaneId(context, subgroupSize));
-+            return context.ConditionalSelect(IsNativeWarp(context), source, safe);
++            // Keep the original native-32 path; avoid out-of-subgroup reads otherwise: a warp of 8 or 16 lanes (Intel) has no lane 20,
++            // and the lane's own value stands in for it.
++            Operand size = context.Load(StorageKind.Input, IoVariable.SubgroupSize);
++            Operand exists = context.BitwiseAnd(valid, context.ICompareLessUnsigned(source, size));
++            Operand safe = context.ConditionalSelect(exists, source, GenerateLoadSubgroupLaneId(context, subgroupSize));
++            return context.ConditionalSelect(context.ICompareEqual(size, Const(32)), source, safe);
 +        }
 +
          private static Operand GenerateLoadSubgroupLaneId(EmitterContext context, int subgroupSize)
          {
              if (subgroupSize <= 32)
-@@ -346,7 +358,8 @@
+@@ -346,7 +361,8 @@
                  return context.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
              }
  
@@ -105,7 +108,7 @@ NVIDIA SHFL clamp and five-bit operands; safe invalid source (MIT upstream conte
          }
  
          private static Operand GenerateSubgroupShuffleIndex(EmitterContext context, Operand srcThreadId, int subgroupSize)
-@@ -357,7 +370,7 @@
+@@ -357,7 +373,7 @@
              }
  
              return context.BitwiseOr(

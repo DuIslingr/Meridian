@@ -66,14 +66,23 @@
     <ShaderPatch Include="goto-elimination-conditions.patch" File="StructuredIr/GotoElimination.cs" />
     <ShaderPatch Include="goto-elimination-temporaries.patch" File="StructuredIr/StructuredProgram.cs" />
     <ShaderPatch Include="depth-register.patch" File="Translation/TranslatorContext.cs" />
+    <!-- Switch 1 rules at the edges, from the hardware tests of Mesa's NAK. -->
+    <ShaderPatch Include="constant-folding-empty-extract.patch" File="Translation/Optimizations/ConstantFolding.cs" />
+    <ShaderPatch Include="maxwell-psetp.patch" File="Instructions/InstEmitPredicate.cs" />
+    <ShaderPatch Include="maxwell-shift-edges.patch" File="Instructions/InstEmitShift.cs" />
+    <ShaderPatch Include="maxwell-flo-sign.patch" File="Instructions/InstEmitBitfield.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <Compile Include="$(ShaderSrc)**/*.cs"
-             Exclude="$(ShaderSrc)Instructions/AttributeMap.cs;$(ShaderSrc)Instructions/InstEmitAttribute.cs;$(ShaderSrc)Instructions/InstEmitMemory.cs;$(ShaderSrc)Instructions/InstEmitIntegerArithmetic.cs;$(ShaderSrc)StructuredIr/AstOptimizer.cs;$(ShaderSrc)Instructions/InstEmitMove.cs;$(ShaderSrc)Translation/HelperFunctionManager.cs;$(ShaderSrc)Instructions/InstEmitWarp.cs;$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;$(ShaderSrc)CodeGen/Spirv/SpirvGenerator.cs;$(ShaderSrc)Instructions/InstEmitFloatArithmetic.cs;$(ShaderSrc)IntermediateRepresentation/IoVariable.cs;$(ShaderSrc)CodeGen/Spirv/IoMap.cs;$(ShaderSrc)CodeGen/Glsl/Instructions/IoMap.cs;$(ShaderSrc)CodeGen/Spirv/Declarations.cs;$(ShaderSrc)Instructions/InstEmit.cs;$(ShaderSrc)Decoders/RegisterConsts.cs;$(ShaderSrc)Translation/Optimizations/GlobalToStorage.cs;$(ShaderSrc)Translation/ResourceManager.cs;$(ShaderSrc)Translation/Optimizations/BindlessElimination.cs;$(ShaderSrc)Translation/Optimizations/Optimizer.cs;$(ShaderSrc)Translation/Transforms/TexturePass.cs;$(ShaderSrc)IntermediateRepresentation/Instruction.cs;$(ShaderSrc)StructuredIr/InstructionInfo.cs;$(ShaderSrc)CodeGen/Spirv/Instructions.cs;$(ShaderSrc)Translation/Optimizations/BranchElimination.cs;$(ShaderSrc)StructuredIr/GotoElimination.cs;$(ShaderSrc)StructuredIr/StructuredProgram.cs;$(ShaderSrc)Translation/TranslatorContext.cs" />
+             Exclude="$(ShaderSrc)Instructions/AttributeMap.cs;$(ShaderSrc)Instructions/InstEmitAttribute.cs;$(ShaderSrc)Instructions/InstEmitMemory.cs;$(ShaderSrc)Instructions/InstEmitIntegerArithmetic.cs;$(ShaderSrc)StructuredIr/AstOptimizer.cs;$(ShaderSrc)Instructions/InstEmitMove.cs;$(ShaderSrc)Translation/HelperFunctionManager.cs;$(ShaderSrc)Instructions/InstEmitWarp.cs;$(ShaderSrc)bin/**;$(ShaderSrc)obj/**;$(ShaderSrc)CodeGen/Spirv/SpirvGenerator.cs;$(ShaderSrc)Instructions/InstEmitFloatArithmetic.cs;$(ShaderSrc)IntermediateRepresentation/IoVariable.cs;$(ShaderSrc)CodeGen/Spirv/IoMap.cs;$(ShaderSrc)CodeGen/Glsl/Instructions/IoMap.cs;$(ShaderSrc)CodeGen/Spirv/Declarations.cs;$(ShaderSrc)Instructions/InstEmit.cs;$(ShaderSrc)Decoders/RegisterConsts.cs;$(ShaderSrc)Translation/Optimizations/GlobalToStorage.cs;$(ShaderSrc)Translation/ResourceManager.cs;$(ShaderSrc)Translation/Optimizations/BindlessElimination.cs;$(ShaderSrc)Translation/Optimizations/Optimizer.cs;$(ShaderSrc)Translation/Transforms/TexturePass.cs;$(ShaderSrc)IntermediateRepresentation/Instruction.cs;$(ShaderSrc)StructuredIr/InstructionInfo.cs;$(ShaderSrc)CodeGen/Spirv/Instructions.cs;$(ShaderSrc)Translation/Optimizations/BranchElimination.cs;$(ShaderSrc)StructuredIr/GotoElimination.cs;$(ShaderSrc)StructuredIr/StructuredProgram.cs;$(ShaderSrc)Translation/TranslatorContext.cs;$(ShaderSrc)Translation/Optimizations/ConstantFolding.cs;$(ShaderSrc)Instructions/InstEmitPredicate.cs;$(ShaderSrc)Instructions/InstEmitShift.cs;$(ShaderSrc)Instructions/InstEmitBitfield.cs" />
     <Compile Include="$(PatchedDir)Translation/HelperFunctionManager.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitMove.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitWarp.cs" />
+    <Compile Include="$(PatchedDir)Instructions/InstEmitPredicate.cs" />
+    <Compile Include="$(PatchedDir)Translation/Optimizations/ConstantFolding.cs" />
+    <Compile Include="$(PatchedDir)Instructions/InstEmitShift.cs" />
+    <Compile Include="$(PatchedDir)Instructions/InstEmitBitfield.cs" />
     <Compile Include="$(PatchedDir)CodeGen/Spirv/SpirvGenerator.cs" />
     <Compile Include="$(PatchedDir)Instructions/InstEmitFloatArithmetic.cs" />
     <Compile Include="$(PatchedDir)IntermediateRepresentation/IoVariable.cs" />

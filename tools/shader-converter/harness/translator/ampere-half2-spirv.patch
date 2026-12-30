@@ -13,7 +13,37 @@ folder. The Ryujinx code in the context lines is MIT.
              Add(Instruction.VectorExtract,            GenerateVectorExtract);
              Add(Instruction.VoteAll,                  GenerateVoteAll);
              Add(Instruction.VoteAllEqual,             GenerateVoteAllEqual);
-@@ -1563,6 +1566,41 @@
+@@ -495,12 +498,17 @@
+ 
+         private static OperationResult GenerateDdx(CodeGenContext context, AstOperation operation)
+         {
+-            return GenerateUnaryFP32(context, operation, context.Delegates.DPdx);
++            // Per pixel pair, as the quad shuffle and FSWZADD this stands for (Optimizer.MatchDdxOrDdy)
++            context.AddCapability(Capability.DerivativeControl);
++
++            return GenerateUnaryFP32(context, operation, context.DPdxFine);
+         }
+ 
+         private static OperationResult GenerateDdy(CodeGenContext context, AstOperation operation)
+         {
+-            return GenerateUnaryFP32(context, operation, context.Delegates.DPdy);
++            context.AddCapability(Capability.DerivativeControl);
++
++            return GenerateUnaryFP32(context, operation, context.DPdyFine);
+         }
+ 
+         private static OperationResult GenerateDiscard(CodeGenContext context, AstOperation operation)
+@@ -1153,7 +1161,8 @@
+             SpvInstruction three = context.Constant(context.TypeU32(), 3);
+ 
+             SpvInstruction threadId = GetScalarInput(context, IoVariable.SubgroupLaneId);
+-            SpvInstruction shift = context.BitwiseAnd(context.TypeU32(), threadId, three);
++            // The operation of the quad's first pixel is in the top two bits
++            SpvInstruction shift = context.BitwiseXor(context.TypeU32(), context.BitwiseAnd(context.TypeU32(), threadId, three), three);
+             shift = context.ShiftLeftLogical(context.TypeU32(), shift, context.Constant(context.TypeU32(), 1));
+             SpvInstruction lutIdx = context.ShiftRightLogical(context.TypeU32(), mask, shift);
+             lutIdx = context.BitwiseAnd(context.TypeU32(), lutIdx, three);
+@@ -1563,6 +1572,45 @@
              return new OperationResult(AggregateType.FP32, result);
          }
  
@@ -39,7 +69,11 @@ folder. The Ryujinx code in the context lines is MIT.
 +            SpvInstruction b = GetHalf2x16(context, operation.GetSource(1), out _);
 +            SpvInstruction c = GetHalf2x16(context, operation.GetSource(2), out _);
 +
-+            return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), context.GlslFma(type, a, b, c)));
++            // Without the decoration a driver may split it (Mesa 2c5d7f43622)
++            SpvInstruction result = context.GlslFma(type, a, b, c);
++            context.Decorate(result, Decoration.NoContraction);
++
++            return new OperationResult(AggregateType.U32, context.Bitcast(context.TypeU32(), result));
 +        }
 +
 +        // Lane `Index` of the first source in the low half, lane `Index` of the second one in the high half.

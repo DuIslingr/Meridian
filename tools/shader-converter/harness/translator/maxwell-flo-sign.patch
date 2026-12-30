@@ -1,0 +1,16 @@
+FLO.SH of a negative value looks for its highest 0, as FLO does (Mesa's NAK, src/nouveau/compiler/nak/ir.rs OpFlo and its hardware
+test). MIT upstream context.
+--- a/Instructions/InstEmitBitfield.cs
++++ b/Instructions/InstEmitBitfield.cs
+@@ -170,6 +170,11 @@
+ 
+             if (sh)
+             {
++                if (isSigned)
++                {
++                    srcB = context.BitwiseExclusiveOr(srcB, context.ShiftRightS32(srcB, Const(31)));
++                }
++
+                 res = context.FindLSB(context.BitfieldReverse(srcB));
+             }
+             else
