@@ -11,6 +11,7 @@ FetchContent_Declare(sdl3
 FetchContent_Declare(vulkan_headers
     URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
     DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
+    DOWNLOAD_NAME vulkan-headers-1.4.363.0.zip      # volk's archive has the same name in the same folder
     URL_HASH SHA256=f4be95220ff0ee0b1c620301ff4fe9ae48592d71f4c30f2d5c571351a153ae81
     SOURCE_SUBDIR none)
 # volk vulkan-sdk-1.4.363.0 (MIT)

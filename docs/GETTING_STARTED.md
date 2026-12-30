@@ -77,3 +77,8 @@ recompiler's fixes. Then look at these:
 - **Renamed:** `XC2_DLSS_MIN_SCALE` is `[dlss] min_scale`, `XC2_DLSS_SCALE` is `[dlss] optimal_scale`.
 - **GPU timestamps** a game reads count at the console's 614.4 MHz.
 - Saves, settings, shader caches and pipeline caches of the old runtime are read as they are.
+
+## Giving it to players
+
+A build contains the game's code and must not be passed on. A release holds the port's own files, and each player builds the game from their own
+copy: [RECOMPLAUNCHER.md](RECOMPLAUNCHER.md) has the program and the packer for that.
