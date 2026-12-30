@@ -448,6 +448,9 @@ void snapshot_flush(std::vector<TraceSnap>& ready, bool drain);
 void trace_dump_prepared(Texture* t, const std::string& dir);
 int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_flush writes the bytes
 void tex_destroy(TexGpu* g);      // render thread
+uint64_t tex_drop_covered(uint32_t idle);       // render thread: images of targets that newer targets cover (nvn_gpu_texture.cpp)
+void tex_drop_covered_soon();       // at the end of this frame: an allocation can fail in the middle of a draw that holds images
+void tex_drop_covered_when_tight(); // render thread, once per present
 void tex_retry_failed();          // render thread, once per present
 void tex_release(Texture* t);     // render thread: a finalized texture gives up its image, and with the last owner every finalized one drawn through it
 void tex_shutdown();              // frees samplers and dummy resources (device idle)

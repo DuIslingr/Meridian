@@ -925,6 +925,7 @@ bool relieve_memory(int step) {
         wait_serial_blocking(g->flushed);
     }
     tex_drop_kept();
+    tex_drop_covered_soon();
     reserve_drop();
     retire();
     for (auto& b : g->upload_pool) g->dev->destroy_buffer(b);

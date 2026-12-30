@@ -1690,3 +1690,49 @@ NXTEST(halves_stored_by_a_vertex_shader) {
     }
     s.check_valid();
 }
+
+// Short of memory: the image of a target goes once newer targets cover all its bytes, not while one byte is left, and what is drawn afterwards is right.
+NXTEST(targets_that_newer_ones_cover) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto pool = s.app.make_pool(4u << 20);
+    REQUIRE(pool != nullptr);
+    const auto at = [&](size_t offset, int w, int h, int format) {
+        pool->bump = offset;
+        return s.app.make_texture_2d(format, w, h, 0, 1, true, pool.get());
+    };
+    constexpr size_t kStart = 1u << 20;
+    auto big = at(kStart, 256, 256, NVN_FORMAT_RGBA8);
+    REQUIRE(big != nullptr);
+    const size_t half = big->size / 2;
+    const auto draw = [&](Tex& t, float r) {
+        s.begin();
+        set_target(s.app, s.c, t.obj.get(), nullptr, t.width, t.height);
+        s.color(r, 0, 0, 1);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        s.app.end_and_submit(*s.cb);
+        s.app.finish();
+    };
+    const auto drop = [] {
+        uint64_t bytes = 0;
+        nxrt::nvn::be::gpu::run_on_render_thread([&] { bytes = nxrt::nvn::be::gpu::tex_drop_covered(0); });
+        return bytes;
+    };
+    draw(*big, 1);
+    CHECK_EQ(drop(), 0ull);
+    auto low = at(kStart, 256, 128, NVN_FORMAT_RGBA8);
+    REQUIRE(low != nullptr && low->size == half);
+    draw(*low, 0.5f);
+    CHECK_EQ(drop(), 0ull);                             // its second half is still there
+    auto high = at(kStart + half, 256, 128, NVN_FORMAT_RGBA8);
+    draw(*high, 0.25f);
+    CHECK_EQ(drop(), static_cast<uint64_t>(big->size));
+    CHECK_EQ(drop(), 0ull);                             // the newer two stay
+    draw(*big, 1);                                      // and it can be drawn again: now it is the newest and the others go
+    CHECK_EQ(drop(), static_cast<uint64_t>(low->size + high->size));
+    s.begin();
+    CHECK_EQ(texel(s.read(big->obj.get(), 4, 256, 256), 200, 200, 256), 0xff0000ffu);
+    s.check_valid();
+}

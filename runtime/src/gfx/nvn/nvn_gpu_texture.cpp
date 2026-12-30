@@ -98,6 +98,8 @@ struct TexGpu {
     bool same_listed = false, same_shared = false, same_kept = false;
     std::list<TexGpu*>::iterator same_it;
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
+    uint64_t drawn_order = 0;                           // counts up with every GPU write of any texture (tex_drop_covered)
+    uint32_t used_at = 0;                               // present it was last drawn into, bound or copied at
     uint32_t drawn_at = 0, drawn_run = 0;               // present of the last GPU write, and how many presents in a row had one (tex_drawn_steadily)
     float scale = 1.0f;                                 // resolution scale: base is the NVN size times this ([gfx] render_scale, render targets only)
     bool scale_blocked = false;                         // was scaled, brought back to 1 (bound as a storage image, or paired with an unscaled target)
@@ -1864,7 +1866,11 @@ void sparse_bind_for_copy(Texture* t, TexGpu& g, uint32_t layer, uint32_t level)
 }  // namespace
 
 // ---- texture interface (gpu::*, internal.h) -----------------------------------------------------------------------------
-TexGpu* tex_gpu(Texture* t) { return tex_or_null(t); }
+TexGpu* tex_gpu(Texture* t) {                          // asked for every texture a draw binds
+    TexGpu* g = tex_or_null(t);
+    if (g) g->used_at = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+    return g;
+}
 
 bool tex_gpu_rendered(Texture* t) {
     TexGpu* g = tex_or_null(t);
@@ -2600,6 +2606,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
     NXFT_MIN("tex.ensure", 30000);
     tex_confirm_early(t);
     TexGpu* g = tex_or_null(t);
+    if (g) g->used_at = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
     if (!g || g->depth) return;
     if (t->b.samples > 1 || target_is_multisample(t->b.target)) return;   // multisampled images are only ever rendered
     if (t->overflow) {   // host-backed storage (nvn_core.h): no bytes in the game's memory; the image starts cleared, then only the GPU writes it
@@ -2853,9 +2860,16 @@ bool tex_drawn_steadily(Texture* t) {
     return g->drawn_run >= kDrawnSteady && now - g->drawn_at <= kDrawnGap;
 }
 
+static void tex_note_newest(TexGpu* g) {
+    static uint64_t order = 0;
+    g->drawn_order = ++order;
+    g->used_at = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+}
+
 void tex_mark_copied(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
+    tex_note_newest(g);
     ++g->h_gpu_writes;
     g->uploaded = true;
     g->up_hashed = g->untiled = false;           // the bytes it was loaded from are not what it shows any more
@@ -2871,6 +2885,7 @@ void tex_mark_gpu_written(Texture* t) {
         g->drawn_at = now;
     }
     g->gpu_written = true;
+    tex_note_newest(g);
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
 }
 
@@ -3313,6 +3328,51 @@ void same_free_oldest() {
     tex_destroy(g);
 }
 }  // namespace
+
+// Memory runs short. Games lay many short-lived targets over the same memory and often never finalize the old texture objects. When targets drawn later
+// cover every byte of one, its picture is gone on the console, so its image goes here too: the next use makes it again from the storage, like the first.
+// Only images nobody has used for `idle` presents. (Idea and waiting times: Lichii, nvn_storage.cpp.) Returns the bytes given back.
+uint64_t tex_drop_covered(uint32_t idle) {
+    struct Drawn { uintptr_t from, to; Texture* t; };
+    const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+    const std::vector<Ref<Texture>> all = texture_registry_collect([](const Texture& t, void*) { return t.gpu && t.gpu->gpu_written && t.gpu->img && t.mem && t.storage_size; }, nullptr);
+    std::vector<Drawn> drawn;
+    for (const Ref<Texture>& r : all) drawn.push_back({reinterpret_cast<uintptr_t>(r->mem), reinterpret_cast<uintptr_t>(r->mem) + static_cast<uintptr_t>(r->storage_size), r.get()});
+    std::sort(drawn.begin(), drawn.end(), [](const Drawn& a, const Drawn& b) { return a.from < b.from; });
+    std::vector<Texture*> covered;
+    for (const Drawn& d : drawn) {
+        const TexGpu* g = d.t->gpu;
+        // not shared with another object, and no kind of image that is more than its storage
+        if (g->refs != 1 || !g->borrowers.empty() || g->sparse || g->scale != 1.0f || g->same_listed || g->same_shared || d.t->vpool || shape_of(*d.t).samples > 1 ||
+            now - g->used_at < idle) continue;
+        uintptr_t at = d.from;
+        for (const Drawn& n : drawn) {
+            if (n.from > at || at >= d.to) break;               // a gap (they are in order), or done
+            if (n.to > at && n.t->gpu != g && n.t->gpu->drawn_order > g->drawn_order) at = n.to;
+        }
+        if (at >= d.to) covered.push_back(d.t);
+    }
+    uint64_t bytes = 0;
+    for (Texture* t : covered) {
+        TexGpu* g = t->gpu;
+        bytes += t->storage_size;
+        t->gpu = nullptr;
+        tex_destroy(g);
+        pool_texture_remade(t);
+    }
+    static int logged = 0;
+    if (bytes && logged++ < 20) NXLOG_I(kTag, "memory is short: %zu render targets that newer ones cover are gone (%.1f MiB)", covered.size(), bytes / 1048576.0);
+    return bytes;
+}
+
+// Once per presented frame, like tex_retry_failed.
+bool g_drop_covered_soon = false;
+void tex_drop_covered_soon() { g_drop_covered_soon = true; }
+void tex_drop_covered_when_tight() {
+    static uint32_t frames = 0;
+    if (g_drop_covered_soon || (++frames % 30 == 0 && vram_is_tight())) tex_drop_covered(g_drop_covered_soon ? 4 : 60);
+    g_drop_covered_soon = false;
+}
 
 // Memory runs short: the images nobody uses go first. Returns the bytes given back.
 uint64_t tex_drop_kept() {
