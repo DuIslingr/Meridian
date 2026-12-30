@@ -209,6 +209,20 @@ class LoadedModules(unittest.TestCase):
         starts = [r['start'] for r in funcs.analyse(img)[0]]
         self.assertNotIn(8, starts)
         self.assertIn(0x28, starts)
+        self.assertNotIn(0, starts)
+
+    def test_code_nothing_refers_to_is_found_with_mod0_behind_the_code(self):
+        # 0x20: a stub nobody calls, in front of 0x28, the target of a branch
+        text = bytearray(struct.pack('<8I', 1, 0x1000, 0x1034, 0, 0, 0, 0, 0)) + struct.pack('<4I', 0xd2800020, 0xd65f03c0, 0x94000000, 0xd65f03c0)
+        ro = bytearray(0x100)
+        struct.pack_into('<4s6i', ro, 0, b'MOD0', 0x1000, 0x1100, 0x1100, 0x40, 0x40, 0)
+        struct.pack_into('<4BiI', ro, 0x40, 1, 0x1b, 0x03, 0x3b, 0x20, 0)
+        data = bytearray(0x100)
+        struct.pack_into('<6Q', data, 0, 5, 0x1080, 6, 0x1080, 0, 0)
+        img = Image.from_nso(segments(bytes(text).ljust(0x1000, b'\0'), bytes(ro).ljust(0x1000, b'\0'), bytes(data)), 0x7100000000, 'main')
+        rows = {r['start']: r['src'] for r in funcs.analyse(img)[0]}
+        self.assertEqual(rows.get(0x20), 'G')
+        self.assertNotIn(0, rows)
 
     def test_functions_only_the_loader_calls_start_functions(self):
         # 0x30: a function that is a branch's target, with DT_INIT, DT_FINI and the resolver of an IFUNC directly behind it: no gap to find them in

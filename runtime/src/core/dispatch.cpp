@@ -495,7 +495,7 @@ void host_callback_restore(uint32_t flags) { t_host_cb_flags = flags; }
 
 // ---- dispatch ---------------------------------------------------------------------------------------------------------
 
-// A function the recompiler did not find, kept for the next lift (recomp/README.md): "<program>_missed.txt", one line each.
+// A function the recompiler did not find, kept for the next lift (nxrecomp lift --missed): "<program>_missed.txt", one line each.
 static void note_missed(uint64_t addr) {
     const Module* const m = module_at(addr);
     if (!m || (addr & 3) || (m->text_end() && addr - m->base() >= m->text_end())) return;

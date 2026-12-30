@@ -52,6 +52,31 @@ def load_patches(path, img):
     return out
 
 
+def load_missed(path, img, log=print):
+    """Functions a running game called that were not in its lifted code: the runtime's "<program>_missed.txt", `<module> 0x<offset> <build id or ->` per line
+    (runtime/src/core/dispatch.cpp). -> offsets for this module; lines of another build of it are left out."""
+    out, other = [], 0
+    if not os.path.exists(path):
+        return out
+    build = str(img.meta.get('build_id') or '').rstrip('0').lower()
+    with open(path, encoding='utf-8') as f:
+        for ln, line in enumerate(f, 1):
+            t = line.split('#', 1)[0].split()
+            if not t or t[0] != img.name:
+                continue
+            try:
+                off = int(t[1], 16)
+            except (IndexError, ValueError):
+                raise ValueError('%s:%d: expected "<module> 0x<offset> <build id>"' % (path, ln))
+            theirs = t[2].rstrip('0').lower() if len(t) > 2 and t[2] != '-' else ''
+            if off % 4 or not img.text_start <= off < img.text_start + img.text_size or (build and theirs and not build.startswith(theirs) and not theirs.startswith(build)):
+                other += 1
+                continue
+            out.append(off)
+    log('%s: %d functions from %s%s' % (img.name, len(out), path, ', %d lines are for another build' % other if other else ''))
+    return sorted(set(out))
+
+
 # ---------------------------------------------------------------------------------------------------- sites
 SITE_KINDS = ('patch', 'inline', 'midhook', 'dynimm', 'jtable', 'noinline', 'entryhook')
 
@@ -528,7 +553,8 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print):
         env.patches = load_patches(spec.get('patches') or cfg.patches, img)
     if spec.get('sites'):
         load_sites(spec['sites'], env)
-    env.compute_starts()
+    missed = load_missed(spec['missed'], img, log) if spec.get('missed') else []
+    env.compute_starts(missed)
     for a in sorted(env.sites['midhook']):                 # a mid-function hook makes its address a function of its own
         if a not in env.ends:
             env.ends[a] = env.extent(a)
@@ -538,6 +564,8 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print):
     jumptables.resolve(env)
     starts = env.starts
     log('%s: %d function entries, %d landing pads, %d jump tables  (%.1fs)' % (img.name, len(starts), len(env.pads), len(env.jt), time.time() - t0))
+    if env.br_open:      # right, but slow: such a function can jump to every instruction it has
+        log('%s: %d computed jumps without a table that was understood, for example at %s' % (img.name, len(env.br_open), ', '.join('%x' % a for a in env.br_open[:8])))
     spec = dict(spec, ends=env.ends, jt={str(k): v for k, v in env.jt.items()}, tailbr=sorted(env.tailbr), pads=env.pads, catchers=sorted(env.catchers))
     os.makedirs(outdir, exist_ok=True)
     known = set(starts)

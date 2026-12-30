@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Shared pieces of the service library: registration, events, shared memory, the title profile and the host folders.
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -314,7 +315,7 @@ TitleProfile load_profile() {
     p.system_resource_size = static_cast<uint64_t>(config_get_int("title", "system_resource_size", static_cast<int64_t>(p.system_resource_size)));
 
     // Language: [system] language of the game ini, else the player's pick in controls.ini, else the Windows display language; "auto" or empty
-    // passes to the next. A language the title lacks falls to its nearest sibling, else American English.
+    // passes to the next. A language the title lacks falls to its nearest sibling, else to English, else to the first the title has.
     {
         std::string from = "[system] language";
         std::string want = trim(config_get_str("system", "language", ""));
@@ -323,7 +324,8 @@ TitleProfile load_profile() {
         bool named = !want.empty() && lower(want) != "auto" && parse_language(want, l);
         if (!named) from = windows_language(l) ? "Windows" : "default";
         if (supported_or_sibling(l, p.supported_languages, pick)) p.language = pick;
-        else p.language = Language::AmericanEnglish;
+        else if (supported_or_sibling(Language::AmericanEnglish, p.supported_languages, pick)) p.language = pick;
+        else p.language = static_cast<Language>(std::countr_zero(p.supported_languages));
         if (!named && !want.empty() && lower(want) != "auto") NXLOG_W("services", "language '%s' is not a language name; using %s", want.c_str(), from.c_str());
         NXLOG_I("services", "language %s (from %s; asked for '%s')", language_code(p.language), from.c_str(), want.c_str());
     }

@@ -249,9 +249,10 @@ def _is_tail_br_def(img, f, d):
 
 def resolve(env):
     """Fill env.jt for every `br xN` (not x16 PLT stubs, not `ret`) of every listed function, and env.tailbr with the
-    unresolved ones that are indirect tail calls."""
+    unresolved ones that are indirect tail calls. env.br_open: the others, which dispatch over their whole function."""
     env.jt = {}
     env.tailbr = set()
+    env.br_open = []
     img = env.img
     cs = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
     ts = env.text_lo
@@ -264,6 +265,9 @@ def resolve(env):
     if not br_at:
         return
     import bisect
+    # Pointers in the module's data to the inside of a function: the labels of a computed goto (a script interpreter keeps its table in a register,
+    # where no search from the `br` finds it). A `br` in such a function may stay inside it.
+    labels = sorted({env.base + r[2] for r in img.relocs() if r[1] & 0xffffffff == 0x403 and r[2] % 4 == 0 and ts <= env.base + r[2] < env.text_hi})
     starts = env.starts
     done = {}
     for b in br_at:
@@ -293,8 +297,14 @@ def resolve(env):
         if tg:
             env.jt[b] = tg
         else:
-            try:
-                if _is_tail_br(img, f, b):
-                    env.tailbr.add(b)
-            except (KeyError, IndexError, ValueError, AttributeError, TypeError):
-                pass
+            k = bisect.bisect_right(labels, s)
+            tail = False
+            if k == len(labels) or labels[k] >= e:
+                try:
+                    tail = _is_tail_br(img, f, b)
+                except (KeyError, IndexError, ValueError, AttributeError, TypeError):
+                    pass
+            if tail:
+                env.tailbr.add(b)
+            else:
+                env.br_open.append(b)

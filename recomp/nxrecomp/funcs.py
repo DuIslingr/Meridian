@@ -98,9 +98,12 @@ def analyse(img):
     # is not a function. An NRO has its own header there too (0x80 bytes, or a page). A newer linker puts MOD0 behind the code, where it says nothing
     # about the start; word 0 is 1 then and the header has 8 words. Only for an NSO or NRO (img.mod0 != 0).
     nso = img.mod0 != 0
+    branches = nso and (img.u32(0) & 0xfc000000) == 0x14000000
+    hdr_end = ts
+    if nso:
+        hdr_end = max(img.mod0 + 0x1c if img.mod0 + 0x1c <= te else ts + (0x20 if img.u32(0) and not branches else 8), ts + img.meta.get('header', 0))
     header = []
-    if nso and (img.u32(0) & 0xfc000000) != 0x14000000:
-        hdr_end = max(img.mod0 + 0x1c if img.mod0 + 0x1c <= te else ts + (0x20 if img.u32(0) else 8), ts + img.meta.get('header', 0))
+    if nso and not branches:
         header = sorted(a for a in (bl | rel | tail) if a < hdr_end and a not in exact)
     allstarts = (set(starts) | bl | rel | tail) - set(secondary) - set(header)
     if nso and (img.u32(0) & 0xfc000000) == 0x14000000:      # the process can start here, whether or not anything refers to it
@@ -121,8 +124,7 @@ def analyse(img):
 
     # code that no function covers (no FDE, no sized symbol, never the target of a BL): hand-written SDK stubs. Each run of
     # code between two functions is cut after every ret / br / unconditional b and becomes a function of its own (src G)
-    # unless it is only padding (zero words and nops). The NSO header (up to the end of the MOD0 record) is data.
-    hdr_end = (img.u32(4) + 0x1c) if nso else 0
+    # unless it is only padding (zero words and nops). The NSO header is data.
     gap_rows = []
     prev_end = ts
     for r in rows + [{'start': te, 'end': te}]:

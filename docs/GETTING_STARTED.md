@@ -49,6 +49,10 @@ be added to `NROS`. Sites and lifter settings work as for the other modules, und
 `sites/sites-<module>.txt` tells the recompiler which addresses the port hooks or changes. `recomp/nxrecomp/program.py` (`load_sites`) reads it and
 describes the kinds of line. A site must be there before the game is lifted: a hook at any other address is not reached.
 
+A function nothing in the module's tables or code refers to can be missed by the lifter. When a game calls one, the program stops with a message and adds
+it to `<program>_missed.txt` beside itself. Build again: `nxrt_add_game` takes the file into account (elsewhere: `nxrecomp_add_module(... MISSED <file>)` or
+`nxrecomp lift --missed <file>`). Lines of another build of the module are left out.
+
 ## Starting it
 
     my_port --exefs <folder> [--gfx window|headless] [--log <file>] [--prepare-shaders]

@@ -10,7 +10,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from nxrecomp import funcs, jumptables  # noqa: E402
 from nxrecomp.image import Image  # noqa: E402
-from nxrecomp.program import Env, lift_function, write_module_files  # noqa: E402
+from nxrecomp.program import Env, lift_function, load_missed, write_module_files  # noqa: E402
 
 BASE = 0x7100000000
 ADR_X30_8, ADR_X30_12, RET, MOV_X2_3 = 0x1000005e, 0x1000007e, 0xd65f03c0, 0xd2800062
@@ -110,6 +110,24 @@ class Joints(unittest.TestCase):
         self.assertEqual(env.jt, {BASE + 0x18: [BASE + 0x1c, BASE + 0x20]})
 
 
+class Missed(unittest.TestCase):
+    def test_functions_a_run_found_missing(self):
+        img = cave(MOV_X2_3)
+        img.meta['build_id'] = 'ab' * 20 + '0' * 24
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'game_missed.txt')
+            self.assertEqual(load_missed(path, img), [])                    # not written yet
+            with open(path, 'w') as f:
+                f.write('main 0x8 %s\nsdk 0x4 -\nmain 0xc -\nmain 0x8 %s\nmain 0x4 %s\nmain 0x6 -\nmain 0x4000 -\n' % ('AB' * 20, 'ab' * 20, 'cd' * 20))
+            said = []
+            self.assertEqual(load_missed(path, img, said.append), [8, 0xc])
+            self.assertIn('3 lines are for another build', said[0])
+            self.assertIn('void f_%x(' % (BASE + 8), lifted(img, 8, load_missed(path, img, said.append)))
+            with open(path, 'w') as f:
+                f.write('main here\n')
+            self.assertRaises(ValueError, load_missed, path, img)
+
+
 class JumpTables(unittest.TestCase):
     """`br` through a table: the entries' size, sign and scale, and where the table ends."""
 
@@ -142,6 +160,19 @@ class JumpTables(unittest.TestCase):
         got, env = self.table(self.LDRB, self.LSL, 'B', [0, 200, 1], 3)
         self.assertEqual(got, [])
         self.assertIn('goto L_dispatch', lift_function(env, BASE)[0])
+
+    def test_a_computed_goto(self):
+        """An interpreter's table of labels, whose address is in a register: ldr x1, [x20, x0, lsl #3]; br x1. The labels are inside the function."""
+        words = [0xf8607a81, 0xd61f0020, 0xd2800020, RET, 0xd2800040, RET]
+        for labels, inside in (((8, 0x10), True), ((), False), ((0,), False)):
+            code = struct.pack('<6I', *words)
+            img = Image('main', BASE, code, (0, len(code)))
+            img.relocs = lambda: [(0x100 + 8 * k, 0x403, a) for k, a in enumerate(labels)]
+            env = Env(img)
+            env.starts, env.ends = [BASE], {BASE: BASE + len(code)}
+            jumptables.resolve(env)
+            self.assertEqual(env.br_open, [BASE + 4] if inside else [])
+            self.assertEqual('goto L_dispatch' in lift_function(env, BASE)[0], inside)
 
     def test_a_long_table_without_a_bound(self):
         """Tables of 502 entries exist whose bound is on another copy of the index."""

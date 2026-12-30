@@ -118,7 +118,8 @@ function(nxrt_add_game target)
       if(A_CONFIG)
         set(config CONFIG "${A_CONFIG}")
       endif()
-      nxrecomp_add_module(${target}_${m} INPUT "${input}" ${place} NAME ${m} INDEX ${index} OUTDIR "${gen}/${m}" ${sites} ${config})
+      nxrecomp_add_module(${target}_${m} INPUT "${input}" ${place} NAME ${m} INDEX ${index} OUTDIR "${gen}/${m}" ${sites} ${config}
+                          MISSED "${CMAKE_CURRENT_BINARY_DIR}/${target}_missed.txt")      # the game writes it beside itself
       # the names LIBRARIES looks for: a later build can use this folder
       set_target_properties(${target}_${m} PROPERTIES OUTPUT_NAME nxmod_${m} ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lib/${target}")
       list(APPEND libs ${target}_${m})

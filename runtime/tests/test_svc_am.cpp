@@ -680,6 +680,15 @@ NXTEST(am_desired_language) {
     config_set("title", "supported_languages", "AmericanEnglish");
     services::profile_reload();
     CHECK_EQ(app.call(21).get<uint64_t>(0), 0x53552d6e65ull);
+
+    // Dutch, in a game with Japanese and British English: English, not the first of the list ("en-GB").
+    config_set("system", "language", "Dutch");
+    config_set("title", "supported_languages", "Japanese,French,BritishEnglish");
+    services::profile_reload();
+    CHECK_EQ(app.call(21).get<uint64_t>(0), 0x42472d6e65ull);
+    config_set("title", "supported_languages", "Korean,French");      // no English at all: one the game has
+    services::profile_reload();
+    CHECK_EQ(app.call(21).get<uint64_t>(0), 0x7266ull);
     clear_config();
 }
 

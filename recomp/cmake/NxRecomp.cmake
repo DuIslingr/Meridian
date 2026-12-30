@@ -13,6 +13,7 @@
 #     [JOB_POOL <pool>]            Ninja job pool of the lift step (declared by the caller in the JOB_POOLS global property)
 #     [PATCHES <file>]             instruction patch list
 #     [SITES <file>]               site list: patches, inline callouts, function hooks (nxrecomp/program.py load_sites)
+#     [MISSED <file>]              functions a run of the game found missing: "<program>_missed.txt", which the runtime writes. It need not be there yet
 #     [OUTDIR <dir>])              where the generated sources go (default: <build>/gen/<target>)
 #
 # Lifts the module with `python -m nxrecomp lift` (a build step, re-run when the input or the lifter changes) and builds
@@ -65,7 +66,7 @@ function(nxrecomp_compile_options target cpu)
 endfunction()
 
 function(nxrecomp_add_module target)
-  cmake_parse_arguments(A "" "INPUT;NAME;BASE;INDEX;CONFIG;GAME;KIND;SHARDS;JOBS;JOB_POOL;OUTDIR;PATCHES;SITES" "" ${ARGN})
+  cmake_parse_arguments(A "" "INPUT;NAME;BASE;INDEX;CONFIG;GAME;KIND;SHARDS;JOBS;JOB_POOL;OUTDIR;PATCHES;SITES;MISSED" "" ${ARGN})
   if(NOT A_NAME)
     set(A_NAME main)
   endif()
@@ -73,7 +74,7 @@ function(nxrecomp_add_module target)
   if(A_GAME AND NOT A_CONFIG)
     set(A_CONFIG "${NXRECOMP_ROOT}/games/${A_GAME}/config.py")
   endif()
-  foreach(v INPUT CONFIG SITES PATCHES)      # the lifter runs in another folder
+  foreach(v INPUT CONFIG SITES PATCHES MISSED)      # the lifter runs in another folder
     if(A_${v})
       cmake_path(ABSOLUTE_PATH A_${v} BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
     endif()
@@ -115,6 +116,14 @@ function(nxrecomp_add_module target)
   endif()
   if(A_SITES)
     list(APPEND extra --sites ${A_SITES})
+  endif()
+  set(missed_there "")
+  if(A_MISSED)
+    file(GLOB missed_there CONFIGURE_DEPENDS "${A_MISSED}")      # the build looks again when it appears
+  endif()
+  if(missed_there)
+    list(APPEND extra --missed ${A_MISSED})
+    list(APPEND game_deps "${A_MISSED}")
   endif()
   set(pool "")
   if(A_JOB_POOL)

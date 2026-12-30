@@ -2,7 +2,8 @@
 """python -m nxrecomp <command> ...   (see README.md)
 
   lift   <input> <outdir> [--game NAME] [--kind nso|nro|nx_elf|static_elf] [--base 0x..] [--name N] [--jobs J] [--shards S]
-         [--patches FILE]            lift every function of one module
+         [--patches FILE] [--missed FILE]
+                                     lift every function of one module
   cover  <input> [--game NAME] ...   per-instruction-word translation coverage of .text
   nros   [--base 0x..] [--index N] <file.nro or folder>...
                                      the modules a game loads while it runs, with the address each is lifted for (nro.py)
@@ -19,7 +20,8 @@ def spec_from(a):
     if not kind:
         magic = open(a.input, 'rb').read(0x14)
         kind = 'nso' if magic[:4] == b'NSO0' else 'nro' if magic[0x10:] == b'NRO0' else 'static_elf'
-    return {'kind': kind, 'path': a.input, 'base': int(a.base, 16) if a.base else default_base(a.name), 'name': a.name, 'game': a.game, 'patches': a.patches, 'sites': a.sites, 'index': a.index}
+    return {'kind': kind, 'path': a.input, 'base': int(a.base, 16) if a.base else default_base(a.name), 'name': a.name, 'game': a.game, 'patches': a.patches, 'sites': a.sites, 'index': a.index,
+            'missed': getattr(a, 'missed', None)}
 
 
 def main(argv=None):
@@ -32,6 +34,7 @@ def main(argv=None):
             p.add_argument('outdir')
             p.add_argument('--jobs', type=int, default=8)
             p.add_argument('--shards', type=int, default=0)
+            p.add_argument('--missed', help='functions a run of the game found missing: the "<program>_missed.txt" the runtime writes (program.load_missed)')
         p.add_argument('--game', default='generic', help="the game's config file (class Config, see config.py)")
         p.add_argument('--kind', choices=['nso', 'nro', 'nx_elf', 'static_elf'])
         p.add_argument('--base', help='guest address of the module; default: by its name (config.default_base)')

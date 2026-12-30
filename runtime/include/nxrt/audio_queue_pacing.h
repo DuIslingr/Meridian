@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Queue pacing policy for the audio renderer (AudioProcessor::Wait) and for games that mix themselves (src/x2_audio301.cpp). From EmblemWeave
+// Queue pacing policy for the audio renderer (AudioProcessor::Wait) and for games that mix themselves (audio_stream.h). From EmblemWeave
 // by XiON DiGiTaL (671d84c2, 2bb114ef; GPL-3.0-or-later). The renderer keeps a small safety margin of audio queued on a
 // device with its own clock. A CPU stall (shader compilation, asset loading, a busy cutscene) can empty that margin and cause an
 // audible underrun. The policy then raises the target by one bounded step (40 -> 60 -> 80 ms) so a repeated spike does not click
