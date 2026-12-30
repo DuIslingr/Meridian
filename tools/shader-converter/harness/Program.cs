@@ -462,15 +462,23 @@ namespace SpirvHarness
 
         internal static byte[] MarkBuffersCoherent(byte[] spv)
         {
-            const uint OpVariable = 59, StorageBuffer = 12, OpDecorate = 71, Coherent = 23;
+            const uint OpVariable = 59, Uniform = 2, StorageBuffer = 12, OpDecorate = 71, BufferBlock = 3, Coherent = 23, OpTypePointer = 32, OpTypeArray = 28;
             uint[] w = new uint[spv.Length / 4];
             Buffer.BlockCopy(spv, 0, w, 0, spv.Length);
             int at = -1;
             var extra = new List<uint>();
+            // Ryujinx's back end writes them the older way: Uniform variables of a structure with BufferBlock.
+            HashSet<uint> blocks = [], pointers = [];
             for (int i = 5; i < w.Length && w[i] >> 16 != 0; i += (int)(w[i] >> 16))
             {
                 if ((w[i] & 0xffff) == OpDecorate && at < 0) at = i;
-                if ((w[i] & 0xffff) == OpVariable && w[i + 3] == StorageBuffer) extra.AddRange([(3u << 16) | OpDecorate, w[i + 2], Coherent]);
+                switch (w[i] & 0xffff)
+                {
+                    case OpDecorate when w[i + 2] == BufferBlock: blocks.Add(w[i + 1]); break;
+                    case OpTypeArray or OpTypeArray + 1 when blocks.Contains(w[i + 2]): blocks.Add(w[i + 1]); break;
+                    case OpTypePointer when blocks.Contains(w[i + 3]): pointers.Add(w[i + 1]); break;
+                }
+                if ((w[i] & 0xffff) == OpVariable && (w[i + 3] == StorageBuffer || w[i + 3] == Uniform && pointers.Contains(w[i + 1]))) extra.AddRange([(3u << 16) | OpDecorate, w[i + 2], Coherent]);
             }
             if (at < 0 || extra.Count == 0) return spv;
             byte[] result = new byte[spv.Length + extra.Count * 4];

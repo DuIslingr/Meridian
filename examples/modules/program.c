@@ -21,7 +21,7 @@ static Handle g_ro;
 static char* g_heap;
 static int g_noted;
 static int g_stop;
-static u64 g_wrong;
+static u64 g_wrong, g_used;
 
 EXPORT void note(int value) { __atomic_store_n(&g_noted, value, __ATOMIC_SEQ_CST); }
 
@@ -118,7 +118,10 @@ static void use(void* arg) {
     (void)arg;
     int (*steady)(int) = (int (*)(int))find("steady");
     for (int i = 0; !__atomic_load_n(&g_stop, __ATOMIC_SEQ_CST); i = (i + 1) & 0xFFFF)
+    {
         if (steady(i) != 5 * i) __atomic_fetch_add(&g_wrong, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&g_used, 1, __ATOMIC_SEQ_CST);
+    }
     svc_exit_thread();
 }
 
@@ -165,12 +168,15 @@ int program_main(void* exception_info, Handle main_thread) {
     // Modules come and go while another thread runs translated code.
     Handle thread;
     if (svc_create_thread(&thread, use, 0, g_heap + 0x200000, 44, -2) || svc_start_thread(thread)) return 40;
-    for (int i = 0; i < 200; i++)
+    // 200 times, and as long as the other thread has not begun
+    for (int i = 0; i < 200 || (i < 20000 && !__atomic_load_n(&g_used, __ATOMIC_SEQ_CST)); i++)
         if (unload(2) || load(2) || call("relay", 0) != 1105 + 5 * (i + 1)) return 41;
+    const u64 used = __atomic_load_n(&g_used, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_stop, 1, __ATOMIC_SEQ_CST);
     if (svc_wait_one(thread, 5000000000ll)) return 42;
     svc_close_handle(thread);
     if (g_wrong) return 43;
+    if (!used) return 44;
 
     if (unload(2) || unload(1)) return 50;
     const u64 gone[2] = {0, (u64)nrr};

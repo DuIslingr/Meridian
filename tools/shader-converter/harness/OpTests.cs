@@ -155,6 +155,9 @@ namespace SpirvHarness
             Test("mov_quad_mask", New().Set(0, 9).Add("MOV", "", R(0), I(7), I(0)).Add("MOV", "", R(1), I(5), I(3)).Add("MOV", "", R(1), I(5), I(12))
                                        .Set(2, 1).Add("MOV", "", R(2), I(6), I(15)), 9, 5, 6);
 
+            Test("quad_mov_mask_rows", New().Add("MOV", "", R(0), I(5), I(3)).Add("MOV", "", R(0), I(7), I(12)), 5, 5, 7, 7);
+            Test("quad_mov_mask_columns", New().Add("MOV", "", R(0), I(5), I(5)).Add("MOV", "", R(0), I(7), I(10)), 5, 7, 5, 7);
+
             // halves rounded: 2.5 in the lower half and -3.5 in the upper one of R8
             uint halves = (uint)BitConverter.HalfToUInt16Bits((Half)(-3.5f)) << 16 | BitConverter.HalfToUInt16Bits((Half)2.5f);
             uint H(float f) => BitConverter.HalfToUInt16Bits((Half)f);
@@ -211,6 +214,9 @@ namespace SpirvHarness
             Code Elect() => Lanes().Add("IADD3", "", R(9), R(8), I(20), R(255));
             Test("r2ur_elected", Elect().Word(0x00000000090073c2, 0x60000, "R2UR").Add("MOV", "", R(0), UR(0)).Add("SEL", "", R(1), I(1), I(0), P(3)).Add("REDUX", "MAX", UR(1), R(1)).Add("REDUX", "MIN", UR(2), R(1))
                                         .Add("MOV", "", R(1), UR(1)).Add("MOV", "", R(2), UR(2)), 20, 1, 0);
+            // P2R is a reader of the predicates its mask names
+            Test("r2ur_read_by_p2r", Elect().Word(0x00000000090073c2, 0x60000, "R2UR").Add("P2R", "", R(1), SR("PR"), R(255), I(8)).Add("REDUX", "MAX", UR(1), R(1)).Add("REDUX", "MIN", UR(2), R(1))
+                                            .Add("MOV", "", R(0), UR(0)).Add("MOV", "", R(1), UR(1)).Add("MOV", "", R(2), UR(2)), 20, 8, 0);
             Test("r2ur_unread_predicate", New().Set(8, 77).Word(0x00000000080073c2, 0x60000, "R2UR").Add("MOV", "", R(0), UR(0)), 77);
             Test("nanosleep", New().Set(0, 5).Word(0x0000000000007b5d, 0, "NANOSLEEP").Word(0x000000000000798f, 0, "CCTL"), 5);
             Test("flo", New().Set(8, 0xfffff0ff).Add("FLO", "", R(0), R(8)).Add("FLO", "SH", R(1), R(8)).Add("FLO", "U32", R(2), R(8)).Add("FLO", "U32.SH", R(3), R(8)), 11, 20, 31, 0);

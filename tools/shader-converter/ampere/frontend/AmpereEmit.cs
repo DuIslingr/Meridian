@@ -1389,6 +1389,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 ulong f = (ulong)(o[0].Reg & 0xff) | (255UL << 8) | ((ulong)imm << 20) | (255UL << 39);
                 RunMaxwell(ctx, i, "1110111111011", f);
+                if (Has(i, "SAT")) ctx.Copy(Gpr(o[0].Reg), ctx.FPSaturate(Gpr(o[0].Reg)));
                 return;
             }
             if (imm > 0x3ff) throw Unsup("attribute offset");
@@ -2457,7 +2458,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         static bool ReadsPredicate(AmpereProgram prog, int reg) => prog.Insts.Any(x =>
-            !x.PredIsUniform && x.Pred == reg || x.Operands.Skip(x.DstCount).Any(s => s.Kind == OperandKind.Pred && s.Reg == reg));
+            !x.PredIsUniform && x.Pred == reg || x.Operands.Skip(x.DstCount).Any(s => s.Kind == OperandKind.Pred && s.Reg == reg) ||
+            x.Opcode == "P2R" && !(x.Operands[^1].Kind == OperandKind.Imm && (x.Operands[^1].ImmBits >> reg & 1) == 0));     // PR: the ones its mask names
 
         static void EmitReduxAmpere(EmitterContext ctx, SassInst i, IrOperand guard)
         {
