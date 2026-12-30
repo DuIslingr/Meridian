@@ -179,9 +179,10 @@ if sys.version_info < (3, 14): import zstandard' 2>/dev/null ||
   printf '%s\n' "$list" > build/.sources
 
   if ! follow; then
-    grep -avE '^PROGRESS|^ +[0-9]+ %$|^\[[0-9]+/' "$LOG" | tail -n 8
+    grep -avE '^PROGRESS|^ +[0-9]+ %$|^\[[0-9]+/|^ERROR' "$LOG" | tail -n 7
+    echo "Everything that was printed is in $(realpath "$LOG")"
     if grep -aq 'No space left on device' "$LOG"; then echo "The drive is full. Make room, then set it up again: it goes on where it stopped."
-    else grep -a '^ERROR' "$LOG" | tail -n 1; echo "Everything that was printed is in $(realpath "$LOG")"; fi
+    else grep -a '^ERROR' "$LOG" | tail -n 1; fi
     exit 1
   fi
   mkdir -p run && for f in defaults/*.ini; do [ -e "run/${f##*/}" ] || cp "$f" "run/${f##*/}" || stop "$TOP/run cannot be written to."; done
