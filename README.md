@@ -7,7 +7,11 @@ program asks of the console: the kernel, the system services, graphics, sound, i
 of many current ports, and collects the fixes those ports made separately. [What it does](#what-it-does) is below; [CREDITS.md](CREDITS.md)
 names the projects it comes from.
 
-> **Work in progress.** It builds and passes its own tests, and three Xenoblade games run on it. None has been played through on it yet: see
+**Ports made with it:** [Swordfall](https://github.com/DuIslingr/Swordfall) (Xenoblade Chronicles) ·
+[Skytide](https://github.com/DuIslingr/Skytide) (Xenoblade Chronicles 2) · [Tenfold](https://github.com/DuIslingr/Tenfold) (Xenoblade Chronicles 3) ·
+[Whalefall](https://github.com/DuIslingr/Whalefall) (Xenoblade Chronicles X)
+
+> **Work in progress.** It builds and passes its own tests, and four Xenoblade games run on it. None has been played through on it yet: see
 > [Project status](#project-status).
 
 > **No game files are included.** Meridian contains no game's code or assets and no keys. A port needs the player's own legally obtained copy.
@@ -33,6 +37,7 @@ names the projects it comes from.
 - **[Shader converter](tools/shader-converter)** - the shaders of both consoles to SPIR-V, while playing or ahead of time.
 - **Sound, films, input** - the console's audio renderer, Opus, video decoding, controllers, keyboard and mouse.
 - **Files** - saves with backups, mods over the game's files, a settings menu inside the game.
+- **[Releases](docs/RECOMPLAUNCHER.md)** - a program that builds a port from the player's own copy, by itself or in [RecompLauncher](https://recomplauncher.com).
 - **[Add-ons](addons)** for one developer's games, kept out of the base: [`addons/monolith`](addons/monolith) has mods and picture settings for
   Monolith Soft's.
 
@@ -43,21 +48,22 @@ border.
 
 | | Status |
 |---|---|
-| Linux (x86_64) | Builds; its 217 tests pass, as a Switch 1 and as a Switch 2 title. |
+| Linux (x86_64) | Builds; its 239 tests pass, as a Switch 1 and as a Switch 2 title. |
 | Windows (x64) | Builds, with a cross-build from Linux ([cmake/windows-from-linux.cmake](cmake/windows-from-linux.cmake)); most tests pass under Wine. **Not tried on a real Windows PC yet.** |
 | macOS, ARM64 | Not supported. |
 | Shader converter | Its own test programs give the console's results bit for bit on an AMD card and on Mesa's software driver. |
 | Example program | `examples/hello`, a small Switch program, runs from start to end. |
-| Xenoblade Chronicles 1, 3 and X | Run on it, on an AMD card; none played through. |
-| Xenoblade Chronicles 2 | Builds with it. Not played on it yet. |
+| [Xenoblade Chronicles](https://github.com/DuIslingr/Swordfall), [2](https://github.com/DuIslingr/Skytide), [3](https://github.com/DuIslingr/Tenfold) and [X](https://github.com/DuIslingr/Whalefall) | Run on it, on an AMD card; none played through. |
+| NVIDIA and Intel cards | Not tried yet. |
 | Some graphics files | Still hold cases for single games; they are moving to the ports. |
 | Interfaces | Can still change. |
 | Known gaps | [docs/ROADMAP.md](docs/ROADMAP.md) lists what is missing, with where it can be found. |
 
 ## What you need
 
-- **Linux:** clang and lld, CMake 3.25 or later, Ninja, Python 3 with `capstone`, `lz4` and `pyelftools`
-  ([recomp/requirements.txt](recomp/requirements.txt)), and the development files of FFmpeg, Opus, libvpx, dav1d and libvorbis.
+- **Linux:** clang 17 or later and lld, CMake 3.25 or later, Ninja, Python 3 with `capstone`, `lz4` and `pyelftools`
+  ([recomp/requirements.txt](recomp/requirements.txt)), and the development files of FFmpeg, Opus, libvpx, dav1d, libvorbis,
+  X11 or Wayland, and PipeWire, PulseAudio or ALSA. `tools/port/needs.sh` names what is missing.
 - **Windows:** the Visual Studio Build Tools, LLVM (clang-cl), CMake, Ninja, and the libraries of [vcpkg.json](vcpkg.json).
   From Linux it can be built with [cmake/windows-from-linux.cmake](cmake/windows-from-linux.cmake), which says what it needs.
 - A GPU with Vulkan 1.3. The .NET SDK if you want the shader converter.
@@ -101,7 +107,7 @@ game**, or lifted code, or converted shaders.
 | `recomp` | the recompiler, `nxrecomp`, and its tests |
 | `cmake/NxrtGame.cmake` | `nxrt_add_game()`, which makes a port |
 | `addons` | formats of single developers |
-| `tools` | shader converter, `.nup` unpacker, texture and tiling tools, a small Switch toolchain for test programs |
+| `tools` | the program and the packer of releases (`port`), shader converter, `.nup` unpacker, texture and tiling tools, a small Switch toolchain for test programs |
 | `examples` | complete ports of test programs: `hello`, and `modules`, which loads code while it runs |
 
 Changes need a test that fails without them where that is possible, and a line in [CREDITS.md](CREDITS.md) when they come from another project.
