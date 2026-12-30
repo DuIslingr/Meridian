@@ -128,6 +128,7 @@ void nvnCommandBufferBindProgram(NVNcommandBuffer* c, const NVNprogram* program,
         prog->gpl_bound.store(1, std::memory_order_relaxed);
         be::gpu::program_bound(prog->stage);
     }
+    if (prog && !prog->recorded.load(std::memory_order_relaxed)) prog->recorded.store(true, std::memory_order_relaxed);
     const P_BindProgram p{prog, static_cast<uint32_t>(stages), 0};
     with_rec(c, [&](CmdList& l) { l.hold(prog); l.emit(Op::BindProgram, p); });
 }

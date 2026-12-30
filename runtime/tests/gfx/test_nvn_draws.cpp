@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdio>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <thread>
@@ -464,6 +465,135 @@ NXTEST(a_first_pass_keeps_what_the_game_loaded) {
     const std::vector<uint8_t> px(out.ptr, out.ptr + out.size);
     CHECK_EQ(texel(px, 2, 2), 0xffffffffu);
     CHECK_EQ(texel(px, 12, 2), 0xff405060u);
+    s.check_valid();
+}
+
+// Depth the game wrote into the storage of a texture nothing has drawn: the shadow lookup sees it.
+NXTEST(depth_the_game_wrote_is_sampled) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "shadow_ref.frag"));
+    auto& api = s.app.api;
+    const int smp = s.app.make_sampler([&](NVNsamplerBuilder& b) { api.nvnSamplerBuilderSetCompare(&b, NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE, NVN_COMPARE_FUNC_LEQUAL); });
+    const float half = 0.5f;
+    uint32_t half_bits = 0;
+    std::memcpy(&half_bits, &half, 4);
+    for (const auto format : {NVN_FORMAT_DEPTH24, NVN_FORMAT_DEPTH32F, NVN_FORMAT_DEPTH24_STENCIL8, NVN_FORMAT_DEPTH16}) {
+        auto d = s.app.make_texture_2d(format, 64, 64);
+        auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+        REQUIRE(d != nullptr && t != nullptr);
+        for (size_t i = 0; i + 4 <= d->size; i += 4) {
+            const uint32_t v = format == NVN_FORMAT_DEPTH32F ? half_bits : format == NVN_FORMAT_DEPTH16 ? 0x80008000u : format == NVN_FORMAT_DEPTH24 ? 0x00800000u : 0x80000000u;
+            std::memcpy(d->memory() + i, &v, 4);
+        }
+        for (const float ref : {0.4f, 0.6f}) {
+            s.begin();
+            set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+            s.color(ref, 0, 0, 0);
+            api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, s.app.texture_handle(d->id, smp));
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            const uint32_t got = texel(s.read(t->obj.get()), 5, 5), want = ref < 0.5f ? 0xffffffffu : 0xff000000u;
+            CHECK_EQ(got, want);
+            if (got != want) std::printf("    format %d, reference %g\n", static_cast<int>(format), ref);
+        }
+    }
+    s.check_valid();
+}
+
+// A draw samples the depth it tests and writes: it sees the depth from before, and its own depth is kept.
+NXTEST(depth_sampled_and_written_by_one_draw) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "shadow_ref.frag"));
+    auto& api = s.app.api;
+    const int smp = s.app.make_sampler([&](NVNsamplerBuilder& b) { api.nvnSamplerBuilderSetCompare(&b, NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE, NVN_COMPARE_FUNC_LEQUAL); });
+    for (const bool stencil : {false, true}) {
+        auto d = s.app.make_texture_2d(stencil ? NVN_FORMAT_DEPTH24_STENCIL8 : NVN_FORMAT_DEPTH32F, kW, kH);
+        auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), d->obj.get(), kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        api.nvnCommandBufferClearDepthStencil(s.c, 0.5f, 1, 0, 0xff);
+        NVNdepthStencilState ds;
+        api.nvnDepthStencilStateSetDefaults(&ds);
+        api.nvnDepthStencilStateSetDepthTestEnable(&ds, true);
+        api.nvnDepthStencilStateSetDepthWriteEnable(&ds, true);
+        api.nvnDepthStencilStateSetDepthFunc(&ds, NVN_DEPTH_FUNC_ALWAYS);
+        if (stencil) {
+            api.nvnDepthStencilStateSetStencilTestEnable(&ds, true);
+            api.nvnDepthStencilStateSetStencilOp(&ds, NVN_FACE_FRONT_AND_BACK, NVN_STENCIL_OP_REPLACE, NVN_STENCIL_OP_REPLACE, NVN_STENCIL_OP_REPLACE);
+        }
+        api.nvnCommandBufferBindDepthStencilState(s.c, &ds);
+        api.nvnCommandBufferSetDepthRange(s.c, 0.25f, 0.25f);
+        s.color(0.4f, 0, 0, 0);                       // against 0.5: lit; against the new 0.25 it would not be
+        api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, s.app.texture_handle(d->id, smp));
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const App::Buf depth = s.app.make_buffer(kW * kH * 4);
+        const NVNcopyRegion all{0, 0, 0, kW, kH, 1};
+        api.nvnCommandBufferBarrier(s.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+        api.nvnCommandBufferCopyTextureToBuffer(s.c, d->obj.get(), nullptr, &all, depth.address, NVN_COPY_FLAGS_NONE);
+        CHECK_EQ(texel(s.read(t->obj.get()), 5, 5), 0xffffffffu);
+        uint32_t z = 0;
+        std::memcpy(&z, depth.ptr + (5 * kW + 5) * 4, 4);
+        float zf = 0;
+        std::memcpy(&zf, &z, 4);
+        if (stencil) zf = static_cast<float>(z >> 8) / 16777215.0f;
+        CHECK(std::fabs(zf - 0.25f) < 1e-4f);
+        if (std::fabs(zf - 0.25f) >= 1e-4f) std::printf("    stencil %d, depth %g\n", stencil ? 1 : 0, zf);
+    }
+    s.check_valid();
+}
+
+// Copies between depth and colour textures carry the bytes, both ways.
+NXTEST(copies_between_depth_and_colour) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    const struct { NVNformat depth, color; uint32_t value; } cases[] = {
+        {NVN_FORMAT_DEPTH24_STENCIL8, NVN_FORMAT_RGBA8, 0x8040205au}, {NVN_FORMAT_DEPTH32F, NVN_FORMAT_R32F, 0x3f000000u}, {NVN_FORMAT_DEPTH16, NVN_FORMAT_R16, 0x40004000u}};
+    for (const auto& k : cases) {
+        const int bytes = k.depth == NVN_FORMAT_DEPTH16 ? 2 : 4;
+        auto a = app.make_texture_2d(k.color, kW, kH), d = app.make_texture_2d(k.depth, kW, kH), b = app.make_texture_2d(k.color, kW, kH);
+        REQUIRE(a && b && d);
+        for (size_t i = 0; i + 4 <= a->size; i += 4) std::memcpy(a->memory() + i, &k.value, 4);
+        const App::Buf out = app.make_buffer(kW * kH * 4);
+        auto cb = app.make_cmdbuf();
+        NVNcommandBuffer* c = cb->obj.get();
+        api.nvnCommandBufferBeginRecording(c);
+        const NVNcopyRegion all{0, 0, 0, kW, kH, 1};
+        api.nvnCommandBufferCopyTextureToTexture(c, a->obj.get(), nullptr, &all, d->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferCopyTextureToTexture(c, d->obj.get(), nullptr, &all, b->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferCopyTextureToBuffer(c, b->obj.get(), nullptr, &all, out.address, NVN_COPY_FLAGS_NONE);
+        app.end_and_submit(*cb);
+        app.finish();
+        const std::vector<uint8_t> px(out.ptr, out.ptr + kW * kH * bytes);
+        CHECK_EQ(count_other(px, k.value), size_t{0});
+    }
+    const auto v = app.validation();
+    CHECK_EQ(v.errors, 0ull);
+    if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());
+}
+
+// Other shaders set on a program that recorded commands bind: those commands draw with the shaders it had.
+NXTEST(set_shaders_leaves_recorded_commands_alone) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    auto other = s.app.make_program({synth("screen.vert"), synth("frag_depth.frag")});
+    REQUIRE(other != nullptr);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    s.color(0, 1, 0, 1);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    const nxrt::nvn::be::Program* before = nxrt::nvn::be::host_of<nxrt::nvn::be::Program>(s.prog.get());
+    REQUIRE(before != nullptr);
+    const nxrt::nvn::be::ShaderInfo* fs = before->stage[1];
+    api.nvnProgramSetShaders(s.prog.get(), 0, nullptr);
+    CHECK(before->stage[1] == fs);
+    CHECK(nxrt::nvn::be::host_of<nxrt::nvn::be::Program>(s.prog.get()) != before);
+    CHECK_EQ(count_other(s.read(t->obj.get()), 0xff00ff00u), size_t{0});
     s.check_valid();
 }
 

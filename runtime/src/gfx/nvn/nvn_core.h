@@ -345,6 +345,7 @@ struct Program : Obj {
     uint32_t late_seen = 0;
     bool linked = false;
     uint32_t serial = 0;
+    std::atomic<bool> recorded{false};      // a command binds it: other shaders go into a new object (SetShaders)
     std::atomic<uint8_t> gpl_bound{0};      // 1 once a command buffer was recorded with these shaders (the shader parts are queued first); reset by SetShaders
     std::string label;
 };

@@ -143,9 +143,8 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
             multisample = true;
             break;
         case NVN_TEXTURE_TARGET_1D_ARRAY:
-            if (!depth_field) return out;
+            layers = std::max(h, depth_field);         // the count is given as the height, as in OpenGL (SetSize2D)
             h = 1;
-            layers = depth_field;
             break;
         case NVN_TEXTURE_TARGET_2D_ARRAY:
             if (!depth_field) return out;

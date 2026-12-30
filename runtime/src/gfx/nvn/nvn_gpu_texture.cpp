@@ -42,6 +42,7 @@
 #include "nvn_enums.h"
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_depth_copy.h"
 #include "nvn_guest_read.h"
 #include "nvn_tex_reload.h"
 #include "extras/hdr_nvn.h"
@@ -126,6 +127,7 @@ struct TexGpu {
     uint32_t cpu_streak = 0, cpu_upload_at = 0;
     bool streamed = false;                              // rewritten by the CPU frame after frame: not write-watched, read again once per present
     uint32_t streamed_at = 0;                           // present count of the last read in that mode
+    uint32_t looked_at = UINT32_MAX;                    // depth: the present its storage was last looked at, while nothing was there
     bool as_target = false;                             // loaded only because a pass is about to draw into it: its pages are not watched
     bool untiled = false;                               // the last upload went through gpu_untile (cheap enough to repeat every frame)
     // What happened to the image's content (trace_dump_prepared writes it into the texdump .txt: "never uploaded" vs "uploaded zeros" vs
@@ -2628,6 +2630,59 @@ static bool storage_has_content(const Texture* t) {
     return false;
 }
 
+// A depth image nothing has drawn yet shows what the game put into its storage (shadow maps made ahead of time, depth pictures from files).
+static void depth_load(Texture* t, TexGpu& g, Frame& f) {
+    if (!t->cpu_dirty.load(std::memory_order_relaxed) || g.gpu_written || !t->mem || t->overflow || t->vpool || g.scale != 1.0f || !t->fmt ||
+        t->b.samples > 1 || target_is_multisample(t->b.target) || !t->block_linear || !(g.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        return;
+    const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+    if (g.looked_at == now || storage_writes(t).running) return;
+    g.looked_at = now;
+    if (!g.uploaded && !storage_has_content(t)) return;
+    const TexLayout L = compute_texture_layout(t->b);
+    if (!L.valid || !L.block_linear || L.layout.levels.size() < g.levels || L.storage_size > t->storage_size) return;
+    t->cpu_dirty.store(false);
+    tex_ww_arm(*t, g);                           // before the bytes are read
+    std::vector<uint8_t> tiled(static_cast<size_t>(t->storage_size));
+    guest_read(tiled.data(), t->mem, tiled.size());
+    gfx::Buffer st;
+    if (device().create_buffer(L.layout.linear_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &st, "nvn depth upload") != VK_SUCCESS || !st.mapped) {
+        if (st) device().destroy_buffer(st);
+        static bool told = false;
+        if (!std::exchange(told, true)) NXLOG_W(kTag, "a depth texture the game wrote was not loaded: no memory for the copy");
+        return;
+    }
+    tegra::untile(L.desc, L.layout, tiled.data(), static_cast<uint8_t*>(st.mapped));
+    device().flush_buffer(st);
+    move_layout(f, g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const bool convert = depth_copy_converts(t->fmt->nvn, g.format);
+    const uint32_t bpp = t->fmt->bytes;
+    for (uint32_t l = 0; l < g.levels; ++l) {
+        const tegra::LevelLayout& lv = L.layout.levels[l];
+        DepthCopy c;
+        c.nvn_format = t->fmt->nvn;
+        c.vk_format = g.format;
+        c.image = g.img.image;
+        c.region.bufferOffset = lv.linear_offset;
+        c.region.bufferRowLength = static_cast<uint32_t>(lv.linear_row_stride / bpp);
+        c.region.bufferImageHeight = static_cast<uint32_t>(lv.linear_slice_size / lv.linear_row_stride);
+        c.region.imageSubresource = {g.aspect, l, 0, g.layers};
+        c.region.imageExtent = {lv.width, lv.height, 1};
+        c.buffer = st.buffer;
+        c.offset = lv.linear_offset;
+        c.row_stride = lv.linear_row_stride;
+        c.image_stride = lv.linear_slice_size;
+        c.to_image = true;
+        if (!convert) vkCmdCopyBufferToImage(f.cb, st.buffer, g.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c.region);
+        else if (static bool told = false; !record_depth_copy(f, c) && !std::exchange(told, true))
+            NXLOG_W(kTag, "a depth texture the game wrote was not loaded: no memory for its conversion");
+    }
+    memory_barrier(f.cb);
+    f.defer([st]() mutable { device().destroy_buffer(st); });
+    g.uploaded = true;
+    counters().texture_uploads.fetch_add(1);
+}
+
 void tex_load_target(Texture* t, Frame& f) {
     if (!t || !t->mem || t->overflow || t->vpool || !t->cpu_dirty.load(std::memory_order_relaxed)) return;
     TexGpu* g = tex_or_null(t);
@@ -2651,7 +2706,8 @@ void tex_ensure_current(Texture* t, Frame& f) {
     tex_confirm_early(t);
     TexGpu* g = tex_or_null(t);
     if (g) g->used_at = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
-    if (!g || g->depth) return;
+    if (!g) return;
+    if (g->depth) return depth_load(t, *g, f);
     if (t->b.samples > 1 || target_is_multisample(t->b.target)) return;   // multisampled images are only ever rendered
     if (t->overflow) {   // host-backed storage (nvn_core.h): no bytes in the game's memory; the image starts cleared, then only the GPU writes it
         ++g->h_ensure;

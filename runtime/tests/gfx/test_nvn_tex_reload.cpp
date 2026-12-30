@@ -11,6 +11,7 @@
 #include "nvn_gpu_internal.h"
 #include "nvn_texture_layout.h"
 #include "synth_shader.h"
+#include "tegra_tiling.h"
 NXTEST_GROUP(gfx_nvn_tex_reload)
 
 using namespace nvnapp;
@@ -228,6 +229,40 @@ NXTEST(texture_copies_end_where_the_level_ends) {
         if (!same) std::printf("    %s\n", k.name);
         CHECK(same);
     }
+    const auto v = app.validation();
+    CHECK_EQ(v.errors, 0ull);
+    if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());
+}
+
+// A copy from a buffer into an ASTC texture, which most desktop GPUs store in another format: the blocks go into the texture's memory.
+NXTEST(copies_into_astc_reach_the_storage) {
+    App app;
+    REQUIRE(app.init());
+    auto& api = app.api;
+    if (app.dev->features().astc_ldr) { nxtest::skip("this GPU has ASTC"); return; }
+    constexpr int W = 64, H = 32;
+    auto t = app.make_texture_2d(NVN_FORMAT_RGBA_ASTC_8x8, W, H);
+    REQUIRE(t != nullptr);
+    std::memset(t->memory(), 0, t->size);
+    const size_t bytes = W / 8 * (H / 8) * 16;
+    const App::Buf in = app.make_buffer(bytes);
+    for (size_t b = 0; b < bytes; b += 16) {                 // void-extent blocks, each of one colour
+        const uint8_t block[16] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, static_cast<uint8_t>(b / 16 * 8), 0, 0x40, 0, 0x80, 0xff, 0xff};
+        std::memcpy(in.ptr + b, block, 16);
+    }
+    auto cb = app.make_cmdbuf();
+    NVNcommandBuffer* c = cb->obj.get();
+    api.nvnCommandBufferBeginRecording(c);
+    const NVNcopyRegion all{0, 0, 0, W, H, 1};
+    api.nvnCommandBufferCopyBufferToTexture(c, in.address, t->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+    app.end_and_submit(*cb);
+    app.finish();
+    const be::Texture* host = be::host_of<be::Texture>(t->obj.get());
+    const be::TexLayout L = be::compute_texture_layout(host->b);
+    REQUIRE(L.valid && L.layout.linear_size == bytes);
+    std::vector<uint8_t> got(bytes);
+    tegra::untile(L.desc, L.layout, t->memory(), got.data());
+    CHECK(std::memcmp(got.data(), in.ptr, bytes) == 0);
     const auto v = app.validation();
     CHECK_EQ(v.errors, 0ull);
     if (!v.first_error.empty()) std::printf("    first error: %s\n", v.first_error.c_str());

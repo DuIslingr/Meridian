@@ -549,9 +549,11 @@ bool gw_settled(uint64_t addr, uint64_t size) {
     return true;
 }
 
+void forget_reports(uint64_t addr, uint64_t size);
 // A copy, a fill or an update writes there: textures over that memory have to show it.
 void plain_write(uint64_t addr, uint64_t size) {
     if (size <= 16 || !F || for_physical(addr, size, plain_write)) return;      // a report is no texture
+    forget_reports(addr, size);
     note_storage_write(addr, size, F->serial);
     textures_gpu_wrote(addr, size);
 }
@@ -689,6 +691,7 @@ bool occ_ready() {
 
 uint8_t g_key_dummy_binding = 0;      // 1 + the binding that feeds the defaults of unset vertex attributes (0: none)
 bool g_want_depth_ro = false;         // some texture this draw samples is the current depth attachment
+bool g_depth_fb = false;              // ... and the draw writes its depth as well: it samples a copy (depth_feedback_prepare)
 bool g_depth_general = false;         // ... and the draw writes that attachment's stencil too, so it needs GENERAL
 uint32_t g_color_general = 0;         // bit i: colour attachment i is also a storage image of this draw (image load/store to a render target)
 uint32_t g_color_feedback = 0;        // bit i: colour attachment i is sampled in-place via VK_EXT_attachment_feedback_loop_layout
@@ -761,7 +764,13 @@ uint64_t g_prims_generated = 0, g_prims_xfb = 0;
 // them by address. kReportUnknown marks an address the GPU writes later (samples passed): a condition on it renders, as before. An
 // address the replay never wrote (the game's own memory) is read from the pool.
 constexpr uint64_t kReportUnknown = ~0ull;
-std::unordered_map<uint64_t, uint64_t> g_reports;
+struct KnownReport { uint64_t counter, serial; };      // serial: the submission that writes it; once that is done the memory says it
+std::map<uint64_t, KnownReport> g_reports;
+// Something else writes [addr, addr + size): what the reports there said is over.
+void forget_reports(uint64_t addr, uint64_t size) {
+    if (g_reports.empty() || !size) return;
+    for (auto it = g_reports.lower_bound(addr > 7 ? addr - 7 : 0); it != g_reports.end() && it->first < addr + size; ++it) it->second = {kReportUnknown, F ? F->serial : 0};
+}
 nxrt::GaugeCounter g_gauge_pipeline_binds("nvn.cnt.pipeline_binds");   // graphics pipeline binds (cumulative)
 // Render-thread per-submission counter batches flushed at end of submission (avoids ~9k LOCK XADD/frame in hot draw path).
 uint64_t g_sub_draws = 0, g_sub_lists = 0;
@@ -2779,6 +2788,44 @@ void feedback_prepare(const ProgLayout& pl) {
         g_fb_key_any = any;
     }
     g_fb_seen = any;
+}
+
+// The same for the depth attachment: a draw that tests, writes and samples one depth image samples a copy. g_fb_seen: looked at for every draw.
+void depth_feedback_prepare(const ProgLayout& pl) {
+    Texture* a = S.depth_tex.get();
+    for (uint32_t bi : pl.sampler_binding_idx) {
+        TexResolved tmp;
+        Texture* t = resolve_texture_ref(pl.bindings[bi], tmp).tex;
+        if (!t || g_fb_use.count(t) || !tex_gpu(t) || !shares_image(t, a)) continue;
+        Texture* c = feedback_clone(a);
+        if (!c) return;
+        g_fb_seen = true;
+        if (!g_fb_valid.count(a)) {
+            end_pass();
+            tex_transition(a, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            tex_transition(c, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            std::vector<VkImageCopy> regions;
+            for (uint32_t lv = 0; lv < tex_levels(a); ++lv) {
+                VkImageCopy rc = {};
+                rc.srcSubresource = {tex_aspect(a), lv, 0, tex_layers(a)};
+                rc.dstSubresource = {tex_aspect(c), lv, 0, tex_layers(c)};
+                rc.extent = tex_image_extent(a, lv);
+                regions.push_back(rc);
+            }
+            vkCmdCopyImage(F->cb, tex_image(a), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(c), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
+            tex_mark_gpu_written(c);
+            tex_transition(c, *F, tex_sampled_layout(c));
+            g_fb_valid.insert(a);
+            counters().copies.fetch_add(1, std::memory_order_relaxed);
+            gstamp("depth feedback copy");
+        }
+        g_fb_use.set(t, c);
+        g_fb_use.set(a, c);
+        const std::string fs = S.stage[kFragment] ? S.stage[kFragment]->hash : "-";
+        if (first_time_key("depth-feedback " + fs))
+            NXLOG_I(kTag, "depth feedback: fs %s samples the depth it writes, texture %u (%s %dx%d): a copy is bound for this draw", fs.c_str(), a->id, a->fmt ? a->fmt->name : "?",
+                    a->b.width, a->b.height);
+    }
 }
 
 void flush_compute_out(int why = kOutGpuReader);       // compute shadows (below): results of direct compute bindings go back to the pool
@@ -5957,10 +6004,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         static const bool stencil_under_ro = nxrt::config_get_bool("nvn", "stencil_under_ro", true);
         const bool stencil_writes = stencil_under_ro && S.ds.stencil_test && (S.stencil_wmask[0] || S.stencil_wmask[1]);
         const bool samples_depth = samples_depth_target(*pl);
-        g_want_depth_ro = samples_depth && !stencil_writes;
+        // Written too: Vulkan has no such loop. The draw samples a copy made just before it (depth_feedback_prepare) and writes the attachment.
+        static const bool depth_copy_on = nxrt::config_get_bool("nvn", "depth_feedback_copy", true);
+        g_depth_fb = samples_depth && depth_copy_on && S.ds.depth_test && S.ds.depth_write && S.ds.depth_func != NVN_COMPARE_FUNC_NEVER &&
+                     S.ds.depth_func != NVN_COMPARE_FUNC_EQUAL && tex_samples(S.depth_tex.get()) <= 1;
+        g_want_depth_ro = samples_depth && !stencil_writes && !g_depth_fb;
         // sampled and stencil-written in the same pass: the attachment has to be GENERAL, or the sampler's layout and the
         // attachment's disagree (VUID-vkCmdDrawIndexed-imageLayout-00344). The stencil write itself is unaffected.
-        g_depth_general = samples_depth && stencil_writes;
+        g_depth_general = samples_depth && stencil_writes && !g_depth_fb;
         rs_mark(kRsPrepAttach);
         prepare_textures(*pl);
         // A colour attachment that this draw also writes through a storage image (image load/store to a render
@@ -6031,8 +6082,12 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         end_pass();
         hudless_capture(*F, S.color_tex[0].get());
     }
-    if (g_fb_seen || (g_dirty & (kDesc | kPipe))) feedback_prepare(*pl);
+    if (g_fb_seen || (g_dirty & (kDesc | kPipe))) {
+        feedback_prepare(*pl);
+        if (g_depth_fb) depth_feedback_prepare(*pl);
+    }
     if (!g_fb_valid.empty()) {
+        if (Texture* t = S.depth_tex.get(); t && S.ds.depth_test && S.ds.depth_write && !g_fb_use.count(t)) g_fb_valid.erase(t);
         for (uint32_t i = 0; i < S.ncolor; ++i) {
             Texture* t = S.color_tex[i].get();
             if (t && !g_fb_use.count(t)) g_fb_valid.erase(t);
@@ -7923,17 +7978,19 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
 void note_report(uint64_t address, uint64_t counter) {
     if (!address) return;
     if (g_reports.size() > 65536) g_reports.clear();   // bounded: a forgotten address reads from memory again
-    g_reports[address] = counter;
+    g_reports[address] = {counter, F ? F->serial : 0};
 }
 
 // The counter word at a report address; false when it is not known before the GPU runs.
 bool report_counter(uint64_t address, uint64_t* out) {
     auto it = g_reports.find(address);
+    if (it != g_reports.end() && it->second.serial <= poll_completed()) it = (g_reports.erase(it), g_reports.end());
     if (it != g_reports.end()) {
-        if (it->second == kReportUnknown) return false;
-        *out = it->second;
+        if (it->second.counter == kReportUnknown) return false;
+        *out = it->second.counter;
         return true;
     }
+    if (!gw_settled(address, 8)) return false;
     const PoolHit hit = pool_lookup(address);
     if (!hit.pool || hit.pool->is_virtual || !hit.pool->base || hit.offset + 8 > hit.pool->size) return false;
     return guest_read(out, host_ptr(address), 8);
@@ -8302,7 +8359,7 @@ void pending_reports_before_op(const RecordReader& r) {
 bool report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int query, bool stamp_after) {
     struct { uint64_t counter, timestamp; } rep = {0, timestamp};
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
-    g_reports[address] = kReportUnknown;   // the query result lands on the GPU
+    note_report(address, kReportUnknown);  // the query result lands on the GPU
     if (mirror_capture_on()) {
         const BufRef own = resolve_command(address, sizeof rep, true);   // [nvn] pool_unshared: the copy, written back with the rest of it
         const BufRef pool = own.snapped ? BufRef{} : resolve_buffer(address, sizeof rep);
@@ -8410,7 +8467,7 @@ void occ_report(const RecordReader& r, uint64_t address, uint64_t timestamp) {
     } else {
         occ_fold();
         flush_pending_reports_if_overlaps(address, 16);
-        g_reports[address] = kReportUnknown;
+        note_report(address, kReportUnknown);
         // As in report_from_query: with a device-local copy of the pool the result goes there too, and the counter arrives before its timestamp.
         BufRef copy, pool;
         if (mirror_capture_on()) {
@@ -8808,7 +8865,9 @@ bool store_copied(Texture* t, uint32_t level, uint32_t layer, const P_CopyRegion
                  (w + bw - 1) / bw * bpb, (h + bh - 1) / bh, volume ? d : 1u};
         x.offset = offset + i * slice_stride;
         uint64_t lo = 0, hi = 0;
-        if (!storage_box_range(L, x.box, &lo, &hi) || !texture_virtual_pieces(*t, lo, hi - lo, x.mem)) return false;
+        if (!storage_box_range(L, x.box, &lo, &hi)) return false;
+        if (t->vpool ? !texture_virtual_pieces(*t, lo, hi - lo, x.mem) : !t->mem || t->overflow) return false;
+        if (!t->vpool) x.mem.push_back({lo, hi - lo, static_cast<uint8_t*>(t->mem) + lo, {}});
         for (const VirtualPiece& m : x.mem) {
             const BufRef b = resolve_command(reinterpret_cast<uint64_t>(m.ptr), m.len, true);
             if (!b.ok) return false;
@@ -8832,6 +8891,12 @@ bool store_copied(Texture* t, uint32_t level, uint32_t layer, const P_CopyRegion
             }
         }
     return true;
+}
+
+// ASTC formats stand apart from what they are stored as (BC7, BC5, RGBA8); every other compressed format is stored as itself or as its sRGB twin.
+bool same_block_family(VkFormat have, VkFormat want) {
+    const auto astc = [](VkFormat f) { return f >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; };
+    return astc(have) == astc(want);
 }
 
 void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
@@ -8883,6 +8948,12 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     c.bufferRowLength = static_cast<uint32_t>(stride / bpb * bw);
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, s.level, s.layer, 1};
     const bool convert = fi && depth_copy_converts(fi->nvn, tex_vk_format(t));      // texels Vulkan has in another layout, or in two planes
+    // Stored in another compressed format than the game's (ASTC on GPUs without it): the bytes go into the texture's memory, and that is loaded again.
+    const bool foreign = fi && fi->compressed && tex_vk_format(t) != fi->vk && !same_block_family(tex_vk_format(t), fi->vk);
+    if (foreign && !to_texture) {
+        note_unsupported("CopyTextureToBuffer of a texture in a format this GPU does not have");
+        return;
+    }
     if (tex_is_depth(t)) c.imageSubresource.aspectMask = tex_aspect(t);
     c.imageOffset = {r.x, r.y, volume ? r.z : 0};
     if (!volume) c.imageSubresource.baseArrayLayer = s.layer + first_slice;
@@ -8973,7 +9044,10 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         }
         if (failed) log_once("depth-copy-failed", "a depth-stencil copy to or from a buffer was left out: no memory for its conversion");
     };
-    if (to_texture) {
+    if (foreign) {
+        if (flip_y || flip_z || !store_copied(t, s.level, c.imageSubresource.baseArrayLayer, r, volume, cw, ch, cd, br.buffer, base, stride, slice_stride))
+            log_once("copy-foreign", "a copy into a texture in a format this GPU does not have was left out");
+    } else if (to_texture) {
         tex_before_gpu_copy(t);
         if (!(r.x == 0 && r.y == 0 && cw == ext.width && ch == ext.height && !convert && tex_overwritten(t))) tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -9062,6 +9136,70 @@ void copy_blocks(Texture* s, VkImageLayout sl, const VkImageSubresourceLayers& s
     memory_barrier(F->cb);
     vkCmdCopyBufferToImage(F->cb, tmp.buffer, tex_image(d), dl, 1, &in);
     F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
+}
+
+// Between a depth texture and a colour texture with texels of the same size: the console copies the bytes, Vulkan has it only through a buffer.
+// The regions are cut to the levels already.
+void copy_depth_color(Texture* s, const VkImageSubresourceLayers& ss, VkOffset3D so, Texture* d, const VkImageSubresourceLayers& ds, VkOffset3D dof, VkExtent3D size) {
+    const uint32_t bpp = s->fmt->bytes, layers = ss.layerCount;
+    const VkDeviceSize row = static_cast<VkDeviceSize>(size.width) * bpp, slice = row * size.height;
+    gfx::Buffer tmp;
+    if (device().create_buffer(slice * layers, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::GpuOnly, &tmp, "nvn depth copy") != VK_SUCCESS) {
+        log_once("copy-depth-memory", "a copy between a depth and a colour texture was left out: no memory for it");
+        return;
+    }
+    bool ok = true;
+    for (const bool in : {false, true}) {
+        Texture* t = in ? d : s;
+        VkBufferImageCopy r = {};
+        r.imageSubresource = in ? ds : ss;
+        r.imageOffset = in ? dof : so;
+        r.imageExtent = size;
+        if (tex_is_depth(t) && depth_copy_converts(t->fmt->nvn, tex_vk_format(t))) {
+            DepthCopy c;
+            c.nvn_format = t->fmt->nvn;
+            c.vk_format = tex_vk_format(t);
+            c.image = tex_image(t);
+            c.region = r;
+            c.buffer = tmp.buffer;
+            c.row_stride = row;
+            c.image_stride = slice;
+            c.to_image = in;
+            ok = ok && record_depth_copy(*F, c);
+        } else if (in) {
+            if (ok) vkCmdCopyBufferToImage(F->cb, tmp.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        } else {
+            vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tmp.buffer, 1, &r);
+        }
+        if (!in) memory_barrier(F->cb);
+    }
+    if (!ok) log_once("copy-depth-convert", "a copy between a depth and a colour texture was left out: no memory for its conversion");
+    F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
+}
+
+// Many samples to one, of depth and stencil: the first sample of each texel, in a pass that draws nothing.
+void resolve_depth(Texture* s, Texture* d) {
+    const VkImageView sv = tex_attachment_view(s, 0, 0, 1, VK_FORMAT_UNDEFINED), dv = tex_attachment_view(d, 0, 0, 1, VK_FORMAT_UNDEFINED);
+    if (!sv || !dv) return;
+    tex_transition(s, *F, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    tex_transition(d, *F, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    tex_mark_gpu_written(d);
+    VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    a.imageView = sv;
+    a.imageLayout = a.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    a.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+    a.resolveImageView = dv;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    const VkExtent3D es = tex_image_extent(s, 0), ed = tex_image_extent(d, 0);
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea.extent = {std::min(es.width, ed.width), std::min(es.height, ed.height)};
+    ri.layerCount = 1;
+    const VkImageAspectFlags aspects = tex_aspect(s);
+    if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &a;
+    if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &a;
+    vkCmdBeginRendering(F->cb, &ri);
+    vkCmdEndRendering(F->cb);
 }
 
 void do_copy_texture_texture(const P_CopyTexTex& p) {
@@ -9160,6 +9298,11 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     const uint32_t mirror = p.flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_MIRROR_Z_BIT);
     if (mirror) log_once("copy-mirror", "CopyTextureToTexture with mirror flags: copied as a mirrored blit");
     const bool copy_only = same_size && same_fmt && !mirror;
+    const bool crossed = tex_is_depth(s) != tex_is_depth(d);
+    if (crossed && (!same_size || mirror || sv || dv || same || by_blocks || !s->fmt || !d->fmt || s->fmt->bytes != d->fmt->bytes || tex_scale(s) != 1.0f || tex_scale(d) != 1.0f)) {
+        note_unsupported("CopyTextureToTexture that scales or mirrors between a depth and a colour texture, or between texels of different sizes");
+        return;
+    }
     if (device().features().device_diagnostic_checkpoints) {
         char cp[96];
         std::snprintf(cp, sizeof cp, "%s t%u(%ux%u)->t%u(%ux%u)", copy_only ? "copy" : "blit",
@@ -9167,7 +9310,10 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
                       d ? d->id : 0u, static_cast<unsigned>(dr.w), static_cast<unsigned>(dr.h));
         device().cmd_checkpoint(F->cb, cp);
     }
-    if (by_blocks && !copy_only) {
+    if (crossed) {
+        const uint32_t n = std::min({static_cast<uint32_t>(sr.d), tex_layers(s) - s_layer, tex_layers(d) - d_layer});
+        copy_depth_color(s, {sa, ss.level, s_layer, n}, {sr.x, sr.y, 0}, d, {da, ds.level, d_layer, n}, {dr.x, dr.y, 0}, {static_cast<uint32_t>(sr.w), static_cast<uint32_t>(sr.h), 1});
+    } else if (by_blocks && !copy_only) {
         const uint32_t slices = static_cast<uint32_t>(std::min(sr.d, dr.d));
         const auto sub = [&](VkImageAspectFlags a, uint32_t level, uint32_t layer, bool volume) { return VkImageSubresourceLayers{a, level, layer, volume ? 1u : slices}; };
         const auto size = [&](const P_CopyRegion& r, bool volume) { return VkExtent3D{static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h), volume ? slices : 1u}; };
@@ -9226,7 +9372,17 @@ void do_downsample(const P_Downsample& p) {
     Texture *s = p.src, *d = p.dst;
     if (!s || !d || !tex_gpu(s) || !tex_gpu(d)) return;
     end_pass();
-    if (tex_is_depth(s)) { note_unsupported("Downsample of a depth texture"); return; }
+    if (tex_is_depth(s) || tex_is_depth(d)) {
+        if (tex_vk_format(s) != tex_vk_format(d) || tex_samples(s) < 2 || tex_samples(d) > 1) {
+            note_unsupported("Downsample of a depth texture into another format or sample count");
+            return;
+        }
+        resolve_depth(s, d);
+        memory_barrier(F->cb);
+        counters().copies.fetch_add(1, std::memory_order_relaxed);
+        gstamp("downsample depth");
+        return;
+    }
     tex_transition(s, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     tex_transition(d, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tex_mark_gpu_written(d);
@@ -9905,7 +10061,7 @@ void run_list(const CmdList& list, int depth) {
                 g_dirty |= kPipe | kDesc | kDynVp | kDynDepth | kDynStencil;
                 ++g_bind_gen;
                 P.targets_clean = false;
-                if (color_changed) g_fb_valid.clear();
+                if (color_changed || depth_changed) g_fb_valid.clear();
                 S.ncolor = p.count;
                 for (uint32_t i = 0; i < 8; ++i) {
                     S.color_tex[i] = i < p.count ? Ref<Texture>::share(p.color[i].tex) : Ref<Texture>();
@@ -9941,7 +10097,7 @@ void run_list(const CmdList& list, int depth) {
                 break;
             case Op::DrawTexture: note_unsupported("DrawTexture"); break;
             case Op::ClearColor: g_fb_valid.clear(); do_clear_color(r.payload<P_ClearColor>()); break;
-            case Op::ClearDepthStencil: do_clear_depth_stencil(r.payload<P_ClearDepthStencil>()); break;
+            case Op::ClearDepthStencil: g_fb_valid.clear(); do_clear_depth_stencil(r.payload<P_ClearDepthStencil>()); break;
             case Op::ClearTexture: g_fb_valid.clear(); do_clear_texture(r.payload<P_ClearTexture>()); break;
             case Op::ClearBuffer: {
                 const auto& p = r.payload<P_ClearBuffer>();
@@ -10028,6 +10184,7 @@ void run_list(const CmdList& list, int depth) {
                 const uint8_t* data = r.blob<P_UpdateUniformBuffer>();
                 const uint32_t n = static_cast<uint32_t>(p.size & ~3ull);
                 if (n) do_write_memory(p.address + static_cast<uint64_t>(p.offset), data, n);
+                forget_reports(p.address + static_cast<uint64_t>(p.offset), n);
                 break;
             }
             case Op::PushConstants: {
@@ -10206,7 +10363,7 @@ void run_list(const CmdList& list, int depth) {
                 break;
             }
             case Op::DiscardColor: case Op::DiscardDepthStencil: break;
-            case Op::ResolveDepth: note_unsupported("ResolveDepthBuffer"); break;
+            case Op::ResolveDepth: break;        // unpacks the console's compressed depth in place: the values stay what they are
             case Op::EvaluateDlss:                                                    // the host upscaler (api_dlss_replay.cpp) binds its own compute state
                 end_pass();
                 dlss_replay(*F, r.payload<P_EvaluateDlss>().eval);
@@ -10527,6 +10684,7 @@ void replay_begin_submit(Frame& f, uint64_t queue) {
     g_vb_bound_in_cb = false;
     g_want_depth_ro = false;
     g_depth_general = false;
+    g_depth_fb = false;
     g_color_general = 0;
     g_color_feedback = 0;
     g_fb_use.clear();

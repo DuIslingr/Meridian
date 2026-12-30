@@ -60,6 +60,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] console_size_targets` | empty | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] cull_off_all` | `false` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] debug_null_format` | empty | `runtime/src/gfx/nvn/nvn_replay.cpp` |
+| `[nvn] depth_feedback_copy` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] depth_format_d32` | `false` | `runtime/src/gfx/nvn/nvn_gpu.cpp` |
 | `[nvn] depth_func_equal` | `keep` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] depth_off_fs` | empty | `runtime/src/gfx/nvn/nvn_replay.cpp` |

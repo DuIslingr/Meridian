@@ -150,6 +150,14 @@ void nvnProgramSetDebugLabel(NVNprogram* program, const char* label) {
 NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderData* shaders) {
     Program* p = host_of<Program>(program);
     if (!p) return 0;
+    if (p->recorded.load(std::memory_order_relaxed) && owned_host_of<Program>(program)) {
+        // Commands that bind it run later and keep the shaders it had when they were recorded.
+        Program* n = new Program();
+        n->label = p->label;
+        n->serial = p->serial;
+        bind_guest(program, n);
+        p = n;
+    }
     for (int s = 0; s < 6; ++s) {
         p->stage[s] = nullptr;
         p->code_hash[s] = 0;
