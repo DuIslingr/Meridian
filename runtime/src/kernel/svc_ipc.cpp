@@ -55,7 +55,7 @@ void svc_send_sync_request(::Ctx* c) {
 uint32_t check_user_buffer(uint64_t at, uint64_t size) {
     if (at & 0xFFF) return kernel::kInvalidAddress;
     if (!size || (size & 0xFFF)) return kernel::kInvalidSize;
-    if (at + size <= at) return kernel::kInvalidCurrentMemory;
+    if (at + size <= at || !::nxrt::mem::is_mapped(at, size)) return kernel::kInvalidCurrentMemory;
     return kernel::kOk;
 }
 

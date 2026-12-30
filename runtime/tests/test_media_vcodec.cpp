@@ -582,9 +582,16 @@ NXTEST(flush_rebuilds_queues_and_resets_the_end_of_stream) {
     CHECK(reached(f1));
     give(held);
     CHECK(reached(f1));
+    const uint32_t given = held;
     CHECK_EQ(take(&held, f2), static_cast<uint64_t>(0));
     CHECK(reached(f2));
+    CHECK_EQ(take(&held, f2), static_cast<uint64_t>(0));
+    CHECK_EQ(held, given);                      // the one that was given back
+    CHECK(reached(f2));
     call_hle("_ZN2nn5codec15StartAv1DecoderEPNS0_14Av1DecoderTypeE", {reinterpret_cast<uint64_t>(vdec_obj)});
+    give(held);
+    CHECK_EQ(take(&held, f2), static_cast<uint64_t>(0));
+    CHECK(held == given && !reached(f2));       // without a Flush too
     flush();
     CHECK_EQ(take(&held, f2), static_cast<uint64_t>(0));
     CHECK(!reached(f2));

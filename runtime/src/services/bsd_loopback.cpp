@@ -116,9 +116,9 @@ struct Net {
         }
         return false;
     }
-    bool port_taken(const Socket& s, uint16_t port) const {
+    bool port_taken(const Socket& s, uint32_t ip, uint16_t port) const {      // 127.0.0.1 and 127.0.0.2 have their own ports; 0 is all of them
         for (const auto& [fd, o] : fds)
-            if (o.get() != &s && o->bound && o->type == s.type && o->local.port == port && !(reuses(*o) && reuses(s) && !o->listening)) return true;
+            if (o.get() != &s && o->bound && o->type == s.type && o->local.port == port && (!ip || !o->local.ip || o->local.ip == ip) && !(reuses(*o) && reuses(s) && !o->listening)) return true;
         return false;
     }
     int bind(Socket& s, Address a) {
@@ -128,10 +128,10 @@ struct Net {
             for (int i = 0; i < 16384 && !a.port; ++i) {
                 const uint16_t p = next_port;
                 next_port = next_port == 65535 ? 49152 : static_cast<uint16_t>(next_port + 1);
-                if (!port_taken(s, p)) a.port = p;
+                if (!port_taken(s, a.ip, p)) a.port = p;
             }
             if (!a.port) return kInUse;
-        } else if (port_taken(s, a.port)) {
+        } else if (port_taken(s, a.ip, a.port)) {
             return kInUse;
         }
         s.local = a;

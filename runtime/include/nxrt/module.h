@@ -10,6 +10,7 @@
 //   module_link_all();                                                         // relocate, protect
 //   module_register_functions(a, table, n);  module_run_init(a, ctx);          // lifted code + constructors
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -91,12 +92,14 @@ public:
     uint64_t text_end() const { return text_end_; }
     bool nro() const { return nro_; }                         // loaded by the game while it runs (module_load_nro_memory)
     void set_nso_identity(std::string id, uint64_t text_end) { build_id_ = std::move(id); text_end_ = text_end; }
+    const std::array<uint8_t, 32>& file_sum() const { return file_sum_; }      // of an NRO: SHA-256 of what it was loaded from
     // Names the nearest preceding symbol: "name+0x10" or empty.
     std::string describe(uint64_t addr) const;
 
 private:
     friend struct LoaderAccess;
     std::string name_, build_id_;
+    std::array<uint8_t, 32> file_sum_{};
     uint64_t text_end_ = 0;
     uint64_t base_ = 0, size_ = 0, entry_ = 0;
     uint64_t bias_ = 0;        // added to every ELF virtual address (ET_DYN: the load base; ET_EXEC: 0)

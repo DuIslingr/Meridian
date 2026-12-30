@@ -1349,7 +1349,13 @@ bool close_section_obj(void* h) {
 // Whether write watch runs on the kernel tracker (native GetWriteWatch on Windows, userfaultfd on Linux).
 #ifndef _WIN32
 bool nxrt_ww_fast() { return uffd_ww().on; }
+bool nxrt_ww_watched(const void* base) {
+    std::lock_guard<std::mutex> lk(table().m);
+    const auto it = ww_map().find(reinterpret_cast<uintptr_t>(base));
+    return it != ww_map().end() && it->second.uffd;
+}
 const char* nxrt_write_watch_method() { return uffd_ww().method.c_str(); }
 #else
 bool nxrt_ww_fast() { return true; }
+bool nxrt_ww_watched(const void*) { return true; }
 #endif

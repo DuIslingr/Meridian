@@ -127,6 +127,40 @@ NXTEST(a_module_is_loaded_and_unloaded) {
     }
 }
 
+// Another file in the place and under the name of one that was unloaded is read anew; the same file is not read twice. Neither shows what was in
+// the memory before.
+NXTEST(another_file_in_an_old_place) {
+    nxsvc::Env env;
+    std::vector<uint8_t> f(0x3000);
+    const uint32_t head[] = {0x304F524E, 0, 0x3000, 0, 0, 0x1000, 0x1000, 0x1000, 0x2000, 0x1000, 0x2000};
+    std::memcpy(f.data() + 0x10, head, sizeof head);
+    const uint32_t name[] = {0, 12};
+    std::memcpy(f.data() + 0x1000, name, sizeof name);
+    REQUIRE(mem::reserve_fixed(kTwo, 0x10000, "modules"));
+    LoadOptions opt;
+    opt.base = kTwo;
+    opt.name = "swap";
+    std::string err;
+    Module* last = nullptr;
+    for (int round = 0; round < 3; round++) {
+        f[0x2000] = round == 2 ? 2 : 1;
+        REQUIRE(mem::commit(kTwo, 0x5000, mem::Prot::RW));
+        std::memset(reinterpret_cast<void*>(kTwo), 0xEE, 0x5000);
+        Module* m = module_load_nro_memory(f.data(), f.size(), opt, &err);
+        CHECK_MSG(m != nullptr, err);
+        if (!m) break;
+        CHECK(round == 0 || (m == last) == (round == 1));
+        CHECK_EQ(*reinterpret_cast<uint8_t*>(kTwo + 0x2000), f[0x2000]);
+        bool zero = true;
+        for (uint64_t a = kTwo + 0x3000; a < kTwo + 0x5000; a++) zero = zero && *reinterpret_cast<uint8_t*>(a) == 0;
+        CHECK(zero);
+        CHECK(module_load_nro_memory(f.data(), f.size(), opt, &err) == nullptr);      // it is there already
+        CHECK(module_unload_nro(m));
+        last = m;
+    }
+    mem::release_fixed(kTwo);
+}
+
 NXTEST(what_the_console_refuses) {
     Game g;
     CHECK_EQ(g.map(0x800).result, kBadAddress);

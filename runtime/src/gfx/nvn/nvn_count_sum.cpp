@@ -82,18 +82,26 @@ void run(Frame& f, VkPipeline pipe, VkDescriptorSet set, const Push& pc, uint32_
     vkCmdDispatch(f.cb, groups, 1, 1);
 }
 
+// What scaling these counts takes; null: it can't be done, and nothing was recorded.
+VkDescriptorSet scale_set(Frame& f, VkBuffer counts, const std::vector<CountScale>& items) {
+    if (!init() || !g_scale_pipe) return VK_NULL_HANDLE;
+    const VkDeviceSize bytes = items.size() * sizeof(CountScale);
+    const UploadAlloc up = f.upload(bytes, std::max<VkDeviceSize>(device().properties().limits.minStorageBufferOffsetAlignment, 16));
+    if (!up) return VK_NULL_HANDLE;
+    std::memcpy(up.ptr, items.data(), static_cast<size_t>(bytes));
+    return make_set(f, {counts, 0, VK_WHOLE_SIZE}, {up.buffer, up.offset, bytes});
+}
+void run_scale(Frame& f, VkDescriptorSet set, size_t items) {
+    run(f, g_scale_pipe, set, {static_cast<uint32_t>(items), 0u}, static_cast<uint32_t>((items + 63) / 64));
+}
+
 }  // namespace
 
 bool count_scale(Frame& f, VkBuffer counts, const std::vector<CountScale>& items) {
     if (items.empty()) return true;
-    if (!init() || !g_scale_pipe) return false;
-    const VkDeviceSize bytes = items.size() * sizeof(CountScale);
-    const UploadAlloc up = f.upload(bytes, std::max<VkDeviceSize>(device().properties().limits.minStorageBufferOffsetAlignment, 16));
-    if (!up) return false;
-    std::memcpy(up.ptr, items.data(), static_cast<size_t>(bytes));
-    const VkDescriptorSet set = make_set(f, {counts, 0, VK_WHOLE_SIZE}, {up.buffer, up.offset, bytes});
+    const VkDescriptorSet set = scale_set(f, counts, items);
     if (!set) return false;
-    run(f, g_scale_pipe, set, {static_cast<uint32_t>(items.size()), 0u}, static_cast<uint32_t>((items.size() + 63) / 64));
+    run_scale(f, set, items.size());
     return true;
 }
 
@@ -102,17 +110,23 @@ bool count_sum_add(Frame& f, VkQueryPool pool, const std::vector<uint32_t>& quer
     const VkDescriptorBufferInfo bi = {g_buf.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorSet set = make_set(f, bi, bi);
     if (!set) return false;
-    memory_barrier(f.cb);
     static std::vector<CountScale> scaled;
     scaled.clear();
+    for (size_t i = 0; i < queries.size(); ++i)
+        if (const float s = scale_of[queries[i]]; s != 1.0f) scaled.push_back({static_cast<uint32_t>(i + 1), 1.0f / (s * s)});
+    const VkDescriptorSet scale = scaled.empty() ? VK_NULL_HANDLE : scale_set(f, g_buf.buffer, scaled);
+    if (!scaled.empty() && !scale) return false;
+    memory_barrier(f.cb);
     for (size_t i = queries.size(); i-- > 0;) {           // the last one first
         const bool wait = !wait_once || i + 1 == queries.size();
         vkCmdCopyQueryPoolResults(f.cb, pool, queries[i], 1, g_buf.buffer, (i + 1) * 8, 8, VK_QUERY_RESULT_64_BIT | (wait ? VK_QUERY_RESULT_WAIT_BIT : 0));
         if (wait_once && wait) memory_barrier(f.cb);
-        if (const float s = scale_of[queries[i]]; s != 1.0f) scaled.push_back({static_cast<uint32_t>(i + 1), 1.0f / (s * s)});
     }
     memory_barrier(f.cb);
-    if (!scaled.empty() && count_scale(f, g_buf.buffer, scaled)) memory_barrier(f.cb);
+    if (scale) {
+        run_scale(f, scale, scaled.size());
+        memory_barrier(f.cb);
+    }
     run(f, g_pipe, set, {static_cast<uint32_t>(queries.size()), keep ? 1u : 0u}, 1);
     memory_barrier(f.cb);
     return true;

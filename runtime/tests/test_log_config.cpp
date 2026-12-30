@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <unistd.h>
@@ -647,4 +648,17 @@ NXTEST(config_log_effective_lines) {
     CHECK(count_containing(cap.lines, "config: [diag] watchdog_seconds = 10 (ini)") == 1);
     CHECK(count_containing(cap.lines, "config: probe_name = x (default)") == 1);
     config_clear();
+}
+
+// A byte order mark in front of the first section: a key of no section must not land in that section.
+NXTEST(writing_to_a_file_with_a_byte_order_mark) {
+    const std::string path = (std::filesystem::temp_directory_path() / ("nxrt_bom_" + std::to_string(GetCurrentProcessId()) + ".ini")).string();
+    std::ofstream(path, std::ios::binary) << "\xEF\xBB\xBF[s]\nk = 1\n";
+    CHECK(nxrt::config_load_file(path.c_str()));
+    CHECK(nxrt::config_write("", "k", "2"));
+    CHECK(nxrt::config_load_file(path.c_str()));
+    CHECK(nxrt::config_get_str("", "k", "") == "2");
+    CHECK(nxrt::config_get_str("s", "k", "") == "1");
+    nxrt::config_load_file("");
+    std::filesystem::remove(path);
 }

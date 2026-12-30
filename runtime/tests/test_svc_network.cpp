@@ -136,6 +136,11 @@ NXTEST(bsd_loopback_datagrams) {
     CHECK_EQ(xa.ip(), 0x7F000001u);
     CHECK_EQ(b.bind(b.socket(2), xa), -1);
     CHECK_EQ(b.err, 98u);                             // EADDRINUSE
+    const int p = b.socket(2), q = b.socket(2);
+    CHECK_EQ(b.bind(p, Sin(4000, 0x7F000001)), 0);
+    CHECK_EQ(b.bind(q, Sin(4000, 0x7F000002)), 0);    // another address of this machine
+    CHECK_EQ(b.bind(b.socket(2), Sin(4000, 0x7F000002)), -1);
+    CHECK_EQ(b.bind(b.socket(2), Sin(4000, 0)), -1);  // all of them
     uint8_t shorter[16];
     std::memset(shorter, 0xEE, sizeof shorter);
     CHECK_EQ(b.take(b.s.call(16, nxsvc::Args().i32(x).buf_b(shorter, 8))), 0);
@@ -443,6 +448,23 @@ NXTEST(sfdnsres_lookups_fail) {
     CHECK_EQ(r.result, 0u);
     CHECK_EQ(r.get<int32_t>(0), 8);
     CHECK_EQ(dns.call(8, nxsvc::Args().with_pid()).get<uint32_t>(0), 1u);   // GetCancelHandleRequest: first handle
+}
+
+// What the hints ask for is all that comes back, or an error.
+NXTEST(sfdnsres_keeps_to_the_hints) {
+    nxsvc::Env env;
+    nxsvc::Session dns = nxsvc::connect("sfdnsres");
+    REQUIRE(dns.valid());
+    struct Case { uint32_t family, type, protocol; int32_t error; uint32_t entries, first_protocol; };
+    for (const Case& k : {Case{0, 0, 0, 0, 2, 6}, {2, 0, 17, 0, 1, 17}, {2, 1, 6, 0, 1, 6}, {28, 0, 0, 5, 0, 0}, {0, 3, 0, 10, 0, 0}, {0, 1, 17, 10, 0, 0}}) {
+        const char name[] = "localhost", service[] = "80";
+        uint8_t hints[28] = {0xBE, 0xEF, 0xCA, 0xFE}, out[0x200] = {};
+        hints[11] = uint8_t(k.family), hints[15] = uint8_t(k.type), hints[19] = uint8_t(k.protocol);
+        const nxsvc::Reply r = dns.call(6, nxsvc::Args().buf_a(name, sizeof name).buf_a(service, sizeof service).buf_a(hints, sizeof hints).buf_b(out, sizeof out));
+        CHECK_EQ(r.get<int32_t>(4), k.error);
+        CHECK_EQ(r.get<uint32_t>(8), k.entries ? k.entries * 41 + 4 : 0u);
+        if (k.entries) CHECK_EQ(uint32_t(out[19]), k.first_protocol);
+    }
 }
 
 NXTEST(ssl_connection_keeps_its_settings) {

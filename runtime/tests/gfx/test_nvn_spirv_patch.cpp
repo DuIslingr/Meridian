@@ -9,7 +9,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <set>
+#include <map>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -22,6 +24,7 @@
 #include "nvn_shaders.h"
 #include "nvn_spirv_needs.h"
 #include "nvn_spirv_patch.h"
+#include "output_readback_spirv.inc"
 #include "test_framework.h"
 #include "project_root.h"
 NXTEST_GROUP(gfx_nvn_spirv_patch)
@@ -1022,4 +1025,64 @@ NXTEST(pipeline_write_mask_drops_unstored_components) {
     key.dual_src = 0;
     key.stage[1] = nullptr;
     CHECK_EQ(int(gpu::pipeline_write_mask(key, 1)), 0xc);
+}
+
+namespace {
+// Runs a module that goes straight through: the output's words at the end.
+std::vector<uint32_t> run_straight(const std::vector<uint32_t>& w) {
+    std::map<uint32_t, std::vector<uint32_t>> v;                     // values, and what is in variables
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> chain;         // pointer -> variable, component
+    uint32_t output = 0;
+    const auto each = [&](uint32_t a, uint32_t b, auto f) {
+        std::vector<uint32_t> r;
+        for (size_t i = 0; i < v[a].size(); i++) r.push_back(f(v[a][i], v[b][i]));
+        return r;
+    };
+    for (size_t i = 5; i < w.size(); i += w[i] >> 16) {
+        const uint32_t* o = &w[i];
+        const uint32_t len = o[0] >> 16;
+        switch (o[0] & 0xffffu) {
+            case 43: v[o[2]] = {o[3]}; break;
+            case 44: case 80: for (uint32_t k = 3; k < len; k++) v[o[2]].push_back(v[o[k]].at(0)); break;
+            case 59: v[o[2]].resize(4); if (o[3] == 3) output = o[2]; break;
+            case 61: v[o[2]] = chain.count(o[3]) ? std::vector<uint32_t>{v[chain[o[3]].first].at(chain[o[3]].second)} : std::vector<uint32_t>{v[o[3]].at(0)}; break;
+            case 62:
+                if (chain.count(o[1])) v[chain[o[1]].first].at(chain[o[1]].second) = v[o[2]].at(0);
+                else std::copy(v[o[2]].begin(), v[o[2]].end(), v[o[1]].begin());
+                break;
+            case 65: chain[o[2]] = {o[3], v[o[4]].at(0)}; break;
+            case 81: v[o[2]] = {v[o[3]].at(o[4])}; break;
+            case 124: v[o[2]] = v[o[3]]; break;
+            case 194: v[o[2]] = each(o[3], o[4], [](uint32_t a, uint32_t b) { return a >> b; }); break;
+            case 195: v[o[2]] = each(o[3], o[4], [](uint32_t a, uint32_t b) { return static_cast<uint32_t>(static_cast<int32_t>(a) >> b); }); break;
+            case 196: v[o[2]] = each(o[3], o[4], [](uint32_t a, uint32_t b) { return a << b; }); break;
+            case 199: v[o[2]] = each(o[3], o[4], [](uint32_t a, uint32_t b) { return a & b; }); break;
+            default: break;
+        }
+    }
+    return v[output];
+}
+}  // namespace
+
+// An integer target gets as many bits as it has, the sign from the highest of each component's own; what the shader reads back is what it wrote.
+NXTEST(narrow_integer_outputs_are_read_back_whole) {
+    for (const uint32_t version : {0x00010300u, 0x00010400u}) {
+        std::vector<uint32_t> in(std::begin(kReadbackSpv), std::end(kReadbackSpv)), out;
+        in[1] = version;
+        const std::vector<gpu::SpvIntOutput> rg8 = {{0, false, {8, 8, 0, 0}}}, rgb10a2 = {{0, true, {10, 10, 10, 2}}}, whole = {{0, false, {32, 32, 32, 32}}};
+        const auto check = [&](const std::vector<gpu::SpvIntOutput>& to, const std::vector<uint32_t>& want) {
+            REQUIRE(gpu::spirv_outputs_to_uint(in, out, &to));
+            std::string log;
+            const int rc = run_spirv_val(out, "spirv_patch_readback", log);
+            CHECK_MSG(rc == 0, "spirv-val exit " + std::to_string(rc) + ": " + log);
+            const std::vector<uint32_t> got = run_straight(out);
+            for (size_t i = 0; i < want.size(); i++) CHECK_EQ(got.at(i), want[i]);
+        };
+        check(rg8, {0x34, 0x12});
+        check(rgb10a2, {0xFFFFFE34u, 0x12, 1, 0xFFFFFFFEu});
+        check(whole, {0x3F801234, 0x3F8012, 1, 2});
+        REQUIRE(gpu::spirv_outputs_to_uint(in, out, nullptr));
+        const std::vector<uint32_t> got = run_straight(out);
+        CHECK_EQ(got.at(1), 0x3F8012u);
+    }
 }

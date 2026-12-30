@@ -178,7 +178,12 @@ public:
         switch (req.cmd) {
             case 3: rsp.push<uint64_t>(0); return 0;
             case 4: return 0;
-            case 21: rsp.out_copy.push_back(plugged_in_.new_handle()); return 0;       // never
+            case 21: {
+                const uint32_t h = plugged_in_.new_handle();                         // never signaled
+                if (!h) return kernel::kOutOfResource;
+                rsp.out_copy.push_back(h);
+                return 0;
+            }
             default: return 0x7C4;                                                   // no camera
         }
     }
@@ -188,6 +193,7 @@ private:
 };
 void camera_create_context(::Ctx* c) {
     const uint32_t h = ipc::create_session_handle(std::make_shared<NoCamera>());
+    if (!h) { c->x[0] = kernel::kOutOfResource; return; }
     if (c->x[0]) *reinterpret_cast<uint32_t*>(c->x[0]) = h;
     NXLOG_I("switch2", "nn::camera::CreateCameraContext -> a console without a camera");
     c->x[0] = 0;

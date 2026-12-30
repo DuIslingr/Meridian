@@ -186,7 +186,7 @@ NVNboolean nvnMultisampleStateGetSampleLocationsEnable(const NVNmultisampleState
 void nvnMultisampleStateGetSampleLocationsGrid(NVNmultisampleState* s, int* width, int* height) {
     const int n = std::max({1, static_cast<int>(rdb(s, kMsSamples)), static_cast<int>(rdb(s, kMsRasterSamples))});
     if (width) *width = n >= 8 ? 1 : n >= 2 ? 2 : 4;
-    if (height) *height = n >= 8 ? 2 : n >= 4 ? 2 : 4;
+    if (height) *height = n >= 16 ? 1 : n >= 4 ? 2 : 4;
 }
 void nvnMultisampleStateSetCoverageTruncationEnable(NVNmultisampleState* s, NVNboolean v) { wrb(s, kMsTruncate, v & 1); }
 NVNboolean nvnMultisampleStateGetCoverageTruncationEnable(const NVNmultisampleState* s) { return rdb(s, kMsTruncate) & 1; }

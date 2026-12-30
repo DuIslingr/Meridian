@@ -41,7 +41,7 @@ constexpr uint32_t kSslInvalidOption = res(123, 126);         // ssl InvalidOpti
 constexpr uint32_t kFsPathNotFound = res(2, 1002);            // fs PathNotFound 2002: the bcat delivery cache is empty
 constexpr uint32_t kBsdNetDown = 100;                         // ENETDOWN (Linux errno numbers, as Switchbrew's bsd page says)
 constexpr uint32_t kNetdbHostNotFound = 1;                    // HOST_NOT_FOUND
-constexpr int32_t kEaiNoName = 8, kEaiService = 9;            // EAI_NONAME, EAI_SERVICE in FreeBSD's numbers, which the console has
+constexpr int32_t kEaiFamily = 5, kEaiNoName = 8, kEaiService = 9, kEaiSockType = 10;      // EAI_FAMILY, _NONAME, _SERVICE, _SOCKTYPE in FreeBSD's numbers, which the console has
 constexpr uint32_t kLdnStateNone = 0, kLdnStateInitialized = 1;   // nn::ldn::State
 
 // ---- process state -----------------------------------------------------------------------------------------------------------------------
@@ -468,6 +468,7 @@ std::shared_ptr<ipc::Service> make_ssl_connection(const std::shared_ptr<int>& co
             });
             // What a game sets it can read back, though nothing is ever sent.
             struct Kept {
+                std::mutex mu;                               // a cloned session is used from another thread
                 std::string host;
                 uint32_t verify = 3, io_mode = 1;            // PeerCa | HostName; Blocking
                 std::map<uint32_t, uint8_t> options;
@@ -476,23 +477,27 @@ std::shared_ptr<ipc::Service> make_ssl_connection(const std::shared_ptr<int>& co
             cmd(svc, "ssl", 1, "SetHostName", [k](ipc::Request& req, ipc::Response&) -> uint32_t {
                 char t[0x100] = {};
                 buf_read(req.in_buf(0), t, sizeof t - 1);
+                std::lock_guard<std::mutex> lk(k->mu);
                 k->host = t;
                 return 0;
             });
-            cmd(svc, "ssl", 2, "SetVerifyOption", [k](ipc::Request& req, ipc::Response&) -> uint32_t { k->verify = req.arg<uint32_t>(0); return 0; });
-            cmd(svc, "ssl", 3, "SetIoMode", [k](ipc::Request& req, ipc::Response&) -> uint32_t { k->io_mode = req.arg<uint32_t>(0); return 0; });
+            cmd(svc, "ssl", 2, "SetVerifyOption", [k](ipc::Request& req, ipc::Response&) -> uint32_t { std::lock_guard<std::mutex> lk(k->mu); k->verify = req.arg<uint32_t>(0); return 0; });
+            cmd(svc, "ssl", 3, "SetIoMode", [k](ipc::Request& req, ipc::Response&) -> uint32_t { std::lock_guard<std::mutex> lk(k->mu); k->io_mode = req.arg<uint32_t>(0); return 0; });
             cmd(svc, "ssl", 5, "GetHostName", [k](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+                std::lock_guard<std::mutex> lk(k->mu);
                 buf_write(req.out_buf(0), k->host.c_str(), k->host.size() + 1);
                 rsp.push(static_cast<uint32_t>(k->host.size()));
                 return 0;
             });
-            cmd(svc, "ssl", 6, "GetVerifyOption", [k](ipc::Request&, ipc::Response& rsp) -> uint32_t { rsp.push(k->verify); return 0; });
-            cmd(svc, "ssl", 7, "GetIoMode", [k](ipc::Request&, ipc::Response& rsp) -> uint32_t { rsp.push(k->io_mode); return 0; });
+            cmd(svc, "ssl", 6, "GetVerifyOption", [k](ipc::Request&, ipc::Response& rsp) -> uint32_t { std::lock_guard<std::mutex> lk(k->mu); rsp.push(k->verify); return 0; });
+            cmd(svc, "ssl", 7, "GetIoMode", [k](ipc::Request&, ipc::Response& rsp) -> uint32_t { std::lock_guard<std::mutex> lk(k->mu); rsp.push(k->io_mode); return 0; });
             cmd(svc, "ssl", 22, "SetOption", [k](ipc::Request& req, ipc::Response&) -> uint32_t {      // bool value, u32 option
+                std::lock_guard<std::mutex> lk(k->mu);
                 k->options[req.arg<uint32_t>(4)] = req.arg<uint8_t>(0) != 0;
                 return 0;
             });
             cmd(svc, "ssl", 23, "GetOption", [k](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+                std::lock_guard<std::mutex> lk(k->mu);
                 const auto it = k->options.find(req.arg<uint32_t>(0));
                 rsp.push(static_cast<uint8_t>(it != k->options.end() ? it->second : 0));
                 return 0;
@@ -1163,8 +1168,10 @@ uint32_t addr_info(const ipc::Request& req, int32_t& error) {
         const uint8_t* const p = buf_ptr(b) + at;
         return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
     };
-    const uint32_t flags = hint(4), type = hint(12);
+    const uint32_t flags = hint(4), family = hint(8), type = hint(12), protocol = hint(16);
     uint32_t ip = flags & 1 ? 0 : 0x7F000001;       // no name: AI_PASSIVE asks for any address, else this machine
+    error = kEaiFamily;
+    if (family && family != 2) return 0;            // IPv4 only
     error = kEaiNoName;
     if (name.empty() ? service.empty() : !loopback_name(name, ip)) return 0;
     uint32_t port = 0;
@@ -1177,7 +1184,7 @@ uint32_t addr_info(const ipc::Request& req, int32_t& error) {
     if (port > 0xFFFF) return 0;
     std::vector<uint8_t> v;
     for (uint32_t kind : {1u, 2u}) {                // stream, datagram
-        if (type && type != kind) continue;
+        if ((type && type != kind) || (protocol && protocol != (kind == 1 ? 6u : 17u))) continue;
         for (uint32_t x : {0xBEEFCAFEu, 0u, 2u, kind, kind == 1 ? 6u : 17u, 16u}) put_be32(v, x);
         v.push_back(0);
         v.push_back(2);
@@ -1185,6 +1192,8 @@ uint32_t addr_info(const ipc::Request& req, int32_t& error) {
         put_le(v, ip, 4);
         v.insert(v.end(), 8 + 1, uint8_t{0});       // the rest of the address, no canonical name
     }
+    error = kEaiSockType;
+    if (v.empty()) return 0;
     put_be32(v, 0);
     if (buf_write(req.out_buf(0), v.data(), v.size()) != v.size()) return 0;
     error = 0;

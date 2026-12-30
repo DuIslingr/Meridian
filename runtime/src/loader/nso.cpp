@@ -123,7 +123,7 @@ Module* module_load_nso_memory(const void* data, size_t size, const LoadOptions&
         const bool packed = (flags >> i) & 1;
         const uint64_t stored = packed ? seg[i].csize : seg[i].dsize;
         if (seg[i].file_off > size || stored > size - seg[i].file_off) { fail(err, "NSO segment %d is outside the file", i); return nullptr; }
-        if (i && seg[i].mem_off < seg[i - 1].mem_off + seg[i - 1].dsize) { fail(err, "NSO segments overlap in memory"); return nullptr; }
+        if (i && seg[i].mem_off < uint64_t{seg[i - 1].mem_off} + seg[i - 1].dsize) { fail(err, "NSO segments overlap in memory"); return nullptr; }
         image_end = static_cast<uint64_t>(seg[i].mem_off) + seg[i].dsize;
     }
     if (image_end + bss > opt.max_image_size) { fail(err, "NSO image span 0x%llx exceeds the limit", static_cast<unsigned long long>(image_end + bss)); return nullptr; }

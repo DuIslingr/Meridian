@@ -1404,6 +1404,25 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
     std::map<uint32_t, uint32_t> load_bc;                           // load result id -> the bitcast that replaces it
     std::map<uint32_t, uint32_t> load_ty;                           // load result id -> its float type
     std::map<uint32_t, uint32_t> load_int;                          // load result id -> the integer type it has now
+    // Where the target has fewer bits (`only`) the output is cut to them, but on the console the shader still reads the whole register: what
+    // it reads back is kept in variables of its own.
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> kept;         // output variable, component -> the variable
+    std::map<size_t, uint32_t> load_kept;                           // load at -> the variable it reads instead
+    std::vector<uint32_t> private_vars;
+    const auto private_var = [&](uint32_t type) {
+        enum : uint32_t { Private = 6 };
+        uint32_t ptr = 0;
+        for (const auto& kv : ptrs)
+            if (kv.second.first == Private && kv.second.second == type) ptr = kv.first;
+        if (!ptr) {
+            ptr = bound++;
+            private_vars.insert(private_vars.end(), {(4u << 16) | OpTypePointerOp, ptr, Private, type});
+            ptrs[ptr] = {Private, type};
+        }
+        const uint32_t id = bound++;
+        private_vars.insert(private_vars.end(), {(4u << 16) | OpVariableOp, ptr, id, Private});
+        return id;
+    };
     // Only instructions whose operands are all ids can carry the pointer, and only inside a function body: the type and
     // decoration sections hold literals that collide with chain ids (an OpMemberDecorate Offset of 192 read as id 192 is how
     // the first version of this scan refused 14 shaders that were fine).
@@ -1413,9 +1432,16 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
         if (n.op != OpStoreOp && n.op != OpLoadOp && n.op != OpFunctionCallOp && n.op != OpCopyMemoryOp &&
             n.op != OpCopyMemorySizedOp && n.op != OpSelectOp && n.op != OpPhiOp) continue;
         const uint32_t* w = &in[n.at];
+        if (n.op == OpLoadOp && new_value_type.count(w[3])) return fail("an output is read as a whole");
         for (uint32_t k = 1; k < n.len; ++k) {
             if (!chain_var.count(w[k])) continue;
             if (n.op == OpStoreOp && k == 1) continue;              // the store target
+            if (n.op == OpLoadOp && k == 3 && n.len == 4 && narrow.count(chain_var[w[k]])) {
+                uint32_t& id = kept[{chain_var[w[k]], chain_comp[w[k]]}];
+                if (!id) id = private_var(w[1]);
+                load_kept[n.at] = id;
+                continue;
+            }
             if (n.op == OpLoadOp && k == 3 && n.len == 4) {         // a read through the chain
                 load_bc[w[2]] = bound++;
                 load_ty[w[2]] = w[1];
@@ -1437,6 +1463,17 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
         uint32_t tmp = bound++;
         std::vector<uint32_t> code = {(4u << 16) | OpBitcastOp, type, tmp, w[2]};
         const uint32_t var = c != chain_var.end() ? c->second : w[1];
+        for (const auto& [of, id] : kept) {
+            if (of.first != var) continue;
+            uint32_t value = w[2];
+            if (c == chain_var.end()) {
+                value = bound++;                                    // OpCompositeExtract
+                code.insert(code.end(), {(5u << 16) | 81u, vecs[ptrs[var_ptr[var]].second].first, value, w[2], of.second});
+            } else if (chain_comp[w[1]] != of.second) {
+                continue;
+            }
+            code.insert(code.end(), {(3u << 16) | OpStoreOp, id, value});
+        }
         if (auto nv = narrow.find(var); nv != narrow.end()) {
             const SpvIntOutput& o = *nv->second;
             std::vector<uint32_t> comps;                            // the components stored
@@ -1451,9 +1488,11 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
                 mask.push_back(b && b < 32 ? (1u << b) - 1u : ~0u);
                 cut |= b && b < 32;
             }
-            if (cut && o.is_signed) {                               // OpBitFieldSExtract; the components of a signed format are alike
-                const uint32_t id = bound++;
-                code.insert(code.end(), {(6u << 16) | 202u, utype, id, tmp, uint_const({0}), uint_const({o.bits[0]})});
+            if (cut && o.is_signed) {                               // up and back down again, each component by its own number of bits
+                std::vector<uint32_t> shift;
+                for (uint32_t k : comps) shift.push_back(k < 4 && o.bits[k] && o.bits[k] < 32 ? 32u - o.bits[k] : 0u);
+                const uint32_t by = uint_const(shift), up = bound++, id = bound++;
+                code.insert(code.end(), {(5u << 16) | 196u, utype, up, tmp, by, (5u << 16) | 195u, utype, id, up, by});      // OpShiftLeftLogical, OpShiftRightArithmetic
                 tmp = id;
             } else if (cut) {                                       // OpBitwiseAnd
                 const uint32_t id = bound++;
@@ -1490,6 +1529,7 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
         if (n.at == first_function) {
             out.insert(out.end(), decls.begin(), decls.end());
             out.insert(out.end(), moved_vars.begin(), moved_vars.end());
+            out.insert(out.end(), private_vars.begin(), private_vars.end());
         }
         if (var_type_patch.count(n.at)) continue;
         while (next_insert < inserts.size() && inserts[next_insert].first == n.at) {
@@ -1498,6 +1538,11 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
         }
         const size_t at = out.size();
         out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(n.at), in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
+        if (n.at == entry_at && in[1] >= 0x00010400u && !kept.empty()) {      // from 1.4 on the entry point names every variable
+            for (const auto& [of, id] : kept) out.push_back(id);
+            out[at] = static_cast<uint32_t>(out.size() - at) << 16 | n.op;
+        }
+        if (auto lk = load_kept.find(n.at); lk != load_kept.end()) out[at + 3] = lk->second;
         auto ct = chain_type.find(n.at);
         if (ct != chain_type.end()) out[at + 1] = ct->second;
         auto sv = store_value.find(n.at);

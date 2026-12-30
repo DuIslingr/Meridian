@@ -75,6 +75,29 @@ void check(Unpack unpack, const Bytes& packed) {
 NXTEST(zbic) { check(unpack::zbic, file("sample.zbic")); }
 NXTEST(lz4_frame) { check(unpack::lz4_frame, file("sample.lz4")); }
 
+NXTEST(lz4_content_checksum) {
+    Bytes f = file("sample.lz4");
+    const Bytes want = sample();
+    REQUIRE(f.size() > 11 && f[4] & 4);
+    Bytes got(want.size());
+    CHECK(unpack::lz4_frame(f.data(), f.size(), got.data(), got.size()));
+    for (size_t cut = 1; cut <= 4; cut++) CHECK(!unpack::lz4_frame(f.data(), f.size() - cut, got.data(), got.size()));
+    f.back() ^= 1;
+    CHECK(!unpack::lz4_frame(f.data(), f.size(), got.data(), got.size()));
+}
+
+NXTEST(nso_segments_that_wrap_are_refused) {
+    Bytes nso(0x4100);
+    std::memcpy(nso.data(), "NSO0", 4);
+    const uint32_t seg[3][3] = {{0x100, 0xFFFFF000u, 0x1000}, {0x1100, 0, 0x1000}, {0x2100, 0x1000, 0x1000}};
+    for (size_t i = 0; i < 3; i++) std::memcpy(nso.data() + 0x10 + 16 * i, seg[i], sizeof seg[i]);
+    LoadOptions opt;
+    opt.name = "wraps";
+    std::string err;
+    CHECK(module_load_nso_memory(nso.data(), nso.size(), opt, &err) == nullptr);
+    CHECK_MSG(err.find("overlap") != std::string::npos, err);
+}
+
 NXTEST(sha256_of_known_texts) {
     const auto hex = [](const std::string& s) {
         std::string out;
@@ -142,7 +165,8 @@ NXTEST(a_program_file_packed_with_zbic) {
         nso[0x100 + 6000] ^= 0x40;
         nso[0x100 + 9000] ^= 0x40;
         nso[0x100 + 5] ^= 0x40;
-        if (!module_load_nso_memory(nso.data(), nso.size(), opt, &err)) CHECK(err.find("ZBIC") != std::string::npos);
+        CHECK(module_load_nso_memory(nso.data(), nso.size(), opt, &err) == nullptr);
+        CHECK(err.find("ZBIC") != std::string::npos);
         modules_unload_all();
     }
 }

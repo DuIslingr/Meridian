@@ -329,6 +329,9 @@ NXTEST(multisample_defaults_round_trip_and_grid) {
     get_grid(&m, &gw, &gh);
     CHECK_EQ(gw, 1);
     CHECK_EQ(gh, 2);
+    set_raster(&m, 16);
+    get_grid(&m, &gw, &gh);
+    CHECK_EQ(gw * gh, 1);                             // 16 places in all
     set_raster(&m, 0);
 
     set_en(&m, 0);
@@ -377,7 +380,7 @@ NXTEST(multisample_defaults_round_trip_and_grid) {
 
     // grid query with a null output is tolerated
     get_grid(&m, nullptr, &gh);
-    CHECK_EQ(gh, 2);      // 8 samples
+    CHECK_EQ(gh, 1);      // 16 samples
 
     // decode agrees with the getters
     MultisampleInfo d = decode(&m);

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // What a fragment shader does with pixels it cuts out. Pure functions over SPIR-V words.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace nxrt::nvn {
@@ -17,14 +19,21 @@ struct FragmentFacts {
 inline FragmentFacts fragment_facts(const std::vector<uint32_t>& w) {
     FragmentFacts f;
     std::map<uint32_t, uint32_t> storage;                    // variable or pointer into it -> storage class
+    std::set<uint32_t> buffer_types;                         // types with BufferBlock, arrays of them and pointers to those: before SPIR-V 1.3 a
+                                                             // storage buffer is one of these in class Uniform
     std::map<uint32_t, bool> located;
     for (size_t i = 5; i < w.size();) {
         const uint32_t len = w[i] >> 16, op = w[i] & 0xffffu;
         if (!len || len > w.size() - i) return {};
         if (op == 15 && w[i + 1] == 4) f.fragment = true;                                      // OpEntryPoint Fragment
         else if (op == 71 && len >= 4 && w[i + 2] == 30) located[w[i + 1]] = true;             // Location
-        else if (op == 59 && len >= 4) {                                                       // OpVariable
-            storage[w[i + 2]] = w[i + 3];
+        else if (op == 71 && len >= 3 && w[i + 2] == 3) buffer_types.insert(w[i + 1]);         // BufferBlock
+        else if ((op == 28 || op == 29) && len >= 3) {                                         // OpTypeArray, OpTypeRuntimeArray
+            if (buffer_types.count(w[i + 2])) buffer_types.insert(w[i + 1]);
+        } else if (op == 32 && len >= 4) {                                                     // OpTypePointer
+            if (w[i + 2] == 2 && buffer_types.count(w[i + 3])) buffer_types.insert(w[i + 1]);
+        } else if (op == 59 && len >= 4) {                                                     // OpVariable
+            storage[w[i + 2]] = w[i + 3] == 2 && buffer_types.count(w[i + 1]) ? 12 : w[i + 3];
             if (w[i + 3] == 3 && located.count(w[i + 2])) f.colour = true;                     // Output
         } else if ((op == 65 || op == 66) && len >= 4) {                                       // OpAccessChain, OpInBoundsAccessChain
             const auto s = storage.find(w[i + 3]);
@@ -103,6 +112,42 @@ inline bool demote_discards(std::vector<uint32_t>& words) {
         if (m && blocks[m].last == 255) m = 0;               // OpUnreachable: every way through the `if` ended in it
         if (!m && !returns_nothing[k.function]) return false;
         to[k.at] = m;
+    }
+    // The end of an `if` can now be reached without the way that used to be the only one to it: a value worked out there and used behind the
+    // end has none on the new way. Such a shader stays as it is.
+    {
+        std::map<uint32_t, size_t> place, done;              // block -> where it begins, and its last instruction
+        uint32_t block = 0;
+        for (size_t i = 5; i < in.size(); i += in[i] >> 16) {
+            const uint32_t op = in[i] & 0xffffu;
+            if (op == 248) place[block = in[i + 1]] = i;
+            if (op >= 249 && op <= 255) done[block] = i;
+        }
+        std::map<size_t, size_t> spans;                      // from the branch that begins an `if` to its end
+        for (const auto& [at, m] : to)
+            if (m) spans[done[header_of[m]]] = place[m];
+        std::map<uint32_t, size_t> made;                     // value -> where; only those inside a span
+        const auto inside = [&](size_t at) { return std::any_of(spans.begin(), spans.end(), [&](const auto& s) { return at > s.first && at < s.second; }); };
+        bool body = false;
+        for (size_t i = 5; i < in.size(); i += in[i] >> 16) {
+            const uint32_t len = in[i] >> 16, op = in[i] & 0xffffu;
+            const uint32_t* w = &in[i];
+            body |= op == 248;
+            if (!body || op == 248 || (op >= 246 && op <= 249) || op == 251) continue;      // labels, merges, branches; a switch selects by a value before it
+            const bool no_result = op == 62 || op == 63 || op == 99 || op == 228 || (op >= 218 && op <= 221) || (op >= 224 && op <= 225) || op >= 250;
+            uint32_t last = len;                             // numbers in the code that are no values
+            if (op == 81 || op == 61) last = 4;
+            else if (op == 82 || op == 79) last = 5;
+            else if (op == 250) last = 2;
+            for (uint32_t k = no_result ? 1 : 3; k < last; ++k) {
+                if (op == 12 && k <= 4) continue;
+                const auto v = made.find(w[k]);
+                if (v == made.end()) continue;
+                for (const auto& [from, end] : spans)
+                    if (v->second > from && v->second < end && i > end) return false;
+            }
+            if (!no_result && len >= 3 && inside(i)) made[w[2]] = i;
+        }
     }
     std::vector<uint32_t> out;
     out.reserve(in.size() + kills.size() * 2 + 16);

@@ -37,6 +37,7 @@ struct FastImport {
 };
 
 struct Entry {
+    std::atomic<uint64_t> order{0};                   // counts up with every registration
     const NxModule* nx = nullptr;
     Module* image = nullptr;
     std::unique_ptr<std::atomic<uint64_t>[]> cache;   // per DynSym: resolved target, 0 = not resolved yet
@@ -72,6 +73,8 @@ std::mutex g_lock;                                    // registration and remova
 std::vector<std::unique_ptr<Entry>> g_owned;          // every entry ever made: a reader may hold one of a module that has just been removed
 std::atomic<Entry*> g_list[kMaxListed];               // registration order, for lock-free readers: [0, g_count), null where one was removed
 std::atomic<size_t> g_count{0};
+std::atomic<bool> g_out_of_order{false};              // a place in the middle was used again: Entry::order says who came first
+uint64_t g_registered = 0;                            // under g_lock
 std::atomic<uint64_t> g_gen{0};                       // a module came or went, or a symbol was overridden: an answer from before is not kept
 std::atomic<Entry*> g_by_index[kMaxModules];
 // Imports through the registry, counted per thread (tl_counts.h): every guest thread calls imports at a high rate, and one shared
@@ -149,18 +152,25 @@ const char* validate(const NxModule* nx) {
     return nullptr;
 }
 
-// The first module that defines `name`, in the order they were registered. Through each module's index: with a module loaded or unloaded every
+// The first module that defines `name`, in the order they were registered, as in the console's linker. Through each module's index: with a module loaded or unloaded every
 // import is looked up again (a game that loads one per scene), and reading all names of all modules for each took milliseconds.
 uint64_t find_export(const char* name, const NxModule* except) {
     const uint32_t hash = name_hash(name);
+    const bool look_at_all = g_out_of_order.load(std::memory_order_acquire);
+    uint64_t found = 0, order = ~0ull;
     for (size_t k = 0, n = g_count.load(std::memory_order_acquire); k < n; k++) {
         Entry* e = g_list[k].load(std::memory_order_acquire);
-        if (!e || e->nx == except) continue;
+        if (!e || e->nx == except || e->order.load(std::memory_order_acquire) > order) continue;
         const size_t mask = e->exports.size() - 1;
         for (size_t at = hash & mask; const uint32_t i = e->exports[at]; at = (at + 1) & mask)
-            if (std::strcmp(e->nx->syms[i - 1].name, name) == 0) return nxmodule_symbol_address(e->nx, static_cast<int>(i - 1));
+            if (std::strcmp(e->nx->syms[i - 1].name, name) == 0) {
+                found = nxmodule_symbol_address(e->nx, static_cast<int>(i - 1));
+                if (!look_at_all) return found;
+                order = e->order.load(std::memory_order_acquire);
+                break;
+            }
     }
-    return 0;
+    return found;
 }
 
 }  // namespace
@@ -194,9 +204,11 @@ RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_vers
             return refuse(RegStatus::DuplicateRange, nx, "code range 0x%llx..0x%llx overlaps module %s", static_cast<unsigned long long>(nx->base),
                           static_cast<unsigned long long>(nx->text_end), o->name);
     }
-    size_t at = g_count.load();                       // behind the others: the first to define a symbol wins, as in the console's linker
-    if (at == kMaxListed)
+    size_t at = g_count.load();                       // behind the others, while there is room
+    if (at == kMaxListed) {
         for (at = 0; at < kMaxListed && g_list[at].load(); at++) {}
+        g_out_of_order.store(true, std::memory_order_release);
+    }
     if (at == kMaxListed) return refuse(RegStatus::Invalid, nx, "more than %zu modules", kMaxListed);
 
     RegResult r;
@@ -222,6 +234,7 @@ RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_vers
         e->fns_gen.store(g_fns_gen.load());
         index_exports(*e);
     }
+    e->order.store(++g_registered, std::memory_order_release);
     g_by_index[nx->index].store(e, std::memory_order_release);
     g_list[at].store(e, std::memory_order_release);
     if (at == g_count.load()) g_count.store(at + 1, std::memory_order_release);
@@ -239,7 +252,9 @@ bool nxmodule_unregister(const NxModule* nx) {
     if (!nx || at == n) return false;
     Entry* e = g_list[at].load();
     g_list[at].store(nullptr, std::memory_order_release);
-    if (at + 1 == n) g_count.store(at, std::memory_order_release);
+    size_t end = n;
+    while (end && !g_list[end - 1].load()) end--;         // no empty places behind the last one
+    g_count.store(end, std::memory_order_release);
     g_by_index[nx->index].store(nullptr, std::memory_order_release);
     fn_unregister(nx->fns, static_cast<size_t>(nx->nfns));
     for (size_t i = 0; i < e->ncache; i++) {          // it is not in the list any more, which invalidate_caches_locked walks
@@ -289,6 +304,7 @@ void nxmodules_clear() {
     std::lock_guard<std::mutex> lk(g_lock);
     for (auto& s : g_by_index) s.store(nullptr);
     g_count.store(0);
+    g_out_of_order.store(false);
     for (auto& s : g_list) s.store(nullptr);
     g_owned.clear();
     g_gen.fetch_add(1);

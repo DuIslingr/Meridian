@@ -850,9 +850,17 @@ bool heap_create(uint64_t reserve_bytes) {
 #ifdef _WIN32
         const bool watch = true;
 #else
-        const bool watch = nxrt_ww_fast();
+        bool watch = nxrt_ww_fast();
 #endif
-        void* p = VirtualAlloc(reinterpret_cast<void*>(kHeapBase), static_cast<SIZE_T>(size), MEM_RESERVE | (watch ? MEM_WRITE_WATCH : 0u), PAGE_NOACCESS);
+        const auto reserve = [&] { return VirtualAlloc(reinterpret_cast<void*>(kHeapBase), static_cast<SIZE_T>(size), MEM_RESERVE | (watch ? MEM_WRITE_WATCH : 0u), PAGE_NOACCESS); };
+        void* p = reserve();
+#ifndef _WIN32
+        if (watch && reinterpret_cast<uint64_t>(p) == kHeapBase && !nxrt_ww_watched(p)) {      // the kernel would not take this range: as if it had no such record
+            VirtualFree(p, 0, MEM_RELEASE);
+            watch = false;
+            p = reserve();
+        }
+#endif
         if (reinterpret_cast<uint64_t>(p) != kHeapBase) {
             NXLOG_E(kTag, "heap_create: VirtualAlloc(MEM_RESERVE %llu MiB) at %llx failed, error %lu", static_cast<unsigned long long>(size >> 20),
                     static_cast<unsigned long long>(kHeapBase), static_cast<unsigned long>(GetLastError()));

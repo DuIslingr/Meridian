@@ -485,3 +485,24 @@ NXTEST(places_of_modules_that_went_are_used_again) {
     CHECK_EQ(nxrt::nxmodules().size(), 2u);
     CHECK_EQ(nxrt::fn_count(), 2u);
 }
+
+// A module in a place that was used again is still younger than the ones that were there before it.
+NXTEST(the_oldest_module_defines_a_symbol) {
+    Reset guard;
+    static FnEntry fns[300];
+    static DynSym sym[300];
+    static NxModule mods[300];
+    static char names[300][8];
+    for (uint32_t i = 0; i < 300; i++) {
+        const uint64_t base = kA + i * 0x1000ull;
+        fns[i] = {base + 0x100, fa};
+        sym[i] = {"shared", base + 0x100, 1};
+        std::snprintf(names[i], sizeof names[i], "m%u", i);
+        mods[i] = {names[i], i, base, base + 0x1000, &fns[i], 1, &sym[i], 1, nullptr, 0, nullptr};
+    }
+    for (int i = 0; i < 256; i++) REQUIRE(nxrt::nxmodule_register(nullptr, &mods[i], nxrt::kAbiVersion).ok());
+    CHECK_EQ(nxrt::nxmodule_find_export("shared"), kA + 0x100);
+    CHECK(nxrt::nxmodule_unregister(&mods[0]));
+    CHECK(nxrt::nxmodule_register(nullptr, &mods[256], nxrt::kAbiVersion).ok());        // in the first place of the list
+    CHECK_EQ(nxrt::nxmodule_find_export("shared"), kA + 0x1100);
+}

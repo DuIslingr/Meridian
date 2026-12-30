@@ -646,6 +646,7 @@ inline void* _aligned_realloc(void* p, SIZE_T size, SIZE_T alignment) {
 #define WRITE_WATCH_FLAG_RESET 0x1u
 SIZE_T GetWriteWatch(ULONG reset_flag, void* base_addr, SIZE_T region_size, void** addresses, ULONG_PTR* count_elements, ULONG* granularity);
 SIZE_T ResetWriteWatch(void* base_addr, SIZE_T region_size);
+bool nxrt_ww_watched(const void* base);   // the kernel keeps the record of this MEM_WRITE_WATCH reservation
 bool nxrt_ww_fast();   // write watch through the kernel (userfaultfd async WP + PAGEMAP_SCAN) instead of page faults
 // Whether a write-watched page was written since it was last reset, without resetting it (true also when it is not watched by the kernel).
 bool nxrt_ww_page_written(const void* page);

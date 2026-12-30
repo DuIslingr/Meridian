@@ -302,8 +302,8 @@ std::shared_ptr<ipc::Service> make_pl(const char* name) {
         // A buffer of font types in, {u32 0, u32 offset, u32 size} of every one there is out -> u32 any, u32 count. A game that asks for its
         // fonts as a set waits for ever without it (Lichii 0b2fdaca, GPL-3.0-or-later).
         s.add_cmd(2020, "GetBuiltInFontDataSet", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
-            uint8_t types[kFontCount] = {};
-            const uint64_t n = services::buf_read(req.in_buf(0), types, sizeof types);
+            std::vector<uint8_t> types(std::min<uint64_t>(req.in_buf(0).size, 0x1000));       // some may be none of the types there are
+            const uint64_t n = services::buf_read(req.in_buf(0), types.data(), types.size());
             State& st = state();
             std::vector<uint32_t> d;
             const uint64_t room = req.out_buf(0).size / 12;

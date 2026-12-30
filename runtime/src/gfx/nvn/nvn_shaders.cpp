@@ -1788,6 +1788,7 @@ bool ShaderCache::create_empty(const std::string& dir, const std::string& conver
         NXLOG_I("nvn", "shader cache %s: the shader converter changed, its shaders are translated again as they are needed", dir.c_str());
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
             if (it->path().extension() == ".spv" && it->path().stem().string().size() == 16) fs::remove(it->path(), ec2);
+        for (const char* pack : {"", ".new"}) fs::remove(pack_path(dir, pack), ec2);      // it holds the same shaders, and is looked at first
     }
     fs::create_directories(dir, ec);
     if (!stamp.empty()) std::ofstream(stamp_path, std::ios::binary | std::ios::trunc) << stamp;

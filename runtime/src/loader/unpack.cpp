@@ -224,6 +224,25 @@ void to_zstd(In d, Out& out) {
     }
 }
 
+// The checksum of LZ4's frames (XXH32, seed 0).
+uint32_t xxh32(const uint8_t* p, size_t n) {
+    constexpr uint32_t a = 2654435761u, b = 2246822519u, c = 3266489917u, d = 668265263u, e = 374761393u;
+    const uint8_t* const end = p + n;
+    uint32_t h = e;
+    if (n >= 16) {
+        uint32_t v[4] = {a + b, b, 0, 0u - a};
+        for (; end - p >= 16; p += 16)
+            for (size_t i = 0; i < 4; i++) v[i] = std::rotl(v[i] + rd32(p + 4 * i) * b, 13) * a;
+        h = std::rotl(v[0], 1) + std::rotl(v[1], 7) + std::rotl(v[2], 12) + std::rotl(v[3], 18);
+    }
+    h += static_cast<uint32_t>(n);
+    for (; end - p >= 4; p += 4) h = std::rotl(h + rd32(p) * c, 17) * d;
+    for (; p < end; p++) h = std::rotl(h + *p * e, 11) * a;
+    h = (h ^ h >> 15) * b;
+    h = (h ^ h >> 13) * c;
+    return h ^ h >> 16;
+}
+
 }  // namespace
 
 bool lz4_block(const uint8_t* src, size_t n, uint8_t* dst, size_t dst_size) {
@@ -240,7 +259,10 @@ bool lz4_frame(const uint8_t* src, size_t n, uint8_t* dst, size_t dst_size) {
         if (ip > n || n - ip < 4) return false;
         const uint32_t word = rd32(src + ip), size = word & 0x7FFFFFFFu;
         ip += 4;
-        if (!word) return op == dst_size;                         // the end mark
+        if (!word) {                                              // the end mark, and a checksum of the content
+            if (flags & 4 && (n - ip < 4 || rd32(src + ip) != xxh32(dst, op))) return false;
+            return op == dst_size;
+        }
         if (size > n - ip) return false;
         if (word >> 31) {                                         // not compressed
             if (size > dst_size - op) return false;
@@ -249,7 +271,11 @@ bool lz4_frame(const uint8_t* src, size_t n, uint8_t* dst, size_t dst_size) {
         } else if (!block_into(src + ip, size, dst, op, dst_size)) {
             return false;
         }
-        ip += size + (flags & 16 ? 4 : 0);                        // a checksum of the block
+        if (flags & 16) {                                         // a checksum of the block as it is stored
+            if (n - ip - size < 4 || rd32(src + ip + size) != xxh32(src + ip, size)) return false;
+            ip += 4;
+        }
+        ip += size;
     }
 }
 

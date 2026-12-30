@@ -970,9 +970,13 @@ NXTEST(romfs_reads_on_when_too_many_files_are_open) {
     const bool ok = img.read(0, whole.data(), whole.size());
     setrlimit(RLIMIT_NOFILE, &old);
     CHECK(ok);
-    size_t found = 0;
-    for (int i = 0; i < 26; ++i) found += std::search_n(whole.begin(), whole.end(), 64, static_cast<uint8_t>('A' + i)) != whole.end();
-    CHECK_EQ(found, size_t{26});
+    int right = 0;
+    for (int i = 0; i < kFiles; ++i) {
+        uint64_t at = 0, size = 0;
+        if (!img.file_extent("/" + std::to_string(100 + i) + ".bin", &at, &size) || size != 64 || at + size > whole.size()) continue;
+        right += std::all_of(whole.begin() + static_cast<ptrdiff_t>(at), whole.begin() + static_cast<ptrdiff_t>(at + size), [&](uint8_t b) { return b == 'A' + i % 26; });
+    }
+    CHECK_EQ(right, kFiles);
     std::filesystem::remove_all(dir);
 }
 #endif

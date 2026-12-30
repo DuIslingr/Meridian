@@ -1128,12 +1128,12 @@ std::string hex16(uint64_t h) {
 
 // The state file next to the program list: which GPU and driver the preparation ran on and whether it finished. The key changes with the
 // GPU, the driver version, the pipeline cache UUID (a driver update changes it) and the version of the part scheme in this file.
-constexpr int kPrepareScheme = 3;
+constexpr int kPrepareScheme = 4;
 // The settings that change a shader's code on its way to the driver: parts prepared with others are of no use (Aionios Native's prepare_options).
 static std::string prepare_options() {
     std::string s;
     for (const char* k : {"init_outputs", "nan_safe_minmax", "exact_pack_half", "exact_trig", "quad_slopes", "fix_switch_fallthrough", "program_early_tests", "early_fragment_tests", "early_fragment_tests_fs",
-                          "fragcoord_pixel_centre", "gather_weights_real_size", "dither_per_pixel", "demote_discards", "blur_history", "smooth_menu_blur", "exact_depth",
+                          "fragcoord_pixel_centre", "gather_weights_real_size", "dither_per_pixel", "demote_discards", "flush_denormals", "blur_history", "smooth_menu_blur", "exact_depth",
                           "shader_replacements"})
         if (config_has("nvn", k)) s += std::string(" ") + k + "=" + config_get_str("nvn", k, "");
     return s;

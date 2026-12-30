@@ -1773,7 +1773,8 @@ void release_output(::Ctx* c) {   // (dec, index, pre-fence)
                 s.gen++;                 // the next picture written here signals this generation
                 s.filled = false;
                 if (d->stopped) { s.filled_gen = s.gen; s.let_go = let_go = true; }
-                if (d->pend.size() < 32) d->pend.push_back(i);
+                // One that got no picture (its fence was let go by Stop) is still waiting there.
+                if (d->pend.size() < 32 && std::find(d->pend.begin(), d->pend.end(), i) == d->pend.end()) d->pend.push_back(i);
                 if (d->fifo.size() < 8) d->fifo.push_back(i);
                 gen = s.gen;
             }

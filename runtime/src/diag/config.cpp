@@ -277,6 +277,7 @@ bool read_ini_for_update(const std::string& path, std::string* base, std::string
         if (err) *err = "cannot read " + path + " (left as it is)";
         return false;
     }
+    if (base->compare(0, 3, "\xEF\xBB\xBF") == 0) base->erase(0, 3);      // as config_load_file: with it the first section would not be seen
     return true;
 }
 }  // namespace

@@ -607,6 +607,7 @@ NXTEST(svc_send_async_request) {
         CHECK_EQ(call(svc, ub.addr(), 0, sm, c), 0xCA01u);
         CHECK_EQ(call(svc, ub.addr(), 0x100, sm, c), 0xCA01u);
         CHECK_EQ(call(svc, ~0ull << 12, 0x2000, sm, c), 0xD401u);
+        CHECK_EQ(call(svc, 0x5000, 0x1000, sm, c), 0xD401u);          // nothing is there
         CHECK_EQ(call(svc, ub.addr(), 0x1000, 0xDEAD, c), 0xE401u);
     }
     CHECK_EQ(nxrt::kernel::handle_count(), handles);       // a request that was not sent leaves no event behind

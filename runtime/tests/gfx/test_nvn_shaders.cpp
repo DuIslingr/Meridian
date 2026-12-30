@@ -473,8 +473,10 @@ NXTEST(a_folder_that_filled_itself_starts_again_with_another_converter) {
     CHECK(ShaderCache::create_empty(dir.string(), program.string()));   // the same converter: everything stays
     CHECK(fs::exists(shader));
     std::ofstream(program, std::ios::binary | std::ios::trunc) << "another";
+    for (const char* pack : {"spirv.preload.pack", "spirv.preload.pack.new"}) std::ofstream(root / pack) << "x";
     CHECK(ShaderCache::create_empty(dir.string(), program.string()));
     CHECK(!fs::exists(shader));
+    CHECK(!fs::exists(root / "spirv.preload.pack") && !fs::exists(root / "spirv.preload.pack.new"));      // read before the folder
     CHECK(read_file(dir / "results.tsv", tsv) && tsv.find("0123456789abcdef") == std::string::npos && tsv.rfind("hash\t", 0) == 0);
     fill();
     CHECK(ShaderCache::create_empty(dir.string()));   // no converter: nothing could make them again

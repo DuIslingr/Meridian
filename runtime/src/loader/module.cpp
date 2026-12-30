@@ -17,6 +17,7 @@
 #include <unordered_map>
 
 #include "elf.h"
+#include "sha256.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
@@ -79,6 +80,7 @@ struct LoaderAccess {
     static bool link(Module& m, bool guest_relinks = false);
     static void protect(Module& m);
     static bool map_image(Module& m, const uint8_t* d, std::string* err);
+    static void set_file_sum(Module& m, const std::array<uint8_t, 32>& sum) { m.file_sum_ = sum; }
     static bool has_relr(const Module& m) { return m.relr_ && m.relr_sz_; }
     static uint64_t resolve(Module& m, const std::vector<elf::Sym>& raw, uint32_t symidx, bool* is_weak_null);
 };
@@ -198,6 +200,11 @@ bool LoaderAccess::map_image(Module& m, const uint8_t* d, std::string* err) {
     if (!m.nro_ && align_up(m.size_, mem::kAllocGranularity) >= m.size_ + mem::kPage) mem::commit(m.base_ + m.size_, mem::kPage, mem::Prot::R);
     for (auto& s : m.segs_)
         if (s.filesz) memcpy(reinterpret_cast<void*>(m.bias_ + s.vaddr), d + s.offset, s.filesz);
+    if (m.nro_)                                               // its place was not reserved just now: pages that were in use keep what they had
+        for (auto& s : m.segs_) {
+            const uint64_t from = m.bias_ + s.vaddr + s.filesz, to = align_up(m.bias_ + s.vaddr + s.memsz, mem::kPage);
+            memset(reinterpret_cast<void*>(from), 0, to - from);
+        }
     return true;
 }
 
@@ -571,8 +578,12 @@ Module* module_load_memory(const void* data, size_t size, const LoadOptions& opt
 // The end of module_load_nro_memory (nso.cpp): `elf` is the file with the headers of an ELF in front.
 Module* module_load_nro_elf(const std::vector<uint8_t>& elf, const LoadOptions& opt, std::string* err) {
     std::lock_guard<std::recursive_mutex> lk(g_lock);
+    const std::array<uint8_t, 32> sum = sha256(elf.data(), elf.size());
     for (auto it = g_unloaded.begin(); it != g_unloaded.end(); ++it) {
-        if ((*it)->base() != opt.base || (*it)->name() != opt.name) continue;
+        // The same file only: its symbols and relocations were read the first time.
+        if ((*it)->base() != opt.base || (*it)->name() != opt.name || (*it)->file_sum() != sum) continue;
+        const uint64_t end = opt.base + (*it)->size();
+        if (std::any_of(g_modules.begin(), g_modules.end(), [&](const auto& o) { return opt.base < o->base() + o->size() && o->base() < end; })) break;
         if (!LoaderAccess::map_image(**it, elf.data(), err)) { mem::decommit((*it)->base(), (*it)->size()); return nullptr; }
         g_modules.push_back(std::move(*it));
         g_unloaded.erase(it);
@@ -580,7 +591,10 @@ Module* module_load_nro_elf(const std::vector<uint8_t>& elf, const LoadOptions& 
         return g_modules.back().get();
     }
     Module* m = LoaderAccess::create_and_map(elf.data(), elf.size(), opt, err);
-    if (m) LoaderAccess::protect(*m);
+    if (m) {
+        LoaderAccess::set_file_sum(*m, sum);
+        LoaderAccess::protect(*m);
+    }
     return m;
 }
 

@@ -63,6 +63,20 @@ NXTEST(shaders_without_slopes_after_a_kill_stay) {
     CHECK(!nxrt::nvn::demote_discards(none));
 }
 
+// Behind the `if` a value of its surviving way is used. With the kill gone there would be a way there without it: such a shader is left alone.
+NXTEST(a_value_of_the_surviving_way_keeps_the_kill) {
+    std::vector<uint32_t> w(std::begin(kOneWaySpv), std::end(kOneWaySpv));
+    const std::vector<uint32_t> before = w;
+    CHECK(!nxrt::nvn::demote_discards(w));
+    CHECK(w == before);
+    for (size_t i = 5; i < w.size(); i += w[i] >> 16)
+        if ((w[i] & 0xffffu) == 207) {                                       // the slope of the input instead, which was there before
+            for (size_t k = 5; k < w.size(); k += w[k] >> 16)
+                if ((w[k] & 0xffffu) == 61) w[i + 3] = w[k + 2];
+        }
+    CHECK(nxrt::nvn::demote_discards(w));
+}
+
 NXTEST(facts_about_a_fragment_shader) {
     std::vector<uint32_t> w = shader();
     nxrt::nvn::FragmentFacts f = nxrt::nvn::fragment_facts(w);
@@ -74,4 +88,9 @@ NXTEST(facts_about_a_fragment_shader) {
     }
     f = nxrt::nvn::fragment_facts(w);
     CHECK(f.fragment && !f.kills && !f.stores && !f.colour);
+    for (size_t i = 5; i < w.size(); i += w[i] >> 16) {                       // the way older modules declare the same buffer
+        if ((w[i] & 0xffffu) == 71 && w[i + 2] == 2) w[i + 2] = 3;
+        if ((w[i] & 0xffffu) == 32 && w[i + 2] == 12) w[i + 2] = 2;
+    }
+    CHECK(nxrt::nvn::fragment_facts(w).stores);
 }

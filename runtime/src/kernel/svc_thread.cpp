@@ -133,6 +133,7 @@ bool starts_at_once(const KThread& t, const KThread& maker) {
 // On the console such a thread has read its arguments within microseconds, and some games use the memory they are in again right after the call.
 // Here the host makes a thread first, which takes longer. So the maker waits until the new thread has made its first system call, kStartWaitNs at
 // most. [kernel] start_wait (default on). After Lichii 38337aa388 (GPL-3.0-or-later).
+static std::atomic<unsigned> g_late_starts{0};
 void svc_start_thread(::Ctx* c) {
     constexpr int64_t kStartWaitNs = 5000000;
     const uint32_t handle = static_cast<uint32_t>(X(c, 0)), rc = thread_start(handle);
@@ -144,8 +145,7 @@ void svc_start_thread(::Ctx* c) {
         while (t->last_proc.load(std::memory_order_acquire) < 0 && !t->exited) {
             const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count();
             if (ns >= kStartWaitNs) {
-                static std::atomic<unsigned> late{0};
-                const unsigned n = late.fetch_add(1, std::memory_order_relaxed) + 1;
+                const unsigned n = g_late_starts.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (!(n & (n - 1))) NXLOG_I("kernel", "%s made no system call within 5 ms of its start: its maker goes on (%u so far)", t->name.c_str(), n);
                 break;
             }
@@ -414,6 +414,8 @@ void svc_return_from_exception(::Ctx* c) {
 }
 
 }  // namespace
+
+unsigned kernel::late_starts_for_test() { return g_late_starts.load(); }
 
 void svc_register_thread_group() {
     svc_register(0x07, svc_exit_process);
