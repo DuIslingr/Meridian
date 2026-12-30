@@ -10,6 +10,7 @@
 
 #include "nvn_app.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_spirv_patch.h"
 #include "nxrt/gauge.h"
 #include "synth_shader.h"
 #include "vk_fault.h"
@@ -1479,4 +1480,213 @@ NXTEST(views_in_another_format_of_the_same_size) {
         }
     }
     store.check_valid();
+}
+
+// Integer targets store the low bits of the word a pixel shader writes, whatever the shader calls it.
+NXTEST(integer_targets_take_the_low_bits) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    const uint32_t w[4] = {0x3f8012a5u, 0x00c0fe81u, 0x00000307u, 0x4000000eu};
+    float f[4];
+    std::memcpy(f, w, sizeof f);
+    const auto lo = [&w](int i, int bits) { return static_cast<uint8_t>(w[i] >> bits); };
+    struct { const char* name; NVNformat format; std::vector<uint8_t> want; } cases[] = {
+        {"R8UI", NVN_FORMAT_R8UI, {lo(0, 0)}}, {"R8I", NVN_FORMAT_R8I, {lo(0, 0)}},
+        {"RGBA8UI", NVN_FORMAT_RGBA8UI, {lo(0, 0), lo(1, 0), lo(2, 0), lo(3, 0)}}, {"RGBA8I", NVN_FORMAT_RGBA8I, {lo(0, 0), lo(1, 0), lo(2, 0), lo(3, 0)}},
+        {"R16UI", NVN_FORMAT_R16UI, {lo(0, 0), lo(0, 8)}}, {"RG16I", NVN_FORMAT_RG16I, {lo(0, 0), lo(0, 8), lo(1, 0), lo(1, 8)}},
+        {"RGB10A2UI", NVN_FORMAT_RGB10A2UI, {}}, {"R32UI", NVN_FORMAT_R32UI, {lo(0, 0), lo(0, 8), lo(0, 16), lo(0, 24)}}};
+    const uint32_t packed = (w[0] & 1023) | (w[1] & 1023) << 10 | (w[2] & 1023) << 20 | (w[3] & 3) << 30;
+    for (int i = 0; i < 4; ++i) cases[6].want.push_back(static_cast<uint8_t>(packed >> (8 * i)));
+    for (const auto& k : cases) {
+        auto t = s.app.make_texture_2d(k.format, kW, kH);
+        REQUIRE(t != nullptr);
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        s.color(f[0], f[1], f[2], f[3]);
+        s.app.api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const std::vector<uint8_t> px = s.read(t->obj.get(), static_cast<int>(k.want.size()));
+        const bool same = std::memcmp(px.data(), k.want.data(), k.want.size()) == 0 && std::memcmp(&px[px.size() - k.want.size()], k.want.data(), k.want.size()) == 0;
+        if (!same) {
+            std::printf("    %s:", k.name);
+            for (size_t i = 0; i < k.want.size(); ++i) std::printf(" %02x (want %02x)", px[i], k.want[i]);
+            std::printf("\n");
+        }
+        CHECK(same);
+    }
+    s.check_valid();
+}
+
+// What lies exactly on the far plane (the same z and w) has the depth 1, whatever its triangles look like. AMD's cards can come out a step short of it.
+NXTEST(far_plane_is_exactly_the_far_plane) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("far_plane.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    constexpr int kSize = 256, kCells = 24;
+    api.nvnDeviceSetDepthMode(s.app.device.get(), NVN_DEPTH_MODE_NEAR_IS_ZERO);
+    std::vector<float> v;
+    uint32_t seed = 12345;
+    const auto rnd = [&seed] { return static_cast<float>((seed = seed * 1664525u + 1013904223u) >> 8) / 16777216.0f; };
+    std::vector<float> w((kCells + 1) * (kCells + 1));
+    for (float& x : w) x = 0.3f + rnd() * 3000.0f;
+    for (int y = 0; y < kCells; ++y)
+        for (int x = 0; x < kCells; ++x)
+            for (const int k : {0, 1, 2, 2, 1, 3}) {
+                const int cx = x + (k & 1), cy = y + (k >> 1);
+                for (const float f : {cx * 2.0f / kCells - 1, cy * 2.0f / kCells - 1, w[cy * (kCells + 1) + cx]}) v.push_back(f);
+            }
+    const App::Buf vb = s.app.make_buffer(v.size() * 4, v.data());
+    for (const NVNformat format : {NVN_FORMAT_DEPTH32F, NVN_FORMAT_DEPTH24, NVN_FORMAT_DEPTH16})
+        for (const bool reversed : {false, true}) {
+            auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kSize, kSize), d = s.app.make_texture_2d(format, kSize, kSize);
+            REQUIRE(t != nullptr && d != nullptr);
+            s.begin();
+            set_target(s.app, s.c, t->obj.get(), d->obj.get(), kSize, kSize);
+            api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+            api.nvnCommandBufferClearDepthStencil(s.c, reversed ? 0.0f : 1.0f, 1, 0, 0);
+            api.nvnCommandBufferSetDepthRange(s.c, reversed ? 1.0f : 0.0f, reversed ? 0.0f : 1.0f);
+            NVNdepthStencilState ds;
+            api.nvnDepthStencilStateSetDefaults(&ds);
+            api.nvnDepthStencilStateSetDepthTestEnable(&ds, 1);
+            api.nvnDepthStencilStateSetDepthWriteEnable(&ds, 0);
+            api.nvnDepthStencilStateSetDepthFunc(&ds, NVN_DEPTH_FUNC_EQUAL);
+            api.nvnCommandBufferBindDepthStencilState(s.c, &ds);
+            NVNvertexAttribState a;
+            NVNvertexStreamState st;
+            api.nvnVertexAttribStateSetDefaults(&a);
+            api.nvnVertexAttribStateSetFormat(&a, NVN_FORMAT_RGB32F, 0);
+            api.nvnVertexStreamStateSetDefaults(&st);
+            api.nvnVertexStreamStateSetStride(&st, 12);
+            api.nvnCommandBufferBindVertexAttribState(s.c, 1, &a);
+            api.nvnCommandBufferBindVertexStreamState(s.c, 1, &st);
+            api.nvnCommandBufferBindVertexBuffer(s.c, 0, vb.address, v.size() * 4);
+            s.color(0, 1, 0, 1);
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, static_cast<int>(v.size() / 3));
+            CHECK_EQ(count_other(s.read(t->obj.get(), 4, kSize, kSize), 0xff00ff00u), size_t{0});
+        }
+    s.check_valid();
+}
+
+// A pixel shader's depth in a 24-bit target is one of its 2^24 - 1 steps, also where the driver has only 32-bit floats: two shaders that work out the
+// same depth a little differently pass an "equal" test.
+NXTEST(shader_depth_has_24_bits) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "frag_depth.frag"));
+    auto& api = s.app.api;
+    const auto next = [](float x, int n) { uint32_t u; std::memcpy(&u, &x, 4); u += n; std::memcpy(&x, &u, 4); return x; };
+    int failed = 0;
+    for (const NVNformat format : {NVN_FORMAT_DEPTH24, NVN_FORMAT_DEPTH24_STENCIL8})
+        for (const float base : {0.0123f, 0.2501f, 1.0f / 3, 0.0007f}) {
+            const double step = base * 16777215.0;
+            const float depth = static_cast<float>(static_cast<double>(static_cast<int64_t>(step)) / 16777215.0);         // close to a step, so its neighbours belong to it too
+            for (const int off : {0, 2, -2, 200}) {
+                auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH), d = s.app.make_texture_2d(format, kW, kH);
+                REQUIRE(t != nullptr && d != nullptr);
+                s.begin();
+                set_target(s.app, s.c, t->obj.get(), d->obj.get(), kW, kH);
+                api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+                api.nvnCommandBufferClearDepthStencil(s.c, 1.0f, 1, 0, 0);
+                for (const bool second : {false, true}) {
+                    NVNdepthStencilState ds;
+                    api.nvnDepthStencilStateSetDefaults(&ds);
+                    api.nvnDepthStencilStateSetDepthTestEnable(&ds, 1);
+                    api.nvnDepthStencilStateSetDepthWriteEnable(&ds, !second);
+                    api.nvnDepthStencilStateSetDepthFunc(&ds, second ? NVN_DEPTH_FUNC_EQUAL : NVN_DEPTH_FUNC_ALWAYS);
+                    api.nvnCommandBufferBindDepthStencilState(s.c, &ds);
+                    s.color(second ? next(depth, off) : depth, second ? 1.0f : 0.0f, 0, 1);
+                    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+                }
+                const auto px = s.read(t->obj.get());
+                const bool equal = (texel(px, 3, 3) >> 8 & 255) == 255;
+                const auto code = [](float x) { return static_cast<int64_t>(static_cast<double>(x) * 16777215.0 + 0.5); };
+                const bool want = code(next(depth, off)) == code(depth);
+                if (equal != want && ++failed < 6) std::printf("    %.8f and %d float steps on: %s\n", depth, off, equal ? "equal" : "different");
+            }
+        }
+    CHECK_EQ(failed, 0);
+    s.check_valid();
+}
+
+// Polygon offset units are steps of the game's depth format. In 24 bits those are equally large everywhere; kept as floats they must not shrink with the depth.
+NXTEST(polygon_offset_steps_of_24_bits) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("attr.vert", "varying.frag"));       // z 0.5, w 1
+    auto& api = s.app.api;
+    api.nvnDeviceSetDepthMode(s.app.device.get(), NVN_DEPTH_MODE_NEAR_IS_ZERO);
+    for (const float z : {0.75f, 0.1f, 0.001f}) {
+        auto d = s.app.make_texture_2d(NVN_FORMAT_DEPTH24, kW, kH);
+        REQUIRE(d != nullptr);
+        s.begin();
+        set_target(s.app, s.c, nullptr, d->obj.get(), kW, kH);
+        api.nvnCommandBufferClearDepthStencil(s.c, 1.0f, 1, 0, 0);
+        NVNdepthStencilState ds;
+        api.nvnDepthStencilStateSetDefaults(&ds);
+        api.nvnDepthStencilStateSetDepthTestEnable(&ds, 1);
+        api.nvnDepthStencilStateSetDepthWriteEnable(&ds, 1);
+        api.nvnDepthStencilStateSetDepthFunc(&ds, NVN_DEPTH_FUNC_ALWAYS);
+        api.nvnCommandBufferBindDepthStencilState(s.c, &ds);
+        api.nvnCommandBufferSetDepthRange(s.c, z, z);
+        NVNpolygonState ps;
+        api.nvnPolygonStateSetDefaults(&ps);
+        api.nvnPolygonStateSetPolygonOffsetEnables(&ps, NVN_POLYGON_OFFSET_ENABLE_FILL);
+        api.nvnCommandBufferBindPolygonState(s.c, &ps);
+        api.nvnCommandBufferSetPolygonOffsetClamp(s.c, 0.0f, 1024.0f, 0.0f);
+        const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+        const App::Buf p = s.app.make_buffer(sizeof pos, pos);
+        NVNvertexAttribState a;
+        NVNvertexStreamState st;
+        api.nvnVertexAttribStateSetDefaults(&a);
+        api.nvnVertexAttribStateSetFormat(&a, NVN_FORMAT_RG32F, 0);
+        api.nvnVertexStreamStateSetDefaults(&st);
+        api.nvnVertexStreamStateSetStride(&st, 8);
+        api.nvnCommandBufferBindVertexAttribState(s.c, 1, &a);
+        api.nvnCommandBufferBindVertexStreamState(s.c, 1, &st);
+        api.nvnCommandBufferBindVertexBuffer(s.c, 0, p.address, sizeof pos);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const auto px = s.read(d->obj.get());
+        const double steps = (texel(px, 5, 5) & 0xffffff) - z * 16777215.0;
+        std::printf("    depth %g: moved by %.1f steps of 1024\n", z, steps);
+        CHECK(steps > 1020 && steps < 1028);
+    }
+    s.check_valid();
+}
+
+// Half floats that a vertex shader stores in a buffer: the numbers, with the driver kept from joining the multiply-add and the rounding (spirv_guard_pack_half).
+NXTEST(halves_stored_by_a_vertex_shader) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("store_half.vert", "flat_color.frag"));
+    std::vector<uint32_t> out, again;
+    CHECK(nxrt::nvn::be::gpu::spirv_guard_pack_half({std::begin(k_store_half_vert), std::end(k_store_half_vert)}, out));
+    CHECK(!nxrt::nvn::be::gpu::spirv_guard_pack_half({std::begin(k_store_vert), std::end(k_store_vert)}, again));
+    auto& api = s.app.api;
+    const float in[4][3] = {{1.5f, 2.0f, 0.25f}, {-3.0f, 0.1f, 7.0f}, {0.33333f, 0.7777f, 100.0f}, {100.0f, 100.0f, 24.0f}};
+    const uint32_t want[4] = {0x4280, 0x46b3, 0x5644, 0x70e5};       // 3.25, 6.7, 100.26, 10024
+    const App::Buf vb = s.app.make_buffer(sizeof in, in), sb = s.app.make_buffer(256);
+    std::memset(sb.ptr, 0xff, 256);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    NVNvertexAttribState a;
+    NVNvertexStreamState st;
+    api.nvnVertexAttribStateSetDefaults(&a);
+    api.nvnVertexAttribStateSetFormat(&a, NVN_FORMAT_RGB32F, 0);
+    api.nvnVertexStreamStateSetDefaults(&st);
+    api.nvnVertexStreamStateSetStride(&st, 12);
+    api.nvnCommandBufferBindVertexAttribState(s.c, 1, &a);
+    api.nvnCommandBufferBindVertexStreamState(s.c, 1, &st);
+    api.nvnCommandBufferBindVertexBuffer(s.c, 0, vb.address, sizeof in);
+    api.nvnCommandBufferBindStorageBuffer(s.c, NVN_SHADER_STAGE_VERTEX, 0, sb.address, 256);
+    s.color(1, 1, 1, 1);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_POINTS, 0, 4);
+    s.read(t->obj.get());
+    for (int i = 0; i < 4; ++i) {
+        uint32_t got;
+        std::memcpy(&got, sb.ptr + 4 * i, 4);
+        CHECK_EQ(got, 0xffff0000u | want[i]);
+    }
+    s.check_valid();
 }

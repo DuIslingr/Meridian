@@ -131,6 +131,7 @@ struct DeviceFeatures {
     bool fragment_shader_interlock = false, depth_clip_control = false, depth_clip_enable = false, custom_border_color = false;
     bool depth_clamp_zero_one = false;     // with the depth clamp off, a depth outside 0..1 is clamped to it (else it is undefined)
     bool depth_bias_control_force_unorm = false;   // VK_EXT_depth_bias_control (depthBiasControl + leastRepresentableValueForceUnormRepresentation)
+    bool depth_bias_force_unorm_always = false;        // [nvn] depth_bias_force_unorm: for every depth format, not only 24-bit ones kept as floats
     bool demote_to_helper = false;                  // a discarded pixel can run on for its neighbours
     bool early_and_late_fragment_tests_amd = false;
     bool attachment_feedback_loop_layout = false;

@@ -1242,7 +1242,7 @@ bool spirv_init_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>& 
 static thread_local std::string g_out_rewrite_why;
 const char* spirv_outputs_to_uint_reason() { return g_out_rewrite_why.c_str(); }
 
-bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, const std::vector<SpvIntOutput>* only) {
     // HANDOVER 90: a reason string, so a shader the rewrite refuses can be diagnosed without a debugger.
     g_out_rewrite_why.clear();
     auto fail = [](const char* w) { g_out_rewrite_why = w; return false; };
@@ -1303,12 +1303,24 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
         scalars[uint_scalar] = {1, 32};
         type_at[uint_scalar] = 0;
     }
-    auto uint_vec = [&](uint32_t count) -> uint32_t {
+    uint32_t int_scalar = 0;
+    for (const auto& kv : scalars)
+        if (kv.second.width == 32 && kv.second.kind == 2) int_scalar = kv.first;
+    auto signed_scalar = [&] {
+        if (!int_scalar) {
+            int_scalar = bound++;
+            decls.insert(decls.end(), {(4u << 16) | OpTypeIntOp, int_scalar, 32, 1});
+            scalars[int_scalar] = {2, 32};
+        }
+        return int_scalar;
+    };
+    auto uint_vec = [&](uint32_t count, uint32_t scalar = 0) -> uint32_t {
+        if (!scalar) scalar = uint_scalar;
         for (const auto& kv : vecs)
-            if (kv.second.first == uint_scalar && kv.second.second == count) return kv.first;
+            if (kv.second.first == scalar && kv.second.second == count) return kv.first;
         const uint32_t id = bound++;
-        decls.insert(decls.end(), {(4u << 16) | OpTypeVectorOp, id, uint_scalar, count});
-        vecs[id] = {uint_scalar, count};
+        decls.insert(decls.end(), {(4u << 16) | OpTypeVectorOp, id, scalar, count});
+        vecs[id] = {scalar, count};
         type_at[id] = 0;
         return id;
     };
@@ -1324,8 +1336,33 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
 
     std::map<uint32_t, uint32_t> new_var_type;                      // output variable -> new pointer type (vector of integers)
     std::map<uint32_t, uint32_t> new_value_type;                    // output variable -> new integer vector type
+    std::map<uint32_t, const SpvIntOutput*> narrow;                 // output variable -> its target (`only`)
+    std::map<std::vector<uint32_t>, uint32_t> consts;               // of uint_scalar, or a vector of them
+    auto uint_const = [&](const std::vector<uint32_t>& v) -> uint32_t {
+        if (auto it = consts.find(v); it != consts.end()) return it->second;
+        std::vector<uint32_t> parts;
+        for (uint32_t x : v) {
+            uint32_t& id = consts[{x}];
+            if (!id) {
+                id = bound++;
+                decls.insert(decls.end(), {(4u << 16) | OpConstantOp, uint_scalar, id, x});
+            }
+            parts.push_back(id);
+        }
+        if (v.size() == 1) return parts[0];
+        const uint32_t type = uint_vec(static_cast<uint32_t>(v.size())), id = bound++;
+        decls.insert(decls.end(), {static_cast<uint32_t>(3 + v.size()) << 16 | 44u, type, id});      // OpConstantComposite
+        decls.insert(decls.end(), parts.begin(), parts.end());
+        return consts[v] = id;
+    };
     for (uint32_t var : out_vars) {
         if (!location.count(var)) continue;
+        const SpvIntOutput* to = nullptr;
+        if (only) {
+            for (const SpvIntOutput& o : *only)
+                if (o.location == location[var]) to = &o;
+            if (!to) continue;
+        }
         auto p = ptrs.find(var_ptr[var]);
         if (p == ptrs.end() || p->second.first != StorageOutputOp) return fail("output variable without a pointer type");
         auto v = vecs.find(p->second.second);
@@ -1334,7 +1371,8 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
         if (sc == scalars.end() || sc->second.kind != 0 || sc->second.width != 32) return fail("output component is not f32");
         const uint32_t n = v->second.second;
         if (n < 1 || n > 4) return fail("output vector width");
-        new_value_type[var] = uint_vec(n);
+        new_value_type[var] = uint_vec(n, to && to->is_signed ? signed_scalar() : 0);
+        if (to) narrow[var] = to;
         new_var_type[var] = out_ptr(new_value_type[var]);
     }
     if (new_var_type.empty()) return fail("no output variable with a Location");
@@ -1342,6 +1380,7 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
     // Component writes go through an access chain per component (spirv-cross prints them as out.x = ...). A chain this patch rewrites
     // must only ever be a store target: a load through it would hand integer bits to the shader's float math.
     std::map<uint32_t, uint32_t> chain_var;                         // chain result -> output variable
+    std::map<uint32_t, uint32_t> chain_comp;                        // chain result -> component
     std::map<size_t, uint32_t> chain_type;                          // chain instruction at -> its new pointer type
     for (const Inst& n : insts) {
         if (n.op != OpAccessChainOp && n.op != OpInBoundsAccessChainOp) continue;
@@ -1350,7 +1389,8 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
         if (!new_value_type.count(var)) continue;
         if (!const_ids.count(in[n.at + 4])) return fail("access chain index is not a constant");
         chain_var[in[n.at + 2]] = var;
-        chain_type[n.at] = out_ptr(uint_scalar);
+        chain_comp[in[n.at + 2]] = const_ids[in[n.at + 4]];
+        chain_type[n.at] = out_ptr(vecs[new_value_type[var]].first);
     }
     if (chain_var.empty() && new_var_type.empty()) return fail("no component chain");
 
@@ -1363,6 +1403,7 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
     // the variant, because then the pointer would escape into code this patch cannot retype.
     std::map<uint32_t, uint32_t> load_bc;                           // load result id -> the bitcast that replaces it
     std::map<uint32_t, uint32_t> load_ty;                           // load result id -> its float type
+    std::map<uint32_t, uint32_t> load_int;                          // load result id -> the integer type it has now
     // Only instructions whose operands are all ids can carry the pointer, and only inside a function body: the type and
     // decoration sections hold literals that collide with chain ids (an OpMemberDecorate Offset of 192 read as id 192 is how
     // the first version of this scan refused 14 shaders that were fine).
@@ -1378,6 +1419,7 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
             if (n.op == OpLoadOp && k == 3 && n.len == 4) {         // a read through the chain
                 load_bc[w[2]] = bound++;
                 load_ty[w[2]] = w[1];
+                load_int[w[2]] = vecs[new_value_type[chain_var[w[k]]]].first;
                 continue;
             }
             return fail("an output access chain escapes into code this patch cannot retype");
@@ -1392,8 +1434,39 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
         if (c != chain_var.end()) type = uint_scalar;               // one component
         else if (new_value_type.count(w[1])) type = new_value_type[w[1]];
         else continue;
-        const uint32_t tmp = bound++;
-        inserts.emplace_back(n.at, std::vector<uint32_t>{(4u << 16) | OpBitcastOp, type, tmp, w[2]});
+        uint32_t tmp = bound++;
+        std::vector<uint32_t> code = {(4u << 16) | OpBitcastOp, type, tmp, w[2]};
+        const uint32_t var = c != chain_var.end() ? c->second : w[1];
+        if (auto nv = narrow.find(var); nv != narrow.end()) {
+            const SpvIntOutput& o = *nv->second;
+            std::vector<uint32_t> comps;                            // the components stored
+            if (c != chain_var.end()) comps.push_back(chain_comp[w[1]]);
+            else for (uint32_t k = 0; k < vecs[new_value_type[var]].second; ++k) comps.push_back(k);
+            const uint32_t utype = comps.size() == 1 ? uint_scalar : uint_vec(static_cast<uint32_t>(comps.size()));
+            code[1] = utype;
+            std::vector<uint32_t> mask;
+            bool cut = false;
+            for (uint32_t k : comps) {
+                const uint32_t b = k < 4 ? o.bits[k] : 32;
+                mask.push_back(b && b < 32 ? (1u << b) - 1u : ~0u);
+                cut |= b && b < 32;
+            }
+            if (cut && o.is_signed) {                               // OpBitFieldSExtract; the components of a signed format are alike
+                const uint32_t id = bound++;
+                code.insert(code.end(), {(6u << 16) | 202u, utype, id, tmp, uint_const({0}), uint_const({o.bits[0]})});
+                tmp = id;
+            } else if (cut) {                                       // OpBitwiseAnd
+                const uint32_t id = bound++;
+                code.insert(code.end(), {(5u << 16) | 199u, utype, id, tmp, uint_const(mask)});
+                tmp = id;
+            }
+            if (o.is_signed) {
+                const uint32_t id = bound++;
+                code.insert(code.end(), {(4u << 16) | OpBitcastOp, comps.size() == 1 ? signed_scalar() : new_value_type[var], id, tmp});
+                tmp = id;
+            }
+        }
+        inserts.emplace_back(n.at, std::move(code));
         store_value[n.at] = tmp;
     }
     if (store_value.empty()) return fail("no store to rewrite");
@@ -1440,7 +1513,7 @@ bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t
             auto lb = load_ty.find(in[n.at + 2]);
             if (n.op == OpLoadOp && lb != load_ty.end()) {
                 out.insert(out.end(), {(4u << 16) | OpBitcastOp, lb->second, load_bc[in[n.at + 2]], in[n.at + 2]});
-                out[at + 1] = uint_scalar;                          // the load itself now yields uint
+                out[at + 1] = load_int[in[n.at + 2]];               // the load itself now yields the integer
             }
         }
     }
@@ -2015,6 +2088,50 @@ bool spirv_flush_denormals(const std::vector<uint32_t>& in, std::vector<uint32_t
     from(after_caps, after_entries);
     for (uint32_t id : entries) out.insert(out.end(), {(4u << 16) | OpExecutionMode, id, uint32_t(ModeFlush), 32u});
     from(after_entries, in.size());
+    return true;
+}
+
+bool spirv_guard_pack_half(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    if (in.size() < 5 || in[0] != 0x07230203u) return false;
+    uint32_t glsl = 0, t_int = 0, t_float = 0, t_vec2 = 0, t_ivec2 = 0;
+    size_t functions = 0;
+    bool swaps = false, vertex = false;
+    std::vector<size_t> sites;
+    for (size_t at = 5; at < in.size();) {
+        const uint32_t len = in[at] >> 16, op = in[at] & 0xffffu;
+        if (!len || at + len > in.size()) return false;
+        const uint32_t* w = &in[at];
+        if (op == 15) vertex = w[1] == 0;
+        else if (op == 11 && len >= 6 && !std::memcmp(w + 2, "GLSL.std.450", 13)) glsl = w[1];
+        else if (op == 21 && w[2] == 32 && w[3] == 1) t_int = w[1];
+        else if (op == 22 && w[2] == 32) t_float = w[1];
+        else if (op == 23 && w[3] == 2 && t_float && w[2] == t_float) t_vec2 = w[1];
+        else if (op == 23 && w[3] == 2 && t_int && w[2] == t_int) t_ivec2 = w[1];
+        else if (op == 54 && !functions) functions = at;
+        else if (op == 230) swaps = true;                                                     // OpAtomicCompareExchange
+        else if (op == 12 && len == 6 && glsl && w[3] == glsl && w[4] == 58) sites.push_back(at);
+        at += len;
+    }
+    if (!vertex || !swaps || sites.empty() || !functions || !t_vec2) return false;
+    uint32_t next = in[3];
+    std::vector<uint32_t> decl;
+    if (!t_int) decl.insert(decl.end(), {4u << 16 | 21u, t_int = next++, 32u, 1u});
+    if (!t_ivec2) decl.insert(decl.end(), {4u << 16 | 23u, t_ivec2 = next++, t_int, 2u});
+    const uint32_t inf = next++, inf2 = next++;
+    decl.insert(decl.end(), {4u << 16 | 43u, t_int, inf, 0x7f800000u, 5u << 16 | 44u, t_ivec2, inf2, inf, inf});
+    out.assign(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(functions));
+    out.insert(out.end(), decl.begin(), decl.end());
+    size_t from = functions;
+    for (size_t at : sites) {
+        out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(from), in.begin() + static_cast<std::ptrdiff_t>(at));
+        const uint32_t bits = next++, low = next++, back = next++;
+        out.insert(out.end(), {4u << 16 | 124u, t_ivec2, bits, in[at + 5], 7u << 16 | 12u, t_ivec2, low, glsl, 39u, bits, inf2,     // OpBitcast, SMin
+                               4u << 16 | 124u, t_vec2, back, low});
+        out.insert(out.end(), {in[at], in[at + 1], in[at + 2], in[at + 3], in[at + 4], back});
+        from = at + 6;
+    }
+    out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(from), in.end());
+    out[3] = next;
     return true;
 }
 

@@ -12,6 +12,11 @@
 #include <set>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "nvn_pipeline.h"
 #include "nvn_shaders.h"
@@ -71,7 +76,12 @@ bool write_words(const std::string& path, const std::vector<uint32_t>& w) {
 // Runs spirv-val --target-env vulkan1.3 on the words (through a temp file in the working directory). Returns its exit code
 // (0 = valid), or -1 when the file could not be written. `log` gets the start of its output.
 int run_spirv_val(const std::vector<uint32_t>& w, const std::string& tag, std::string& log) {
-    const std::string spv = tag + ".spv", txt = tag + ".log";
+#ifdef _WIN32
+    const std::string own = tag + "_" + std::to_string(_getpid());
+#else
+    const std::string own = tag + "_" + std::to_string(getpid());       // two runs of the tests at the same time
+#endif
+    const std::string spv = own + ".spv", txt = own + ".log";
     if (!write_words(spv, w)) return -1;
     const std::string cmd = std::string(kSpirvVal) + " --target-env vulkan1.3 " + spv + " > " + txt + " 2>&1";
     const int rc = std::system(cmd.c_str());

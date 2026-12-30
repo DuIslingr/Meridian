@@ -411,6 +411,17 @@ bool vk_format_is_integer(VkFormat f) {
     }
 }
 
+void vk_integer_bits(VkFormat f, uint8_t bits[4]) {
+    if (f == VK_FORMAT_A2B10G10R10_UINT_PACK32 || f == VK_FORMAT_A2B10G10R10_SINT_PACK32) {
+        bits[0] = bits[1] = bits[2] = 10;
+        bits[3] = 2;
+        return;
+    }
+    uint32_t texel = 0;
+    const uint32_t each = vertex_component_bytes(f, &texel);
+    for (uint32_t i = 0; i < 4; ++i) bits[i] = each && i < texel / each ? static_cast<uint8_t>(each * 8) : 0;
+}
+
 uint32_t vertex_component_bytes(VkFormat f, uint32_t* texel) {
     // the core formats are numbered by component size, then component count, with 7 numeric forms each (8 and 16 bits) or 3 (32 bits)
     uint32_t comp = 4, n = 1;

@@ -284,6 +284,8 @@ struct ShaderInfo {
     mutable int8_t tonemap_cached = -1;       // -1 unknown, 0 false, 1 true (hdr_is_tonemap)
     mutable int8_t early_ft_cached = -1;      // -1 unknown, 0 false, 1 true (early_fragment_tests_patched)
     mutable int8_t base_vertex_cached = -1;   // -1 unknown, 0 false, 1 true: the vertex shader reads BaseVertex
+    mutable int8_t writes_depth_cached = -1;  // -1 unknown, 0 false, 1 true: a pixel shader with a depth of its own
+    mutable int8_t far_plane_cached = -1;     // -1 unknown, 0 false, 1 true: always_on_far_plane
     mutable uint8_t told_hw_fb = 0;           // one-time log gate for hardware feedback loop
     mutable uint8_t told_copy_fb = 0;         // one-time log gate for fallback feedback copy
 };

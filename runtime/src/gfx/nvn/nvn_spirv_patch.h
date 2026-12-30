@@ -121,7 +121,10 @@ bool spirv_add_early_fragment_tests(const std::vector<uint32_t>& in, std::vector
 // float / int and Output arrays of them; built-ins are left alone. False (out untouched) for another stage, an unexpected module or
 // nothing to initialise.
 bool spirv_init_outputs(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
-bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+// Fragment outputs as integers, bit for bit. Without `only` all of them, unsigned; with it those listed, in the target's type and cut to its low bits
+// (what the console stores; more bits than the format has are undefined in Vulkan). bits: of each component.
+struct SpvIntOutput { uint32_t location; bool is_signed; uint8_t bits[4]; };
+bool spirv_outputs_to_uint(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, const std::vector<SpvIntOutput>* only = nullptr);
 // Why the last call refused, or "" (diagnostic only, thread local).
 const char* spirv_outputs_to_uint_reason();
 
@@ -164,6 +167,11 @@ bool spirv_flush_denormals(const std::vector<uint32_t>& in, std::vector<uint32_t
 // large becomes infinity, a NaN stays one, small values become denormal halves. What the instruction gives for those is the driver's own.
 // False (out untouched): the module has none.
 bool spirv_exact_pack_half(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+// A vertex shader that writes half floats into a buffer (a compare-and-swap loop is how it stores 16 bits): each number passes through an integer operation
+// before PackHalf2x16, so the driver cannot join its last multiply-add and the rounding to 16 bits into one step. Mesa does so on AMD's cards in one shader and
+// not in another that computes the same vertices, for the depth and for the colour, and an "equal" depth test between them then fails. Changes only NaNs.
+// (Found by dan4astr in a fork of jmars125's xc3-recomp, 6a96ad96f.)
+bool spirv_guard_pack_half(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 // spirv_fix_switch_fallthrough: fixes a Maxwell-to-SPIR-V CFG structurizer bug in switch loops where the last
 // predicated case (typically case 0: `if (!flag) { pred = (sel != 0); if (!pred) { ... } }`) unconditionally
 // falls through into the `default:` merge block (`flag = false; out0 = 0; out1 = 0; ...`), wiping the outputs

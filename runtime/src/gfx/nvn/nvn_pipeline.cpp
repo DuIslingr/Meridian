@@ -35,6 +35,7 @@
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_spirv_demote.h"
+#include "nvn_spirv_depth24.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_spirv_quad_slope.h"
 #include "nvn_subgroup.h"
@@ -529,6 +530,7 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const Sh
     static const bool exact_half = config_get_bool("nvn", "exact_pack_half", false);
     std::vector<uint32_t> with_exact_half;
     if (exact_half && spirv_exact_pack_half(*code, with_exact_half)) code = &with_exact_half;
+    else if (!exact_half && of.stage == ShaderStage::Vertex && device().properties().vendorID == 0x1002 && spirv_guard_pack_half(*code, with_exact_half)) code = &with_exact_half;
     // [nvn] flush_denormals (default true): 32-bit floats too small for a normal number are 0, as the console's shaders are built to
     // (spirv_flush_denormals). Not on Qualcomm's driver, which says it can and then fails to build pipelines (xspe, ScarletNX).
     static const bool flush_denormals = config_get_bool("nvn", "flush_denormals", true) && [] {
@@ -1210,6 +1212,18 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     const ShaderInfo* fs = key.stage[1];
     if (!fs) return VK_NULL_HANDLE;
     const bool want_int_out = !key.no_out && key.logic_op_enable && key_int_colour(key);
+    // A float output into an integer target is undefined in Vulkan; the console stores the low bits of the word. (32-bit formats are drawn through
+    // their float form, so what comes here is mostly 8, 16 and 10 bits.)
+    std::vector<SpvIntOutput> ints;
+    std::vector<uint32_t> ints_id;
+    for (uint32_t i = 0; !key.no_out && !want_int_out && !key.dual_src && i < key.color_count && i < 8; ++i) {
+        const VkFormat f = static_cast<VkFormat>(key.color_format[i]);
+        if (!vk_format_is_integer(f)) continue;
+        SpvIntOutput o = {i, vk_format_is_signed_int(f), {}};
+        vk_integer_bits(f, o.bits);
+        ints.push_back(o);
+        ints_id.push_back(0x70000000u | i << 16 | static_cast<uint32_t>(f));
+    }
     const uint32_t keep_mask = key.no_out ? 0u : active_color_mask(key);
     // Prewarm/prebuild keys leave color_count == 0 (real no-color draws set no_out = 1),
     // so skip output pruning there or precompiled FS parts will never match draw-time keys.
@@ -1217,7 +1231,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
                             fs_has_unattached_outputs(fs, keep_mask);
     const bool want_uint_smp = key.uint_samplers != 0;
 
-    if (!want_prune && !want_uint_smp && !key.alpha_func) {
+    if (!want_prune && !want_uint_smp && !key.alpha_func && ints.empty() && !key.depth_24) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
@@ -1243,6 +1257,8 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
         id.push_back(0x60000000u | key.alpha_func);
         id.push_back(key.alpha_ref);
     }
+    id.insert(id.end(), ints_id.begin(), ints_id.end());
+    if (key.depth_24) id.push_back(0x80000000u);
     if (id.empty()) return shader_module(fs);
 
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
@@ -1266,6 +1282,11 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
         if (spirv_dual_source_output(cur, tmp)) { cur = std::move(tmp); changed = true; }
     } else if (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536) {
         if (extras::hdr_tonemap_variant(cur, fs->hash, tmp)) { cur = std::move(tmp); changed = true; }
+    }
+    if (key.depth_24 && round_frag_depth_24(cur)) changed = true;
+    if (!ints.empty()) {
+        if (spirv_outputs_to_uint(cur, tmp, &ints)) { cur = std::move(tmp); changed = true; }
+        else if (*spirv_outputs_to_uint_reason()) NXLOG_W(kTag, "%s draws into an integer target and its output stays float (%s)", fs->hash.c_str(), spirv_outputs_to_uint_reason());
     }
     if (!slots.empty()) {
         if (spirv_uint_samplers(cur, slots, tmp)) { cur = std::move(tmp); changed = true; }

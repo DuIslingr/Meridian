@@ -38,6 +38,7 @@ const FormatInfo* format_at(int index);
 VkFormat vertex_format(int nvn_format);
 // A Vulkan integer colour/vertex format (UINT or SINT of 8, 16 or 32 bits and the packed 2-10-10-10 forms), and whether it is the signed one.
 bool vk_format_is_integer(VkFormat f);
+void vk_integer_bits(VkFormat f, uint8_t bits[4]);      // of each component of an integer format, 0 for those it has not
 bool vk_format_is_signed_int(VkFormat f);
 // Bytes of one component of an uncompressed vertex format (a packed 32-bit format is one component of 4): what Vulkan wants an attribute's
 // address to be a multiple of. *texel (if given): the bytes of the whole attribute.

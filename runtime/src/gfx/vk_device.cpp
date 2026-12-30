@@ -905,7 +905,12 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     // The console clamps a depth outside the range (written by a shader, or moved by the depth bias) to 0..1 when the depth clamp is off.
     const bool x_dcz = add_ext(VK_KHR_DEPTH_CLAMP_ZERO_ONE_EXTENSION_NAME, &adcz) || add_ext(VK_EXT_DEPTH_CLAMP_ZERO_ONE_EXTENSION_NAME, &adcz);
     // Opt-in only ([nvn] depth_bias_force_unorm = 1): enabling FORCE_UNORM globally broke RTX 40/50 shadow passes (#51, #54, #39).
-    const bool want_dbc = nxrt::config_get_bool("nvn", "depth_bias_force_unorm", false);
+    // Without the setting it serves the games' 24-bit depth on drivers that keep it as floats (AMD), see depth_24_as_float.
+    features_.depth_bias_force_unorm_always = nxrt::config_get_bool("nvn", "depth_bias_force_unorm", false);
+    VkFormatProperties d24 = {}, d24s8 = {};
+    vkGetPhysicalDeviceFormatProperties(physical_, VK_FORMAT_X8_D24_UNORM_PACK32, &d24);
+    vkGetPhysicalDeviceFormatProperties(physical_, VK_FORMAT_D24_UNORM_S8_UINT, &d24s8);
+    const bool want_dbc = features_.depth_bias_force_unorm_always || !((d24.optimalTilingFeatures & d24s8.optimalTilingFeatures) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
     const bool x_dbc = want_dbc && add_ext(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME, &adbc);
     const bool x_cbc = add_ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, &acbc);
     const bool x_eds3 = add_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, &aeds3);

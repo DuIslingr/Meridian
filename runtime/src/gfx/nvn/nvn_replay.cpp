@@ -40,6 +40,7 @@
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
 #include "api_dlss.h"
+#include "nvn_spirv_far_plane.h"
 #include "nvn_decoded.h"
 #include "nvn_enums.h"
 #include "nvn_hudless.h"
@@ -361,6 +362,7 @@ struct BoundDynState {
     bool bias_enable_valid = false, bias_vals_valid = false;
     VkBool32 bias_enable = VK_FALSE;
     float bias_units = 0.0f, bias_clamp = 0.0f, bias_factor = 0.0f;
+    bool bias_even = false;             // even_bias_steps() when they were set
     bool blend_valid = false;
     float blend_color[4] = {};
     void invalidate(VkCommandBuffer new_cb = VK_NULL_HANDLE) {
@@ -1175,6 +1177,36 @@ bool same_image(Texture* a, Texture* b) { return a == b || (a && b && a->gpu && 
 // then ends without a barrier when it only wrote its attachments. Any other caller gets a full barrier, also for passes ended earlier
 // without one.
 bool g_vp_centered = false;
+bool g_vp_far = false;          // the viewports set last have a depth range of one value (far_plane_draw)
+bool writes_depth(const ShaderInfo* fs) {
+    if (!fs) return false;
+    if (fs->writes_depth_cached < 0) fs->writes_depth_cached = spirv_reads_builtin(fs->spirv, 22) ? 1 : 0;
+    return fs->writes_depth_cached == 1;
+}
+bool bias_enabled() {
+    const int off = S.poly.offset_enables, mode = S.poly.polygon_mode;
+    return (mode == NVN_POLYGON_MODE_FILL && (off & NVN_POLYGON_OFFSET_ENABLE_FILL)) || (mode == NVN_POLYGON_MODE_LINE && (off & NVN_POLYGON_OFFSET_ENABLE_LINE)) ||
+           (mode == NVN_POLYGON_MODE_POINT && (off & NVN_POLYGON_OFFSET_ENABLE_POINT));
+}
+// Everything this draw shows lies on the far plane: a depth range of one value makes it exact (nvn_spirv_far_plane.h). Not where something else moves
+// the depth, as a depth clamp would then hold it to that one value.
+bool far_plane_draw() {
+    const ShaderInfo* vs = S.stage[kVertex];
+    if (!vs || !P.depth_fmt || S.stage[kGeometry] || S.stage[kTessCtl] || S.stage[kTessEval]) return false;
+    if (vs->far_plane_cached < 0) vs->far_plane_cached = always_on_far_plane(vs->spirv) ? 1 : 0;
+    return vs->far_plane_cached == 1 && !bias_enabled() && !writes_depth(S.stage[kFragment]);
+}
+// The game's 24-bit depth, kept by the driver as 32-bit floats.
+bool depth_24_as_float() {
+    if (P.depth_fmt != VK_FORMAT_D32_SFLOAT && P.depth_fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) return false;
+    const FormatInfo* f = S.depth_tex ? S.depth_tex->fmt : nullptr;
+    return f && (f->vk == VK_FORMAT_X8_D24_UNORM_PACK32 || f->vk == VK_FORMAT_D24_UNORM_S8_UINT);
+}
+// Depth bias in equal steps, as a fixed-point format has them: a step of a float format shrinks with the depth. ([nvn] depth_bias_force_unorm: always.)
+bool even_bias_steps() {
+    const auto& f = device().features();
+    return f.depth_bias_control_force_unorm && vkCmdSetDepthBias2EXT && (f.depth_bias_force_unorm_always || depth_24_as_float());
+}
 
 void split_maybe();   // [nvn] split_draws, defined after end_pass
 
@@ -1709,6 +1741,7 @@ void set_viewports_and_scissors() {
     const bool is_uw_window = ((is_wide || is_tall) && P.ncolor == 1 && hudless_is_window_texture(P.color[0].tex));
     const bool center_ui = is_uw_window && !is_ultrawide_fullscreen_fill();
     g_vp_centered = center_ui;
+    const bool far_plane = g_vp_far = far_plane_draw();
     const float uw_base_w = static_cast<float>(gvi.base_w);
     const float uw_base_h = static_cast<float>(gvi.base_h);
     const float uw_ui_w = is_wide ? (uw_base_h * (16.0f / 9.0f)) : uw_base_w;
@@ -1829,6 +1862,7 @@ void set_viewports_and_scissors() {
             far_z = std::clamp(far_z, 0.0f, 1.0f);
         }
     }
+    if (far_plane) near_z = far_z;
     vp[i] = lower_left ? VkViewport{x, y, w, h, near_z, far_z} : VkViewport{x, y + h, w, -h, near_z, far_z};
         if (i < S.nsc) {
             sc[i] = scissor_rect(S.sc[i]);
@@ -4570,6 +4604,8 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     key.alpha_to_coverage = S.ms.alpha_to_coverage && S.ms.enable ? 1 : 0;
     if (P.samples > 1) key.masked_samples = ~S.sample_mask & ((1u << std::min<uint32_t>(P.samples, 16)) - 1);
     key.depth_neg_one = S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W ? 1 : 0;
+    if (key.depth_neg_one && S.depth_tex && !device().features().depth_clip_control)
+        log_once("depth-minus-w", "the game's depth goes from -1 to 1 and the driver has no VK_EXT_depth_clip_control: the nearer half is cut away and depth is wrong (a newer driver helps)");
     // Diagnostic (HANDOVER 33): the global-probe draw writes the list AND the stencil; mask its colour writes to tell which one
     // makes the black region. Only with NXRT_NVN_TEST_MASK0 set.
     static const bool test_mask0 = std::getenv("NXRT_NVN_TEST_MASK0") != nullptr;   // read once: build_key runs for ~1,100 keys a frame (HANDOVER 52.1 #1)
@@ -4609,6 +4645,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.alpha_func = static_cast<uint32_t>(S.color.alpha_test);
         std::memcpy(&key.alpha_ref, &S.alpha_ref, 4);
     }
+    key.depth_24 = depth_24_as_float() && writes_depth(S.stage[kFragment]) ? 1 : 0;
     key.uint_samplers = xfb ? 0ull : g_draw_uint_samplers;
     if (xfb) {
         // No fragment stage: nothing defined to write, so nothing of the colour state may tell two keys apart. XC3 draws one stream-out
@@ -4974,10 +5011,11 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
         }
         if (bias) {
             const float clamp = device().features().depth_bias_clamp ? S.bias_clamp : 0.0f;
-            if (!g_bound_dyn.bias_vals_valid || units != g_bound_dyn.bias_units || clamp != g_bound_dyn.bias_clamp || factor != g_bound_dyn.bias_factor) {
+            const bool even_steps = even_bias_steps();
+            if (!g_bound_dyn.bias_vals_valid || units != g_bound_dyn.bias_units || even_steps != g_bound_dyn.bias_even || clamp != g_bound_dyn.bias_clamp || factor != g_bound_dyn.bias_factor) {
                 // When opted in via [nvn] depth_bias_force_unorm = 1 and supported, force UNORM depth-bias stepping (investigated for #44);
                 // left off by default because forcing FORCE_UNORM globally causes severe shadow-acne bands on RTX 40/50 GPUs (#51, #54, #39).
-                if (device().features().depth_bias_control_force_unorm && vkCmdSetDepthBias2EXT) {
+                if (even_steps) {
                     VkDepthBiasRepresentationInfoEXT rep = {VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT};
                     rep.depthBiasRepresentation = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
                     rep.depthBiasExact = VK_FALSE;
@@ -4991,6 +5029,7 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
                     vkCmdSetDepthBias(cb, units, clamp, factor);
                 }
                 g_bound_dyn.bias_units = units;
+                g_bound_dyn.bias_even = even_steps;
                 g_bound_dyn.bias_clamp = clamp;
                 g_bound_dyn.bias_factor = factor;
                 g_bound_dyn.bias_vals_valid = true;
@@ -6003,7 +6042,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
     }
     rs_mark(kRsPipe);
-    if (want_ultrawide_center_ui() != g_vp_centered) g_dirty |= kDynVp;
+    if (want_ultrawide_center_ui() != g_vp_centered || far_plane_draw() != g_vp_far) g_dirty |= kDynVp;
+    if (bias_enabled() && even_bias_steps() != g_bound_dyn.bias_even) g_dirty |= kDynBias;       // another kind of depth target
     set_dynamic_state(g_dirty, topo, indexed, index_type);
     rs_mark(kRsDyn);
     if (ubo_fast) {

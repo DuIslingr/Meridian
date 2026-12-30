@@ -119,7 +119,8 @@ struct GraphicsKey {
     // Alpha test: NVNalphaFunc (0: none) and the reference's float bits; the fragment shader discards what fails it (spirv_alpha_test).
     uint32_t alpha_func = 0, alpha_ref = 0;
     // SetSampleMask, turned round: the samples of a multisampled target that are not written.
-    uint32_t masked_samples = 0, reserved = 0;
+    uint32_t masked_samples = 0;
+    uint32_t depth_24 = 0;                      // 1: the pixel shader writes a depth for a 24-bit format that the driver keeps as floats (round_frag_depth_24)
     // The attributes from the 17th on. Last: a key without them is hashed and compared up to here, and only such keys are recorded for the prewarm.
     KeyAttr attr_more[kMaxVertexAttrs - 16] = {};
     KeyAttr& attr_at(uint32_t i) { return i < 16 ? attr[i] : attr_more[i - 16]; }
@@ -156,7 +157,7 @@ inline void key_without_colour_state(GraphicsKey& key) {
     }
     key.logic_op_enable = key.logic_op = 0;
     key.alpha_to_coverage = key.dual_src = key.no_out = key.sdr_tone_map = 0;
-    key.alpha_func = key.alpha_ref = key.masked_samples = 0;
+    key.alpha_func = key.alpha_ref = key.masked_samples = key.depth_24 = 0;
 }
 struct StageModules { VkShaderModule m[5] = {}; };
 bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);
