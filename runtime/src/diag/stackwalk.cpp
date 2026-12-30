@@ -60,7 +60,7 @@ size_t capture_stack(const CONTEXT* ctx, uint64_t* frames, size_t max) {
     }
 #else
     // Linux: walk the frame-pointer chain (rbp -> {next_rbp, return_address}). Only code built with -fno-omit-frame-pointer has one
-    // (the runtime is: CMakeLists.txt; translated code and system libraries are not); elsewhere rbp holds anything and the walk ends early.
+    // (the runtime and what is built with it are, translated code too: CMakeLists.txt; system libraries are not); elsewhere rbp holds anything and the walk ends early.
     while (n < max && c.Rip) {
         frames[n++] = c.Rip;
         uint64_t fp[2];

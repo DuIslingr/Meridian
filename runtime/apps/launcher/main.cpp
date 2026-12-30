@@ -191,7 +191,7 @@ private:
     bool game_dir_pinned_ = false;     // --game: do not write the folder to mpr_launcher.ini
     GameStatus game_;
     Settings cur_;                     // the settings the pages edit (whole file, including what no page shows)
-    bool settings_broken_ = false;     // controls.ini exists but could not be read
+    bool settings_broken_ = false;     // controls.ini exists but could not be read, or not all of it
     std::wstring settings_error_;
     bool dirty_ = false;
     bool setup_running_ = false;
@@ -365,9 +365,9 @@ void App::load_game_dir(const std::wstring& dir) {
     std::string err;
     Settings s;
     const std::string path = narrow(controls_path(game_dir_));
-    const bool ok = load_settings(path, &s, &err);
+    load_settings(path, &s, &err);
     cur_ = s;
-    settings_broken_ = !ok && !err.empty();
+    settings_broken_ = !err.empty();         // also when only some lines were left out: saving drops them
     settings_error_ = widen(err);
     dirty_ = false;
     for (auto& p : pages_)
@@ -780,9 +780,9 @@ int App::run() {
     {
         std::string err;
         Settings s;
-        const bool ok = load_settings(narrow(controls_path(game_dir_)), &s, &err);
+        load_settings(narrow(controls_path(game_dir_)), &s, &err);
         cur_ = s;
-        settings_broken_ = !ok && !err.empty();
+        settings_broken_ = !err.empty();         // also when only some lines were left out: saving drops them
         settings_error_ = widen(err);
     }
     SetWindowTextW(folder_, game_dir_.c_str());

@@ -60,7 +60,7 @@ namespace nxrt::nvn::be {
 
 // What makes two compressed textures the same picture: the bytes of the storage and everything that decides how they are read.
 // (hash, storage size, width, height, depth, levels, layers, format, target, flags, block height, the state of the texture edits)
-using SameKey = std::tuple<uint64_t, uint64_t, int, int, int, uint32_t, uint32_t, int, int, int, uint32_t, uint32_t>;
+using SameKey = std::tuple<uint64_t, uint64_t, int, int, int, uint32_t, uint32_t, int, int, int, uint32_t, uint32_t, uint64_t>;
 
 // The Vulkan side of a texture: Texture::gpu points to it (created by gpu::tex_gpu, freed by gpu::tex_destroy).
 static std::mutex g_live_mu;
@@ -102,7 +102,7 @@ struct TexGpu {
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
     bool rendered = false;                              // with gpu_written: by more than copies of loaded data (tex_gpu_rendered)
     uint64_t drawn_order = 0;                           // counts up with every GPU write of any texture (tex_drop_covered)
-    uint64_t whole_order = 0;                           // the drawn_order of the last write that may have covered all of it (a pass or a shader, not a copy)
+    uint64_t whole_order = 0;                           // the drawn_order of the last write that covered all of it (tex_note_covered), or may have (a shader)
     uint32_t used_at = 0;                               // present it was last drawn into, bound or copied at
     uint32_t fresh_at = 0;                              // present its picture was last begun anew (tex_kept_adding)
     uint32_t drawn_at = 0, drawn_run = 0;               // present of the last GPU write, and how many presents in a row had one (tex_drawn_steadily)
@@ -841,9 +841,16 @@ bool same_eligible(const Texture& t) {
     return on && t.fmt && (t.fmt->bc || t.fmt->astc) && !t.cpu_coherent && !t.overflow && !t.vpool && !t.is_display && t.mem &&
            t.storage_size >= 4096 && t.b.samples <= 1;
 }
-SameKey same_key_of(const Texture& t, uint64_t hash) {
+// epoch: g_tex_content_epoch when the image was made, or now for a look.
+SameKey same_key_of(const Texture& t, uint64_t hash, uint32_t epoch) {
+    uint64_t packed = 0;                // where the blocks lie, also in depth, when the game says so
+    static_assert(sizeof t.b.packaged_layout == sizeof packed);
+    if (t.b.has_packaged_layout) {
+        std::memcpy(&packed, t.b.packaged_layout, sizeof packed);
+        ++packed;
+    }
     return {hash, t.storage_size, t.b.width, t.b.height, t.b.depth, t.levels, t.layers, t.b.format, t.b.target, t.b.flags,
-            t.block_height_gobs | (t.block_linear ? 0x10000u : 0u), g_tex_content_epoch.load(std::memory_order_acquire)};
+            t.block_height_gobs | (t.block_linear ? 0x10000u : 0u), epoch, packed};
 }
 void same_unkeep(TexGpu* g) {
     if (!g->same_kept) return;
@@ -857,23 +864,31 @@ void same_unlist(TexGpu* g) {
     if (auto it = g_same.find(g->same_key); it != g_same.end() && it->second == g) g_same.erase(it);
     g->same_listed = false;
 }
-void same_list(const Texture& t, TexGpu* g, uint64_t hash) {
+void same_list(const Texture& t, TexGpu* g, uint64_t hash, uint32_t epoch) {
     if (g->same_listed || !same_eligible(t)) return;
-    const SameKey key = same_key_of(t, hash);
+    const SameKey key = same_key_of(t, hash, epoch);
     if (!g_same.emplace(key, g).second) return;       // another image shows it already
     g->same_key = key;
     g->same_listed = true;
 }
-// The storage's content hash: the one a finished background job took, else computed now.
-bool content_hash_of(Texture* t, uint64_t& h) { return texprep::known_hash(t, h) || texprep::hash_storage(*t, h); }
+// The storage's content hash. What a finished background job found says quickly that nothing fits (`fits` is false for it); a hit is looked at
+// again in the storage, as games write textures without telling anybody (nvn_texprep.h).
+template <class Fits> bool content_hash_of(Texture* t, uint64_t& h, Fits fits) {
+    if (texprep::known_hash(t, h) && !fits(h)) return true;
+    return texprep::hash_storage(*t, h);
+}
 
 TexGpu* tex_adopt_same(Texture* t) {
     if (g_same.empty() || t->destroyed.load() || !same_eligible(*t) || storage_writes(t).running) return nullptr;
     const bool was_dirty = t->cpu_dirty.exchange(false);     // before the bytes are read: a write from now on marks it again
     uint64_t h = 0;
     TexGpu* g = nullptr;
-    if (content_hash_of(t, h))
-        if (auto it = g_same.find(same_key_of(*t, h)); it != g_same.end()) g = it->second;
+    const uint32_t epoch = g_tex_content_epoch.load(std::memory_order_acquire);
+    const auto find = [&](uint64_t hash) {
+        const auto it = g_same.find(same_key_of(*t, hash, epoch));
+        return it != g_same.end() ? it->second : nullptr;
+    };
+    if (content_hash_of(t, h, [&](uint64_t hash) { return find(hash) != nullptr; })) g = find(h);
     if (!g || g->failed || !g->uploaded || g->gpu_written || !g->img) {
         if (was_dirty) t->cpu_dirty.store(true);
         return nullptr;
@@ -906,13 +921,38 @@ TexGpu* tex_own(Texture* t, TexGpu* g) {
         return g;
     }
     if (t->released) return nullptr;       // a finalized texture that borrows the image: its storage is no longer its own
+    // Other texture objects over the same storage show what this one shows: they come along.
+    struct Same { const TexGpu* g; const Texture* t; } same = {g, t};
+    const std::vector<Ref<Texture>> with = texture_registry_collect([](const Texture& o, void* user) {
+        const Same& s = *static_cast<const Same*>(user);
+        return &o != s.t && o.gpu == s.g && o.mem == s.t->mem && o.storage_size == s.t->storage_size;
+    }, &same);
+    if (g->refs <= 1 + static_cast<int>(with.size())) {      // nobody else
+        g->same_shared = false;
+        return g;
+    }
     --g->refs;
     --g->owners;
     t->gpu = nullptr;
     t->cpu_dirty.store(true);
     TexGpu* own = create_texture_gpu(t, 1.0f);
     pool_texture_remade(t);
-    return own->failed ? nullptr : own;
+    if (own->failed) return nullptr;
+    for (const Ref<Texture>& o : with) {
+        const auto b = std::find_if(g->borrowers.begin(), g->borrowers.end(), [&](const Ref<Texture>& r) { return r.get() == o.get(); });
+        if (b != g->borrowers.end()) {
+            own->borrowers.push_back(*b);
+            g->borrowers.erase(b);
+        } else {
+            --g->owners;
+            ++own->owners;
+        }
+        --g->refs;
+        ++own->refs;
+        o->gpu = own;
+        pool_texture_remade(o.get());
+    }
+    return own;
 }
 
 // An upload is due, but the storage holds the bytes the image was made from: a neighbour on the same page was written, or the same bytes again
@@ -928,7 +968,7 @@ bool tex_unchanged(Texture* t, TexGpu* g) {
         return false;
     t->cpu_dirty.exchange(false);          // before the bytes are read: a write from now on marks it again
     uint64_t h = 0;
-    if (!content_hash_of(t, h) || h != g->up_hash) {
+    if (!content_hash_of(t, h, [&](uint64_t hash) { return hash == g->up_hash; }) || h != g->up_hash) {
         ++g->up_misses;
         t->cpu_dirty.store(true);
         return false;
@@ -2725,6 +2765,12 @@ void tex_load_target(Texture* t, Frame& f) {
     if (t->gpu) t->gpu->as_target = false;
 }
 
+bool tex_wants_loading(Texture* t) {
+    const TexGpu* g = t ? t->gpu : nullptr;
+    return !g || g->early || t->cpu_dirty.load() || (!g->uploaded && !g->gpu_written) ||
+           (g->streamed && g->streamed_at != static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed)));
+}
+
 void tex_ensure_current(Texture* t, Frame& f) {
     tex_make_viewable(t, f);
     NXFT_MIN("tex.ensure", 30000);
@@ -2945,7 +2991,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
     g->up_hashed = have_hash && !prep.provisional;     // the stand-in is to be replaced, by the same bytes
     g->up_hash = content_hash;
     g->up_epoch = epoch;
-    if (g->up_hashed) same_list(*t, g, content_hash);
+    if (g->up_hashed) same_list(*t, g, content_hash, epoch);
     g->uploaded = true;
     g->gpu_written = false;
     texprep::note_uploaded(t);
@@ -2987,6 +3033,10 @@ bool tex_drawn_steadily(Texture* t) {
 
 void tex_note_fresh(Texture* t) {
     if (TexGpu* g = t ? t->gpu : nullptr) g->fresh_at = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+}
+
+void tex_note_covered(Texture* t) {
+    if (TexGpu* g = t ? t->gpu : nullptr) g->whole_order = g->drawn_order;
 }
 
 bool tex_kept_adding(Texture* t) {

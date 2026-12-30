@@ -67,6 +67,7 @@ struct PoolChunk {
     VkDeviceSize size = 0;
     bool tried = false;               // import attempted
     bool failed = false;
+    bool counted = false;             // in g_imported_bytes
     bool held = false;                // the pages at held_at are kept for the driver (HostHold)
     const void* held_at = nullptr;
     gpu::StandIn* standin = nullptr;  // buffer: memory of our own, the driver did not take the pool's
@@ -251,6 +252,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     if (take != Take::OwnOnly && may_import(size)) {
         if (import_try(g, c, off, size, what, index, count)) {
             g_imported_bytes.fetch_add(size, std::memory_order_relaxed);
+            c.counted = true;
             return true;
         }
     } else {
@@ -408,7 +410,7 @@ void destroy_chunk(PoolChunk& c) {
         standin_destroy(c.standin);
         c.buffer = VK_NULL_HANDLE;
     } else if (c.mem) {
-        g_imported_bytes.fetch_sub(c.size, std::memory_order_relaxed);
+        if (c.counted) g_imported_bytes.fetch_sub(c.size, std::memory_order_relaxed);
     }
     if (c.buffer) { vkDestroyBuffer(dev.device(), c.buffer, nullptr); vk_gauge_buffers().sub(1); }
     if (c.mem) {
@@ -1976,13 +1978,14 @@ struct WbArena { gfx::Buffer buf; };
 // (After LMWorks/CradleKit e3699eb2 and LuvAbyss/B3-Express 8309e6fe, GPL-3.0.) A store of the value that was there cannot be seen.
 struct WbBefore { uint64_t lo, hi; const uint8_t* p; };
 struct WbCopy { uint64_t serial; Mirror* m; uint64_t off, len; const uint8_t* src; std::vector<WbBefore> before; };
-struct WbPatch { Mirror* m; uint64_t id, off; std::vector<uint8_t> bytes; };
+struct WbPatch { Mirror* m; uint64_t id, off, serial; std::vector<uint8_t> bytes; };
 std::mutex g_wb_mu;                          // everything here; taken inside g_cap_mu, never around it
 std::deque<WbCopy> g_wb;                     // in serial order
 std::deque<std::pair<uint64_t, WbArena*>> g_wb_live;
 std::vector<WbArena*> g_wb_free;
 std::vector<Mirror*> g_wb_touched;           // wb_apply's own
 std::vector<WbPatch> g_wb_patch;             // the game's words for the copies (mirror_capture_begin)
+uint64_t g_wb_applied = 0;                   // the last submission whose results are in the pools
 std::atomic<int64_t> g_wb_kept{0}, g_wb_patched{0};   // words of the game's that a result would have taken; bytes patched into the copies
 struct CapBefore { const Mirror* m; VkBuffer src; uint64_t lo, hi; const uint8_t* p; };
 std::vector<CapBefore> g_cap_before;         // render thread: of the submission being recorded
@@ -2098,8 +2101,36 @@ void wb_put_runs(uint8_t* page, const uint8_t* want, const std::vector<std::pair
     for (const auto& [a, e] : runs) guest_write(page + a, want + a, e - a);
 }
 
+// A later submission has changed words that wait in g_wb_patch: its value is the newer one, and in the copy already.
+void wb_patch_outdated(const WbCopy& c) {   // g_wb_mu
+    const auto changed = [&](uint64_t a, uint64_t e) {
+        if (a >= c.off + c.len || e <= c.off) return false;
+        for (const WbBefore& b : c.before)
+            if (b.lo <= a && e <= b.hi && a >= c.off && e <= c.off + c.len) return std::memcmp(b.p + (a - b.lo), c.src + (a - c.off), static_cast<size_t>(e - a)) != 0;
+        return true;
+    };
+    std::vector<WbPatch> left;
+    for (WbPatch& x : g_wb_patch) {
+        const uint64_t end = x.off + x.bytes.size();
+        if (x.m != c.m || x.serial >= c.serial || x.off >= c.off + c.len || end <= c.off) { left.push_back(std::move(x)); continue; }
+        bool open = false;
+        for (uint64_t a = x.off; a < end;) {
+            const uint64_t e = std::min(end, (a & ~uint64_t{3}) + 4);
+            if (changed(a, e)) open = false;
+            else {
+                if (!open) left.push_back({x.m, x.id, a, x.serial, {}});
+                open = true;
+                left.back().bytes.insert(left.back().bytes.end(), x.bytes.begin() + static_cast<std::ptrdiff_t>(a - x.off), x.bytes.begin() + static_cast<std::ptrdiff_t>(e - x.off));
+            }
+            a = e;
+        }
+    }
+    g_wb_patch.swap(left);
+}
+
 void wb_apply_one(const WbCopy& c) {   // g_wb_mu
     Mirror& m = *c.m;
+    if (!g_wb_patch.empty()) wb_patch_outdated(c);
     uint8_t* base = m.pg->base;
     static std::array<uint8_t, 4096> now, want;
     static std::vector<std::pair<uint32_t, uint32_t>> runs;
@@ -2127,8 +2158,8 @@ void wb_apply_one(const WbCopy& c) {   // g_wb_mu
                     std::memcpy(to, now.data() + (w - p0), n);
                     g_wb_kept.fetch_add(1, std::memory_order_relaxed);
                     if (patch) {
-                        if (g_wb_patch.empty() || g_wb_patch.back().m != &m || g_wb_patch.back().off + g_wb_patch.back().bytes.size() != w)
-                            g_wb_patch.push_back({&m, m.cap_id, w, {}});
+                        if (g_wb_patch.empty() || g_wb_patch.back().m != &m || g_wb_patch.back().serial != c.serial || g_wb_patch.back().off + g_wb_patch.back().bytes.size() != w)
+                            g_wb_patch.push_back({&m, m.cap_id, w, c.serial, {}});
                         auto& bytes = g_wb_patch.back().bytes;
                         bytes.insert(bytes.end(), to, to + n);
                     }
@@ -2908,17 +2939,20 @@ void mirror_capture_begin(Frame& f) {
     bool barrier = false;
     if (pools_unshared()) {
         std::vector<WbPatch> patches;
+        uint64_t applied;
         {
             std::lock_guard<std::mutex> lk(g_wb_mu);
             patches.swap(g_wb_patch);
+            applied = std::max(g_wb_applied, done_now);
         }
-        static const std::vector<std::pair<uint64_t, uint64_t>> none;
         for (const WbPatch& x : patches) {       // before the captures, which can have newer bytes
             if (!mirror_alive(x.m, x.id)) continue;
             UploadAlloc u = f.upload(x.bytes.size(), 16);
             if (!u) continue;
             std::memcpy(u.ptr, x.bytes.data(), x.bytes.size());
-            cap_put(cb, barrier, *x.m, u.buffer, 0, u.offset, x.off, x.off + x.bytes.size(), none, 0);
+            // Not where a submission that still runs writes: it may bring something newer. If it leaves the word alone, the patch comes back then.
+            cap_excl_for(x.m, applied, x.off, x.off + x.bytes.size(), excl);
+            cap_put(cb, barrier, *x.m, u.buffer, 0, u.offset, x.off, x.off + x.bytes.size(), excl, applied);
             g_wb_patched.fetch_add(static_cast<int64_t>(x.bytes.size()), std::memory_order_relaxed);
         }
         if (barrier) memory_barrier(cb);
@@ -3139,6 +3173,7 @@ void wb_apply(uint64_t done) {
         g_wb_bytes.fetch_add(static_cast<int64_t>(g_wb.front().len), std::memory_order_relaxed);
         g_wb.pop_front();
     }
+    g_wb_applied = std::max(g_wb_applied, done);
     for (Mirror* m : g_wb_touched) std::erase_if(m->left_out, [done](const auto& x) { return x.second <= done; });
     g_wb_touched.clear();
     while (!g_wb_live.empty() && g_wb_live.front().first <= done) {
@@ -3885,6 +3920,14 @@ void copy_barrier_host(VkCommandBuffer cb) {                         // the copi
     vkCmdPipelineBarrier2(cb, &di);
 }
 
+// Its place in the pool is memory of our own (nvn_pool_standin.h). Such a result goes back at the end of its submission and is never held: that
+// memory is brought up to date from the pool before it is written, which behind a guard would wait for the thread that does it.
+bool in_standin(const OutEntry& e) {
+    if (!e.m || !e.m->pg) return false;
+    const auto is = [&](const PoolChunk& c) { return c.standin && c.buffer == e.hbuf; };
+    return std::any_of(e.m->pg->chunks.begin(), e.m->pg->chunks.end(), is) || std::any_of(e.m->pg->spans.begin(), e.m->pg->spans.end(), is);
+}
+
 uint64_t record_copies(VkCommandBuffer cb, const std::vector<size_t>& idx) {
     if (idx.empty()) return 0;
     copy_barrier_in(cb);
@@ -3892,7 +3935,7 @@ uint64_t record_copies(VkCommandBuffer cb, const std::vector<size_t>& idx) {
     for (size_t i : idx) {
         const OutEntry& e = g_out[i];
         VkBufferCopy c = {e.moff, e.hoff, e.size};
-        mirror_src_used(*e.m, e.addr - reinterpret_cast<uint64_t>(e.m->pg->base), e.size);
+        if (in_standin(e)) mirror_src_used(*e.m, e.addr - reinterpret_cast<uint64_t>(e.m->pg->base), e.size);
         vkCmdCopyBuffer(cb, e.mbuf, e.hbuf, 1, &c);
         bytes += e.size;
     }
@@ -4128,7 +4171,7 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial) {
         for (size_t i = 0; i < g_out.size(); ++i) {
             OutEntry& e = g_out[i];
             if (!e.pending) continue;
-            bool hold = out_lazy() && e.m && e.m->ww;
+            bool hold = out_lazy() && e.m && e.m->ww && !in_standin(e);
             if (hold && bits_any(e.m->cpu_read.get(), e.first, e.last)) { hold = false; g_on_eager_read.fetch_add(1, std::memory_order_relaxed); }
             else if (hold && !e.guarded && !mem::ww::guard(e.m->ww, e.first, e.last - e.first + 1)) { hold = false; g_on_eager_noguard.fetch_add(1, std::memory_order_relaxed); }
             if (hold) {

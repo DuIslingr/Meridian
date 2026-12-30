@@ -1647,9 +1647,12 @@ template <class Info, class Create> VkResult journaled(uint64_t id, bool compute
         NXLOG_W(kTag, "%s", j.crashed().c_str());      // and no end(): so the file looks after a crash
         return VK_ERROR_UNKNOWN;
     }
-    const VkResult r = create();
-    j.end(slot);
-    return r;
+    struct End {                        // also when memory ran out on the way: a compile that never ends counts as a hang
+        PipeJournal& j;
+        const int slot;
+        ~End() { j.end(slot); }
+    } const end{j, slot};
+    return create();
 }
 
 // A pipeline the driver had no memory for. It is tried again at once, as Cemu does, and then by a later draw: kept as failed it was missing

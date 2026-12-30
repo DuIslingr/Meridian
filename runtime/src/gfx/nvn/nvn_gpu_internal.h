@@ -69,6 +69,8 @@ void run_on_render_thread(const std::function<void()>& fn);
 // Test and one-shot hook: runs fn(Frame&) on the render thread with a fresh command buffer, submits it and waits for the GPU.
 // Returns the serial of the submission.
 uint64_t run_frame_sync(const std::function<void(struct Frame&)>& fn);
+// Render thread: runs fn(Frame&) as a submission of its own, not waited for.
+void submit_here(const std::function<void(struct Frame&)>& fn);
 uint64_t submit_frame_for_test(const std::function<void(struct Frame&)>& fn);   // recorded and submitted, not waited for
 // Brings the Vulkan layer up on a device without touching the NVN entry points (tests of nvn_gpu_*.cpp).
 bool init_for_test(gfx::Device& dev, gfx::Renderer* renderer = nullptr);
@@ -342,6 +344,7 @@ void test_no_rgb9e5_targets(bool on);
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
 // Must be called with no render pass open on `f.cb`. Leaves the image in SHADER_READ_ONLY_OPTIMAL after an upload.
 void tex_ensure_current(Texture* t, Frame& f);
+bool tex_wants_loading(Texture* t);       // tex_ensure_current would load it from the storage, or look at the storage
 bool tex_view_ready(Texture* t, VkFormat fmt);          // false: views in that format need tex_make_viewable first (tex_ensure_current does it too)
 bool tex_lists_view(Texture* t, VkFormat fmt);          // the image's own format, its sRGB / UNORM partner or a raw 32-bit one
 void tex_make_viewable(Texture* t, Frame& f);           // outside a rendering pass
@@ -383,6 +386,8 @@ bool tex_drawn_steadily(Texture* t);
 // The picture in t was begun anew: a clear, a copy, a first draw that does not blend. tex_kept_adding: nothing of that kind for some frames, so
 // what is blended into it now stays (paint, footprints, uncovered maps): a draw left out would be missing for good.
 void tex_note_fresh(Texture* t);
+// Everything it held before is gone: cleared whole, or drawn over by a pass whose draws may reach all of it (tex_drop_covered).
+void tex_note_covered(Texture* t);
 bool tex_kept_adding(Texture* t);
 void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level);   // a sparse texture: bind the mapped tiles a copy writes
 VkImage tex_image(Texture* t);

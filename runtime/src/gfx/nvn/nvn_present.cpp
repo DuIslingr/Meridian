@@ -176,6 +176,12 @@ void present_on_render_thread(Window* w, int index, bool again) {
             rend->request_screenshot(g_shot_dir + name);
         }
     }
+    // A picture the processor wrote itself (Ryubing: SynchronizeMemory before a present). A submission of its own: loading takes upload memory and
+    // descriptors that are kept until the GPU has run it, and is undone when the commands are lost; a present's commands have none of that.
+    if (tex_wants_loading(t)) {
+        NXFT("present.load");
+        submit_here([t](Frame& f) { tex_ensure_current(t, f); });
+    }
     gfx::FrameInfo fi;
     { NXFT("present.acquire"); nxrt::HitchTimer ht(nxrt::kHpRenderAcquire); if (!rend->begin_frame(&fi, &submit_recorded)) return left_out(); }
     ft::frame();
@@ -187,7 +193,6 @@ void present_on_render_thread(Window* w, int index, bool again) {
     bool decoded = false, encoded = false;   // sRGB view of 8-bit bytes / float16 window with display-encoded highlights above 1
     {
         NXFT("present.transition");
-        tex_ensure_current(t, f);         // a picture the processor wrote itself (Ryubing: SynchronizeMemory before a present)
         tex_transition(t, f, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         // the HDR output pass encodes a scene-linear source; an 8-bit window texture is display-referred, so it is read through
         // its sRGB view there (one decode, no second gamma). The SDR path copies the bytes unchanged, as the console does.

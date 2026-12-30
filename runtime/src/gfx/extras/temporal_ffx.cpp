@@ -14,6 +14,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -111,7 +113,7 @@ struct ShaderSpan {
 };
 
 constexpr uint32_t kSpdStoredMips = 6;
-constexpr size_t kRing = 4;
+constexpr size_t kSlotsAtFirst = 4, kSlotsMost = 64;
 
 struct DescriptorBind {
     VkImageView view = VK_NULL_HANDLE;
@@ -206,22 +208,6 @@ public:
         quads_enabled_ = (sg.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT) != 0 &&
                          (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
 
-        const VkDescriptorPoolSize pool_sizes[4] = {
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 128 * static_cast<uint32_t>(kRing)},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128 * static_cast<uint32_t>(kRing)},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32 * static_cast<uint32_t>(kRing)},
-            {VK_DESCRIPTOR_TYPE_SAMPLER, 32 * static_cast<uint32_t>(kRing)},
-        };
-        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpi.maxSets = static_cast<uint32_t>(PassCount * kRing);
-        dpi.poolSizeCount = 4;
-        dpi.pPoolSizes = pool_sizes;
-        if (vkCreateDescriptorPool(d, &dpi, nullptr, &pool_) != VK_SUCCESS) {
-            NXLOG_E(kTag, "failed to create FSR 3.1 descriptor pool");
-            destroy();
-            return false;
-        }
-
         auto init_pass_layout = [&](PassId id, const Kind* kinds, size_t n_kinds) -> bool {
             Pass& p = passes_[id];
             p.kinds.assign(kinds, kinds + n_kinds);
@@ -247,13 +233,7 @@ public:
             pli.pSetLayouts = &p.set_layout;
             if (vkCreatePipelineLayout(d, &pli, nullptr, &p.pipe_layout) != VK_SUCCESS) return false;
 
-            std::array<VkDescriptorSetLayout, kRing> layouts{};
-            layouts.fill(p.set_layout);
-            VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            dai.descriptorPool = pool_;
-            dai.descriptorSetCount = static_cast<uint32_t>(kRing);
-            dai.pSetLayouts = layouts.data();
-            return vkAllocateDescriptorSets(d, &dai, p.sets) == VK_SUCCESS;
+            return true;
         };
 
         if (!init_pass_layout(PassPrepareInputs, kBindPrepareInputs.data(), kBindPrepareInputs.size()) ||
@@ -275,11 +255,12 @@ public:
         slot_spd_ = align_up(sizeof(Fsr3SpdConstants), ubo_align);
         slot_rcas_ = align_up(sizeof(Fsr3RcasConstants), ubo_align);
         ubo_frame_stride_ = slot_fsr_ + slot_spd_ + slot_rcas_;
-        if (dev_->create_buffer(ubo_frame_stride_ * kRing, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, gfx::MemoryUse::Upload, &ubo_, "fsr3_ubo") != VK_SUCCESS) {
-            NXLOG_E(kTag, "failed to create FSR 3.1 UBO");
-            destroy();
-            return false;
-        }
+        for (size_t i = 0; i < kSlotsAtFirst; ++i)
+            if (!add_slot()) {
+                NXLOG_E(kTag, "failed to create the FSR 3.1 descriptor sets and constants");
+                destroy();
+                return false;
+            }
 
         if (dev_->create_buffer(128 * sizeof(int16_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &lut_stage_, "fsr3_lut_stage") != VK_SUCCESS) {
             NXLOG_E(kTag, "failed to create FSR 3.1 Lanczos LUT buffer");
@@ -426,18 +407,20 @@ public:
         const bool sharpen = sharp > 0.0f;
         fsr1_rcas_consts(rcas.config, 2.0f - 2.0f * sharp);
 
-        const size_t ring = ring_idx_;
-        ring_idx_ = (ring_idx_ + 1) % kRing;
-        const VkDeviceSize base_off = static_cast<VkDeviceSize>(ring) * ubo_frame_stride_;
-        auto* ubo_ptr = static_cast<uint8_t*>(ubo_.mapped) + base_off;
+        if (free_->empty() && !add_slot()) return false;
+        const size_t slot_at = free_->front();
+        free_->pop_front();
+        const Slot& slot = slots_[slot_at];
+        temporal_retire(dev_, [free = free_, slot_at] { free->push_back(slot_at); });      // when the commands that use it are done
+        auto* ubo_ptr = static_cast<uint8_t*>(slot.ubo.mapped);
         std::memcpy(ubo_ptr, &c, sizeof(c));
         std::memcpy(ubo_ptr + slot_fsr_, &spd, sizeof(spd));
         std::memcpy(ubo_ptr + slot_fsr_ + slot_spd_, &rcas, sizeof(rcas));
-        dev_->flush_buffer(ubo_);
+        dev_->flush_buffer(slot.ubo);
 
-        const DescriptorBind cb_fsr{VK_NULL_HANDLE, ubo_.buffer, base_off, slot_fsr_};
-        const DescriptorBind cb_spd{VK_NULL_HANDLE, ubo_.buffer, base_off + slot_fsr_, slot_spd_};
-        const DescriptorBind cb_rcas{VK_NULL_HANDLE, ubo_.buffer, base_off + slot_fsr_ + slot_spd_, slot_rcas_};
+        const DescriptorBind cb_fsr{VK_NULL_HANDLE, slot.ubo.buffer, 0, slot_fsr_};
+        const DescriptorBind cb_spd{VK_NULL_HANDLE, slot.ubo.buffer, slot_fsr_, slot_spd_};
+        const DescriptorBind cb_rcas{VK_NULL_HANDLE, slot.ubo.buffer, slot_fsr_ + slot_spd_, slot_rcas_};
 
         cmd_compute_barrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
@@ -514,40 +497,40 @@ public:
         const DescriptorBind exposure = f.is_hdr ? tex(frame_info_) : tex(unit_exposure_);
         const DescriptorBind cur_luma = tex(luma_[p]);
 
-        dispatch(cb, prof, PassPrepareInputs, ring,
+        dispatch(cb, prof, PassPrepareInputs, slot,
                  {motion, depth, color, tex(dilated_motion_vectors_), tex(dilated_depth_),
                   tex(previous_nearest_depth_), tex(farthest_depth_), cur_luma, cb_fsr},
                  div_ceil_u32(rw, 8), div_ceil_u32(rh, 8));
 
-        dispatch(cb, prof, PassLumaPyramid, ring,
+        dispatch(cb, prof, PassLumaPyramid, slot,
                  {cur_luma, tex(farthest_depth_), tex(spd_atomic_), tex(frame_info_),
                   mip(0), mip(1), mip(2), mip(3), mip(4), mip(5),
                   tex(farthest_depth_mip1_), cb_fsr, cb_spd},
                  spd_gx, spd_gy);
 
-        dispatch(cb, prof, PassShadingChangePyramid, ring,
+        dispatch(cb, prof, PassShadingChangePyramid, slot,
                  {cur_luma, tex(luma_[q]), tex(dilated_motion_vectors_), exposure,
                   tex(spd_atomic_), mip(0), mip(1), mip(2), mip(3), mip(4), mip(5), cb_fsr, cb_spd},
                  spd_gx, spd_gy);
 
-        dispatch(cb, prof, PassShadingChange, ring,
+        dispatch(cb, prof, PassShadingChange, slot,
                  {tex(spd_mips_), tex(shading_change_), cb_fsr},
                  div_ceil_u32(std::max(1u, rw / 2), 8), div_ceil_u32(std::max(1u, rh / 2), 8));
 
-        dispatch(cb, prof, PassPrepareReactivity, ring,
+        dispatch(cb, prof, PassPrepareReactivity, slot,
                  {tex(previous_nearest_depth_), tex(dilated_motion_vectors_), tex(dilated_depth_),
                   tex(default_reactive_), tex(default_reactive_), tex(accumulation_[p]),
                   tex(shading_change_), cur_luma, exposure,
                   tex(dilated_reactive_masks_), tex(new_locks_), tex(accumulation_[q]), cb_fsr},
                  div_ceil_u32(rw, 8), div_ceil_u32(rh, 8));
 
-        dispatch(cb, prof, PassLumaInstability, ring,
+        dispatch(cb, prof, PassLumaInstability, slot,
                  {exposure, tex(dilated_reactive_masks_), tex(dilated_motion_vectors_),
                   tex(frame_info_), tex(luma_history_[p]), tex(farthest_depth_mip1_), cur_luma,
                   tex(luma_history_[q]), tex(farthest_depth_), cb_fsr},
                  div_ceil_u32(rw, 8), div_ceil_u32(rh, 8));
 
-        dispatch(cb, prof, sharpen ? PassAccumulateSharpen : PassAccumulate, ring,
+        dispatch(cb, prof, sharpen ? PassAccumulateSharpen : PassAccumulate, slot,
                  {exposure, tex(dilated_reactive_masks_), tex(dilated_motion_vectors_),
                   tex(internal_upscaled_[p]), tex(lanczos_lut_), tex(farthest_depth_mip1_),
                   cur_luma, tex(farthest_depth_), color,
@@ -555,7 +538,7 @@ public:
                  div_ceil_u32(uw, 8), div_ceil_u32(uh, 8));
 
         if (sharpen) {
-            dispatch(cb, prof, PassRcas, ring,
+            dispatch(cb, prof, PassRcas, slot,
                      {exposure, tex(internal_upscaled_[q]), output_res, cb_fsr, cb_rcas},
                      div_ceil_u32(uw, 16), div_ceil_u32(uh, 16));
         }
@@ -574,8 +557,40 @@ private:
         VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
         VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
         VkPipeline pipelines[ProfCount] = {};
-        VkDescriptorSet sets[kRing] = {};
     };
+    // What one evaluation needs until the GPU has run it: a set for every pass and the constants.
+    struct Slot {
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        std::array<VkDescriptorSet, PassCount> sets{};
+        gfx::Buffer ubo{};
+    };
+
+    bool add_slot() {
+        if (slots_.size() >= kSlotsMost) return false;
+        VkDevice d = dev_->device();
+        const VkDescriptorPoolSize sizes[4] = {
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 128}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32}, {VK_DESCRIPTOR_TYPE_SAMPLER, 32}};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpi.maxSets = static_cast<uint32_t>(PassCount);
+        dpi.poolSizeCount = 4;
+        dpi.pPoolSizes = sizes;
+        Slot s;
+        std::array<VkDescriptorSetLayout, PassCount> layouts{};
+        for (size_t i = 0; i < PassCount; ++i) layouts[i] = passes_[i].set_layout;
+        if (vkCreateDescriptorPool(d, &dpi, nullptr, &s.pool) != VK_SUCCESS) return false;
+        VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dai.descriptorPool = s.pool;
+        dai.descriptorSetCount = static_cast<uint32_t>(PassCount);
+        dai.pSetLayouts = layouts.data();
+        if (vkAllocateDescriptorSets(d, &dai, s.sets.data()) != VK_SUCCESS ||
+            dev_->create_buffer(ubo_frame_stride_, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, gfx::MemoryUse::Upload, &s.ubo, "fsr3_ubo") != VK_SUCCESS) {
+            vkDestroyDescriptorPool(d, s.pool, nullptr);
+            return false;
+        }
+        slots_.push_back(s);
+        free_->push_back(slots_.size() - 1);
+        return true;
+    }
 
     bool ensure_profile_pipelines(ProfileIdx prof) {
         if (profile_ready_[prof]) return true;
@@ -603,10 +618,10 @@ private:
         return true;
     }
 
-    void dispatch(VkCommandBuffer cb, ProfileIdx prof, PassId id, size_t ring,
+    void dispatch(VkCommandBuffer cb, ProfileIdx prof, PassId id, const Slot& slot,
                   std::initializer_list<DescriptorBind> binds, uint32_t gx, uint32_t gy) {
         const Pass& p = passes_[id];
-        VkDescriptorSet set = p.sets[ring];
+        VkDescriptorSet set = slot.sets[id];
         std::array<VkDescriptorImageInfo, 16> img_infos{};
         std::array<VkDescriptorBufferInfo, 16> buf_infos{};
         std::array<VkWriteDescriptorSet, 16> writes{};
@@ -746,7 +761,12 @@ private:
         if (!dev_) return;
         destroy_resources();
         VkDevice d = dev_->device();
-        if (ubo_.buffer) dev_->destroy_buffer(ubo_);
+        for (Slot& sl : slots_) {
+            dev_->destroy_buffer(sl.ubo);
+            vkDestroyDescriptorPool(d, sl.pool, nullptr);
+        }
+        slots_.clear();
+        free_ = std::make_shared<std::deque<size_t>>();
         if (lut_stage_.buffer) dev_->destroy_buffer(lut_stage_);
         for (Pass& p : passes_) {
             for (VkPipeline& pl : p.pipelines) {
@@ -758,10 +778,8 @@ private:
             p = Pass{};
         }
         profile_ready_.fill(false);
-        if (pool_) vkDestroyDescriptorPool(d, pool_, nullptr);
         if (point_sampler_) vkDestroySampler(d, point_sampler_, nullptr);
         if (linear_sampler_) vkDestroySampler(d, linear_sampler_, nullptr);
-        pool_ = VK_NULL_HANDLE;
         point_sampler_ = linear_sampler_ = VK_NULL_HANDLE;
         initialized_ = false;
     }
@@ -777,17 +795,16 @@ private:
 
     VkSampler point_sampler_ = VK_NULL_HANDLE;
     VkSampler linear_sampler_ = VK_NULL_HANDLE;
-    VkDescriptorPool pool_ = VK_NULL_HANDLE;
     std::array<Pass, PassCount> passes_{};
     std::array<bool, ProfCount> profile_ready_{};
 
-    gfx::Buffer ubo_{};
+    std::vector<Slot> slots_;
+    std::shared_ptr<std::deque<size_t>> free_ = std::make_shared<std::deque<size_t>>();     // slots nothing on the GPU uses; the one free longest first
     gfx::Buffer lut_stage_{};
     VkDeviceSize slot_fsr_ = 0;
     VkDeviceSize slot_spd_ = 0;
     VkDeviceSize slot_rcas_ = 0;
     VkDeviceSize ubo_frame_stride_ = 0;
-    size_t ring_idx_ = 0;
 
     VkExtent2D render_capacity_{};
     VkExtent2D upscale_extent_{};

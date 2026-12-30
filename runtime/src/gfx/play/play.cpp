@@ -1737,8 +1737,12 @@ bool load() {
     } else {
         NXLOG_I(kTag, "settings loaded from %s (%zu bindings)", st.path.c_str(), st.settings.bindings.size());
         if (!err.empty()) {     // the next save writes these lines anew: the player's own words stay beside it
-            const std::string bad = st.path + ".bad";
-            const bool kept = CopyFileA(st.path.c_str(), bad.c_str(), FALSE);
+            std::string bad = st.path + ".bad";                 // an earlier one stays
+            bool kept = CopyFileA(st.path.c_str(), bad.c_str(), TRUE);
+            for (int i = 2; !kept && i < 100 && GetLastError() == ERROR_FILE_EXISTS; ++i) {
+                bad = st.path + ".bad" + std::to_string(i);
+                kept = CopyFileA(st.path.c_str(), bad.c_str(), TRUE);
+            }
             NXLOG_W(kTag, "%s: left out, the rest of the file is in use%s%s", err.c_str(), kept ? "; the file as it was is kept as " : "", kept ? bad.c_str() : "");
         }
     }

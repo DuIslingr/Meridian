@@ -443,9 +443,9 @@ void nvnQueuePresentTexture(NVNqueue* queue, NVNwindow* window, int index) {
     // A movie's pictures are handed over here, on the presenting guest thread, so the player's events are signalled from guest code
     // as the console does (media::movie_tick_guest).
     media::movie_tick_guest(abi::current_ctx());
-    frame_history().queued(static_cast<int64_t>(kernel::system_tick()));
+    const uint64_t frame = frame_history().queued(static_cast<int64_t>(kernel::system_tick()));
     be::gpu::present(w, index);
-    frame_history().shown(static_cast<int64_t>(kernel::system_tick()));
+    frame_history().shown(frame, static_cast<int64_t>(kernel::system_tick()));
     const auto t1 = GuestNvnProf::clk::now();
     t_gprof.present_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
     if (t_gprof.last_present != GuestNvnProf::clk::time_point{}) {

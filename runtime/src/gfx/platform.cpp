@@ -959,6 +959,10 @@ bool gamepad_rumble(uint32_t id, uint16_t low, uint16_t high, uint32_t duration_
         std::lock_guard<std::mutex> lk(g_pad_thread.mu);
         OpenPad* p = open_pad(id);
         if (!p || !p->can_rumble) return false;
+        if (!low && !high && p->rumble_waiting && (p->rumble_low || p->rumble_high)) {      // a short pulse the thread has not sent yet is felt all the same
+            p->rumble_ms = std::min<uint32_t>(p->rumble_ms, 40);
+            return true;
+        }
         p->rumble_low = low;
         p->rumble_high = high;
         p->rumble_ms = duration_ms;

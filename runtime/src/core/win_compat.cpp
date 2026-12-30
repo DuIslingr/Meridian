@@ -2701,7 +2701,7 @@ BOOL CopyFileA(const char* from, const char* to, BOOL fail_if_exists) {
     if (S_ISDIR(st.st_mode)) { set_errno_win(ERROR_ACCESS_DENIED); return FALSE; }
     int in = open(from, O_RDONLY | O_CLOEXEC);
     if (in < 0) { set_errno_win(ERROR_ACCESS_DENIED); return FALSE; }
-    int out = open(to, O_WRONLY | O_CREAT | O_CLOEXEC | (fail_if_exists ? O_EXCL : 0), st.st_mode & 07777);
+    int out = open(to, O_WRONLY | O_CREAT | O_CLOEXEC | (fail_if_exists ? O_EXCL : O_TRUNC), st.st_mode & 07777);
     if (out < 0) {
         close(in);
         set_errno_win(errno == EEXIST ? ERROR_FILE_EXISTS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED);

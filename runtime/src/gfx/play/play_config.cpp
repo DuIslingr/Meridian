@@ -1142,6 +1142,21 @@ bool load_settings(const std::string& path, Settings* out, std::string* err) {
     return true;
 }
 
+// A section header without its ']' is read as one (parse_settings): written back as one too, or the section would be in the file twice.
+static std::string close_headers(const std::string& text) {
+    std::string out;
+    for (size_t at = 0; at < text.size();) {
+        const size_t nl = std::min(text.find('\n', at), text.size());
+        std::string line = text.substr(at, nl - at);
+        const std::string bare = trim(strip_inline_comment(line));
+        if (!bare.empty() && bare[0] == '[' && bare.find(']') == kNpos && bare.find('=') == kNpos) line.insert(line.find(bare) + bare.size(), "]");
+        out += line;
+        if (nl < text.size()) out += '\n';
+        at = nl + 1;
+    }
+    return out;
+}
+
 bool save_settings(const std::string& path, const Settings& s, std::string* err) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -1161,6 +1176,7 @@ bool save_settings(const std::string& path, const Settings& s, std::string* err)
         if (in) {
             std::string old((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             if (old.compare(0, 3, "\xEF\xBB\xBF") == 0) old.erase(0, 3);
+            old = close_headers(old);
             std::vector<std::string> whole;
             for (int c = 0; c < kCtxCount; ++c) whole.push_back(std::string("bindings.") + ctx_name(static_cast<Ctx>(c)));
             for (std::string& w : whole)

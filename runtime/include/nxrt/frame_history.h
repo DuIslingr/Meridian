@@ -19,16 +19,18 @@ static_assert(sizeof(FrameInfo) == 40);
 class FrameHistory {
 public:
     static constexpr int kKept = 8;
-    void queued(int64_t tick) {
+    // Its number, for shown(): two threads may present at once.
+    uint64_t queued(int64_t tick) {
         std::lock_guard<std::mutex> lk(mu_);
         ++latest_;
         ring_[latest_ % kKept] = {1, 0, latest_, tick, 0, 0};
+        return latest_;
     }
-    // The newest one is on its way to the screen; the present that follows it does not wait for the glass, so neither does the game.
-    void shown(int64_t tick) {
+    // That one is on its way to the screen; the present that follows it does not wait for the glass, so neither does the game.
+    void shown(uint64_t number, int64_t tick) {
         std::lock_guard<std::mutex> lk(mu_);
-        FrameInfo& f = ring_[latest_ % kKept];
-        if (latest_) f.status = 2, f.shown = f.shown_again = tick;
+        FrameInfo& f = ring_[number % kKept];
+        if (number && f.number == number) f.status = 2, f.shown = f.shown_again = tick;
     }
     // Newest first; without a place to write to, how many there can be.
     int list(FrameInfo* out, int count) {

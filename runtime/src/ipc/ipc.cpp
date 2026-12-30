@@ -577,7 +577,15 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
         req.ctx = c;
         req.msg_type = m.type;
         fill_request_buffers(m, req);
-        if (const Buffer* b = bad_buffer(req)) return refuse_buffer(s->svc, req, *b);
+        req.cmd = rd32(m.raw, kHeaderBytes + 8);
+        if (const Buffer* b = bad_buffer(req)) {
+            std::shared_ptr<Service> to;
+            {
+                std::lock_guard<std::recursive_mutex> lk(mu());
+                if (const auto it = dom->objects.find(target); it != dom->objects.end()) to = it->second;
+            }
+            return refuse_buffer(to ? to : s->svc, req, *b);
+        }
         {
             std::lock_guard<std::recursive_mutex> lk(mu());
             for (size_t i = 0; i < n_obj; ++i) {
@@ -603,7 +611,6 @@ uint32_t send_sync_request(::Ctx* c, uint32_t session_handle, uint64_t msg_addr,
             write_reply(words, cap, Wire::Domain, kCmifInvalidObject, nullptr, dom);
             return 0;
         }
-        req.cmd = rd32(m.raw, kHeaderBytes + 8);
         req.in = m.raw.data() + kHeaderBytes + kHeaderBytes;
         req.in_size = in_raw - kHeaderBytes;
         Response rsp;

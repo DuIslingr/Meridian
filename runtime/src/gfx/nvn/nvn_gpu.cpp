@@ -1528,6 +1528,7 @@ uint64_t queue_submit(std::function<void(Frame&)> record, bool wait, bool gpu_do
 uint64_t run_frame_sync(const std::function<void(Frame&)>& fn) {
     return queue_submit(fn, true, true);
 }
+void submit_here(const std::function<void(Frame&)>& fn) { submit_on_render_thread(fn); }
 uint64_t submit_frame_for_test(const std::function<void(Frame&)>& fn) { return queue_submit(fn, true, false); }
 
 // ---- gpu.h ---------------------------------------------------------------------------------------------------------------

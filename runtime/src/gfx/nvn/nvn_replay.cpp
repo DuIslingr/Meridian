@@ -209,6 +209,7 @@ bool g_prog_writes = false;     // the bound program may write a storage buffer 
 // Storage images that passes only read stay in GENERAL, so no layout change makes a later storage write wait for those reads: the open pass
 // has such reads, or a pass that ended without a barrier had them (then the next write needs one).
 bool g_pass_image_reads = false, g_pending_image_reads = false;
+bool g_storage_drawn = false;                        // a draw of this run has read such a copy: it is made again when the GPU writes storage
 bool g_mirror_stale = false;    // a GPU write made pages of a pool copy stale while a draw was being set up: bind again at the next draw
 
 uint32_t g_pass_draws = 0;      // draws recorded in the open pass (GPU pass profiler)
@@ -541,6 +542,13 @@ void note_gw(uint64_t addr, uint64_t size) {
     w = {addr, addr + size, F->serial};
     g_gw_next = (g_gw_next + 1) % kGpuWriteRing;
 }
+// The submission being recorded writes there.
+bool gw_in_this_submission(uint64_t addr, uint64_t size) {
+    if (g_gw_lost_serial >= F->serial) return true;
+    for (size_t i = 0; i < g_gw_count; ++i)
+        if (g_gw[i].serial == F->serial && addr < g_gw[i].hi && g_gw[i].lo < addr + size) return true;
+    return false;
+}
 // True when no submission still in flight (the one being recorded included) may write [addr, addr + size).
 bool gw_settled(uint64_t addr, uint64_t size) {
     const uint64_t done = poll_completed();
@@ -562,6 +570,7 @@ void plain_write(uint64_t addr, uint64_t size) {
 void gpu_wrote(uint64_t addr, uint64_t size, int use) {
     if (for_physical(addr, size, [use](uint64_t a, uint64_t n) { gpu_wrote(a, n, use); })) return;
     note_gw(addr, size);
+    if (g_storage_drawn) { g_dirty |= kDesc; g_mirror_stale = true; }
     if (use != kWriteStorage && use != kWriteXfb) plain_write(addr, size);
     if (note_gpu_write(addr, size, use)) {
         g_dirty |= kVb | kDesc;
@@ -1791,7 +1800,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         const VkImageLayout cl = (color_general >> i & 1u) ? VK_IMAGE_LAYOUT_GENERAL
             : ((cf >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         tex_transition(t, *F, cl);
-        tex_mark_gpu_written(t, true);
+        tex_mark_gpu_written(t);
         note_rt_cpu_readback(t, P.color[i].level, P.color[i].layer);
         note_drawn_for_cpu(t);
         VkImageView v = tex_attachment_view(t, P.color[i].level, P.color[i].layer, P.color[i].layers, P.color[i].view_format, int_outputs_wanted());
@@ -1822,7 +1831,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         const bool fresh = tex_layout(dt) == VK_IMAGE_LAYOUT_UNDEFINED;
         const VkImageLayout dlayout = depth_pass_layout(depth_ro, depth_general);
         tex_transition(dt, *F, dlayout);
-        if (!depth_ro) tex_mark_gpu_written(dt, true);
+        if (!depth_ro) tex_mark_gpu_written(dt);
         VkImageView v = tex_attachment_view(dt, P.depth.level, P.depth.layer, P.depth.layers, P.depth.view_format);
         if (v) {
             depth.imageView = stencil.imageView = v;
@@ -1915,6 +1924,19 @@ VkRect2D scissor_rect(const int32_t* r) {
     w = std::max(0, std::min<int32_t>(w, static_cast<int32_t>(P.extent.width) - x));
     h = std::max(0, std::min<int32_t>(h, static_cast<int32_t>(P.extent.height) - y));
     return {{x, y}, {static_cast<uint32_t>(w), static_cast<uint32_t>(h)}};
+}
+// A clear of the pass's targets reaches all of t, or (drawn) its draws may: a pass that only fills a part leaves the rest of the memory as it was.
+bool reaches_all(Texture* t, bool drawn) {
+    if (!t || !tex_gpu(t)) return false;
+    const VkExtent3D e = tex_image_extent(t, 0);
+    const VkRect2D r = S.nsc ? scissor_rect(S.sc[0]) : VkRect2D{{0, 0}, P.extent};
+    if (r.offset.x > 0 || r.offset.y > 0 || r.offset.x + static_cast<int64_t>(r.extent.width) < e.width || r.offset.y + static_cast<int64_t>(r.extent.height) < e.height) return false;
+    if (!drawn || !S.nvp) return true;
+    const auto spans = [](float at, float size, uint32_t want) {
+        const float a = std::min(at, at + size) * P.scale, b = std::max(at, at + size) * P.scale;
+        return a <= 0.5f && b >= static_cast<float>(want) - 0.5f;
+    };
+    return spans(S.vp[0][0], S.vp[0][2], e.width) && spans(S.vp[0][1], S.vp[0][3], e.height);
 }
 
 bool is_ultrawide_fullscreen_fill() {
@@ -3849,38 +3871,139 @@ struct PushSet0 {
 // The console binds a storage buffer at any address, cards at multiples of their minStorageBufferOffsetAlignment (4 on AMD under Linux, 16 on NVIDIA).
 // Any other one is bound as an aligned copy; what a dispatch writes there goes back after it (storage_copies_back).
 std::atomic<uint32_t> g_storage_step_test{0};
-struct StorageCopy { VkBuffer copy, own; VkDeviceSize offset, size; };
+struct StorageCopy { VkBuffer copy, own; VkDeviceSize offset, size; bool written; };
 std::vector<StorageCopy> g_storage_copies;           // of the dispatch being recorded
-bool storage_step_ok(VkDeviceSize offset) {
+struct StorageReady { uint64_t addr; VkDeviceSize size; VkBuffer copy; };
+std::vector<StorageReady> g_storage_ready;           // of the draw being recorded (storage_steps_before_draw)
+constexpr VkDeviceSize kStorageStepMost = 32u << 20;
+constexpr VkBufferUsageFlags kStorageStepUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+VkDeviceSize storage_step() {
     static const VkDeviceSize step = std::max<VkDeviceSize>(1, device().properties().limits.minStorageBufferOffsetAlignment);
     const uint32_t test = g_storage_step_test.load(std::memory_order_relaxed);
-    return (offset & ((test ? test : step) - 1)) == 0;
+    return test ? test : step;
 }
-void storage_step_copy(VkDescriptorBufferInfo& bi, bool compute, bool written) {
-    constexpr VkDeviceSize kMost = 32u << 20;
+bool storage_step_ok(VkDeviceSize offset) { return (offset & (storage_step() - 1)) == 0; }
+// addr: what the binding shows in the game's memory, 0 when it is no storage buffer of the game's.
+void storage_step_copy(VkDescriptorBufferInfo& bi, bool compute, bool written, uint64_t addr) {
+    constexpr VkDeviceSize kMost = kStorageStepMost;
     if (bi.buffer == dummy_buffer() || bi.range == VK_WHOLE_SIZE || !bi.range) return;
     const bool can = bi.range <= kMost && (compute || !written);
     log_once(can ? "storage-step" : "storage-step-left", can ? "a storage buffer lies between the offsets this card can bind: an aligned copy is bound"
                                                              : "a storage buffer lies between the offsets this card can bind, and is written by a draw or too large to copy: bound as it is");
+    if (can && !compute) {
+        g_storage_drawn = true;
+        for (const StorageReady& r : g_storage_ready)
+            if (addr && r.addr == addr && r.size >= bi.range) { bi = {r.copy, 0, bi.range}; return; }
+    }
+    if (can && compute)              // the same bytes bound twice are one buffer: a dispatch may write them through both
+        for (StorageCopy& c : g_storage_copies)
+            if (c.own == bi.buffer && bi.offset >= c.offset && bi.offset + bi.range <= c.offset + c.size && storage_step_ok(bi.offset - c.offset)) {
+                c.written |= written;
+                bi = {c.copy, bi.offset - c.offset, bi.range};
+                return;
+            }
     VkCommandBuffer cb = !can ? VK_NULL_HANDLE : compute ? F->cb : F->prologue();
     gfx::Buffer tmp;
-    if (!cb || device().create_buffer(bi.range, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                      gfx::MemoryUse::GpuOnly, &tmp, "nvn aligned ssbo") != VK_SUCCESS) return;
+    if (!cb || device().create_buffer(bi.range, kStorageStepUsage, gfx::MemoryUse::GpuOnly, &tmp, "nvn aligned ssbo") != VK_SUCCESS) return;
     const VkBufferCopy region = {bi.offset, 0, bi.range};
     vkCmdCopyBuffer(cb, bi.buffer, tmp.buffer, 1, &region);
     if (compute) {
         g_sh_copied = true;                         // do_dispatch: the barrier before the dispatch
-        if (written) g_storage_copies.push_back({tmp.buffer, bi.buffer, bi.offset, bi.range});
+        g_storage_copies.push_back({tmp.buffer, bi.buffer, bi.offset, bi.range, written});
     } else {
         memory_barrier(cb);
     }
     bi = {tmp.buffer, 0, bi.range};
     F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
 }
+// Before a draw's pass: the storage buffers that need an aligned copy and that this submission has written. In the prologue, where the others are
+// copied, those writes have not run yet.
+void storage_steps_before_draw(const ProgLayout& pl) {
+    g_storage_ready.clear();
+    if (storage_step() <= 4 || g_xfb_active) return;
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || !d.shader || d.nvn_stage == kCompute) continue;
+        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+        GState::Bind bind;
+        if (b.written || (b.nvn.source != NvnSource::StorageBuffer && b.nvn.source != NvnSource::AddressInUniform) || !storage_bind_of(d, bind)) continue;
+        if (!bind.size || bind.size > kStorageStepMost || storage_step_ok(bind.addr) || !gw_in_this_submission(bind.addr, bind.size)) continue;
+        end_pass();
+        const BufRef br = mirror_capture_on() ? mirror_capture_bind(bind.addr, bind.size, false) : held_or_pool(bind.addr, bind.size, kOutStorageXfb, true);
+        const VkDeviceSize size = std::min<VkDeviceSize>(bind.size, br.avail);
+        gfx::Buffer tmp;
+        if (!br.ok || !size || device().create_buffer(size, kStorageStepUsage, gfx::MemoryUse::GpuOnly, &tmp, "nvn aligned ssbo") != VK_SUCCESS) continue;
+        memory_barrier(F->cb);
+        const VkBufferCopy region = {br.offset, 0, size};
+        vkCmdCopyBuffer(F->cb, br.buffer, tmp.buffer, 1, &region);
+        memory_barrier(F->cb);
+        g_storage_ready.push_back({bind.addr, size, tmp.buffer});
+        F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
+    }
+}
+// A range the dispatch writes and no buffer holds whole (it crosses the pieces of the pool, or places of a virtual one): bound as a joined copy, which
+// goes back to the pieces after the dispatch. Written ranges that overlap share one, or the last to go back would undo the others.
+struct JoinedRange { uint64_t lo, hi; bool cut; gfx::Buffer buf; std::vector<PoolCopyRegion> pieces; };
+std::vector<JoinedRange> g_joined;                   // of the dispatch being recorded
+constexpr uint64_t kJoinedMost = 128ull << 20;
+bool counts_as_written(const DescriptorBinding& b) {  // by a dispatch, see [nvn] compute_ssbo_readonly in build_set
+    static const bool cs_ro = nxrt::config_get_bool("nvn", "compute_ssbo_readonly", true);
+    return b.written || (b.nvn.source != NvnSource::AddressInUniform && !cs_ro);
+}
+const JoinedRange* joined_range(uint64_t addr, uint64_t size) {
+    for (const JoinedRange& j : g_joined) if (addr >= j.lo && addr < j.hi && size <= j.hi - addr) return &j;
+    return nullptr;
+}
+void join_written_ranges(const ProgLayout& pl) {
+    g_joined.clear();
+    for (const BindingDesc& d : pl.bindings) {
+        GState::Bind b;
+        if (d.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || !counts_as_written(d.shader->refl.bindings[d.index]) || !storage_bind_of(d, b) || !b.size) continue;
+        const BufRef br = mirror_capture_on() ? mirror_capture_bind(b.addr, b.size, true) : resolve_buffer(b.addr, b.size);     // a copy can hold it whole
+        JoinedRange n{b.addr & ~uint64_t{255}, b.addr + b.size, !br.ok && br.buffer != dummy_buffer(), {}, {}};
+        for (size_t i = 0; i < g_joined.size();) {
+            if (g_joined[i].lo >= n.hi || n.lo >= g_joined[i].hi) { ++i; continue; }
+            n.lo = std::min(n.lo, g_joined[i].lo), n.hi = std::max(n.hi, g_joined[i].hi), n.cut |= g_joined[i].cut;
+            g_joined.erase(g_joined.begin() + static_cast<std::ptrdiff_t>(i));
+            i = 0;
+        }
+        g_joined.push_back(std::move(n));
+    }
+    std::erase_if(g_joined, [](JoinedRange& j) {
+        if (!j.cut) return true;
+        const uint64_t size = j.hi - j.lo;
+        const bool fits = size <= std::min<uint64_t>(kJoinedMost, device().properties().limits.maxStorageBufferRange);
+        log_once(fits ? "joined-range" : "joined-range-left", fits ? "a dispatch writes a range that crosses the pieces of its pool: a joined copy is bound"
+                                                                   : "a dispatch writes a range that crosses the pieces of its pool and is too large to copy: it ends with the first piece");
+        if (!fits) return true;
+        compute_out_guard(j.lo, size, kOutDispatch);  // results that are held go back first
+        j.pieces = plan_pool_copy(j.lo, size, resolve_buffer(j.lo, size), false, [](uint64_t a, uint64_t n) { return resolve_buffer(a, n); });
+        if (j.pieces.empty() || device().create_buffer(size, kStorageStepUsage, gfx::MemoryUse::GpuOnly, &j.buf, "nvn joined ssbo") != VK_SUCCESS) return true;
+        F->defer([b = j.buf]() mutable { device().destroy_buffer(b); });
+        return false;
+    });
+    if (g_joined.empty()) return;
+    memory_barrier(F->cb);
+    for (const JoinedRange& j : g_joined) {
+        for (const PoolCopyRegion& p : j.pieces) vkCmdCopyBuffer(F->cb, p.buffer, j.buf.buffer, 1, &p.region);
+        g_pool_ranges.emplace_back(j.lo, j.hi - j.lo);
+    }
+    g_sh_copied = true;                              // do_dispatch: the barrier before the dispatch
+}
+void joined_ranges_back() {                          // after storage_copies_back, which writes into them
+    if (g_joined.empty()) return;
+    memory_barrier(F->cb);
+    for (const JoinedRange& j : g_joined)
+        for (const PoolCopyRegion& p : j.pieces) {
+            const VkBufferCopy back = {p.region.dstOffset, p.region.srcOffset, p.region.size};
+            vkCmdCopyBuffer(F->cb, j.buf.buffer, p.buffer, 1, &back);
+        }
+    g_joined.clear();
+}
 void storage_copies_back() {
-    if (g_storage_copies.empty()) return;
+    if (std::none_of(g_storage_copies.begin(), g_storage_copies.end(), [](const StorageCopy& c) { return c.written; })) return g_storage_copies.clear();
     memory_barrier(F->cb);
     for (const StorageCopy& c : g_storage_copies) {
+        if (!c.written) continue;
         const VkBufferCopy region = {0, c.offset, c.size};
         vkCmdCopyBuffer(F->cb, c.copy, c.own, 1, &region);
     }
@@ -3951,6 +4074,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
         if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) only_textures = false;
         if (d.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
             VkDescriptorBufferInfo bi = {dummy_buffer(), 0, 65536};
+            uint64_t step_addr = 0;
             switch (b.nvn.source) {
                 case NvnSource::SupportBuffer:
                     bi = g_draw_support ? VkDescriptorBufferInfo{g_draw_support.buffer, g_draw_support.offset, sizeof(SupportBuffer)}
@@ -4045,12 +4169,19 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 case NvnSource::StorageBuffer:
                 case NvnSource::AddressInUniform: {
                     if (GState::Bind bind; storage_bind_of(d, bind)) {       // else the dummy buffer
+                        step_addr = bind.addr;
                         // [nvn] compute_ssbo_readonly off: a dispatch counts as writing every buffer it was given (of a range as long as the pool
                         // only what it does write). What counts as written goes back to the pool whole, over what the CPU wrote there meanwhile.
                         static const bool cs_ro = nxrt::config_get_bool("nvn", "compute_ssbo_readonly", true);
                         const bool may_be_read_only = d.nvn_stage != kCompute || b.nvn.source == NvnSource::AddressInUniform || cs_ro;
                         if (d.nvn_stage == kCompute && !(may_be_read_only && !b.written)) g_dispatch_wrote += bind.size;
                         if (d.nvn_stage == kCompute && b.written && b.nvn.source == NvnSource::StorageBuffer) g_ssbo_stored.emplace_back(bind.addr, bind.size);
+                        if (const JoinedRange* j = d.nvn_stage == kCompute ? joined_range(bind.addr, bind.size) : nullptr) {
+                            bi = {j->buf.buffer, bind.addr - j->lo, bind.size};
+                            if (counts_as_written(b)) gpu_wrote(bind.addr, bind.size, kWriteStorage);
+                            step_addr = 0;
+                            break;
+                        }
                         BufRef br;
                         if (mirror_capture_on()) {   // [nvn] mirror_capture: reads and writes go through the pool's copy
                             static const bool ro_cap = nxrt::config_get_bool("nvn", "gfx_ssbo_readonly", true);
@@ -4153,7 +4284,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     note_unsupported("shader buffer binding of an unknown NVN source");
                     break;
             }
-            if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !storage_step_ok(bi.offset)) storage_step_copy(bi, d.nvn_stage == kCompute, b.written);
+            if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !storage_step_ok(bi.offset)) storage_step_copy(bi, d.nvn_stage == kCompute, b.written, step_addr);
             if (use_push0) {
                 const uint32_t pi = out_push0->count++;
                 out_push0->binfo[pi] = bi;
@@ -6138,6 +6269,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         g_depth_general = samples_depth && stencil_writes && !g_depth_fb;
         rs_mark(kRsPrepAttach);
         prepare_textures(*pl);
+        storage_steps_before_draw(*pl);
         // A colour attachment that this draw also writes through a storage image (image load/store to a render
         // target) cannot stay in the colour-attachment layout: the descriptor is GENERAL, so the attachment has to be
         // too. storage_bound is what prepare_textures just moved to GENERAL.
@@ -6239,9 +6371,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     // A target that is also one of the draw's storage images is written and read in GENERAL: later passes see no layout change either.
     if (g_prog_writes || g_xfb_active || g_color_general) g_pass_unsafe = true;
     if (pl->has_image_reads) g_pass_image_reads = true;
-    if (!g_pass_draws)
+    if (!g_pass_draws) {
         for (uint32_t i = 0; i < S.ncolor; ++i)
-            if (S.color_tex[i] && !(S.color.blend_enable_mask >> i & 1u)) tex_note_fresh(S.color_tex[i].get());
+            if (S.color_tex[i] && !(S.color.blend_enable_mask >> i & 1u)) {
+                tex_note_fresh(S.color_tex[i].get());
+                if (reaches_all(S.color_tex[i].get(), true)) tex_note_covered(S.color_tex[i].get());
+            }
+        if (S.depth_tex && !P.depth_ro && S.ds.depth_test && S.ds.depth_write && reaches_all(S.depth_tex.get(), true)) tex_note_covered(S.depth_tex.get());
+    }
     vs_writes_note(*pl);
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
@@ -8038,6 +8175,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     g_sh_barrier = g_sh_copied = false;
     g_storage_copies.clear();
     g_ssbo_stored.clear();
+    join_written_ranges(*pl);
     // NVN2 compute c[0]: the work-group counts at 0x4 (x, y, z; the linearised group index of ee541a5d reads x and y there), the push
     // constant words from 0x10 (control +0xa9), then the resource table, whose descriptor words stay 0 but for a shader that picks its buffer
     // at run time (c0_storage_table): buffers are bound at their exact address.
@@ -8064,6 +8202,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     }
     if (!bind_sets(*pl, VK_PIPELINE_BIND_POINT_COMPUTE)) {
         g_shadow_uses.clear();
+        g_joined.clear();
         g_shadowing = false;
         memory_barrier(F->cb);     // copies into shadows that did get recorded
         g_cs_c0 = UploadAlloc();
@@ -8089,6 +8228,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     }
     draw_ring_note_dispatch(*cs, x, y, z, indirect != 0);
     storage_copies_back();
+    joined_ranges_back();
     shadows_after_dispatch();
     for (const auto& [addr, size] : g_ssbo_stored) shader_stored(addr, size);     // textures over that memory show it
     memory_barrier(F->cb);
@@ -8735,6 +8875,7 @@ void do_clear_color(const P_ClearColor& p) {
     g_color_clear = -1;
     if (!begun) return;
     if (p.mask == 0xf) tex_note_fresh(S.color_tex[p.target].get());
+    if (p.mask == 0xf && reaches_all(S.color_tex[p.target].get(), false)) tex_note_covered(S.color_tex[p.target].get());
     if (P.left_out >> p.target & 1u) {           // the mask does not hold for clears: it goes to the image itself
         const Target tg = make_target(S.color_tex[p.target].get(), S.color_view[p.target], S.color_has_view[p.target]);
         const VkRect2D rect = full_rect().rect;
@@ -8747,7 +8888,7 @@ void do_clear_color(const P_ClearColor& p) {
     if (!P.color_fmt[p.target]) return;
     // A pass has as many layers as its smallest target, but the clear covers all layers of this one (a volume next to a depth target of one layer).
     // And a masked clear is a draw, which reaches one layer only. Both go layer by layer, outside the pass.
-    if (const Target tg = P.color[p.target]; tg.layers > P.layers || (p.mask != 0xf && tg.layers > 1)) {
+    if (const Target tg = P.color[p.target]; tg.layers > P.layers || ((p.mask != 0xf || msaa_clears_drawn(P.samples)) && tg.layers > 1)) {
         const VkRect2D rect = full_rect().rect;
         const Ref<Texture> keep = Ref<Texture>::share(tg.tex);
         end_pass();
@@ -8795,6 +8936,7 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
     const bool open = ensure_pass();
     g_depth_clear = nullptr;
     if (!open) return;
+    if (p.depth_mask && !P.depth_ro && reaches_all(S.depth_tex.get(), false)) tex_note_covered(S.depth_tex.get());
     if (dc.taken) {
         counters().clears.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -8804,7 +8946,7 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
     if (stencil_mask && P.has_stencil) ca.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
     if (!ca.aspectMask) return;
     // As for colour: a clear covers all layers of the depth target, also when the pass has fewer, and one that is a draw reaches one layer only.
-    if (const Target tg = P.depth; !P.depth_ro && (tg.layers > P.layers || (tg.layers > 1 && stencil_mask && stencil_mask != 0xff && P.has_stencil))) {
+    if (const Target tg = P.depth; !P.depth_ro && (tg.layers > P.layers || (tg.layers > 1 && ((stencil_mask && stencil_mask != 0xff && P.has_stencil) || msaa_clears_drawn(P.samples))))) {
         const DepthPart part = {(ca.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, p.depth, P.has_stencil ? stencil_mask : 0u, static_cast<uint32_t>(p.stencil)};
         const VkRect2D rect = full_rect().rect;
         const Ref<Texture> keep = Ref<Texture>::share(tg.tex);
@@ -8821,7 +8963,7 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
         // vkCmdClearAttachments has no stencil write mask: a masked stencil clear is a draw with that write mask (depth goes along)
         if (!g_mask_ready) { g_mask_ok = g_mask.init(device()); g_mask_ready = true; }
         const VkClearRect cr = full_rect();
-        if (g_mask_ok && g_mask.record_depth_stencil(F->cb, P.color_fmt, P.ncolor, P.depth_fmt, true, P.samples, p.depth_mask != 0, p.depth, stencil_mask,
+        if (g_mask_ok && g_mask.record_depth_stencil(F->cb, P.color_fmt, P.ncolor, P.depth_fmt, P.has_stencil, P.samples, p.depth_mask != 0, p.depth, stencil_mask,
                                                     static_cast<uint32_t>(p.stencil), cr.rect)) {
             static bool noted = false;
             if (!noted && stencil_mask && stencil_mask != 0xff) { noted = true; NXLOG_I("nvn.replay", "replay: ClearDepthStencil with a partial stencil mask (first): mask %x, drawn with that stencil write mask", p.stencil_mask); }
@@ -10714,14 +10856,13 @@ QueueState& queue_entry(uint64_t id) {
 
 void use_queue(uint64_t id) {       // outside a pass, at the start of a submission
     if (!id || id == g_queue_cur) return;
+    const bool known = g_queues.count(id) != 0;
     QueueState& in = queue_entry(id);
-    if (g_queue_cur) {
-        QueueState& out = queue_entry(g_queue_cur);     // (references into an unordered_map stay)
-        if (in.slot < 0 || out.slot < 0) g_occ_total = in.occ_total = false;
-        count_sum_swap(*F, g_occ_total ? out.slot : -1, in.occ_total ? in.slot : -1);
-        out.swap_in();              // the globals go to `out`, which holds a fresh state
-        in.swap_in();
-    }
+    QueueState* const out = g_queue_cur ? &queue_entry(g_queue_cur) : nullptr;     // (references into an unordered_map stay)
+    if (in.slot < 0 || (out && out->slot < 0)) g_occ_total = in.occ_total = false;
+    if (out || in.occ_total) count_sum_swap(*F, out && g_occ_total ? out->slot : -1, in.occ_total ? in.slot : -1);
+    if (out) out->swap_in();        // the globals go to `out`, which holds a fresh state; without one (its queue is gone) they are fresh
+    if (out || known) in.swap_in();
     g_queue_cur = id;
     raw_binds_reset();
     ++g_ubo_bind_gen;

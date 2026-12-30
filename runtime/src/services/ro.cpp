@@ -119,6 +119,7 @@ bool unpack_nro(const uint8_t* file, uint64_t size, uint64_t image_size, std::ve
     if (!(rd<uint32_t>(at + 0x1C) & 1) || rd<uint32_t>(at + 0x3C) != 0x80 || rd<uint32_t>(at + 0x80) != 0x3041524Eu /* NRA0 */ ||
         rd<uint32_t>(at + 0x98) != 0x20 || rd<uint32_t>(at + 0x9C) != 0xE0 || length < mem::kPage || pages(length) != size)
         return false;
+    if (image_size / 256 > size) return false;           // LZ4 makes at most 255 bytes of one: a damaged header, no reason to take that memory
     out.resize(static_cast<size_t>(image_size));
     std::memcpy(out.data(), file, mem::kPage);
     return unpack::lz4_frame(file + mem::kPage, length - mem::kPage, out.data() + mem::kPage, out.size() - mem::kPage);
