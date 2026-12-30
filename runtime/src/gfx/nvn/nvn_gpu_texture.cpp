@@ -78,6 +78,7 @@ struct TexGpu {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;   // tracked layout (the same for every level and layer)
     bool failed = false;                                // no image: the texture is not usable on the GPU (logged once)
     bool transcoded = false;                            // ASTC stored as BC7
+    bool any_view = false, any_view_wanted = false, any_view_failed = false;     // viewed in other formats of the same size (tex_view_ready): the image is made for all of them
     bool mutable_fmt = false;                           // sRGB and UNORM views of the image are allowed
     bool cube = false;                                  // created with CUBE_COMPATIBLE
     bool depth = false;                                 // depth and/or stencil aspect
@@ -301,7 +302,25 @@ ViewFormats view_formats_of(VkFormat f) {
     return v;
 }
 
-bool format_view_ok(const TexGpu& g, VkFormat fmt) { return fmt == g.format || (g.mutable_fmt && view_formats_of(g.format).has(fmt)); }
+// The size of a texel of an uncompressed colour format, 0 for any other. All formats of one size may view the same mutable image, bit for bit
+// ("compatible formats" of the Vulkan specification; the core formats are numbered in groups).
+uint32_t color_texel_bits(VkFormat f) {
+    const int v = static_cast<int>(f);
+    const auto in = [v](VkFormat a, VkFormat b) { return v >= static_cast<int>(a) && v <= static_cast<int>(b); };
+    if (in(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SRGB)) return 8;
+    if (in(VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_A1R5G5B5_UNORM_PACK16) || in(VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SRGB) || in(VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SFLOAT)) return 16;
+    if (in(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_SINT_PACK32) || in(VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SFLOAT) ||
+        in(VK_FORMAT_R32_UINT, VK_FORMAT_R32_SFLOAT) || f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
+        return 32;
+    if (in(VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT) || in(VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SFLOAT)) return 64;
+    if (in(VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SFLOAT)) return 128;
+    return 0;
+}
+
+bool format_view_ok(const TexGpu& g, VkFormat fmt) {
+    if (fmt == g.format || (g.mutable_fmt && view_formats_of(g.format).has(fmt))) return true;
+    return g.any_view && color_texel_bits(fmt) && color_texel_bits(fmt) == color_texel_bits(g.format);
+}
 
 // A promoted image answers the 8-bit RGBA formats the game asks for (its sRGB and UNORM views) with its own format: the values are linear floats.
 VkFormat promoted_view_format(const TexGpu& g, VkFormat f) {
@@ -379,7 +398,7 @@ VkExtent3D level_extent(const VkExtent3D& base, uint32_t level) {
     return {shr(base.width), shr(base.height), shr(base.depth)};
 }
 
-gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, VkImageCreateFlags flags) {
+gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, VkImageCreateFlags flags, bool any_view = false) {
     gfx::ImageDesc d;
     d.type = s.type;
     d.format = fmt;
@@ -396,7 +415,7 @@ gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, 
     // [nvn] image_format_list (default on): a mutable image without the list loses its colour compression on AMD (before RDNA 3) and Intel. Not for
     // depth-stencil images: the format of their stencil view may not stand in a list with the image's own.
     static const bool list = nxrt::config_get_bool("nvn", "image_format_list", true);
-    if (list && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && fmt != VK_FORMAT_D24_UNORM_S8_UINT && fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) {
+    if (list && !any_view && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && fmt != VK_FORMAT_D24_UNORM_S8_UINT && fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) {
         const ViewFormats v = view_formats_of(fmt);
         std::copy(v.f, v.f + v.n, d.view_formats);
         d.view_format_count = v.n;
@@ -404,8 +423,8 @@ gfx::ImageDesc make_desc(const Shape& s, VkFormat fmt, VkImageUsageFlags usage, 
     return d;
 }
 
-VkImageCreateFlags base_flags(const Shape& s, VkFormat fmt) {
-    VkImageCreateFlags f = 0;
+VkImageCreateFlags base_flags(const Shape& s, VkFormat fmt, bool any_view = false) {
+    VkImageCreateFlags f = any_view ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0;
     if (s.cube) f |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (s.type == VK_IMAGE_TYPE_3D) f |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;   // 2D views of the slices
     if (srgb_partner(fmt) != VK_FORMAT_UNDEFINED || bit_alias_class(fmt)) f |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -1987,11 +2006,21 @@ bool tex_scale_fixed(Texture* t) {
 static void swap_image(Texture* t, TexGpu* g, Frame& f, const Shape& s, const gfx::Image& ni, VkFormat nf) {
     VkFormatProperties fp = {};
     vkGetPhysicalDeviceFormatProperties(device().physical(), g->format, &fp);
-    const bool can_blit = g->layout != VK_IMAGE_LAYOUT_UNDEFINED && s.samples <= 1 && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+    const bool same = g->layout != VK_IMAGE_LAYOUT_UNDEFINED && nf == g->format && s.base.width == g->base.width && s.base.height == g->base.height &&
+                      (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && (g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    const bool can_blit = !same && g->layout != VK_IMAGE_LAYOUT_UNDEFINED && s.samples <= 1 && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                           can_blit_to(nf) &&
                           (g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && (g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     VkImageLayout nl = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (can_blit) {
+    if (same) {                    // bit for bit, any format
+        move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        image_barrier(f.cb, ni.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, g->aspect, 0, s.levels, 0, s.layers);
+        std::vector<VkImageCopy> regions;
+        for (uint32_t l = 0; l < s.levels; ++l) regions.push_back({{g->aspect, l, 0, s.layers}, {}, {g->aspect, l, 0, s.layers}, {}, level_extent(s.base, l)});
+        vkCmdCopyImage(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ni.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
+        memory_barrier(f.cb);
+        nl = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    } else if (can_blit) {
         move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         image_barrier(f.cb, ni.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, g->aspect, 0, s.levels, 0, s.layers);
         std::vector<VkImageBlit> regions;
@@ -2051,7 +2080,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why, bool block_fut
     }
     gfx::Image ni;
     std::string err;
-    if (device().create_image(make_desc(s, g->format, g->usage, base_flags(s, g->format)), &ni, &err) != VK_SUCCESS) {
+    if (device().create_image(make_desc(s, g->format, g->usage, base_flags(s, g->format, g->any_view), g->any_view), &ni, &err) != VK_SUCCESS) {
         NXLOG_W(kTag, "texture %u: cannot remake it at %ux%u (%s): it keeps scale %.3f", t->id, s.base.width, s.base.height, err.c_str(), g->scale);
         if (block_future && to == 1.0f) g->scale_blocked = true;
         return false;
@@ -2067,6 +2096,43 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why, bool block_fut
     g->scale = to;
     if (block_future && to == 1.0f) g->scale_blocked = true;
     return true;
+}
+
+// Can the texture be viewed in `fmt`? False, once: its image has to be made again for that first (tex_make_viewable, outside a pass). A format that no
+// image of the texture can show counts as ready: the view then fails, or takes the image's own format.
+bool tex_view_ready(Texture* t, VkFormat fmt) {
+    TexGpu* g = tex_or_null(t);
+    if (!g || g->any_view_wanted) return !g;
+    if (fmt == VK_FORMAT_UNDEFINED || g->any_view || g->any_view_failed || g->sparse || g->depth || promoted_view_format(*g, fmt) != fmt || format_view_ok(*g, fmt)) return true;
+    if (g->promoted || g->transcoded || !color_texel_bits(fmt) || color_texel_bits(fmt) != color_texel_bits(g->format)) return true;
+    g->any_view_wanted = true;
+    return false;
+}
+
+bool tex_lists_view(Texture* t, VkFormat fmt) {
+    TexGpu* g = tex_or_null(t);
+    return g && (promoted_view_format(*g, fmt) != fmt || fmt == g->format || (g->mutable_fmt && view_formats_of(g->format).has(fmt)));
+}
+
+void tex_make_viewable(Texture* t, Frame& f) {
+    TexGpu* g = tex_or_null(t);
+    if (!g || !g->any_view_wanted || g->any_view) return;
+    g->any_view_wanted = false;
+    Shape s = shape_of(*t);
+    s.base = g->base;
+    gfx::Image ni;
+    std::string err;
+    if (device().create_image(make_desc(s, g->format, g->usage, base_flags(s, g->format, true), true), &ni, &err) != VK_SUCCESS) {
+        g->any_view_failed = true;                // not tried again
+        NXLOG_W(kTag, "texture %u: no image that other formats can view (%s)", t->id, err.c_str());
+        return;
+    }
+    static int logged = 0;
+    if (logged++ < 40)
+        NXLOG_I(kTag, "texture %u: %s %ux%u is viewed in another format of the same size: its image is made again for that", t->id, g->fmt ? g->fmt->name : "?", s.base.width, s.base.height);
+    swap_image(t, g, f, s, ni, g->format);
+    g->any_view = true;
+    g->mutable_fmt = true;
 }
 
 bool tex_promote_float(Texture* t, Frame& f, const char* why) {
@@ -2487,6 +2553,7 @@ void texture_storage_written(Texture* t, bool whole) {
 }
 
 void tex_ensure_current(Texture* t, Frame& f) {
+    tex_make_viewable(t, f);
     NXFT_MIN("tex.ensure", 30000);
     tex_confirm_early(t);
     TexGpu* g = tex_or_null(t);

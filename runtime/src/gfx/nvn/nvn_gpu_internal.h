@@ -336,6 +336,9 @@ void test_no_rgb9e5_targets(bool on);
 // Records an upload when the texture's memory was not yet uploaded or the CPU wrote it since (and the GPU did not render it).
 // Must be called with no render pass open on `f.cb`. Leaves the image in SHADER_READ_ONLY_OPTIMAL after an upload.
 void tex_ensure_current(Texture* t, Frame& f);
+bool tex_view_ready(Texture* t, VkFormat fmt);          // false: views in that format need tex_make_viewable first (tex_ensure_current does it too)
+bool tex_lists_view(Texture* t, VkFormat fmt);          // the image's own format, its sRGB / UNORM partner or a raw 32-bit one
+void tex_make_viewable(Texture* t, Frame& f);           // outside a rendering pass
 // Instead of tex_ensure_current, before a command that writes every texel of level 0: true when that is all there is, so nothing has to be loaded.
 bool tex_overwritten(Texture* t);
 // Memory that recorded commands write as plain memory (not storage buffers of draws). `running`: the newest submission that writes there and is not

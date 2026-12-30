@@ -1411,3 +1411,72 @@ NXTEST(many_sample_counts_in_one_submission) {
     CHECK_EQ(bad, 0);
     s.check_valid();
 }
+
+// A texture written, drawn to and sampled through a view of another format with texels of the same size: the bits go through as they are, and what it
+// held before stays.
+NXTEST(views_in_another_format_of_the_same_size) {
+    NEED_SYNTH();
+    constexpr uint32_t kBits = 0x3f812345u, kOld = 0x3e0a5a11u;
+    struct { const char* name; NVNformat format; } cases[] = {{"RGBA8", NVN_FORMAT_RGBA8}, {"RGBA8_SRGB", NVN_FORMAT_RGBA8_SRGB}, {"RGB10A2", NVN_FORMAT_RGB10A2},
+                                                              {"R11G11B10F", NVN_FORMAT_R11G11B10F}, {"RG16", NVN_FORMAT_RG16}, {"RG16F", NVN_FORMAT_RG16F}};
+    Scene store;
+    REQUIRE(store.init("screen.vert", "image_store_uint.frag"));
+    auto& api = store.app.api;
+    auto flat = store.app.make_program({synth("screen.vert"), synth("flat_color.frag")}), tex = store.app.make_program({synth("screen.vert"), synth("texture.frag")});
+    REQUIRE(flat && tex);
+    const int smp = store.app.make_nearest_sampler();
+    const auto stages = NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT;
+    float bits_f = 0;
+    std::memcpy(&bits_f, &kBits, 4);
+    for (const auto& k : cases) {
+        for (const int how : {0, 1, 2}) {       // image store, render target, sampled
+            auto t = store.app.make_texture_2d(k.format, kW, kH, NVN_TEXTURE_FLAGS_IMAGE), other = store.app.make_texture_2d(how == 2 ? NVN_FORMAT_RGBA32F : NVN_FORMAT_RGBA8, kW, kH);
+            const App::Buf init = store.app.make_buffer(kW * kH * 4);
+            for (int i = 0; i < kW * kH; ++i) std::memcpy(init.ptr + i * 4, how == 2 ? &kBits : &kOld, 4);
+            NVNtextureView v;
+            api.nvnTextureViewSetDefaults(&v);
+            api.nvnTextureViewSetFormat(&v, how == 0 ? NVN_FORMAT_R32UI : NVN_FORMAT_R32F);
+            store.begin();
+            NVNcommandBuffer* c = store.c;
+            const NVNcopyRegion all{0, 0, 0, kW, kH, 1};
+            api.nvnCommandBufferCopyBufferToTexture(c, init.address, t->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+            api.nvnCommandBufferBarrier(c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+            if (how == 0) {
+                set_target(store.app, c, other->obj.get(), nullptr, kW, kH);
+                const uint32_t w[4] = {kBits, kBits, kBits, kBits};
+                const App::Buf u = store.app.make_buffer(256);
+                std::memcpy(u.ptr, w, sizeof w);
+                api.nvnCommandBufferBindUniformBuffer(c, NVN_SHADER_STAGE_FRAGMENT, 0, u.address, 256);
+                const int id = store.app.next_tex_id++;
+                api.nvnTexturePoolRegisterImage(store.app.tex_pool.get(), id, t->obj.get(), &v);
+                api.nvnCommandBufferBindImage(c, NVN_SHADER_STAGE_FRAGMENT, 0, api.nvnDeviceGetImageHandle(store.app.device.get(), id));
+            } else if (how == 1) {
+                NVNtexture* targets[] = {t->obj.get()};
+                const NVNtextureView* views[] = {&v};
+                set_target(store.app, c, t->obj.get(), nullptr, kW, kH);
+                api.nvnCommandBufferSetRenderTargets(c, 1, targets, views, nullptr, nullptr);
+                api.nvnCommandBufferBindProgram(c, flat.get(), stages);
+                store.color(bits_f, 0, 0, 1);
+            } else {
+                set_target(store.app, c, other->obj.get(), nullptr, kW, kH);
+                api.nvnCommandBufferBindProgram(c, tex.get(), stages);
+                const int id = store.app.next_tex_id++;
+                api.nvnTexturePoolRegisterTexture(store.app.tex_pool.get(), id, t->obj.get(), &v);
+                api.nvnCommandBufferBindTexture(c, NVN_SHADER_STAGE_FRAGMENT, 0, store.app.texture_handle(id, smp));
+            }
+            api.nvnCommandBufferSetScissor(c, 0, 0, kW / 2, kH);
+            api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            const std::vector<uint8_t> px = store.read(how == 2 ? other->obj.get() : t->obj.get(), how == 2 ? 16 : 4);
+            int bad = 0;
+            for (int y = 0; y < kH; ++y)
+                for (int x = 0; x < (how == 2 ? kW / 2 : kW); ++x) {
+                    uint32_t got = 0;
+                    std::memcpy(&got, &px[static_cast<size_t>(y * kW + x) * (how == 2 ? 16 : 4)], 4);
+                    const uint32_t want = x < kW / 2 ? kBits : kOld;
+                    if (got != want && !bad++) std::printf("    %s, way %d, texel %d,%d: %08x, want %08x\n", k.name, how, x, y, got, want);
+                }
+            CHECK_EQ(bad, 0);
+        }
+    }
+    store.check_valid();
+}

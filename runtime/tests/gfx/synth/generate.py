@@ -15,6 +15,7 @@ RESOURCES = {
     'store.vert': 'sb[c0+0x44]=s1b0',
     'base.vert': 'sb[c0+0x44]=s1b0',
     'image_store.frag': 'cb3=s0b22 imgTexture2D[c2:72]=s3b0',
+    'image_store_uint.frag': 'cb3=s0b22 imgTexture2D[c2:72]=s3b0',
 }
 
 

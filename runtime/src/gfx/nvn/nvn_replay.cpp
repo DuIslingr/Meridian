@@ -1346,6 +1346,10 @@ float attach_targets(bool fix) {
     for (uint32_t i = 0; i < n; ++i) {
         if (!tex_gpu_attachment(ts[i])) continue;
         if (fix && !tex_is_attachment(ts[i])) tex_make_renderable(ts[i], *F);
+        if (fix)
+            for (uint32_t k = 0; k < S.ncolor && k < 8; ++k)
+                if (S.color_tex[k].get() == ts[i] && S.color_has_view[k] && S.color_view[k].has_format)
+                    if (const FormatInfo* fi = format_info(S.color_view[k].format); fi && !tex_view_ready(ts[i], fi->vk)) tex_make_viewable(ts[i], *F);
         if (console_size && tex_scale(ts[i]) != 1.0f) tex_rescale(ts[i], *F, 1.0f, "[nvn] console_size_targets");   // for good
         if (fix) {
             const float want = tex_scale_wanted(ts[i]);
@@ -2678,6 +2682,18 @@ void vol3d_prepare(const ProgLayout& pl) {
     }
 }
 
+VkFormat image_format_vk(uint32_t f);
+
+// The format an image binding is written or read through: the shader's integer format takes the bits as they are, whatever the texture's own is. Between
+// two other formats that differ, the texture's (or its view's) decides, as on the console.
+VkFormat storage_view_format(const DescriptorBinding& b, const TexResolved& r) {
+    const VkFormat shader = image_format_vk(b.image.format);
+    const FormatInfo* fi = r.has_view && r.view.has_format ? format_info(r.view.format) : nullptr;
+    const VkFormat view = fi ? fi->vk : VK_FORMAT_UNDEFINED;
+    if (shader == VK_FORMAT_UNDEFINED) return view;
+    return vk_format_is_integer(shader) || (view == VK_FORMAT_UNDEFINED && tex_lists_view(r.tex, shader)) ? shader : view;
+}
+
 // Makes the textures a draw samples current (uploaded, in their sampled layout) and the storage images it binds writable (GENERAL).
 // Ends the pass when it has to touch images. The depth attachment itself is left to the pass.
 void prepare_textures(const ProgLayout& pl) {
@@ -2701,6 +2717,7 @@ void prepare_textures(const ProgLayout& pl) {
             const TexResolved& r = resolve_image_ref(d, tmp);
             if (!r.tex || !tex_gpu(r.tex) || !tex_has_storage(r.tex)) continue;
             g_storage_bound.push_back(r.tex);
+            const bool viewable = tex_view_ready(r.tex, storage_view_format(d.shader->refl.bindings[d.index], r));
             // [gfx] render_scale: an image a fragment shader only reads (imageLoad at its own pixel, XC2 NS2's decals reading the G-buffer
             // normals) keeps its scale: the translator scales imageLoad coordinates like texelFetch (TexelFetchScale), and support_for_draw
             // hands it the scale. Fragment shaders whose 2D storage-image atomics were patched to raw ivec2(gl_FragCoord.xy)
@@ -2727,7 +2744,7 @@ void prepare_textures(const ProgLayout& pl) {
                     }
                 }
             }
-            if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != VK_IMAGE_LAYOUT_GENERAL || (tex_scale(r.tex) != 1.0f && !keep) || want_match_rescale)
+            if (!viewable || r.tex->cpu_dirty.load() || tex_layout(r.tex) != VK_IMAGE_LAYOUT_GENERAL || (tex_scale(r.tex) != 1.0f && !keep) || want_match_rescale)
                 need_storage.push_back(r.tex);
             if (!keep) g_storage_unscale.push_back(r.tex);
             if (!keep && d.nvn_stage != kCompute) written_gfx = true;
@@ -2796,7 +2813,9 @@ void prepare_textures(const ProgLayout& pl) {
         // owned by the pass; a compute dispatch runs outside every pass, so the graphics attachments do not own what it samples
         if (depth_owned || fb_owned) continue;
         tex_confirm_early(r.tex);          // uploaded in advance: does it still hold what the game's memory holds?
-        if (r.tex->cpu_dirty.load() || tex_layout(r.tex) != tex_sampled_layout(r.tex)) {
+        const FormatInfo* vf = r.has_view && r.view.has_format ? format_info(r.view.format) : nullptr;
+        const bool viewable = !vf || tex_view_ready(r.tex, vf->vk);       // asked first: it notes what is missing
+        if (!viewable || r.tex->cpu_dirty.load() || tex_layout(r.tex) != tex_sampled_layout(r.tex)) {
             need.push_back(r.tex);
             if (r.tex->cpu_dirty.load() && ft::on()) ft::mark(b.nvn.source == NvnSource::SamplerBinding ? "tx.dirty_bind" : "tx.dirty_uniform", r.tex->id);
         }
@@ -3885,7 +3904,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             if (r.tex && tex_gpu(r.tex) && tex_has_storage(r.tex)) {
                 ViewRequest q = make_request(b, r);
                 q.swizzle = {};
-                if (shader_fmt != VK_FORMAT_UNDEFINED) q.format = shader_fmt;
+                q.format = storage_view_format(b, r);
                 q.format = tex_storage_format(r.tex, q.format);
                 ii.imageView = tex_sampled_view(r.tex, q);
                 if (!ii.imageView) { q.format = VK_FORMAT_UNDEFINED; q.component = 0; ii.imageView = tex_sampled_view(r.tex, q); }
@@ -8114,6 +8133,7 @@ SubRes sub_of(const TextureViewInfo& v, bool has_view) {
 bool clear_texture_part(Texture* t, uint32_t level, uint32_t first, uint32_t count, VkRect2D rect, uint32_t mask, uint32_t kind, const uint32_t value[4],
                         VkFormat view_format, bool keep_format) {
     if (!tex_is_attachment(t) && !tex_make_renderable(t, *F)) return false;
+    if (!tex_view_ready(t, view_format)) tex_make_viewable(t, *F);
     const bool depth = tex_is_depth(t);
     std::vector<VkImageView> views(count);
     for (uint32_t i = 0; i < count; ++i)

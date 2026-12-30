@@ -2229,6 +2229,11 @@ VkDescriptorImageInfo pool_image(const TexturePool::Entry& e, VkImageViewType ty
     q.swizzle = {vk_swizzle(sw[0]), vk_swizzle(sw[1]), vk_swizzle(sw[2]), vk_swizzle(sw[3])};
     q.depth_aspect = dsmode == NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH;
     q.component = 1;                            // the arrays are float images
+    if (!tex_view_ready(t, q.format)) {
+        pool_note_layout(t, VK_IMAGE_LAYOUT_UNDEFINED);                    // pool_textures_to_prepare looks at it
+        *not_ready = true;
+        return ii;
+    }
     if (VkImageView v = tex_sampled_view(t, q)) {
         ii.imageView = v;
         ii.imageLayout = tex_sampled_layout(t);
@@ -2644,7 +2649,7 @@ void pool_textures_to_prepare(TexturePool* tp, std::vector<Texture*>& out) {
     const size_t first = out.size();
     auto look = [&](Texture* t) {
         if ((t->destroyed.load(std::memory_order_relaxed) && !t->gpu && !texture_registry_find_alias(t)) || !tex_gpu(t)) return;
-        if (t->cpu_dirty.load(std::memory_order_relaxed) || tex_layout(t) != tex_sampled_layout(t)) out.push_back(t);
+        if (t->cpu_dirty.load(std::memory_order_relaxed) || tex_layout(t) != tex_sampled_layout(t) || !tex_view_ready(t, VK_FORMAT_UNDEFINED)) out.push_back(t);
     };
     if (r.all) {
         for (auto& [t, e] : r.reg) look(t);
