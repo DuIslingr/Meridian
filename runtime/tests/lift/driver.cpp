@@ -19,6 +19,7 @@
 #else
 #include "nxrt/win_compat.h"
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #include <atomic>
@@ -265,7 +266,12 @@ int spawn() {
         if (a == "--spawn-expect-exit" || a == "--log-contains") { i++; continue; }
         cmd += " \"" + a + "\"";
     }
-    cmd += " --child";
+#ifdef _WIN32
+    g_opt.log += "." + std::to_string(GetCurrentProcessId());
+#else
+    g_opt.log += "." + std::to_string(getpid());             // two runs may go at the same time in one folder; the last --log counts
+#endif
+    cmd += " --log \"" + g_opt.log + "\" --child";
     std::remove(g_opt.log.c_str());
 #ifdef _WIN32
     STARTUPINFOA si{};
@@ -292,6 +298,7 @@ int spawn() {
     }
     for (const std::string& s : g_opt.log_contains)
         if (text.find(s) == std::string::npos) { std::fprintf(stderr, "child log does not contain \"%s\"\n", s.c_str()); ok = false; }
+    if (ok) std::remove(g_opt.log.c_str());
     std::printf("%s (child exit code %d)\n", ok ? "SPAWN-PASS" : "SPAWN-FAIL", static_cast<int>(code));
     return ok ? 0 : 1;
 }

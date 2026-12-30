@@ -236,6 +236,21 @@ struct Game {
     static int32_t i(const uint8_t* p) { int32_t v; std::memcpy(&v, p, 4); return v; }
     void link(uint8_t* r, uint32_t at, uint8_t* to) { std::memcpy(r + at, &to, 8); }
 };
+// A settings file, and so a graphics_config folder, of this test alone; the file of before is named again afterwards.
+struct OwnSettings {
+    std::string before = nxrt::config_file_path();
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / nxtest::own_name("nxrt_monolith_settings");
+    OwnSettings() {
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        nxrt::config_load_file((dir / "nxrt.ini").string().c_str());
+    }
+    ~OwnSettings() {
+        nxrt::config_load_file(before.c_str());
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
 void use(const gc::Layout& l) {     // what install() does, without hooks
     gc::g_layout = &l;
     delete gc::g_s;
@@ -244,7 +259,7 @@ void use(const gc::Layout& l) {     // what install() does, without hooks
 }  // namespace
 
 NXTEST(graphics_page_with_a_manager) {
-    std::filesystem::remove_all(std::filesystem::path(nxrt::config_file_path()).parent_path() / "graphics_config");
+    const OwnSettings own;
     static constexpr gc::Layout l = {.section = "gctest", .rows = kRows, .places = kWithManager, .count = 3, .groups = kGroups, .group_count = 1, .note = "# t\n",
                                      .manager = 0x70, .view = 0x80, .views = 0x1a0, .read = 1, .read_has_manager = false, .new_view = 1, .new_view_reg = 19,
                                      .new_view_offset = 0x30, .prepare = 1, .after_scene = 1, .after_scene_view = 0};
@@ -283,7 +298,7 @@ NXTEST(graphics_page_with_a_manager) {
 }
 
 NXTEST(graphics_page_of_the_older_engine) {
-    std::filesystem::remove_all(std::filesystem::path(nxrt::config_file_path()).parent_path() / "graphics_config");
+    const OwnSettings own;
     static constexpr gc::Layout l = {.section = "gctest", .rows = kRows, .places = kWithout, .count = 3, .groups = kGroups, .group_count = 1, .note = "# t\n",
                                      .manager = 0, .view = 0, .views = 0x128, .read = 1, .read_has_manager = false, .new_view = 0, .new_view_reg = 0,
                                      .new_view_offset = 0, .prepare = 0, .after_scene = 1, .after_scene_view = 0x30};

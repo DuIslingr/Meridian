@@ -36,7 +36,7 @@ struct TempTree {
     std::filesystem::path root;
     TempTree() {
         static int seq = 0;
-        root = std::filesystem::temp_directory_path() / ("nxrt_monolith_" + std::to_string(++seq));
+        root = std::filesystem::temp_directory_path() / (nxtest::own_name("nxrt_monolith") + "_" + std::to_string(++seq));
         std::error_code ec;
         std::filesystem::remove_all(root, ec);
         std::filesystem::create_directories(root, ec);
