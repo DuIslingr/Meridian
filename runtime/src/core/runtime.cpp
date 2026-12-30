@@ -88,6 +88,7 @@ bool init(const InitOptions& opt) {
     // included) - measured 2026-11-18, so the line stays.
     NXLOG_I("config", "file: '%s'", config_file_path().c_str());
     heap_setup();
+    kernel::sched_fine_timer();
     {
         const std::string lang = config_get_str("system", "language", "<none>");
         const char* env = std::getenv("NXRT_SYSTEM_LANGUAGE");

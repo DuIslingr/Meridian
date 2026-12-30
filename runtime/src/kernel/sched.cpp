@@ -342,7 +342,7 @@ int sched_host_priority(int hos_prio) {
     return THREAD_PRIORITY_LOWEST;
 }
 
-void sched_set_process_priority(bool interactive) {
+void sched_fine_timer() {
     // Request 1 ms Windows scheduler timer resolution (matching NS1 xc2-recomp's timer_1ms = 1) for tighter frame pacing and waits.
     static std::once_flag timer_once;
     std::call_once(timer_once, [] {
@@ -363,6 +363,9 @@ void sched_set_process_priority(bool interactive) {
         if (!fn || !fn(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &p, sizeof p)) NXLOG_I("sched", "this Windows has no switch for power throttling");
     });
 #endif
+}
+
+void sched_set_process_priority(bool interactive) {
     std::string v = config_get_str("sched", "priority_class", "auto");
     for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     DWORD cls = 0;

@@ -197,6 +197,8 @@ int sched_current_core();
 // background CPU load a woken thread waits a full scheduler quantum for its processor (debug 180, S10 measurements: 100 to 200 ms
 // stalls and half the frame rate with every core busy); a class above the background keeps the hand-overs immediate.
 void sched_set_process_priority(bool interactive);
+// Windows: sleeps and waits in steps of 1 ms instead of 15.6 ms, for the whole program. init() asks for it: the sound, input and frame clocks count on it.
+void sched_fine_timer();
 void sched_apply(KThread& t);            // (re)applies affinity + priority of t to its host thread
 std::string sync_wait_report();          // the guest threads blocked in WaitForAddress / process-wide keys / mutex hand-overs, with the word each waits on (watchdog dump; never blocks)
 unsigned late_starts_for_test();          // threads whose maker did not wait for their first system call any longer (svc_start_thread)
