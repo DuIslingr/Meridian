@@ -369,18 +369,17 @@ static inline void v_fred32(V128 *d, const V128 *pn, int is_min, int num) {
 
 enum { I_ADD, I_SUB, I_MUL, I_CMEQ, I_CMGT, I_CMHI, I_CMGE, I_CMHS, I_CMTST, I_SQADD, I_UQADD, I_SQSUB, I_UQSUB, I_MLA };
 
-/* saturation of an exact result to a signed / unsigned element of size sz (FPSR.QC is not modelled; the lifter
- * reads FPSR as 0) */
-static inline uint64_t v_sat_s(__int128 v, int sz) {
+/* Saturation of an exact result to a signed / unsigned element of size sz. *q gets a bit when it did not fit (v_qc). */
+static inline uint64_t v_satq_s(__int128 v, int sz, uint64_t *q) {
     __int128 hi = sz == 3 ? (__int128)INT64_MAX : (((__int128)1 << ((8 << sz) - 1)) - 1), lo = -hi - 1;
-    if (v > hi) v = hi;
-    if (v < lo) v = lo;
+    if (v > hi) v = hi, *q |= 1;
+    if (v < lo) v = lo, *q |= 1;
     return (uint64_t)v & (sz == 3 ? ~0ull : ((1ull << (8 << sz)) - 1));
 }
-static inline uint64_t v_sat_u(__int128 v, int sz) {
+static inline uint64_t v_satq_u(__int128 v, int sz, uint64_t *q) {
     __int128 hi = sz == 3 ? (__int128)UINT64_MAX : (((__int128)1 << (8 << sz)) - 1);
-    if (v > hi) v = hi;
-    if (v < 0) v = 0;
+    if (v > hi) v = hi, *q |= 1;
+    if (v < 0) v = 0, *q |= 1;
     return (uint64_t)v;
 }
 
@@ -400,10 +399,6 @@ NX_SLOW void v_i3v_ref(V128 *d, const V128 *pn, const V128 *pm, int op, int sz, 
         case I_CMHI: z = x > y ? ones : 0; break;
         case I_CMHS: z = x >= y ? ones : 0; break;
         case I_CMTST: z = (x & y) ? ones : 0; break;
-        case I_SQADD: z = v_sat_s((__int128)vsext(x, sz) + vsext(y, sz), sz); break;
-        case I_UQADD: z = v_sat_u((__int128)x + y, sz); break;
-        case I_SQSUB: z = v_sat_s((__int128)vsext(x, sz) - vsext(y, sz), sz); break;
-        case I_UQSUB: z = v_sat_u((__int128)x - y, sz); break;
         case I_MLA: z = vget(&acc, sz, i) + x * y; break;            /* d += n * m, modulo the size */
         }
         vset(&r, sz, i, z);
@@ -484,26 +479,6 @@ NX_HOT void v_i3v(V128 *d, const V128 *pn, const V128 *pm, int op, int sz, int n
 #endif
             break;
         }
-        case I_SQADD:
-            if (sz == 0) r = _mm_adds_epi8(a, b);
-            else if (sz == 1) r = _mm_adds_epi16(a, b);
-            else ok = 0;
-            break;
-        case I_UQADD:
-            if (sz == 0) r = _mm_adds_epu8(a, b);
-            else if (sz == 1) r = _mm_adds_epu16(a, b);
-            else ok = 0;
-            break;
-        case I_SQSUB:
-            if (sz == 0) r = _mm_subs_epi8(a, b);
-            else if (sz == 1) r = _mm_subs_epi16(a, b);
-            else ok = 0;
-            break;
-        case I_UQSUB:
-            if (sz == 0) r = _mm_subs_epu8(a, b);
-            else if (sz == 1) r = _mm_subs_epu16(a, b);
-            else ok = 0;
-            break;
         default: ok = 0; break;
         }
         if (ok) {
@@ -514,6 +489,40 @@ NX_HOT void v_i3v(V128 *d, const V128 *pn, const V128 *pm, int op, int sz, int n
     }
 #endif
     v_i3v_ref(d, pn, pm, op, sz, n);
+}
+
+/* SQADD, UQADD, SQSUB, UQSUB with FPSR.QC: an element was saturated when the plain sum or difference is another one. */
+NX_SLOW void v_i3q_ref(Ctx *c, int d, int rn, int rm, int op, int sz, int n) {
+    V128 a = c->v[rn], b = c->v[rm], r;
+    uint64_t q = 0;
+    r.d[0] = 0; r.d[1] = 0;
+    for (int i = 0; i < n; i++) {
+        const uint64_t x = vget(&a, sz, i), y = vget(&b, sz, i);
+        vset(&r, sz, i, op == I_SQADD ? v_satq_s((__int128)vsext(x, sz) + vsext(y, sz), sz, &q) : op == I_UQADD ? v_satq_u((__int128)x + y, sz, &q)
+                      : op == I_SQSUB ? v_satq_s((__int128)vsext(x, sz) - vsext(y, sz), sz, &q) : v_satq_u((__int128)x - y, sz, &q));
+    }
+    c->v[d] = r;
+    v_qc(c, q);
+}
+NX_HOT void v_i3q(Ctx *c, int d, int rn, int rm, int op, int sz, int n) {
+#ifdef NX_X86_SIMD
+    const int bytes = n << sz;
+    if (sz < 2 && (bytes == 16 || bytes == 8)) {
+        const __m128i a = _mm_loadu_si128((const __m128i *)&c->v[rn]), b = _mm_loadu_si128((const __m128i *)&c->v[rm]);
+        __m128i r, w = op == I_SQADD || op == I_UQADD ? (sz ? _mm_add_epi16(a, b) : _mm_add_epi8(a, b)) : (sz ? _mm_sub_epi16(a, b) : _mm_sub_epi8(a, b));
+        switch (op) {
+        case I_SQADD: r = sz ? _mm_adds_epi16(a, b) : _mm_adds_epi8(a, b); break;
+        case I_UQADD: r = sz ? _mm_adds_epu16(a, b) : _mm_adds_epu8(a, b); break;
+        case I_SQSUB: r = sz ? _mm_subs_epi16(a, b) : _mm_subs_epi8(a, b); break;
+        default: r = sz ? _mm_subs_epu16(a, b) : _mm_subs_epu8(a, b); break;
+        }
+        v_qc(c, ~(unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(r, w)) & (bytes == 8 ? 0xffu : 0xffffu));
+        if (bytes == 8) r = _mm_move_epi64(r);
+        _mm_storeu_si128((__m128i *)&c->v[d], r);
+        return;
+    }
+#endif
+    v_i3q_ref(c, d, rn, rm, op, sz, n);
 }
 
 /* ADDV: the sum of the n elements (size sz) of n, modulo the size, alone in d (the rest zeroed). */
@@ -560,8 +569,9 @@ static inline void v_mul_elem(V128 *d, const V128 *pn, const V128 *pm, int sz, i
  * unsigned), SQSHRUN / SQRSHRUN (signed -> unsigned). Elements of size dsz + 1 of n are shifted right by `shift`
  * (with rounding: + 1 << (shift - 1) first), saturated to size dsz, and written to the lower half of d (upper half
  * zeroed) or, for the "2" forms (upper = 1), to the upper half (lower half kept). */
-static inline void v_qshrn(V128 *d, const V128 *pn, int shift, int dsz, int round, int src_signed, int dst_signed, int upper) {
-    V128 a = *pn, r = *d;
+static inline void v_qshrn_c(Ctx *c, int d, int rn, int shift, int dsz, int round, int src_signed, int dst_signed, int upper) {
+    V128 a = c->v[rn], r = c->v[d];
+    uint64_t q = 0;
     int n = 8 >> dsz, ssz = dsz + 1;
     uint64_t out[16];
     for (int i = 0; i < n; i++) {
@@ -569,22 +579,24 @@ static inline void v_qshrn(V128 *d, const V128 *pn, int shift, int dsz, int roun
         __int128 v = src_signed ? (__int128)vsext(x, ssz) : (__int128)x;
         if (round) v += (__int128)1 << (shift - 1);
         v >>= shift;
-        out[i] = dst_signed ? v_sat_s(v, dsz) : v_sat_u(v, dsz);
+        out[i] = dst_signed ? v_satq_s(v, dsz, &q) : v_satq_u(v, dsz, &q);
     }
     if (!upper) { r.d[0] = 0; r.d[1] = 0; }
     for (int i = 0; i < n; i++) vset(&r, dsz, (upper ? n : 0) + i, out[i]);
-    *d = r;
+    c->v[d] = r;
+    v_qc(c, q);
 }
 /* the scalar forms of the same (SQRSHRN h, s, #n ...): element 0 only, the rest of d zeroed. */
-static inline void v_qshrn_s(V128 *d, const V128 *pn, int shift, int dsz, int round, int src_signed, int dst_signed) {
-    uint64_t x = vget(pn, dsz + 1, 0);
+static inline void v_qshrn_sc(Ctx *c, int d, int rn, int shift, int dsz, int round, int src_signed, int dst_signed) {
+    uint64_t x = vget(&c->v[rn], dsz + 1, 0), q = 0;
     __int128 v = src_signed ? (__int128)vsext(x, dsz + 1) : (__int128)x;
     if (round) v += (__int128)1 << (shift - 1);
     v >>= shift;
     V128 r;
     r.d[0] = 0; r.d[1] = 0;
-    vset(&r, dsz, 0, dst_signed ? v_sat_s(v, dsz) : v_sat_u(v, dsz));
-    *d = r;
+    vset(&r, dsz, 0, dst_signed ? v_satq_s(v, dsz, &q) : v_satq_u(v, dsz, &q));
+    c->v[d] = r;
+    v_qc(c, q);
 }
 
 enum { I1_NOT, I1_NEG, I1_ABS, I1_CMEQ0, I1_REV64, I1_CNT };

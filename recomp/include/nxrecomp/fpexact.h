@@ -77,6 +77,46 @@ static inline unsigned fp_rounding(void) {
 #endif
 }
 
+/* The slow paths below stay out of line and are told apart from ordinary calls: they read and write no memory of the guest, so the code around them
+ * may keep guest registers in host registers across every arithmetic instruction. */
+#if defined(__GNUC__) || defined(__clang__)
+#define FP_COLD static __attribute__((noinline, cold, const, unused))
+#define FP_NUM(r) __builtin_expect((r) == (r), 1)
+#else
+#define FP_COLD static inline
+#define FP_NUM(r) ((r) == (r))
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FP_APART static __attribute__((noinline, cold, unused))
+#else
+#define FP_APART static inline
+#endif
+
+/* FPCR.DN: every NaN an operation gives is the default one. MXCSR has no such mode, so the thread keeps it here (nx_set_fpcr, and the runtime
+ * where a guest thread or fiber starts or goes on). Only functions that stay out of line touch it: a fiber can go on in another thread, and code
+ * around a call may remember where the first thread's variables are. Asked for only once a NaN is there. */
+#ifdef __cplusplus
+inline thread_local uint32_t nx_fp_dn = 0;
+#else
+__attribute__((weak)) _Thread_local uint32_t nx_fp_dn = 0;
+#endif
+FP_APART void fp_dn_put(uint64_t fpcr) { nx_fp_dn = (uint32_t)(fpcr >> 25 & 1); }
+FP_COLD uint16_t fp_nan_out16(uint16_t nan) { return nx_fp_dn ? (uint16_t)0x7e00u : nan; }
+FP_COLD uint32_t fp_nan_out32(uint32_t nan) { return nx_fp_dn ? 0x7fc00000u : nan; }
+FP_COLD uint64_t fp_nan_out64(uint64_t nan) { return nx_fp_dn ? 0x7ff8000000000000ull : nan; }
+
+/* FPSR marks an operation done on bit patterns leaves (1 invalid, 2 division by zero, 4 overflow, 8 underflow, 16 inexact), put where the host's
+ * own arithmetic leaves them (nx_get_fpsr). */
+FP_APART void fp_raise(unsigned marks) {
+#ifdef NX_X86_VEC
+    unsigned f = (marks & 1u) | (marks & 0x1eu) << 1, now = _mm_getcsr();
+    if (~now & f) _mm_setcsr(now | f);
+#else
+    (void)marks;
+#endif
+}
+
 /* Generic implementations on (sign, biased exponent, fraction left-aligned to 52 bits). */
 static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
@@ -86,12 +126,20 @@ static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
     int64_t emax = (1 << ebits) - 1;
     uint64_t signbit = sign << (ebits + fbits);
     if (exp == emax) {
-        if (frac) return bits | (1ull << (fbits - 1));          /* NaN: quieten */
+        if (frac) {                                             /* NaN: quieten */
+            if (!(frac >> (fbits - 1))) fp_raise(1);
+            bits |= 1ull << (fbits - 1);
+            return dbl ? fp_nan_out64(bits) : fp_nan_out32((uint32_t)bits);
+        }
         return signbit;                                         /* infinity -> zero */
     }
     if (exp == 0 && frac && fp_flushes()) frac = 0;
-    if (exp == 0 && frac == 0) return signbit | ((uint64_t)emax << fbits);       /* zero -> infinity */
-    if (exp == 0 && frac < (1ull << (fbits - 2))) return signbit | ((uint64_t)emax << fbits);  /* overflow */
+    if (exp == 0 && frac == 0) { fp_raise(2); return signbit | ((uint64_t)emax << fbits); }   /* zero -> infinity */
+    if (exp == 0 && frac < (1ull << (fbits - 2))) {             /* overflow: infinity, or the largest number when rounding towards 0 */
+        const unsigned rc = fp_rounding();
+        fp_raise(4 | 16);
+        return (signbit | ((uint64_t)emax << fbits)) - (rc && rc != (sign ? 1u : 2u));
+    }
     uint64_t f52 = frac << (52 - fbits);
     if (exp == 0) {
         if ((f52 >> 51) == 0) { exp = -1; f52 = (f52 << 2) & ((1ull << 52) - 1); }
@@ -99,7 +147,7 @@ static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
     }
     uint32_t scaled = 0x100 | (uint32_t)(f52 >> 44);
     int64_t rexp = (dbl ? 2045 : 253) - exp;
-    if (rexp <= 0 && fp_flushes()) return signbit;              /* a subnormal result */
+    if (rexp <= 0 && fp_flushes()) { fp_raise(8); return signbit; }   /* a subnormal result */
     uint64_t rf = (uint64_t)(recip_estimate(scaled) & 0xff) << 44;
     if (rexp == 0) rf = (1ull << 51) | (rf >> 1);
     else if (rexp == -1) { rf = (1ull << 50) | (rf >> 2); rexp = 0; }
@@ -112,10 +160,14 @@ static inline uint64_t fp_rsqrte_bits(uint64_t bits, int dbl) {
     uint64_t frac = bits & ((1ull << fbits) - 1);
     int64_t emax = (1 << ebits) - 1;
     uint64_t default_nan = ((uint64_t)emax << fbits) | (1ull << (fbits - 1));
-    if (exp == emax && frac) return bits | (1ull << (fbits - 1));                 /* NaN: quieten */
+    if (exp == emax && frac) {                                                    /* NaN: quieten */
+        if (!(frac >> (fbits - 1))) fp_raise(1);
+        bits |= 1ull << (fbits - 1);
+        return dbl ? fp_nan_out64(bits) : fp_nan_out32((uint32_t)bits);
+    }
     if (exp == 0 && frac && fp_flushes()) frac = 0;
-    if (exp == 0 && frac == 0) return (sign << (ebits + fbits)) | ((uint64_t)emax << fbits);  /* zero -> infinity */
-    if (sign) return default_nan;                                                 /* negative -> NaN */
+    if (exp == 0 && frac == 0) { fp_raise(2); return (sign << (ebits + fbits)) | ((uint64_t)emax << fbits); }   /* zero -> infinity */
+    if (sign) { fp_raise(1); return default_nan; }                                /* negative -> NaN */
     if (exp == emax) return 0;                                                    /* +infinity -> +0 */
     uint64_t f52 = frac << (52 - fbits);
     if (exp == 0) {
@@ -133,41 +185,50 @@ static inline double recpe_d(double x) { uint64_t b; memcpy(&b, &x, 8); b = fp_r
 static inline float rsqrte_f(float x) { uint32_t b; memcpy(&b, &x, 4); b = (uint32_t)fp_rsqrte_bits(b, 0); memcpy(&x, &b, 4); return x; }
 static inline double rsqrte_d(double x) { uint64_t b; memcpy(&b, &x, 8); b = fp_rsqrte_bits(b, 1); memcpy(&x, &b, 8); return x; }
 
-/* FCVT between half precision (IEEE binary16, FPCR.AHP = 0) and single / double: FPConvert of the Arm manual with
- * the rounding FPCR asks for and FPCR.DN = 0. A NaN keeps its sign and the top bits of its payload and becomes quiet
- * (FPConvertNaN). Done on the bit patterns, so there is one rounding and no dependence on the host's conversions. */
-static inline uint16_t fp_to_half_bits(uint64_t bits, int dbl) {
+/* FCVT between half precision and single / double: FPConvert of the Arm manual with the rounding FPCR asks for. A NaN keeps its sign and the
+ * top bits of its payload and becomes quiet (FPConvertNaN). ahp: FPCR.AHP, the "alternative" half precision without infinities and NaNs, whose
+ * exponent 31 is one more power of two. Done on the bit patterns, so there is one rounding and no dependence on the host's conversions. */
+static inline uint16_t fp_to_half_bits(uint64_t bits, int dbl, int ahp) {
     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
     uint16_t sign = (uint16_t)(((bits >> (ebits + fbits)) & 1) << 15);
     int64_t exp = (int64_t)((bits >> fbits) & ((1u << ebits) - 1));
     uint64_t frac = bits & ((1ull << fbits) - 1);
     int64_t emax = (1 << ebits) - 1, bias = emax >> 1;
     if (exp == emax) {
-        if (frac) return (uint16_t)(sign | 0x7e00 | ((frac >> (fbits - 10)) & 0x1ff));   /* NaN: quiet, payload bits below the quiet bit */
+        if (ahp || (frac && !(frac >> (fbits - 1)))) fp_raise(1);
+        if (ahp) return (uint16_t)(frac ? sign : sign | 0x7fff);
+        if (frac) return fp_nan_out16((uint16_t)(sign | 0x7e00 | ((frac >> (fbits - 10)) & 0x1ff)));   /* payload bits below the quiet bit */
         return (uint16_t)(sign | 0x7c00);                                                 /* infinity */
     }
-    if (exp == 0 && frac == 0) return sign;
+    if (exp == 0 && (frac == 0 || fp_flushes())) return sign;
     uint64_t m;                                    /* value = m * 2^(e - fbits), bit fbits of m set */
     int64_t e;
     if (exp) { m = frac | (1ull << fbits); e = exp - bias; }
     else { m = frac; e = 1 - bias; while (!(m >> fbits)) { m <<= 1; e--; } }
     const unsigned rc = fp_rounding();
     const int away = rc == (sign ? 1u : 2u);                                              /* what is cut off makes the number larger */
-    const uint16_t most = (uint16_t)(sign | (rc && !away ? 0x7bff : 0x7c00));             /* overflow: infinity, or the largest number when rounding towards 0 */
-    if (e > 15) return most;
+    const uint16_t most = (uint16_t)(sign | (ahp ? 0x7fff : rc && !away ? 0x7bff : 0x7c00));   /* overflow: infinity, or the largest number when rounding towards 0 */
+    const unsigned over = ahp ? 1 : 4 | 16;
+    if (e > 15 + ahp) { fp_raise(over); return most; }
     int64_t sh = fbits - 10 + (e < -14 ? -14 - e : 0);                                    /* below 2^-14 the result is subnormal */
-    if (sh > fbits + 1) return (uint16_t)(sign | away);                                   /* less than half the smallest subnormal */
+    if (sh > fbits + 1) { fp_raise(8 | 16); return (uint16_t)(sign | away); }             /* less than half the smallest subnormal */
     uint64_t q = m >> sh, rem = m & ((1ull << sh) - 1), half = 1ull << (sh - 1);
     if (rc ? away && rem : rem > half || (rem == half && (q & 1))) q++;
     uint32_t r = e < -14 ? (uint32_t)q : (uint32_t)(((uint64_t)(e + 15) << 10) + (q - 0x400));   /* a carry out of the fraction moves into the exponent */
-    return r >= 0x7c00 ? most : (uint16_t)(sign | r);
+    if (r >= (ahp ? 0x8000u : 0x7c00u)) { fp_raise(over); return most; }
+    if (rem) fp_raise(e < -14 ? 8 | 16 : 16);
+    return (uint16_t)(sign | r);
 }
-static inline uint64_t fp_from_half_bits(uint16_t h, int dbl) {
+static inline uint64_t fp_from_half_bits(uint16_t h, int dbl, int ahp) {
     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
     uint64_t sign = (uint64_t)(h >> 15) << (ebits + fbits), frac = h & 0x3ff, emax = (1u << ebits) - 1;
     int64_t exp = (h >> 10) & 31, bias = (int64_t)(emax >> 1), e;
-    if (exp == 31) {
-        if (frac) return sign | (emax << fbits) | (1ull << (fbits - 1)) | ((frac & 0x1ff) << (fbits - 10));
+    if (exp == 31 && !ahp) {
+        if (frac) {
+            const uint64_t nan = sign | (emax << fbits) | (1ull << (fbits - 1)) | ((frac & 0x1ff) << (fbits - 10));
+            if (!(frac & 0x200)) fp_raise(1);
+            return dbl ? fp_nan_out64(nan) : fp_nan_out32((uint32_t)nan);
+        }
         return sign | (emax << fbits);
     }
     if (exp == 0) {
@@ -183,36 +244,46 @@ static inline uint16_t f32_to_half(float x) {
     if (__builtin_expect(x == x, 1))
         return (uint16_t)_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_CUR_DIRECTION));
 #endif
-    uint32_t b; memcpy(&b, &x, 4); return fp_to_half_bits(b, 0);
+    uint32_t b; memcpy(&b, &x, 4); return fp_to_half_bits(b, 0, 0);
 }
-static inline uint16_t f64_to_half(double x) { uint64_t b; memcpy(&b, &x, 8); return fp_to_half_bits(b, 1); }
+static inline uint16_t f64_to_half(double x) { uint64_t b; memcpy(&b, &x, 8); return fp_to_half_bits(b, 1, 0); }
 static inline float half_to_f32(uint16_t h) {
 #ifdef NX_X86_F16C
     if (__builtin_expect((h & 0x7fffu) <= 0x7c00u, 1))
         return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
 #endif
-    uint32_t b = (uint32_t)fp_from_half_bits(h, 0); float x; memcpy(&x, &b, 4); return x;
+    uint32_t b = (uint32_t)fp_from_half_bits(h, 0, 0); float x; memcpy(&x, &b, 4); return x;
 }
 static inline double half_to_f64(uint16_t h) {
 #ifdef NX_X86_F16C
     if (__builtin_expect((h & 0x7fffu) <= 0x7c00u, 1))
         return (double)_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
 #endif
-    uint64_t b = fp_from_half_bits(h, 1); double x; memcpy(&x, &b, 8); return x;
+    uint64_t b = fp_from_half_bits(h, 1, 0); double x; memcpy(&x, &b, 8); return x;
 }
 
-/* FMAX / FMIN / FMAXNM / FMINNM (FPMax, FPMin, FPMaxNum, FPMinNum of the Arm manual, FPCR.DN = 0), on bit patterns.
+/* FMAX / FMIN / FMAXNM / FMINNM (FPMax, FPMin, FPMaxNum, FPMinNum of the Arm manual), on bit patterns.
  * A signalling NaN operand wins (first operand first) and is returned quiet; then a quiet NaN (first operand first),
  * except that the NM forms return the other operand when exactly one operand is a quiet NaN and none is signalling.
  * +0 is greater than -0. The C library's fmax / fmin do neither. MAXSS / MINSS return the second operand unless the first is greater /
  * smaller, and a zero for a subnormal one under FPCR.FZ. */
+FP_COLD uint32_t fp_maxmin_nan32(uint32_t a, uint32_t b, int num) {
+    int na = (a & 0x7fffffffu) > 0x7f800000u, nb = (b & 0x7fffffffu) > 0x7f800000u;
+    int sa = na && !(a & 0x00400000u), sb = nb && !(b & 0x00400000u);
+    if (num && !sa && !sb && na != nb) return na ? b : a;
+    if (sa | sb) fp_raise(1);
+    return fp_nan_out32((sa ? a : sb ? b : na ? a : b) | 0x00400000u);
+}
+FP_COLD uint64_t fp_maxmin_nan64(uint64_t a, uint64_t b, int num) {
+    int na = (a & 0x7fffffffffffffffull) > 0x7ff0000000000000ull, nb = (b & 0x7fffffffffffffffull) > 0x7ff0000000000000ull;
+    int sa = na && !(a & 0x0008000000000000ull), sb = nb && !(b & 0x0008000000000000ull);
+    if (num && !sa && !sb && na != nb) return na ? b : a;
+    if (sa | sb) fp_raise(1);
+    return fp_nan_out64((sa ? a : sb ? b : na ? a : b) | 0x0008000000000000ull);
+}
 static inline uint32_t fp_maxmin32_bits(uint32_t a, uint32_t b, int is_min, int num) {
     int na = (a & 0x7fffffffu) > 0x7f800000u, nb = (b & 0x7fffffffu) > 0x7f800000u;
-    if (na | nb) {
-        int sa = na && !(a & 0x00400000u), sb = nb && !(b & 0x00400000u);
-        if (num && !sa && !sb && na != nb) return na ? b : a;
-        return (sa ? a : sb ? b : na ? a : b) | 0x00400000u;
-    }
+    if (na | nb) return fp_maxmin_nan32(a, b, num);
     if (((a | b) & 0x7fffffffu) == 0) return is_min ? (a | b) : (a & b);
     float fa, fb;
     memcpy(&fa, &a, 4); memcpy(&fb, &b, 4);
@@ -225,11 +296,7 @@ static inline uint32_t fp_maxmin32_bits(uint32_t a, uint32_t b, int is_min, int 
 }
 static inline uint64_t fp_maxmin64_bits(uint64_t a, uint64_t b, int is_min, int num) {
     int na = (a & 0x7fffffffffffffffull) > 0x7ff0000000000000ull, nb = (b & 0x7fffffffffffffffull) > 0x7ff0000000000000ull;
-    if (na | nb) {
-        int sa = na && !(a & 0x0008000000000000ull), sb = nb && !(b & 0x0008000000000000ull);
-        if (num && !sa && !sb && na != nb) return na ? b : a;
-        return (sa ? a : sb ? b : na ? a : b) | 0x0008000000000000ull;
-    }
+    if (na | nb) return fp_maxmin_nan64(a, b, num);
     if (((a | b) & 0x7fffffffffffffffull) == 0) return is_min ? (a | b) : (a & b);
     double fa, fb;
     memcpy(&fa, &a, 8); memcpy(&fb, &b, 8);
@@ -255,11 +322,11 @@ static inline double fp_maxmin64(double x, double y, int is_min, int num) {
     return x;
 }
 
-/* ---- Exact NaN rules of the arithmetic (FPCR.DN = 0). The host result is used whenever it is not a NaN: x86 SSE /
+/* ---- Exact NaN rules of the arithmetic. The host result is used whenever it is not a NaN: x86 SSE /
  * the C library already give the IEEE value for every non-NaN case. When the host result is a NaN, the result is
  * recomputed from the operand bit patterns, in Arm operand order: the first signalling NaN operand, quietened (quiet
  * bit set, payload and sign kept); else the first quiet NaN operand, unchanged; else (invalid operation, no NaN
- * operand) the positive default NaN. Operands that the Arm pseudocode negates (FPNeg) are passed already negated, so a
+ * operand) the positive default NaN, which FPCR.DN asks for in every case. Operands that the Arm pseudocode negates (FPNeg) are passed already negated, so a
  * NaN taken from them keeps the flipped sign. Pure sign operations (fneg, fabs, fcsel, fmov) never go through here. */
 #define FP_QBIT32 0x00400000u
 #define FP_QBIT64 0x0008000000000000ull
@@ -287,16 +354,6 @@ static inline int fp_inf_zero64(uint64_t a, uint64_t b, int fz) {
     return (fp_inf64b(a) && !(b & some)) || (!(a & some) && fp_inf64b(b));
 }
 
-/* The slow paths below stay out of line and are told apart from ordinary calls: they read and write no memory, so the code around them
- * may keep guest registers in host registers across every arithmetic instruction. */
-#if defined(__GNUC__) || defined(__clang__)
-#define FP_COLD static __attribute__((noinline, cold, const, unused))
-#define FP_NUM(r) __builtin_expect((r) == (r), 1)
-#else
-#define FP_COLD static inline
-#define FP_NUM(r) ((r) == (r))
-#endif
-
 /* The NaN result for n operands (ARM order; unused operands are ignored). */
 FP_COLD float fp_nan_result32(int n, float x0, float x1, float x2) {
     uint32_t op[3] = { fp_bits32(x0), fp_bits32(x1), fp_bits32(x2) };
@@ -304,7 +361,7 @@ FP_COLD float fp_nan_result32(int n, float x0, float x1, float x2) {
     int i, found = 0;
     for (i = 0; i < n && !found; i++) if (fp_snan32b(op[i])) { res = op[i] | FP_QBIT32; found = 1; }
     for (i = 0; i < n && !found; i++) if (fp_nan32b(op[i])) { res = op[i]; found = 1; }
-    return fp_from_bits32(res);
+    return fp_from_bits32(fp_nan_out32(res));
 }
 FP_COLD double fp_nan_result64(int n, double x0, double x1, double x2) {
     uint64_t op[3] = { fp_bits64(x0), fp_bits64(x1), fp_bits64(x2) };
@@ -312,7 +369,7 @@ FP_COLD double fp_nan_result64(int n, double x0, double x1, double x2) {
     int i, found = 0;
     for (i = 0; i < n && !found; i++) if (fp_snan64b(op[i])) { res = op[i] | FP_QBIT64; found = 1; }
     for (i = 0; i < n && !found; i++) if (fp_nan64b(op[i])) { res = op[i]; found = 1; }
-    return fp_from_bits64(res);
+    return fp_from_bits64(fp_nan_out64(res));
 }
 
 static inline float fp_add32(float a, float b) { float r = a + b; return FP_NUM(r) ? r : fp_nan_result32(2, a, b, 0); }
@@ -347,18 +404,22 @@ static inline float fp_fmaf(float n, float m, float a) { return fmaf(n, m, a); }
 #endif
 
 /* Fused n * m + a. NaN order is addend, n, m (measured on Unicorn, not the order of the operands in the encoding). A quiet
- * NaN addend with an invalid product (inf * 0) gives the default NaN, not the addend. */
+ * NaN addend with an invalid product (inf * 0) gives the default NaN, not the addend, and marks it; x86 leaves that one unmarked. */
 FP_COLD float fp_fma_nan32(float n, float m, float a, int fz) {
     uint32_t bn = fp_bits32(n), bm = fp_bits32(m), ba = fp_bits32(a);
-    if (fp_nan32b(ba) && !fp_snan32b(ba) && fp_inf_zero32(bn, bm, fz))
+    if (fp_nan32b(ba) && !fp_snan32b(ba) && fp_inf_zero32(bn, bm, fz)) {
+        fp_raise(1);
         return fp_from_bits32(0x7fc00000u);
+    }
     return fp_nan_result32(3, a, n, m);       /* the addend has the first place (Unicorn, probed), then n, then m */
 }
 static inline float fp_fma32(float n, float m, float a) { float r = fp_fmaf(n, m, a); return FP_NUM(r) ? r : fp_fma_nan32(n, m, a, fp_flushes()); }
 FP_COLD double fp_fma_nan64(double n, double m, double a, int fz) {
     uint64_t bn = fp_bits64(n), bm = fp_bits64(m), ba = fp_bits64(a);
-    if (fp_nan64b(ba) && !fp_snan64b(ba) && fp_inf_zero64(bn, bm, fz))
+    if (fp_nan64b(ba) && !fp_snan64b(ba) && fp_inf_zero64(bn, bm, fz)) {
+        fp_raise(1);
         return fp_from_bits64(0x7ff8000000000000ull);
+    }
     return fp_nan_result64(3, a, n, m);
 }
 static inline double fp_fma64(double n, double m, double a) { double r = fma(n, m, a); return FP_NUM(r) ? r : fp_fma_nan64(n, m, a, fp_flushes()); }
@@ -397,21 +458,19 @@ static inline double fp_rsqrts64(double a, double b) {
     return fp_fma64(na, b, 3.0) * 0.5;
 }
 
-/* FCVT between single and double (FPConvert, FPCR.DN = 0). A signalling NaN becomes quiet with its payload kept (the
+/* FCVT between single and double (FPConvert). A signalling NaN becomes quiet with its payload kept (the
  * top payload bits), sign kept. The host conversion does not quieten every such NaN (measured on Unicorn), so the NaN
  * case is done on the bit patterns. */
-static inline float fp_d2s(double x) {
-    uint64_t b = fp_bits64(x);
-    if (fp_nan64b(b))
-        return fp_from_bits32(((uint32_t)(b >> 32) & 0x80000000u) | 0x7f800000u | 0x00400000u | ((uint32_t)(b >> 29) & 0x3fffffu));
-    return (float)x;
+FP_COLD float fp_d2s_nan(uint64_t b) {
+    if (!(b & FP_QBIT64)) fp_raise(1);
+    return fp_from_bits32(fp_nan_out32(((uint32_t)(b >> 32) & 0x80000000u) | 0x7f800000u | 0x00400000u | ((uint32_t)(b >> 29) & 0x3fffffu)));
 }
-static inline double fp_s2d(float x) {
-    uint32_t b = fp_bits32(x);
-    if (fp_nan32b(b))
-        return fp_from_bits64(((uint64_t)(b & 0x80000000u) << 32) | 0x7ff0000000000000ull | FP_QBIT64 | ((uint64_t)(b & 0x3fffffu) << 29));
-    return (double)x;
+FP_COLD double fp_s2d_nan(uint32_t b) {
+    if (!(b & FP_QBIT32)) fp_raise(1);
+    return fp_from_bits64(fp_nan_out64(((uint64_t)(b & 0x80000000u) << 32) | 0x7ff0000000000000ull | FP_QBIT64 | ((uint64_t)(b & 0x3fffffu) << 29)));
 }
+static inline float fp_d2s(double x) { return FP_NUM(x) ? (float)x : fp_d2s_nan(fp_bits64(x)); }
+static inline double fp_s2d(float x) { return FP_NUM(x) ? (double)x : fp_s2d_nan(fp_bits32(x)); }
 
 /* To the nearest integer, ties away from zero, whatever the rounding mode is. Not round() / roundf(): clang makes an addition of them (SSE4.1 and
  * up) that follows the mode of the moment. The difference below is exact: a number with a fraction and its whole part are that close.
@@ -432,7 +491,7 @@ static inline double fp_round_away64(double x) {
  * 2 floor (FRINTM), 3 ceiling (FRINTP), 4 towards zero (FRINTZ). A quiet NaN stays; a signalling NaN is quietened
  * (payload and sign kept), which trunc() does with the "invalid" mark that goes with it; the sign of a zero result is that of the operand. */
 static inline float fp_frint32(float x, int mode) {
-    if (fp_nan32b(fp_bits32(x))) return truncf(x);
+    if (fp_nan32b(fp_bits32(x))) return fp_from_bits32(fp_nan_out32(fp_bits32(truncf(x))));
     switch (mode) {
     case 1: return fp_round_away32(x);
     case 2: return floorf(x);
@@ -444,7 +503,7 @@ static inline float fp_frint32(float x, int mode) {
     }
 }
 static inline double fp_frint64(double x, int mode) {
-    if (fp_nan64b(fp_bits64(x))) return trunc(x);
+    if (fp_nan64b(fp_bits64(x))) return fp_from_bits64(fp_nan_out64(fp_bits64(trunc(x))));
     switch (mode) {
     case 1: return fp_round_away64(x);
     case 2: return floor(x);

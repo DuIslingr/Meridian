@@ -7,7 +7,7 @@ emit.Emitter (split from emit.py, 700-line rule)."""
 
 from capstone import arm64_const as A
 
-from .base import VAS, Unhandled, subst, u, s  # noqa: F401
+from .base import VAS, Unhandled, subst, u, s, with_qc  # noqa: F401
 
 
 class NeonOps:
@@ -59,8 +59,8 @@ class NeonOps:
         e = subst(expr, a=a, b=b, o=o_)
         ty = {("f", 32): "float", ("f", 64): "double"}.get((kind, bits), f"{'int' if kind == 's' else 'uint'}{bits}_t")
         pre.append(f"V128 O = c->v[{d.n}];")
-        return (f"{{ {' '.join(pre)} V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) r.{kind}{bits}[k] = {ty}({e}); "
-                f"c->v[{d.n}] = r; }}")
+        return with_qc(f"{{ {' '.join(pre)} V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) r.{kind}{bits}[k] = {ty}({e}); "
+                       f"c->v[{d.n}] = r; }}", e)
 
     def v_un(self, i, ops, expr, fp=False, signed=False, lanes=None, fp_from_int=None):
         bits, n = self.vinfo(ops[0])
@@ -73,8 +73,8 @@ class NeonOps:
         ty = {("f", 32): "float", ("f", 64): "double"}.get((kind, bits), f"{'int' if kind == 's' else 'uint'}{bits}_t")
         src = f"S.{skind}{bits}[k]" if ops[1].vector_index == -1 else f"S.{skind}{bits}[{ops[1].vector_index}]"
         e = subst(expr, a=src)
-        return (f"{{ V128 S = c->v[{m.n}]; V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) "
-                f"r.{kind}{bits}[k] = {ty}({e}); c->v[{d.n}] = r; }}")
+        return with_qc(f"{{ V128 S = c->v[{m.n}]; V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) "
+                       f"r.{kind}{bits}[k] = {ty}({e}); c->v[{d.n}] = r; }}", e)
 
     def v_mov(self, f, i, ops):
         d, n = ops[0], ops[1]
@@ -211,7 +211,7 @@ class NeonOps:
 
     def i_sqdmulh(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]
-        return self.v_bin(i, ops, f"nx::sat<int{bits}_t>((int64_t(a) * int64_t(b) * 2) >> {bits})", signed=True)
+        return self.v_bin(i, ops, f"nx::sat<int{bits}_t>((int64_t(a) * int64_t(b) * 2) >> {bits}, q)", signed=True)
 
     def i_sshl(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]

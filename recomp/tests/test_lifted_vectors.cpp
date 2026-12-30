@@ -163,6 +163,24 @@ static void flushed() {
     _mm_setcsr(mine);
 }
 
+// SQADD and the like: the packed form against the elements one by one, with the mark in FPSR; often close to the limits
+static void saturating() {
+    for (int k = 0; k < 400000; ++k) {
+        Ctx a{}, b;
+        for (int v = 1; v < 3; ++v)
+            for (int h = 0; h < 8; ++h) a.v[v].h[h] = next() % 4 ? (uint16_t)(next() % 5 - 2) : (uint16_t)((0x7f80u << next() % 2) + next() % 5 - 2);
+        b = a;
+        const int op = I_SQADD + (int)(next() % 4), sz = (int)(next() % 4), n = sz == 3 ? 2 : (int)(8 << next() % 2) >> sz;
+        v_i3q(&a, 0, 1, 2, op, sz, n);
+        v_i3q_ref(&b, 0, 1, 2, op, sz, n);
+        same("saturating", op, sz, n, b.v[0], a.v[0]);
+        if (a.fpsr != b.fpsr) {
+            std::printf("saturating %d, size %d, %d elements: FPSR %llx, not %llx\n", op, sz, n, (unsigned long long)a.fpsr, (unsigned long long)b.fpsr);
+            std::exit(1);
+        }
+    }
+}
+
 int main() {
     flushed();
     three_all<0>(60000);
@@ -175,5 +193,6 @@ int main() {
     for (uint64_t a : kSpecial64) for (uint64_t b : kSpecial64) for (uint64_t c : kSpecial64) scalars(bits32(), bits32(), bits32(), a, b, c);
     for (int k = 0; k < 400000; ++k) scalars(bits32(), bits32(), bits32(), bits64(), bits64(), bits64());
     loads();
+    saturating();
     std::printf("vector helpers of the lifted code: %llu results equal\n", g_calls);
 }

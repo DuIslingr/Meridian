@@ -77,6 +77,7 @@ static void memory(uint64_t base, Seed seed) {
 
 static Ctx fresh() {
     _mm_setcsr(0x1f80);
+    fp_dn_put(0);
     Ctx c;
     memset(&c, 0, sizeof c);
     c.ex_addr = ~0ull;
@@ -106,7 +107,7 @@ static int script() {
             case SNX_A64P_OP_SET_X: c.x[op->reg] = op->a; break;
             case SNX_A64P_OP_SET_V: c.v[op->reg].d[0] = op->a; c.v[op->reg].d[1] = op->b; break;
             case SNX_A64P_OP_SET_FPCR: nx_set_fpcr(&c, op->a & 0x07C00000u); break;
-            case SNX_A64P_OP_SET_FPSR: c.fpsr = op->a & 0xF800009Fu; break;
+            case SNX_A64P_OP_SET_FPSR: nx_set_fpsr(&c, op->a & 0xF800009Fu); break;
             case SNX_A64P_OP_SET_NZCV: set_nzcv(&c, static_cast<int>(op->a >> kFlagsShift)); break;
             case SNX_A64P_OP_CLEAR_V: memset(c.v, 0, sizeof c.v); break;
             case SNX_A64P_OP_MEMORY: memory(op->a, op->reg ? kZero : kAddress); break;
@@ -135,7 +136,7 @@ static int script() {
                 expect(off == op->a, "PC", off, op->a);
                 break;
             }
-            case SNX_A64P_OP_FPSR: expect((c.fpsr & op->b) == op->a, "FPSR", c.fpsr & op->b, op->a); break;
+            case SNX_A64P_OP_FPSR: expect((nx_get_fpsr(&c) & op->b) == op->a, "FPSR", nx_get_fpsr(&c) & op->b, op->a); break;
             case SNX_A64P_OP_NZCV: expect(get_nzcv(&c) == op->a, "NZCV", get_nzcv(&c), op->a); break;
             case SNX_A64P_OP_MEM64: {
                 uint64_t v = 0;
@@ -208,7 +209,7 @@ static void fixed() {
         snprintf(what, sizeof what, "%016llx to %d bits, rounding %d", f.input, f.int_width, f.rm);
         g_name = "FPToFixed";
         expect(c.x[0] == f.output, what, c.x[0], f.output);
-        if (f.fpsr != ~0u) expect(c.fpsr == f.fpsr, "FPSR", c.fpsr, f.fpsr);
+        if (f.fpsr != ~0u) expect(nx_get_fpsr(&c) == f.fpsr, "FPSR", nx_get_fpsr(&c), f.fpsr);
     }
 }
 

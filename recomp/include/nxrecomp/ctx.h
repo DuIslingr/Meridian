@@ -482,10 +482,12 @@ static inline uint64_t f2u64(double v) { if (v != v || v <= 0) return 0; if (v >
 }
 #endif
 
+#include "fpexact.h"
+
 /* MSR FPCR. Flush-to-zero (FZ) and the rounding mode become the host thread's own (MXCSR), which every guest thread has to itself: Xenoblade
- * Chronicles X and Breath of the Wild turn FZ on, and x86 is slow with the denormals it would leave. Default NaNs (DN) are not modelled. The
- * lifted code is compiled with -fdenormal-fp-math=dynamic, so that the compiler does not reckon with denormals either way. After
- * Revivedx/SavageWindRecomp runtime/simd.h (MIT). */
+ * Chronicles X and Breath of the Wild turn FZ on, and x86 is slow with the denormals it would leave. Default NaNs (DN) are the thread's too
+ * (nx_fp_dn, fpexact.h); alternative half precision (AHP) is looked at by the conversions themselves. The lifted code is compiled with
+ * -fdenormal-fp-math=dynamic, so that the compiler does not reckon with denormals either way. After Revivedx/SavageWindRecomp runtime/simd.h (MIT). */
 static inline void nx_set_fpcr(Ctx *c, uint64_t v) {
 #ifdef NX_X86_VEC
     if ((v ^ c->fpcr) & 0x01C00000u) {
@@ -493,12 +495,20 @@ static inline void nx_set_fpcr(Ctx *c, uint64_t v) {
         _mm_setcsr((_mm_getcsr() & ~0xE040u) | rc[v >> 22 & 3] << 13 | (v & 0x01000000u ? 0x8040u : 0u));
     }
 #endif
+    if ((v ^ c->fpcr) & 0x02000000u) fp_dn_put(v);
     c->fpcr = v;
 }
 
+/* FCVT, FCVTL and FCVTN to and from half precision, which look at FPCR.AHP; half-precision arithmetic does not. */
+#define NX_AHP(c) __builtin_expect(((c)->fpcr & 0x04000000u) != 0, 0)
+static inline uint16_t nx_s2h(const Ctx *c, float x) { return NX_AHP(c) ? fp_to_half_bits(fp_bits32(x), 0, 1) : f32_to_half(x); }
+static inline uint16_t nx_d2h(const Ctx *c, double x) { return NX_AHP(c) ? fp_to_half_bits(fp_bits64(x), 1, 1) : f64_to_half(x); }
+static inline float nx_h2s(const Ctx *c, uint16_t h) { return NX_AHP(c) ? fp_from_bits32((uint32_t)fp_from_half_bits(h, 0, 1)) : half_to_f32(h); }
+static inline double nx_h2d(const Ctx *c, uint16_t h) { return NX_AHP(c) ? fp_from_bits64(fp_from_half_bits(h, 1, 1)) : half_to_f64(h); }
+
 /* FPSR: the sticky marks of floating-point arithmetic (invalid, division by zero, overflow, underflow, inexact) are the host processor's own,
- * asked for only when the game looks: the SDK's fetestexcept, fma and nearbyint do. Not modelled: IDC (a denormal taken for zero) and QC
- * (saturation), whose bits only keep what was written. The barrier keeps arithmetic whose result is already in the Ctx before the look. */
+ * asked for only when the game looks: the SDK's fetestexcept, fma and nearbyint do. QC (saturation) is kept in the Ctx by the
+ * instructions that saturate (v_qc). Not modelled: IDC (a denormal taken for zero), whose bit only keeps what was written. The barrier keeps arithmetic whose result is already in the Ctx before the look. */
 static inline uint64_t nx_get_fpsr(Ctx *c) {
 #ifdef NX_X86_VEC
     unsigned f;
@@ -509,6 +519,8 @@ static inline uint64_t nx_get_fpsr(Ctx *c) {
     return c->fpsr;
 #endif
 }
+/* q: not 0 when an element was saturated. One look after the elements, so that their loop can still become packed instructions. */
+static inline void v_qc(Ctx *c, uint64_t q) { if (__builtin_expect(q != 0, 0)) c->fpsr |= 1u << 27; }
 static inline void nx_set_fpsr(Ctx *c, uint64_t v) {
 #ifdef NX_X86_VEC
     __asm__ __volatile__("" ::: "memory");
@@ -533,7 +545,6 @@ static inline void nx_spin_hint(int kind) {
 static inline void nx_spin_hint(int kind) { (void)kind; }
 #endif
 
-#include "fpexact.h"
 #include "neon.h"
 
 #endif /* NXRECOMP_CTX_H */

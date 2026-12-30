@@ -4,7 +4,7 @@
 //
 // Lane values travel as zero-extended uint64_t holding the element's bit pattern; E is the element width in bits
 // (8, 16, 32 or 64) unless a helper says otherwise. Intermediate arithmetic is done in __int128 where a 64-bit lane
-// could overflow. The FPSR.QC flag is not modelled.
+// could overflow. The saturating helpers set a bit of q when a value did not fit; v_qc (ctx.h) makes FPSR.QC of it.
 #pragma once
 #include <cstdint>
 
@@ -26,19 +26,19 @@ inline int64_t n1_sext(uint64_t v) {
 
 // Saturate an exact value to a W-bit signed / unsigned range; the result is the W-bit pattern.
 template <int W>
-inline uint64_t n1_sat_s(__int128 v) {
+inline uint64_t n1_sat_s(__int128 v, uint64_t& q) {
     const __int128 hi = (__int128(1) << (W - 1)) - 1;
     const __int128 lo = -(__int128(1) << (W - 1));
-    if (v > hi) v = hi;
-    if (v < lo) v = lo;
+    if (v > hi) v = hi, q |= 1;
+    if (v < lo) v = lo, q |= 1;
     return uint64_t(v) & n1_ones<W>;
 }
 
 template <int W>
-inline uint64_t n1_sat_u(__int128 v) {
+inline uint64_t n1_sat_u(__int128 v, uint64_t& q) {
     const __int128 hi = (__int128(1) << W) - 1;
-    if (v > hi) v = hi;
-    if (v < 0) v = 0;
+    if (v > hi) v = hi, q |= 1;
+    if (v < 0) v = 0, q |= 1;
     return uint64_t(v);
 }
 
@@ -68,17 +68,17 @@ inline uint64_t n1_rshr(uint64_t a, int k) {
 
 // Saturating left shift by k >= 0 of an E-bit value (SQSHL / UQSHL immediate and register forms).
 template <int E, bool Sg>
-inline uint64_t n1_lsl_sat(uint64_t a, int k) {
+inline uint64_t n1_lsl_sat(uint64_t a, int k, uint64_t& q) {
     if constexpr (Sg) {
         const int64_t x = n1_sext<E>(a);
         if (k >= E) {
             if (x == 0) return 0;
-            return x > 0 ? n1_sat_s<E>(__int128(1) << 100) : n1_sat_s<E>(-(__int128(1) << 100));
+            return n1_sat_s<E>(x > 0 ? __int128(1) << 100 : -(__int128(1) << 100), q);
         }
-        return n1_sat_s<E>(__int128(x) * (__int128(1) << k));
+        return n1_sat_s<E>(__int128(x) * (__int128(1) << k), q);
     } else {
-        if (k >= E) return a == 0 ? 0 : n1_ones<E>;
-        return n1_sat_u<E>(__int128(a) * (__int128(1) << k));
+        if (k >= E) return a == 0 ? 0 : (q |= 1, n1_ones<E>);
+        return n1_sat_u<E>(__int128(a) * (__int128(1) << k), q);
     }
 }
 
@@ -86,11 +86,11 @@ inline uint64_t n1_lsl_sat(uint64_t a, int k) {
 //   Sat: saturating left shift (SQSHL / UQSHL) instead of a truncating one (SSHL / USHL / SRSHL / URSHL).
 //   Rnd: rounding right shift (SRSHL / URSHL / SQRSHL / UQRSHL) instead of a plain one.
 template <int E, bool Sg, bool Sat, bool Rnd>
-inline uint64_t n1_shl_reg(uint64_t a, uint64_t cnt) {
+inline uint64_t n1_shl_reg(uint64_t a, uint64_t cnt, uint64_t& q) {
     const int k = int8_t(uint8_t(cnt));
     if (k >= 0) {
         if constexpr (Sat) {
-            return n1_lsl_sat<E, Sg>(a, k);
+            return n1_lsl_sat<E, Sg>(a, k, q);
         } else {
             return k >= E ? 0 : ((a << k) & n1_ones<E>);
         }
@@ -104,16 +104,15 @@ inline uint64_t n1_shl_reg(uint64_t a, uint64_t cnt) {
 
 // SQSHL / UQSHL by immediate (0 <= n < E).
 template <int E, bool Sg>
-inline uint64_t n1_qshl_imm(uint64_t a, int n) {
-    return n1_lsl_sat<E, Sg>(a, n);
+inline uint64_t n1_qshl_imm(uint64_t a, int n, uint64_t& q) {
+    return n1_lsl_sat<E, Sg>(a, n, q);
 }
 
 // SQSHLU by immediate: signed input, unsigned saturated result (0 <= n < E).
 template <int E>
-inline uint64_t n1_qshlu_imm(uint64_t a, int n) {
+inline uint64_t n1_qshlu_imm(uint64_t a, int n, uint64_t& q) {
     const int64_t x = n1_sext<E>(a);
-    if (x < 0) return 0;
-    return n1_sat_u<E>(__int128(x) * (__int128(1) << n));
+    return n1_sat_u<E>(__int128(x) * (__int128(1) << n), q);
 }
 
 // SLI: shift left by n (0 <= n < E) and insert; the low n bits of the destination are kept.
@@ -144,14 +143,14 @@ inline uint64_t n1_hn(uint64_t a, uint64_t b, bool sub, bool rnd) {
 // SQDMULL (mode 0), SQDMLAL (mode 1), SQDMLSL (mode 2). E is the source element width; the result is 2E bits:
 // sat_2E( [acc +/-] 2 * a * b ), with a, b signed E-bit and acc signed 2E-bit.
 template <int E>
-inline uint64_t n1_dmul(uint64_t a, uint64_t b, uint64_t acc, int mode) {
+inline uint64_t n1_dmul(uint64_t a, uint64_t b, uint64_t acc, int mode, uint64_t& q) {
     const __int128 p0 = __int128(n1_sext<E>(a)) * __int128(n1_sext<E>(b)) * 2;
-    if (mode == 0) return n1_sat_s<2 * E>(p0);
+    if (mode == 0) return n1_sat_s<2 * E>(p0, q);
     // the doubled product saturates on its own FIRST (INT_MIN * INT_MIN * 2 = 2^(2E-1) becomes 2^(2E-1) - 1), then the
     // accumulate saturates again (measured on Unicorn, matches the Arm ARM SQDMLAL / SQDMLSL pseudocode)
-    const __int128 p = n1_sext<2 * E>(n1_sat_s<2 * E>(p0));
+    const __int128 p = n1_sext<2 * E>(n1_sat_s<2 * E>(p0, q));
     const __int128 s = n1_sext<2 * E>(acc);
-    return n1_sat_s<2 * E>(mode == 1 ? s + p : s - p);
+    return n1_sat_s<2 * E>(mode == 1 ? s + p : s - p, q);
 }
 
 // Narrowing right shift, exact: (x [+ 2^(n-1)]) >> n for a W-bit source x (1 <= n <= W/2). The caller saturates.

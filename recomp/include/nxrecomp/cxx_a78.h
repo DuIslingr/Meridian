@@ -15,8 +15,8 @@ constexpr uint16_t kHalfNan = 0x7e00;
 template <typename... T>
 inline uint16_t h_pick(T... v) {
     const uint16_t a[] = {uint16_t(v)...};
-    for (uint16_t h : a) if (h_snan(h)) return h | 0x0200;
-    for (uint16_t h : a) if (h_nan(h)) return h;
+    for (uint16_t h : a) if (h_snan(h)) { fp_raise(1); return fp_nan_out16(h | 0x0200); }
+    for (uint16_t h : a) if (h_nan(h)) return fp_nan_out16(h);
     return 0;
 }
 inline uint16_t h_round(float r) { return r == r ? f32_to_half(r) : kHalfNan; }
@@ -36,7 +36,11 @@ inline uint16_t h_mulx(uint16_t a, uint16_t b) {
 // keeps the second rounding (to a half) right.
 inline uint16_t h_mla(uint16_t d, uint16_t a, uint16_t b) {
     const uint16_t n = h_pick(d, a, b);
-    if (n) return !h_snan(d) && !h_snan(a) && !h_snan(b) && h_nan(d) && ((h_inf(a) && h_zero(b)) || (h_zero(a) && h_inf(b))) ? kHalfNan : n;
+    if (n) {
+        if (h_snan(d) || h_snan(a) || h_snan(b) || !h_nan(d) || !((h_inf(a) && h_zero(b)) || (h_zero(a) && h_inf(b)))) return n;
+        fp_raise(1);
+        return kHalfNan;
+    }
     const double p = half_to_f64(a) * half_to_f64(b), c = half_to_f64(d);
     double s = p + c;
     if (!(s == s)) return kHalfNan;
@@ -207,12 +211,14 @@ inline V128 dot(const V128& d, const V128& a, const V128& b) {
 
 // SQRDMLAH / SQRDMLSH: d +- 2ab in fixed point, rounded and saturated once.
 template <int Bits, int N, bool Subtract, int Index>
-inline V128 rdmla(const V128& d, const V128& a, const V128& b) {
+inline V128 rdmla(const V128& d, const V128& a, const V128& b, uint64_t& q) {
     V128 r = vzero();
-    const auto one = [](int64_t acc, int64_t x, int64_t y) {
+    const auto one = [&q](int64_t acc, int64_t x, int64_t y) {
         const int64_t v = (acc * (int64_t(1) << (Bits - 1)) + (Subtract ? -x * y : x * y) + (int64_t(1) << (Bits - 2))) >> (Bits - 1);
         const int64_t top = (int64_t(1) << (Bits - 1)) - 1;
-        return v > top ? top : v < -top - 1 ? -top - 1 : v;
+        const int64_t r = v > top ? top : v < -top - 1 ? -top - 1 : v;
+        q |= uint64_t(r ^ v);
+        return r;
     };
     for (int l = 0; l < N; l++)
         if constexpr (Bits == 16) r.s16[l] = int16_t(one(d.s16[l], a.s16[l], b.s16[Index < 0 ? l : Index]));

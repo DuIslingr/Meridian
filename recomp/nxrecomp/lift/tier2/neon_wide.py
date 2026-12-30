@@ -7,7 +7,7 @@ emit.py, 700-line rule)."""
 
 from capstone import arm64_const as A
 
-from .base import VAS, u, s  # noqa: F401
+from .base import VAS, u, s, with_qc  # noqa: F401
 
 
 class NeonWideOps:
@@ -145,8 +145,8 @@ class NeonWideOps:
         sty = "int64_t" if src_kind == "s" else "uint64_t"
         e = expr.format(a=f"{sty}(S.{src_kind}{sbits}[k])", n=imm, dbits=dbits)
         init = f"c->v[{d.n}]" if hi else "nx::vzero()"
-        return (f"{{ V128 S = c->v[{a.n}]; V128 r = {init}; for (int k = 0; k < {cnt}; k++) "
-                f"r.{dst_kind}{dbits}[{base} + k] = {'int' if dst_kind == 's' else 'uint'}{dbits}_t({e}); c->v[{d.n}] = r; }}")
+        return with_qc(f"{{ V128 S = c->v[{a.n}]; V128 r = {init}; for (int k = 0; k < {cnt}; k++) "
+                       f"r.{dst_kind}{dbits}[{base} + k] = {'int' if dst_kind == 's' else 'uint'}{dbits}_t({e}); c->v[{d.n}] = r; }}", e)
 
     def i_xtn(self, f, i, ops):
         return self.narrow(i, ops, "{a}")
@@ -159,30 +159,30 @@ class NeonWideOps:
     i_shrn2 = i_shrn
 
     def i_sqshrn(self, f, i, ops):
-        return self.narrow(i, ops, "nx::sat<int{dbits}_t>({a} >> {n})", src_kind="s", dst_kind="s")
+        return self.narrow(i, ops, "nx::sat<int{dbits}_t>({a} >> {n}, q)", src_kind="s", dst_kind="s")
 
     i_sqshrn2 = i_sqshrn
 
     def i_sqrshrn(self, f, i, ops):
-        return self.narrow(i, ops, "nx::sat<int{dbits}_t>(({a} + (int64_t(1) << ({n} - 1))) >> {n})",
+        return self.narrow(i, ops, "nx::sat<int{dbits}_t>(({a} + (int64_t(1) << ({n} - 1))) >> {n}, q)",
                            src_kind="s", dst_kind="s")
 
     i_sqrshrn2 = i_sqrshrn
 
     def i_sqadd(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]
-        return self.v_bin(i, ops, f"nx::sat<int{bits}_t>(int64_t(a) + int64_t(b))", signed=True)
+        return self.v_bin(i, ops, f"nx::sat<int{bits}_t>(int64_t(a) + int64_t(b), q)", signed=True)
 
     def i_sqsub(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]
-        return self.v_bin(i, ops, f"nx::sat<int{bits}_t>(int64_t(a) - int64_t(b))", signed=True)
+        return self.v_bin(i, ops, f"nx::sat<int{bits}_t>(int64_t(a) - int64_t(b), q)", signed=True)
 
     def i_uqadd(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]
-        return self.v_bin(i, ops, f"(uint64_t(a) + uint64_t(b)) > uint{bits}_t(~0ull) ? uint{bits}_t(~0ull) : a + b")
+        return self.v_bin(i, ops, f"uint{bits}_t(::v_satq_u((__int128)a + (__int128)b, {bits.bit_length() - 4}, &q))")
 
     def i_uqsub(self, f, i, ops):
-        return self.v_bin(i, ops, "a > b ? a - b : 0")
+        return self.v_bin(i, ops, f"::v_satq_u((__int128)a - (__int128)b, {self.vinfo(ops[0])[0].bit_length() - 4}, &q)")
 
     def i_uaddlv(self, f, i, ops):
         d, a = self.regop(i, ops[0]), self.regop(i, ops[1])
@@ -203,27 +203,27 @@ class NeonWideOps:
         return self.fbin(i, ops, "nx::frecps(a, b)")
 
     def i_sqxtun(self, f, i, ops):
-        return self.narrow(i, ops, "nx::sat<uint{dbits}_t>({a})", src_kind="s")
+        return self.narrow(i, ops, "nx::sat<uint{dbits}_t>({a}, q)", src_kind="s")
 
     i_sqxtun2 = i_sqxtun
 
     def i_sqxtn(self, f, i, ops):
-        return self.narrow(i, ops, "nx::sat<int{dbits}_t>({a})", src_kind="s", dst_kind="s")
+        return self.narrow(i, ops, "nx::sat<int{dbits}_t>({a}, q)", src_kind="s", dst_kind="s")
 
     i_sqxtn2 = i_sqxtn
 
     def i_uqxtn(self, f, i, ops):
-        return self.narrow(i, ops, "{a} > uint{dbits}_t(~0ull) ? uint{dbits}_t(~0ull) : {a}")
+        return self.narrow(i, ops, f"::v_satq_u({{a}}, {self.vinfo(ops[0])[0].bit_length() - 4}, &q)")
 
     i_uqxtn2 = i_uqxtn
 
     def i_sqshrun(self, f, i, ops):
-        return self.narrow(i, ops, "nx::sat<uint{dbits}_t>({a} >> {n})", src_kind="s")
+        return self.narrow(i, ops, "nx::sat<uint{dbits}_t>({a} >> {n}, q)", src_kind="s")
 
     i_sqshrun2 = i_sqshrun
 
     def i_sqrshrun(self, f, i, ops):
-        return self.narrow(i, ops, "nx::sat<uint{dbits}_t>(({a} + (int64_t(1) << ({n} - 1))) >> {n})", src_kind="s")
+        return self.narrow(i, ops, "nx::sat<uint{dbits}_t>(({a} + (int64_t(1) << ({n} - 1))) >> {n}, q)", src_kind="s")
 
     i_sqrshrun2 = i_sqrshrun
 
@@ -235,9 +235,9 @@ class NeonWideOps:
         base = n // 2 if hi else 0
         init = f"c->v[{d.n}]" if hi else "nx::vzero()"
         if dbits == 32:
-            body = f"r.f32[{base} + k] = float(S.f64[k]);"
+            body = f"r.f32[{base} + k] = ::fp_d2s(S.f64[k]);"
         else:
-            body = f"r.u16[{base} + k] = nx::f32_to_f16(S.f32[k]);"
+            body = f"r.u16[{base} + k] = ::nx_s2h(c, S.f32[k]);"
         return f"{{ V128 S = c->v[{a.n}]; V128 r = {init}; for (int k = 0; k < {cnt}; k++) {body} c->v[{d.n}] = r; }}"
 
     i_fcvtn2 = i_fcvtn
@@ -247,7 +247,7 @@ class NeonWideOps:
         hi = i.mnemonic.endswith("2")
         d, a = self.regop(i, ops[0]), self.regop(i, ops[1])
         off = f"k + {n}" if hi else "k"
-        body = f"r.f64[k] = double(S.f32[{off}]);" if dbits == 64 else f"r.f32[k] = nx::f16_to_f32(S.u16[{off}]);"
+        body = f"r.f64[k] = ::fp_s2d(S.f32[{off}]);" if dbits == 64 else f"r.f32[k] = ::nx_h2s(c, S.u16[{off}]);"
         return f"{{ V128 S = c->v[{a.n}]; V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) {body} c->v[{d.n}] = r; }}"
 
     i_fcvtl2 = i_fcvtl

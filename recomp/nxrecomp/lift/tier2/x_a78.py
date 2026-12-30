@@ -66,7 +66,7 @@ class XA78:
                     index = index << 1 | (w >> 20 & 1)
                     b = 'c->v[%d]' % (rm & 15)
             lanes = 1 if scalar else (8 >> (size - 1)) >> (1 - quad)
-            return '%s = nx::rdmla<%d, %d, %s, %d>(%s, %s, %s);' % (d, 8 << size, lanes, 'true' if mn == 'sqrdmlsh' else 'false', index, d, a, b)
+            return '{ uint64_t q = 0; %s = nx::rdmla<%d, %d, %s, %d>(%s, %s, %s, q); v_qc(c, q); }' % (d, 8 << size, lanes, 'true' if mn == 'sqrdmlsh' else 'false', index, d, a, b)
 
         n = 1 if scalar else 8 if quad else 4
         if mn == 'fmov' and by_element:

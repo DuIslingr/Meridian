@@ -10,7 +10,7 @@ immediate shifts, shift-and-insert, rounding shift right and accumulate. Tier 1 
 sqshrn, uqshrn, sqshrun, xtn, sshll, ushll and sqxtn-style shapes it decodes; those never reach this class."""
 from capstone import arm64_const as A
 
-from .base import B, VAS, Reg, Unhandled, subst, u, s  # noqa: F401
+from .base import B, VAS, Reg, Unhandled, subst, u, s, with_qc  # noqa: F401
 
 
 class XNeon1:
@@ -24,8 +24,8 @@ class XNeon1:
         srcs = [self.regop(i, o) for o in ops[1:1 + nsrc]]
         pre = "".join(f"V128 S{k} = c->v[{r.n}]; " for k, r in enumerate(srcs))
         e = make(bits, [f"S{k}.u{bits}[k]" for k in range(nsrc)], f"O.u{bits}[k]")
-        return (f"{{ {pre}V128 O = c->v[{d.n}]; V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) "
-                f"r.u{bits}[k] = uint{bits}_t({e}); c->v[{d.n}] = r; }}")
+        return with_qc(f"{{ {pre}V128 O = c->v[{d.n}]; V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) "
+                       f"r.u{bits}[k] = uint{bits}_t({e}); c->v[{d.n}] = r; }}", e)
 
     def n1_narrow2(self, i, ops, call):
         """Two wide sources, narrow destination (ADDHN and friends). `2` forms write the upper half and keep the lower.
@@ -53,9 +53,9 @@ class XNeon1:
         else:
             b_pre = f"V128 B_ = c->v[{self.regop(i, ops[2]).n}]; "
             bexpr = f"B_.u{sbits}[k + {off}]"
-        e = f"nx::n1_dmul<{sbits}>(A_.u{sbits}[k + {off}], {bexpr}, O.u{dbits}[k], {mode})"
-        return (f"{{ V128 A_ = c->v[{a.n}]; {b_pre}V128 O = c->v[{d.n}]; V128 r = nx::vzero(); "
-                f"for (int k = 0; k < {n}; k++) r.u{dbits}[k] = uint{dbits}_t({e}); c->v[{d.n}] = r; }}")
+        e = f"nx::n1_dmul<{sbits}>(A_.u{sbits}[k + {off}], {bexpr}, O.u{dbits}[k], {mode}, q)"
+        return with_qc(f"{{ V128 A_ = c->v[{a.n}]; {b_pre}V128 O = c->v[{d.n}]; V128 r = nx::vzero(); "
+                       f"for (int k = 0; k < {n}; k++) r.u{dbits}[k] = uint{dbits}_t({e}); c->v[{d.n}] = r; }}", e)
 
     # ---- high-half narrowing: ADDHN / SUBHN / RADDHN / RSUBHN ----------------------------------------------------
 
@@ -101,40 +101,40 @@ class XNeon1:
     def i_sqshl(self, f, i, ops):
         if ops[2].type == A.ARM64_OP_IMM:
             n = ops[2].imm
-            return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_qshl_imm<{b}, true>({s_[0]}, {n})", 1)
-        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, true, true, false>({s_[0]}, {s_[1]})", 2)
+            return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_qshl_imm<{b}, true>({s_[0]}, {n}, q)", 1)
+        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, true, true, false>({s_[0]}, {s_[1]}, q)", 2)
 
     def i_uqshl(self, f, i, ops):
         if ops[2].type == A.ARM64_OP_IMM:
             n = ops[2].imm
-            return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_qshl_imm<{b}, false>({s_[0]}, {n})", 1)
-        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, false, true, false>({s_[0]}, {s_[1]})", 2)
+            return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_qshl_imm<{b}, false>({s_[0]}, {n}, q)", 1)
+        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, false, true, false>({s_[0]}, {s_[1]}, q)", 2)
 
     def i_sqshlu(self, f, i, ops):
         if ops[2].type != A.ARM64_OP_IMM:
             raise Unhandled("sqshlu has only an immediate form")
         n = ops[2].imm
-        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_qshlu_imm<{b}>({s_[0]}, {n})", 1)
+        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_qshlu_imm<{b}>({s_[0]}, {n}, q)", 1)
 
     def i_sqrshl(self, f, i, ops):
         if ops[2].type == A.ARM64_OP_IMM:
             raise Unhandled("sqrshl has no immediate form")
-        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, true, true, true>({s_[0]}, {s_[1]})", 2)
+        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, true, true, true>({s_[0]}, {s_[1]}, q)", 2)
 
     def i_uqrshl(self, f, i, ops):
         if ops[2].type == A.ARM64_OP_IMM:
             raise Unhandled("uqrshl has no immediate form")
-        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, false, true, true>({s_[0]}, {s_[1]})", 2)
+        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, false, true, true>({s_[0]}, {s_[1]}, q)", 2)
 
     def i_urshl(self, f, i, ops):
         if ops[2].type == A.ARM64_OP_IMM:
             raise Unhandled("urshl has no immediate form")
-        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, false, false, true>({s_[0]}, {s_[1]})", 2)
+        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, false, false, true>({s_[0]}, {s_[1]}, q)", 2)
 
     def i_srshl(self, f, i, ops):
         if ops[2].type == A.ARM64_OP_IMM:
             raise Unhandled("srshl has no immediate form")
-        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, true, false, true>({s_[0]}, {s_[1]})", 2)
+        return self.n1_vec(i, ops, lambda b, s_, o: f"nx::n1_shl_reg<{b}, true, false, true>({s_[0]}, {s_[1]}, q)", 2)
 
     # ---- shift and insert ----------------------------------------------------------------------------------------
 
@@ -176,21 +176,21 @@ class XNeon1:
 
     def i_sqrshrn(self, f, i, ops):
         db = self.vinfo(ops[0])[0]
-        return self.narrow(i, ops, f"nx::n1_sat_s<{db}>(nx::n1_wide_shr<{2 * db}, true, true>({{a}}, {{n}}))",
+        return self.narrow(i, ops, f"nx::n1_sat_s<{db}>(nx::n1_wide_shr<{2 * db}, true, true>({{a}}, {{n}}), q)",
                            src_kind="s", dst_kind="s")
 
     i_sqrshrn2 = i_sqrshrn
 
     def i_uqrshrn(self, f, i, ops):
         db = self.vinfo(ops[0])[0]
-        return self.narrow(i, ops, f"nx::n1_sat_u<{db}>(nx::n1_wide_shr<{2 * db}, false, true>({{a}}, {{n}}))",
+        return self.narrow(i, ops, f"nx::n1_sat_u<{db}>(nx::n1_wide_shr<{2 * db}, false, true>({{a}}, {{n}}), q)",
                            src_kind="u", dst_kind="u")
 
     i_uqrshrn2 = i_uqrshrn
 
     def i_sqrshrun(self, f, i, ops):
         db = self.vinfo(ops[0])[0]
-        return self.narrow(i, ops, f"nx::n1_sat_u<{db}>(nx::n1_wide_shr<{2 * db}, true, true>({{a}}, {{n}}))",
+        return self.narrow(i, ops, f"nx::n1_sat_u<{db}>(nx::n1_wide_shr<{2 * db}, true, true>({{a}}, {{n}}), q)",
                            src_kind="s", dst_kind="u")
 
     i_sqrshrun2 = i_sqrshrun

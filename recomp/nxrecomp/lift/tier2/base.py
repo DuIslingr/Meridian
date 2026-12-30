@@ -15,6 +15,11 @@ import struct
 import capstone
 from capstone import arm64_const as A
 
+def with_qc(stmt, expr):
+    """A lane loop `{ ... }` whose lane expression saturates into q (nx::sat, ::v_satq_s, n1_sat_s ...): q before it, FPSR.QC after it."""
+    return f"{{ uint64_t q = 0; {stmt[2:-2]} v_qc(c, q); }}" if re.search(r",\s*&?q\)", expr) else stmt
+
+
 B = "0ull"            # guest addresses are absolute here (capstone is given the real pc)
 
 CC = {

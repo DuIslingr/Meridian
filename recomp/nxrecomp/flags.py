@@ -26,7 +26,7 @@ GOTO = re.compile(r'\bgoto L_([0-9a-f]+);')
 CALL = re.compile(r'\b(\w+)\(c[,)]')
 TAIL = re.compile(r'\b(?:(?:f|h)_\w+\(c\)|call_indirect\(c, [^;]*\)); return;')
 # Functions of the lifted code that take the Ctx and leave the flags alone.
-PLAIN = re.compile(r'^(?:adds32|adds64|logic32|logic64|fcmp|set_nzcv|get_nzcv|cond|v_\w+|ldx\w+|stl?x\w+|nx_set_fpcr|nx_[gs]et_fpsr|guest_mrs|guest_msr)$')
+PLAIN = re.compile(r'^(?:adds32|adds64|logic32|logic64|fcmp|set_nzcv|get_nzcv|cond|v_\w+|ldx\w+|stl?x\w+|nx_set_fpcr|nx_[sdh]2[sdh]|nx_[gs]et_fpsr|guest_mrs|guest_msr)$')
 ENTRY, AFTER_CALL = 'entry', 'call'
 
 

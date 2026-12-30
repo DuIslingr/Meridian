@@ -268,53 +268,20 @@ inline F round_even(F v) {                    // whatever the rounding mode is
     else return __builtin_roundeven(v);
 }
 
+// FMAX / FMIN and FMAXNM / FMINNM (for these a quiet NaN is a missing value): fpexact.h.
 template <typename F>
-inline bool is_snan(F v) {
-    if constexpr (sizeof(F) == 4)
-        return std::isnan(v) && !(std::bit_cast<uint32_t>(v) & 0x00400000u);
-    else
-        return std::isnan(v) && !(std::bit_cast<uint64_t>(v) & 0x0008000000000000ull);
-}
-
-template <typename F>
-inline F quiet(F v) {
-    if constexpr (sizeof(F) == 4)
-        return std::bit_cast<F>(std::bit_cast<uint32_t>(v) | 0x00400000u);
-    else
-        return std::bit_cast<F>(std::bit_cast<uint64_t>(v) | 0x0008000000000000ull);
-}
-
-// FMAXNM/FMINNM: a quiet NaN is a missing value, a signaling NaN propagates (quieted); +0 > -0.
-template <typename F>
-inline F fmaxnm(F a, F b) {
-    if (is_snan(a)) return quiet(a);
-    if (is_snan(b)) return quiet(b);
-    if (std::isnan(a)) return std::isnan(b) ? a : b;
-    if (std::isnan(b)) return a;
-    if (a == 0 && b == 0) return std::signbit(a) ? b : a;
-    return a > b ? a : b;
+inline F fmaxmin(F a, F b, int is_min, int num) {
+    if constexpr (sizeof(F) == 4) return fp_maxmin32(a, b, is_min, num);
+    else return fp_maxmin64(a, b, is_min, num);
 }
 template <typename F>
-inline F fminnm(F a, F b) {
-    if (is_snan(a)) return quiet(a);
-    if (is_snan(b)) return quiet(b);
-    if (std::isnan(a)) return std::isnan(b) ? a : b;
-    if (std::isnan(b)) return a;
-    if (a == 0 && b == 0) return std::signbit(a) ? a : b;
-    return a < b ? a : b;
-}
+inline F fmaxnm(F a, F b) { return fmaxmin(a, b, 0, 1); }
 template <typename F>
-inline F fmax_(F a, F b) {
-    if (std::isnan(a) || std::isnan(b)) return a + b;
-    if (a == 0 && b == 0) return std::signbit(a) ? b : a;
-    return a > b ? a : b;
-}
+inline F fminnm(F a, F b) { return fmaxmin(a, b, 1, 1); }
 template <typename F>
-inline F fmin_(F a, F b) {
-    if (std::isnan(a) || std::isnan(b)) return a + b;
-    if (a == 0 && b == 0) return std::signbit(a) ? a : b;
-    return a < b ? a : b;
-}
+inline F fmax_(F a, F b) { return fmaxmin(a, b, 0, 0); }
+template <typename F>
+inline F fmin_(F a, F b) { return fmaxmin(a, b, 1, 0); }
 
 // FRSQRTS/FRECPS: (0 * inf) gives the exact step result instead of NaN.
 template <typename F>
@@ -347,6 +314,13 @@ inline T sat(int64_t v) {
     if (v < int64_t(std::numeric_limits<T>::min())) return std::numeric_limits<T>::min();
     if (v > int64_t(std::numeric_limits<T>::max())) return std::numeric_limits<T>::max();
     return T(v);
+}
+// The same, with a mark in q when v did not fit (v_qc puts it into FPSR).
+template <typename T>
+inline T sat(int64_t v, uint64_t& q) {
+    const T r = sat<T>(v);
+    q |= uint64_t(v ^ int64_t(r));
+    return r;
 }
 
 // ---- crypto extension (AES, SHA-1, SHA-256, PMULL.1Q) ----------------------------------------------------------

@@ -124,8 +124,8 @@ class ExtOps:
     def i_sqrdmulh(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]
         # 2ab + round overflows int64 only for MIN * MIN (32-bit lanes), which saturates to MAX anyway.
-        return self.v_bin(i, ops, f"(int64_t(a) * int64_t(b) == (int64_t(1) << {2 * bits - 2})) ? int{bits}_t(~0ull >> {65 - bits}) : "
-                                  f"nx::sat<int{bits}_t>((int64_t(a) * int64_t(b) * 2 + (int64_t(1) << {bits - 1})) >> {bits})",
+        return self.v_bin(i, ops, f"(int64_t(a) * int64_t(b) == (int64_t(1) << {2 * bits - 2})) ? (q |= 1, int{bits}_t(~0ull >> {65 - bits})) : "
+                                  f"nx::sat<int{bits}_t>((int64_t(a) * int64_t(b) * 2 + (int64_t(1) << {bits - 1})) >> {bits}, q)",
                           signed=True)
 
     def i_shsub(self, f, i, ops):

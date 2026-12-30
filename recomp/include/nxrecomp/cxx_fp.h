@@ -76,14 +76,27 @@ inline bool fpm_negative(F x) { return (fpm_raw(x) & fpm_sign_bit<F>()) != 0; }
 template <typename F>
 inline F fpm_quiet(F x) { return fpm_from<F>(fpm_raw(x) | fpm_quiet_bit<F>()); }
 
-// FPProcessNaNs for two operands (FPCR.DN = 0), at least one of them NaN: the first signalling NaN wins (quietened),
+// The NaN x an operation gives: the default one under FPCR.DN.
+template <typename F>
+inline F fpm_nan_out(F x) {
+    if constexpr (sizeof(F) == 4) return fpm_from<F>(fp_nan_out32(fpm_raw(x)));
+    else return fpm_from<F>(fp_nan_out64(fpm_raw(x)));
+}
+
+// FPProcessNaN for one operand that is a NaN.
+template <typename F>
+inline F fpm_nan1(F a) {
+    if (fpm_is_snan(a)) fp_raise(1);
+    return fpm_nan_out(fpm_quiet(a));
+}
+
+// FPProcessNaNs for two operands, at least one of them NaN: the first signalling NaN wins (quietened),
 // else the first quiet NaN, operand 1 before operand 2.
 template <typename F>
 inline F fpm_nan2(F a, F b) {
-    if (fpm_is_snan(a)) return fpm_quiet(a);
-    if (fpm_is_snan(b)) return fpm_quiet(b);
-    if (fpm_is_qnan(a)) return a;
-    return b;
+    if (fpm_is_snan(a)) return fpm_nan1(a);
+    if (fpm_is_snan(b)) return fpm_nan1(b);
+    return fpm_nan_out(fpm_is_qnan(a) ? a : b);
 }
 
 // FMULX: as FMUL, except that infinity times zero gives +/-2.0 (sign = XOR of the operand signs).
@@ -116,7 +129,7 @@ template <typename F>
 inline F fpm_recpx(F x) {
     using U = fpm_u<F>;
     constexpr int kE = fpm_fmt<F>::kExp, kF = fpm_fmt<F>::kFrac;
-    if (fpm_is_nan(x)) return fpm_quiet(x);
+    if (fpm_is_nan(x)) return fpm_nan1(x);
     U b = fpm_raw(x);
     U sign = b & fpm_sign_bit<F>();
     U e = (b & fpm_exp_mask<F>()) >> kF;
@@ -135,7 +148,8 @@ inline float fpm_fcvtxn(double x) {
     uint32_t sign = uint32_t(fpm_raw(x) >> 32) & 0x80000000u;
     if (fpm_is_nan(x)) {
         uint32_t frac = uint32_t((fpm_raw(x) & fpm_frac_mask<double>()) >> 29);
-        return fpm_from<float>(sign | 0x7f800000u | frac | 0x00400000u);
+        if (fpm_is_snan(x)) fp_raise(1);
+        return fpm_nan_out(fpm_from<float>(sign | 0x7f800000u | frac | 0x00400000u));
     }
     if (fpm_is_inf(x)) return fpm_from<float>(sign | 0x7f800000u);
     float t = static_cast<float>(x);

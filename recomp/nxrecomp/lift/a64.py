@@ -640,10 +640,10 @@ class Fn:
                 # FCVT to or from half precision (opcode 7 = to half; type 3 = from half, opcode 4 / 5 = to single / double)
                 op = bits(w, 20, 15)
                 if ty != 3 and op == 7:
-                    return '{ uint16_t t = %s(c->v[%d].%s); vzero(&c->v[%d]); c->v[%d].h[0] = t; }' % ('f64_to_half' if ty else 'f32_to_half', rn, 'df[0]' if ty else 'f[0]', rd, rd)
+                    return '{ uint16_t t = %sc->v[%d].%s); vzero(&c->v[%d]); c->v[%d].h[0] = t; }' % ('nx_d2h(c, ' if ty else 'nx_s2h(c, ', rn, 'df[0]' if ty else 'f[0]', rd, rd)
                 if ty == 3 and op in (4, 5):
-                    tf, tt, fn = ('df[0]', 'double', 'half_to_f64') if op == 5 else ('f[0]', 'float', 'half_to_f32')
-                    return '{ %s t = %s(c->v[%d].h[0]); %s }' % (tt, fn, rn, self.low(rd, op == 5))
+                    tf, tt, fn = ('df[0]', 'double', 'nx_h2d') if op == 5 else ('f[0]', 'float', 'nx_h2s')
+                    return '{ %s t = %s(c, c->v[%d].h[0]); %s }' % (tt, fn, rn, self.low(rd, op == 5))
             if bits(w, 31, 24) != 0x1e or ty > 1:
                 raise Unimpl('fp16')
             f = 'df[0]' if ty else 'f[0]'
@@ -794,6 +794,8 @@ class Fn:
                       (0, 0x12): 'I_MLA'}.get((u, opc))
                 if op is None or (op == 'I_MLA' and size == 3):
                     raise Unimpl('simd-i3')
+                if op[2:] in ('SQADD', 'UQADD', 'SQSUB', 'UQSUB'):
+                    return 'v_i3q(c, %d, %d, %d, %s, %d, %d);' % (rd, rn, rm, op, size, icount(size))
                 return 'v_i3v(%s, %s, %s, %s, %d, %d);' % (V(rd), V(rn), V(rm), op, size, icount(size))
             if bits(w, 20, 17) == 0 and bits(w, 11, 10) == 2:    # two registers, miscellaneous
                 opc = bits(w, 16, 12)
@@ -908,7 +910,7 @@ class Fn:
             src_signed = 0 if (u and opc in (0x12, 0x13)) else 1
             dst_signed = 0 if u else 1
             if scalar:                                   # the scalar forms (7.3.2 SDK): one element
-                return 'v_qshrn_s(%s, %s, %d, %d, %d, %d, %d);' % (V(rd), V(rn), (16 << es) - immhb, es, opc & 1, src_signed, dst_signed)
-            return 'v_qshrn(%s, %s, %d, %d, %d, %d, %d, %d);' % (V(rd), V(rn), (16 << es) - immhb, es, opc & 1, src_signed, dst_signed, q)
+                return 'v_qshrn_sc(c, %d, %d, %d, %d, %d, %d, %d);' % (rd, rn, (16 << es) - immhb, es, opc & 1, src_signed, dst_signed)
+            return 'v_qshrn_c(c, %d, %d, %d, %d, %d, %d, %d, %d);' % (rd, rn, (16 << es) - immhb, es, opc & 1, src_signed, dst_signed, q)
         raise Unimpl('simd-shift')
 

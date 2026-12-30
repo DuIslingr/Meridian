@@ -5,14 +5,14 @@ here, and a missing one is added here. Same-named helpers for the generated C++ 
 Handler signature: i_<mnemonic>(self, f, i, ops) -> one C++ statement (a string); raise Unhandled('why') when a form is
 not supported. i is the Capstone instruction (i.address, i.mnemonic, i.op_str, i.operands, i.writeback), ops = i.operands.
 
-Saturating forms use ::v_sat_s / ::v_sat_u (include/nxrecomp/neon.h: exact __int128 result, clamped to the element size)."""
+Saturating forms use ::v_satq_s / ::v_satq_u (include/nxrecomp/neon.h: exact __int128 result, clamped to the element size)."""
 from capstone import arm64_const as A
 
-from .base import B, VAS, Reg, Unhandled, subst, u, s  # noqa: F401
+from .base import B, VAS, Reg, Unhandled, subst, u, s, with_qc  # noqa: F401
 
 
 def _sz(bits):
-    """Element size code of neon.h's v_sat_s / v_sat_u: 0 = 8 bits, 1 = 16, 2 = 32, 3 = 64."""
+    """Element size code of neon.h's v_satq_s / v_satq_u: 0 = 8 bits, 1 = 16, 2 = 32, 3 = 64."""
     return {8: 0, 16: 1, 32: 2, 64: 3}[bits]
 
 
@@ -86,33 +86,33 @@ class XNeon2:
     # ---- saturating ------------------------------------------------------------------------------------------
 
     def i_sqadd(self, f, i, ops):
-        return self.v_bin(i, ops, f"::v_sat_s((__int128)a + (__int128)b, {_sz(self.vinfo(ops[0])[0])})", signed=True)
+        return self.v_bin(i, ops, f"::v_satq_s((__int128)a + (__int128)b, {_sz(self.vinfo(ops[0])[0])}, &q)", signed=True)
 
     def i_sqsub(self, f, i, ops):
-        return self.v_bin(i, ops, f"::v_sat_s((__int128)a - (__int128)b, {_sz(self.vinfo(ops[0])[0])})", signed=True)
+        return self.v_bin(i, ops, f"::v_satq_s((__int128)a - (__int128)b, {_sz(self.vinfo(ops[0])[0])}, &q)", signed=True)
 
     def i_uqadd(self, f, i, ops):
-        return self.v_bin(i, ops, f"::v_sat_u((__int128)a + (__int128)b, {_sz(self.vinfo(ops[0])[0])})")
+        return self.v_bin(i, ops, f"::v_satq_u((__int128)a + (__int128)b, {_sz(self.vinfo(ops[0])[0])}, &q)")
 
     def i_sqdmulh(self, f, i, ops):  # sat((2ab) >> esize)
         bits = self.vinfo(ops[0])[0]
-        return self.v_bin(i, ops, f"::v_sat_s(((__int128)a * (__int128)b * 2) >> {bits}, {_sz(bits)})", signed=True)
+        return self.v_bin(i, ops, f"::v_satq_s(((__int128)a * (__int128)b * 2) >> {bits}, {_sz(bits)}, &q)", signed=True)
 
     def i_sqrdmulh(self, f, i, ops):  # sat((2ab + 2^(esize-1)) >> esize)
         bits = self.vinfo(ops[0])[0]
-        return self.v_bin(i, ops, f"::v_sat_s((((__int128)a * (__int128)b) * 2 + ((__int128)1 << {bits - 1})) >> {bits}, "
-                                  f"{_sz(bits)})", signed=True)
+        return self.v_bin(i, ops, f"::v_satq_s((((__int128)a * (__int128)b) * 2 + ((__int128)1 << {bits - 1})) >> {bits}, "
+                                  f"{_sz(bits)}, &q)", signed=True)
 
     def sat_acc(self, i, ops, signed_dst):
         """SUQADD (signed destination + unsigned source, saturated signed) and USQADD (the reverse)."""
         bits, n = self.vinfo(ops[0])
         d, m = self.regop(i, ops[0]), self.regop(i, ops[1])
         if signed_dst:
-            e, ty, kind = f"::v_sat_s((__int128)O.s{bits}[k] + (__int128)S.u{bits}[k], {_sz(bits)})", f"int{bits}_t", "s"
+            e, ty, kind = f"::v_satq_s((__int128)O.s{bits}[k] + (__int128)S.u{bits}[k], {_sz(bits)}, &q)", f"int{bits}_t", "s"
         else:
-            e, ty, kind = f"::v_sat_u((__int128)O.u{bits}[k] + (__int128)S.s{bits}[k], {_sz(bits)})", f"uint{bits}_t", "u"
-        return (f"{{ V128 S = c->v[{m.n}]; V128 O = c->v[{d.n}]; V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) "
-                f"r.{kind}{bits}[k] = {ty}({e}); c->v[{d.n}] = r; }}")
+            e, ty, kind = f"::v_satq_u((__int128)O.u{bits}[k] + (__int128)S.s{bits}[k], {_sz(bits)}, &q)", f"uint{bits}_t", "u"
+        return with_qc(f"{{ V128 S = c->v[{m.n}]; V128 O = c->v[{d.n}]; V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) "
+                       f"r.{kind}{bits}[k] = {ty}({e}); c->v[{d.n}] = r; }}", e)
 
     def i_suqadd(self, f, i, ops):
         return self.sat_acc(i, ops, True)
@@ -121,10 +121,10 @@ class XNeon2:
         return self.sat_acc(i, ops, False)
 
     def i_sqabs(self, f, i, ops):
-        return self.v_un(i, ops, f"::v_sat_s(a < 0 ? -(__int128)a : (__int128)a, {_sz(self.vinfo(ops[0])[0])})", signed=True)
+        return self.v_un(i, ops, f"::v_satq_s(a < 0 ? -(__int128)a : (__int128)a, {_sz(self.vinfo(ops[0])[0])}, &q)", signed=True)
 
     def i_sqneg(self, f, i, ops):
-        return self.v_un(i, ops, f"::v_sat_s(-(__int128)a, {_sz(self.vinfo(ops[0])[0])})", signed=True)
+        return self.v_un(i, ops, f"::v_satq_s(-(__int128)a, {_sz(self.vinfo(ops[0])[0])}, &q)", signed=True)
 
     # ---- abs / neg / bit reverse ---------------------------------------------------------------------------
 

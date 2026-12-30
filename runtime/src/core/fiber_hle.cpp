@@ -302,6 +302,7 @@ void hle_switch_to_fiber(Ctx* c) {
     tgt->caller = cur;
     NXLOG_D("fiber", "switch 0x%llx -> 0x%llx", (unsigned long long)cur->guest, (unsigned long long)tgt->guest);
     switch_host(cur, tgt);             // back here when a thread resumes this fiber, perhaps another thread than before
+    fp_mode_sync(c, "after a fiber switch", true);
 }
 
 // nn::os::GetCurrentFiber(): null on the thread's own context, as SwitchToFiber(nullptr) goes back to it
