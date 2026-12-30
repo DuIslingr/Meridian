@@ -204,6 +204,8 @@ NXTEST(texture_copies_end_where_the_level_ends) {
         {"BC1 into RG32UI", NVN_FORMAT_RGBA_DXT1, NVN_FORMAT_RG32UI, 64, 64, 16, 16, {0, 0, 0, 64, 64, 1}, {0, 0, 0, 16, 16, 1}, 0, 16, 128},
     };
     for (const Case& k : cases) {
+        const auto is_bc = [](NVNformat f) { return f == NVN_FORMAT_RGBA_DXT1 || f == NVN_FORMAT_BPTC_UNORM; };
+        if (!app.dev->features().bc && (is_bc(k.from) || is_bc(k.to))) continue;
         const int levels = k.level + 2;
         auto s = app.make_texture_2d(k.from, k.sw, k.sh, 0, k.level ? levels : 1), d = app.make_texture_2d(k.to, k.dw, k.dh, 0, k.level ? levels : 1);
         REQUIRE(s && d);
@@ -241,6 +243,7 @@ NXTEST(copies_into_astc_reach_the_storage) {
     REQUIRE(app.init());
     auto& api = app.api;
     if (app.dev->features().astc_ldr) { nxtest::skip("this GPU has ASTC"); return; }
+    if (!app.dev->features().bc) { nxtest::skip("no BC formats to keep it in on this GPU"); return; }
     constexpr int W = 64, H = 32;
     auto t = app.make_texture_2d(NVN_FORMAT_RGBA_ASTC_8x8, W, H);
     REQUIRE(t != nullptr);

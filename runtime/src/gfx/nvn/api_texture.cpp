@@ -113,7 +113,8 @@ bool select_level_layer(const TexLayout& L, const NVNtextureView* view, uint32_t
 
 // Bytes of one layer of a pitch-linear texture.
 uint64_t linear_layer_bytes(const TextureBuilderInfo& b, const TexLayout& L) {
-    const uint64_t rows = div_up(static_cast<uint64_t>(b.height), L.fmt->block_h);
+    const bool is1d = b.target == NVN_TEXTURE_TARGET_1D || b.target == NVN_TEXTURE_TARGET_1D_ARRAY;       // the height counts for nothing there
+    const uint64_t rows = is1d ? 1 : div_up(static_cast<uint64_t>(b.height), L.fmt->block_h);
     const uint64_t depth = b.target == NVN_TEXTURE_TARGET_3D ? static_cast<uint64_t>(b.depth) : 1;
     return L.pitch * rows * depth;
 }

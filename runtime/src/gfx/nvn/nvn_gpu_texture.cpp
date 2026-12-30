@@ -128,6 +128,8 @@ struct TexGpu {
     bool streamed = false;                              // rewritten by the CPU frame after frame: not write-watched, read again once per present
     uint32_t streamed_at = 0;                           // present count of the last read in that mode
     uint32_t looked_at = UINT32_MAX;                    // depth: the present its storage was last looked at, while nothing was there
+    uint32_t load_fails = 0;                            // depth: loads that found no memory, in a row
+    bool load_again = false;                            // depth: filled in a recording that was dropped
     bool as_target = false;                             // loaded only because a pass is about to draw into it: its pages are not watched
     bool untiled = false;                               // the last upload went through gpu_untile (cheap enough to repeat every frame)
     // What happened to the image's content (trace_dump_prepared writes it into the texdump .txt: "never uploaded" vs "uploaded zeros" vs
@@ -281,6 +283,32 @@ bool bit_alias_class(VkFormat f) {
            (view_reinterpret_on() && unorm_alias(f) != VK_FORMAT_UNDEFINED);
 }
 
+// The 16-bit formats with red in the low bits, as the console has them, are kept in images with blue there (nvn_format.cpp), and a sampled view
+// swaps the two. An attachment has no swizzle: it goes through a view in the console's own order.
+VkFormat red_low_twin(VkFormat f) {
+    const VkFormat t = f == VK_FORMAT_R5G6B5_UNORM_PACK16                                                                 ? VK_FORMAT_B5G6R5_UNORM_PACK16
+                       : f == VK_FORMAT_A1R5G5B5_UNORM_PACK16 && device().features().a1b5g5r5 ? VK_FORMAT_A1B5G5R5_UNORM_PACK16
+                                                                                              : VK_FORMAT_UNDEFINED;
+    if (t == VK_FORMAT_UNDEFINED) return t;
+    static const std::array<bool, 2> ok = [] {
+        std::array<bool, 2> r{};
+        for (const VkFormat x : {VK_FORMAT_B5G6R5_UNORM_PACK16, VK_FORMAT_A1B5G5R5_UNORM_PACK16}) {
+            if (x == VK_FORMAT_A1B5G5R5_UNORM_PACK16 && !device().features().a1b5g5r5) continue;
+            constexpr VkFormatFeatureFlags kDrawn = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+            VkFormatProperties fp = {};
+            vkGetPhysicalDeviceFormatProperties(device().physical(), x, &fp);
+            r[x == VK_FORMAT_A1B5G5R5_UNORM_PACK16] = (fp.optimalTilingFeatures & kDrawn) == kDrawn;
+        }
+        return r;
+    }();
+    return ok[t == VK_FORMAT_A1B5G5R5_UNORM_PACK16] ? t : VK_FORMAT_UNDEFINED;
+}
+
+// An image of this format is also viewed in others.
+bool viewed_as_others(VkFormat f) {
+    return srgb_partner(f) != VK_FORMAT_UNDEFINED || bit_alias_class(f) || red_low_twin(f) != VK_FORMAT_UNDEFINED;
+}
+
 // The integer formats a float-declared shader is allowed to sample under [nvn] int_tex_as_float: the 8 and 16-bit masks the
 // game uses (32-bit ones already have a float alias above).
 bool can_bind_integer_view(VkFormat f) {
@@ -296,7 +324,7 @@ bool can_bind_integer_view(VkFormat f) {
 // The formats a colour image of format f is viewed as: its own, its sRGB / UNORM partner, the raw-bit aliases of the same size. Views are only
 // made of these (format_view_ok) and the image is created with exactly this list (make_desc), so the two cannot differ.
 struct ViewFormats {
-    VkFormat f[6] = {};
+    VkFormat f[6] = {};                          // a format with a red_low_twin has no other alias
     uint32_t n = 0;
     bool has(VkFormat x) const { return std::find(f, f + n, x) != f + n; }
     void add(VkFormat x) { if (x != VK_FORMAT_UNDEFINED && !has(x)) f[n++] = x; }
@@ -308,6 +336,7 @@ ViewFormats view_formats_of(VkFormat f) {
     v.add(float_alias(f));
     v.add(uint_alias(f));
     v.add(sint_alias(f));
+    v.add(red_low_twin(f));
     if (view_reinterpret_on()) v.add(unorm_alias(f));
     return v;
 }
@@ -318,7 +347,9 @@ uint32_t color_texel_bits(VkFormat f) {
     const int v = static_cast<int>(f);
     const auto in = [v](VkFormat a, VkFormat b) { return v >= static_cast<int>(a) && v <= static_cast<int>(b); };
     if (in(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SRGB)) return 8;
-    if (in(VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_A1R5G5B5_UNORM_PACK16) || in(VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SRGB) || in(VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SFLOAT)) return 16;
+    if (in(VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_A1R5G5B5_UNORM_PACK16) || in(VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SRGB) || in(VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SFLOAT) ||
+        f == VK_FORMAT_A1B5G5R5_UNORM_PACK16)
+        return 16;
     if (in(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_SINT_PACK32) || in(VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SFLOAT) ||
         in(VK_FORMAT_R32_UINT, VK_FORMAT_R32_SFLOAT) || f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
         return 32;
@@ -351,11 +382,22 @@ VkFormat promoted_view_format(const TexGpu& g, VkFormat f) {
     return f;
 }
 
+}  // namespace
+VkFormat tex_drawn_format(const FormatInfo& f) {
+    if (!format_swaps_red_blue(f)) return f.vk;
+    const VkFormat t = red_low_twin(f.vk);
+    if (t == VK_FORMAT_UNDEFINED && first_time(std::string("drawn-swapped ") + f.name))
+        NXLOG_W(kTag, "%s: this GPU does not draw into it in the console's order: what is drawn into it has red and blue the wrong way round", f.name);
+    return t != VK_FORMAT_UNDEFINED ? t : f.vk;
+}
+namespace {
+
 // The format a colour attachment of this image is rendered through: integer 32-bit formats as their float alias, because the
 // translated fragment shaders write float outputs and the console stores the register bits unconverted. keep_format drops that
 // promotion: the draw asks for a logic op (Vulkan only defines those on integer attachments) and its shader writes integers.
 VkFormat attachment_format_of(const TexGpu& g, VkFormat requested, bool keep_format = false) {
-    const VkFormat f = requested == VK_FORMAT_UNDEFINED ? g.format : requested;
+    const VkFormat own = g.fmt && g.format == g.fmt->vk ? tex_drawn_format(*g.fmt) : g.format;
+    const VkFormat f = requested != VK_FORMAT_UNDEFINED ? requested : format_view_ok(g, own) ? own : g.format;
     if (!keep_format && g.mutable_fmt && bit_alias_class(f)) {
         const VkFormat a = float_alias(f);
         if (a != VK_FORMAT_UNDEFINED && format_view_ok(g, a)) return a;
@@ -437,7 +479,7 @@ VkImageCreateFlags base_flags(const Shape& s, VkFormat fmt, bool any_view = fals
     VkImageCreateFlags f = any_view ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0;
     if (s.cube) f |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (s.type == VK_IMAGE_TYPE_3D) f |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;   // 2D views of the slices
-    if (srgb_partner(fmt) != VK_FORMAT_UNDEFINED || bit_alias_class(fmt)) f |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (viewed_as_others(fmt)) f |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     // A combined depth-stencil image is read per aspect: a stencil-only view is VK_FORMAT_S8_UINT, which is not the
     // image's own format, so the image has to be created mutable or every such view is invalid
     // (VUID-VkImageViewCreateInfo-image-12397 / -01761).
@@ -608,7 +650,7 @@ bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* w
     g->img.array_layers = s.layers;
     g->format = fmt;
     g->transcoded = to_bc7;
-    g->mutable_fmt = srgb_partner(fmt) != VK_FORMAT_UNDEFINED || bit_alias_class(fmt);
+    g->mutable_fmt = viewed_as_others(fmt);
     g->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     g->usage = ci.usage;
     g->sparse = sp.release();
@@ -743,7 +785,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     g->format = chosen;
     g->transcoded = to_bc7;
     if (to_bc7 && (chosen == VK_FORMAT_R8G8B8A8_UNORM || chosen == VK_FORMAT_R8G8B8A8_SRGB) && astc_quality() == AstcQuality::Uncompressed) note_uncompressed_image(*t);
-    g->mutable_fmt = srgb_partner(chosen) != VK_FORMAT_UNDEFINED || bit_alias_class(chosen);
+    g->mutable_fmt = viewed_as_others(chosen);
     g->aspect = aspect_bits(g->fmt);
     g->depth = (g->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
 
@@ -2239,7 +2281,7 @@ bool tex_promote_float(Texture* t, Frame& f, const char* why) {
     swap_image(t, g, f, s, ni, kFloat);
     g->format = kFloat;
     g->promoted = true;
-    g->mutable_fmt = srgb_partner(kFloat) != VK_FORMAT_UNDEFINED || bit_alias_class(kFloat);
+    g->mutable_fmt = viewed_as_others(kFloat);
     g->sampled_formats.clear();
     g->last_sampled_fmt = VK_FORMAT_MAX_ENUM;
     return true;
@@ -2272,7 +2314,7 @@ bool tex_make_renderable(Texture* t, Frame& f) {
     g->format = kTarget;
     g->usage = usage;
     g->promoted = true;
-    g->mutable_fmt = srgb_partner(kTarget) != VK_FORMAT_UNDEFINED || bit_alias_class(kTarget);
+    g->mutable_fmt = viewed_as_others(kTarget);
     g->sampled_formats.clear();
     g->last_sampled_fmt = VK_FORMAT_MAX_ENUM;
     return true;
@@ -2549,6 +2591,7 @@ void tex_recording_done(bool dropped) {
             if (r.layout == VK_IMAGE_LAYOUT_UNDEFINED || r.g->rec_filled == g_rec_id) {
                 r.g->uploaded = r.g->gpu_written = false;                           // the next use fills it from the storage
                 r.g->up_hashed = false;
+                r.g->load_again = r.g->depth && r.g->rec_filled == g_rec_id;
             }
         }
     }
@@ -2697,15 +2740,22 @@ static bool storage_has_content(const Texture* t) {
 
 // A depth image nothing has drawn yet shows what the game put into its storage (shadow maps made ahead of time, depth pictures from files).
 static void depth_load(Texture* t, TexGpu& g, Frame& f) {
-    if (!t->cpu_dirty.load(std::memory_order_relaxed) || g.gpu_written || !t->mem || t->overflow || t->vpool || g.scale != 1.0f || !t->fmt ||
+    if ((!t->cpu_dirty.load(std::memory_order_relaxed) && !g.load_again) || g.gpu_written || !t->mem || t->overflow || t->vpool || g.scale != 1.0f || !t->fmt ||
         t->b.samples > 1 || target_is_multisample(t->b.target) || !t->block_linear || !(g.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
         return;
     const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
-    if (g.looked_at == now || storage_writes(t).running) return;
+    if ((g.looked_at == now && !g.load_again) || storage_writes(t).running) return;
     g.looked_at = now;
     if (!g.uploaded && !storage_has_content(t)) return;
     const TexLayout L = compute_texture_layout(t->b);
     if (!L.valid || !L.block_linear || L.layout.levels.size() < g.levels || L.storage_size > t->storage_size) return;
+    // Without memory for it, the next frame tries again, for a while.
+    const auto failed = [&](const char* what) {
+        if (++g.load_fails < 60) t->cpu_dirty.store(true);
+        static bool told = false;
+        if (!std::exchange(told, true)) NXLOG_W(kTag, "a depth texture the game wrote was not loaded: no memory for %s", what);
+    };
+    g.load_again = false;
     t->cpu_dirty.store(false);
     tex_ww_arm(*t, g);                           // before the bytes are read
     std::vector<uint8_t> tiled(static_cast<size_t>(t->storage_size));
@@ -2713,15 +2763,14 @@ static void depth_load(Texture* t, TexGpu& g, Frame& f) {
     gfx::Buffer st;
     if (device().create_buffer(L.layout.linear_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &st, "nvn depth upload") != VK_SUCCESS || !st.mapped) {
         if (st) device().destroy_buffer(st);
-        static bool told = false;
-        if (!std::exchange(told, true)) NXLOG_W(kTag, "a depth texture the game wrote was not loaded: no memory for the copy");
-        return;
+        return failed("the copy");
     }
     tegra::untile(L.desc, L.layout, tiled.data(), static_cast<uint8_t*>(st.mapped));
     device().flush_buffer(st);
     move_layout(f, g, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const bool convert = depth_copy_converts(t->fmt->nvn, g.format);
     const uint32_t bpp = t->fmt->bytes;
+    bool ok = true;
     for (uint32_t l = 0; l < g.levels; ++l) {
         const tegra::LevelLayout& lv = L.layout.levels[l];
         DepthCopy c;
@@ -2739,12 +2788,14 @@ static void depth_load(Texture* t, TexGpu& g, Frame& f) {
         c.image_stride = lv.linear_slice_size;
         c.to_image = true;
         if (!convert) vkCmdCopyBufferToImage(f.cb, st.buffer, g.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c.region);
-        else if (static bool told = false; !record_depth_copy(f, c) && !std::exchange(told, true))
-            NXLOG_W(kTag, "a depth texture the game wrote was not loaded: no memory for its conversion");
+        else ok &= record_depth_copy(f, c);
     }
     memory_barrier(f.cb);
     f.defer([st]() mutable { device().destroy_buffer(st); });
+    if (!ok) return failed("its conversion");
     g.uploaded = true;
+    g.load_fails = 0;
+    g.rec_filled = g_rec_id;                     // if the recording is dropped, the storage counts again
     counters().texture_uploads.fetch_add(1);
 }
 
@@ -2767,7 +2818,7 @@ void tex_load_target(Texture* t, Frame& f) {
 
 bool tex_wants_loading(Texture* t) {
     const TexGpu* g = t ? t->gpu : nullptr;
-    return !g || g->early || t->cpu_dirty.load() || (!g->uploaded && !g->gpu_written) ||
+    return !g || g->early || t->cpu_dirty.load() || t->unwatched.load(std::memory_order_relaxed) || (g->again_after && completed_serial() >= g->again_after) || (!g->uploaded && !g->gpu_written) ||
            (g->streamed && g->streamed_at != static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed)));
 }
 

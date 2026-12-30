@@ -34,6 +34,7 @@ NXTEST(the_game_runs_on) {
     CHECK(!app.dev->wait_fence(never, "a fence nobody signals"));
     CHECK(app.dev->device_lost());
     vkDestroyFence(app.dev->device(), never, nullptr);
+    nxrt::config_set("gfx", "gpu_hang_s", "120");
     auto b = run(&after);
     int index = -1;
     CHECK_EQ(static_cast<int>(api.nvnQueueGetError(app.queue.get(), nullptr)), static_cast<int>(NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR));

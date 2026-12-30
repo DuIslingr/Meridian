@@ -534,6 +534,35 @@ NXTEST(depth_the_game_wrote_is_sampled) {
     s.check_valid();
 }
 
+// The commands that loaded such a depth texture are lost: the next ones load it again.
+NXTEST(depth_the_game_wrote_after_lost_commands) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "shadow_ref.frag"));
+    auto& api = s.app.api;
+    const int smp = s.app.make_sampler([&](NVNsamplerBuilder& b) { api.nvnSamplerBuilderSetCompare(&b, NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE, NVN_COMPARE_FUNC_LEQUAL); });
+    auto d = s.app.make_texture_2d(NVN_FORMAT_DEPTH32F, 64, 64);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    REQUIRE(d != nullptr && t != nullptr);
+    const float half = 0.5f;
+    for (size_t i = 0; i + 4 <= d->size; i += 4) std::memcpy(d->memory() + i, &half, 4);
+    for (const bool lost : {true, false})
+        for (const float ref : {0.4f, 0.6f}) {
+            if (lost) nxrt::gfx::fault_arm(nxrt::gfx::Fault::EndCommands, 1, 1);
+            const uint64_t loads = nxrt::nvn::be::gpu::counters().texture_uploads.load();
+            s.begin();
+            set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+            s.color(ref, 0, 0, 0);
+            api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, s.app.texture_handle(d->id, smp));
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            const auto px = s.read(t->obj.get());
+            nxrt::gfx::fault_disarm_all();
+            if (!lost) CHECK_EQ(texel(px, 5, 5), ref < 0.5f ? 0xffffffffu : 0xff000000u);
+            CHECK_EQ(nxrt::nvn::be::gpu::counters().texture_uploads.load() - loads, lost || ref < 0.5f ? 1ull : 0ull);
+        }
+    s.check_valid();
+}
+
 // A draw samples the depth it tests and writes: it sees the depth from before, and its own depth is kept.
 NXTEST(depth_sampled_and_written_by_one_draw) {
     NEED_SYNTH();
@@ -938,6 +967,78 @@ NXTEST(channels_of_packed_formats) {
         CHECK(same);
         if (!same) std::printf("    %s: %g %g %g %g\n", k.what, got[0], got[1], got[2], got[3]);
     }
+    s.check_valid();
+}
+
+// Red drawn, cleared (in a pass, with a mask, and outside one) or blended into the 16-bit formats is where the console has it, and is red when sampled.
+NXTEST(drawing_into_packed_formats) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto show = s.app.make_program({synth("screen.vert"), synth("texture.frag")});
+    REQUIRE(show != nullptr);
+    const int smp = s.app.make_sampler([](NVNsamplerBuilder&) {});
+    struct Case { const char* name; NVNformat format, view; uint16_t red, blue, unused; };
+    const Case cases[] = {
+        {"RGB565", NVN_FORMAT_RGB565, NVN_FORMAT_NONE, 0x001f, 0xf800, 0},
+        {"BGR565", NVN_FORMAT_BGR565, NVN_FORMAT_NONE, 0xf800, 0x001f, 0},
+        {"RGB5A1", NVN_FORMAT_RGB5A1, NVN_FORMAT_NONE, 0x801f, 0xfc00, 0},
+        {"BGR5A1", NVN_FORMAT_BGR5A1, NVN_FORMAT_NONE, 0xfc00, 0x801f, 0},
+        {"RGB5", NVN_FORMAT_RGB5, NVN_FORMAT_NONE, 0x001f, 0x7c00, 0x8000},
+        {"BGR5", NVN_FORMAT_BGR5, NVN_FORMAT_NONE, 0x7c00, 0x001f, 0x8000},
+        {"BGR565 as RGB565", NVN_FORMAT_BGR565, NVN_FORMAT_RGB565, 0x001f, 0xf800, 0},
+        {"RGB565 as BGR565", NVN_FORMAT_RGB565, NVN_FORMAT_BGR565, 0xf800, 0x001f, 0},
+    };
+    enum Way { kDraw, kBlend, kClear, kMaskedClear, kClearTexture, kWays };
+    const float red[4] = {1, 0, 0, 1}, blue[4] = {0, 0, 1, 1};
+    for (const Case& k : cases)
+        for (int way = 0; way < kWays; ++way) {
+            if (k.view != NVN_FORMAT_NONE && way == kClearTexture) continue;
+            auto t = s.app.make_texture_2d(k.format, kW, kH), seen = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+            REQUIRE(t != nullptr && seen != nullptr);
+            s.begin();
+            NVNtextureView v;
+            api.nvnTextureViewSetDefaults(&v);
+            if (k.view != NVN_FORMAT_NONE) api.nvnTextureViewSetFormat(&v, k.view);
+            set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+            const NVNtexture* target = t->obj.get();
+            const NVNtextureView* view = &v;
+            if (k.view != NVN_FORMAT_NONE) api.nvnCommandBufferSetRenderTargets(s.c, 1, &target, &view, nullptr, nullptr);
+            if (way != kClearTexture) api.nvnCommandBufferClearColor(s.c, 0, way == kClear ? red : blue, NVN_CLEAR_COLOR_MASK_RGBA);
+            if (way == kBlend) {                             // what is there times 0 and the red times 1
+                NVNcolorState cs;
+                api.nvnColorStateSetDefaults(&cs);
+                api.nvnColorStateSetBlendEnable(&cs, 0, true);
+                api.nvnCommandBufferBindColorState(s.c, &cs);
+                NVNblendState bs;
+                api.nvnBlendStateSetDefaults(&bs);
+                api.nvnBlendStateSetBlendFunc(&bs, NVN_BLEND_FUNC_DST_COLOR, NVN_BLEND_FUNC_ONE_MINUS_DST_COLOR, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO);
+                api.nvnCommandBufferBindBlendState(s.c, &bs);
+            }
+            if (way == kDraw || way == kBlend) {
+                s.color(1, 0, way == kDraw ? 0.0f : 1.0f, 1);
+                api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            }
+            if (way == kMaskedClear) {
+                api.nvnCommandBufferClearColor(s.c, 0, red, 0x1);
+                api.nvnCommandBufferClearColor(s.c, 0, kBlack, 0x4);
+            }
+            if (way == kClearTexture) api.nvnCommandBufferClearTexture(s.c, t->obj.get(), nullptr, nullptr, red, NVN_CLEAR_COLOR_MASK_RGBA);
+            const bool is_red = way != kBlend;
+            const auto px = s.read(t->obj.get(), 2);
+            uint16_t bits;
+            std::memcpy(&bits, &px[(5 * kW + 5) * 2], 2);
+            CHECK_EQ(bits & ~k.unused, is_red ? k.red : k.blue);
+            if ((bits & ~k.unused) != (is_red ? k.red : k.blue)) std::printf("    %s, way %d\n", k.name, way);
+            if (k.view != NVN_FORMAT_NONE) continue;
+            s.begin();
+            api.nvnCommandBufferBindProgram(s.c, show.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+            set_target(s.app, s.c, seen->obj.get(), nullptr, kW, kH);
+            api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, s.app.texture_handle(t->id, smp));
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+            CHECK_EQ(texel(s.read(seen->obj.get()), 5, 5), is_red ? 0xff0000ffu : 0xffff0000u);
+        }
     s.check_valid();
 }
 
@@ -2315,8 +2416,9 @@ NXTEST(each_queue_has_its_own_state) {
     s.c = s.cb->obj.get();
     api.nvnCommandBufferBeginRecording(s.c);
     api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+    s.color(1, 0, 0, 1);                                  // not the colour that is there already
     api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
-    CHECK_EQ(count_other(s.read(a->obj.get()), 0xff00ff00u), size_t(0));
+    CHECK_EQ(count_other(s.read(a->obj.get()), 0xff0000ffu), size_t(0));
     held.push_back(std::move(s.cb));
     s.begin();
     CHECK_EQ(count_other(s.read(b->obj.get()), 0xffff0000u), size_t(0));

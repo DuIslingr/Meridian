@@ -94,6 +94,7 @@ void unbind_guest(void* guest);
 // Games copy these objects as plain memory, and a copy names the same host object without a reference of its own. True when `guest` is the one
 // that Finalize and Initialize may act on: the object it was made in, or the place it was moved to. A copy is only wiped.
 bool owns_host(void* guest);
+bool holds_host(const void* guest);    // the same question, with nothing changed
 template <class T>
 inline T* owned_host_of(void* guest) {
     return host_of<T>(guest) && owns_host(guest) ? host_of<T>(guest) : nullptr;

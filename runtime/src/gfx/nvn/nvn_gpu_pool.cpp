@@ -1742,10 +1742,15 @@ const CapSpan* mirror_make_span(Mirror& m, uint64_t a, uint64_t b) {
 uint32_t g_chunk_clock = 0;                 // render thread: seconds, as of the submission's start
 constexpr uint32_t kIdleSeconds = 10;
 
-// Whether the part may hold results of the GPU that are nowhere else.
+namespace {
+bool cap_write_pending(const Mirror* m, uint64_t lo, uint64_t hi);       // further down
+}  // namespace
+
+// Whether the part may hold results of the GPU that are nowhere else, or not yet.
 bool chunk_only_copy(const Mirror& m, size_t ci) {
     uint64_t lo = 0, hi = 0;
     mirror_chunk_bounds(m, ci, &lo, &hi);
+    if (cap_write_pending(&m, lo, hi)) return true;
     const auto a = m.only_mb.begin() + static_cast<ptrdiff_t>(lo >> 20), b = m.only_mb.begin() + static_cast<ptrdiff_t>((hi + 0xfffff) >> 20);
     return std::find(a, b, 1) != b;
 }
@@ -1950,6 +1955,11 @@ struct CapWrite {                         // pool offsets [lo, hi) the GPU write
     uint64_t src_lo = 0, src_hi = 0;
 };
 std::vector<CapWrite> g_cap_wr;          // render thread: writes not known to be complete (their write-back may not have run)
+bool cap_write_pending(const Mirror* m, uint64_t lo, uint64_t hi) {
+    if (g_cap_wr.empty()) return false;
+    const uint64_t done = poll_completed();
+    return std::any_of(g_cap_wr.begin(), g_cap_wr.end(), [&](const CapWrite& w) { return w.m == m && w.serial > done && w.lo < hi && lo < w.hi; });
+}
 std::vector<CapWrite> g_cap_wb;          // render thread: the submission's writes, copied back to the pool at its end
 VkCommandBuffer g_cap_pc = VK_NULL_HANDLE;   // the prologue the last first-use copy went into
 enum CapEsc { kEscNoPool, kEscBig, kEscNoMirror, kEscNoChunk, kEscUntracked, kEscNoFrame, kEscUpload, kEscCount };

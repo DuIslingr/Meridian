@@ -302,6 +302,34 @@ NXTEST(copies_of_the_guest_object_share_the_host_object) {
     CHECK(be::host_of<be::Program>(&a) != nullptr);
 }
 
+// Shaders given to a copy are the copy's: it works, and the original keeps its own.
+NXTEST(shaders_set_on_a_copy) {
+    setup();
+    auto init = abi::proc<PFNNVNPROGRAMINITIALIZEPROC>("nvnProgramInitialize");
+    auto set = abi::proc<PFNNVNPROGRAMSETSHADERSPROC>("nvnProgramSetShaders");
+    auto fin = abi::proc<PFNNVNPROGRAMFINALIZEPROC>("nvnProgramFinalize");
+    for (const bool recorded : {false, true}) {
+        NVNprogram a, b, moved;
+        std::memset(&a, 0, sizeof a);
+        init(&a, nullptr);
+        be::Program* const first = be::host_of<be::Program>(&a);
+        REQUIRE(first != nullptr);
+        first->recorded = recorded;
+        const auto serial = first->serial;
+        std::memcpy(&b, &a, sizeof a);
+        CHECK_EQ(set(&b, 0, nullptr), 1);
+        CHECK(be::host_of<be::Program>(&b) != nullptr && be::host_of<be::Program>(&b) != first);
+        CHECK(be::host_of<be::Program>(&a) == first && first->serial == serial);
+        fin(&b);
+        CHECK(be::host_of<be::Program>(&a) == first);
+        std::memcpy(&moved, &a, sizeof a);                // moved, not copied: it takes the program along
+        std::memset(&a, 0, sizeof a);
+        CHECK_EQ(set(&moved, 0, nullptr), 1);
+        CHECK((be::host_of<be::Program>(&moved) == first) == !recorded);
+        fin(&moved);
+    }
+}
+
 // NVN2's program builder (api_program.cpp): it keeps the device and the shader array with its count; nvnProgramInitializeFromBuilder is
 // nvnProgramInitialize + SetSampleShading + SetShaders and answers what SetShaders answers (no stage: initialised, 1).
 NXTEST(program_builder_initializes_the_program) {

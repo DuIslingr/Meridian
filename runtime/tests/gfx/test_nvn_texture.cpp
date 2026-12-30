@@ -1031,6 +1031,7 @@ NXTEST(bc1_block_aligned_region) {
 
 // Games copy these objects as plain memory. Only the original holds the texture, wherever it is moved to.
 NXTEST(copies_do_not_own_the_texture) {
+    setup();
     Api a;
     Pool pool(1 << 20);
     NVNtextureBuilder bld;

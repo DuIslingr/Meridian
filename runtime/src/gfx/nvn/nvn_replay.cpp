@@ -1428,7 +1428,7 @@ Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
         else tg.layers = all_layers;                    // a view without layers
         if (v.has_format) {
             const FormatInfo* fi = format_info(v.format);
-            if (fi && fi->vk != VK_FORMAT_UNDEFINED) tg.view_format = fi->vk;
+            if (fi && fi->vk != VK_FORMAT_UNDEFINED) tg.view_format = tex_drawn_format(*fi);
         }
     } else {
         // no view: an array, cube map or 3D target is attached with all its layers (layered rendering: a geometry shader picks the layer with
@@ -1504,7 +1504,7 @@ float attach_targets(bool fix) {
         if (fix)
             for (uint32_t k = 0; k < S.ncolor && k < 8; ++k)
                 if (S.color_tex[k].get() == ts[i] && S.color_has_view[k] && S.color_view[k].has_format)
-                    if (const FormatInfo* fi = format_info(S.color_view[k].format); fi && !tex_view_ready(ts[i], fi->vk)) tex_make_viewable(ts[i], *F);
+                    if (const FormatInfo* fi = format_info(S.color_view[k].format); fi && !tex_view_ready(ts[i], tex_drawn_format(*fi))) tex_make_viewable(ts[i], *F);
         if (console_size && tex_scale(ts[i]) != 1.0f) tex_rescale(ts[i], *F, 1.0f, "[nvn] console_size_targets");   // for good
         if (fix) {
             const float want = tex_scale_wanted(ts[i]);
@@ -9110,6 +9110,7 @@ void do_clear_texture(const P_ClearTexture& p) {
         } else {
             VkClearColorValue v = {};
             std::memcpy(v.uint32, p.value, 16);
+            if (t->fmt && format_swaps_red_blue(*t->fmt)) std::swap(v.uint32[0], v.uint32[2]);
             vkCmdClearColorImage(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rng);
         }
     }

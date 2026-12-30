@@ -150,8 +150,11 @@ void nvnProgramSetDebugLabel(NVNprogram* program, const char* label) {
 NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderData* shaders) {
     Program* p = host_of<Program>(program);
     if (!p) return 0;
-    if (p->recorded.load(std::memory_order_relaxed) && owned_host_of<Program>(program)) {
-        // Commands that bind it run later and keep the shaders it had when they were recorded.
+    const bool own = holds_host(program);
+    if (!own || p->recorded.load(std::memory_order_relaxed)) {
+        // Commands that bind it run later and keep the shaders it had when they were recorded. And a copy of a program (plain memory for the game)
+        // gets a program of its own: the original keeps its shaders.
+        if (!own) g_programs.add(1);
         Program* n = new Program();
         n->label = p->label;
         n->serial = p->serial;

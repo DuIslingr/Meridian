@@ -314,6 +314,10 @@ public:
         } else if (prof_changed) {
             NXLOG_I(kTag, "FSR 3.1 profile switched: hdr %d, invZ %d", f.is_hdr ? 1 : 0, f.depth_inverted ? 1 : 0);
         }
+        if (free_->empty() && !add_slot()) {
+            first_execution_ = true;             // this frame is left out: the next one starts a new history
+            return false;
+        }
         active_profile_ = prof;
         has_active_profile_ = true;
 
@@ -407,7 +411,6 @@ public:
         const bool sharpen = sharp > 0.0f;
         fsr1_rcas_consts(rcas.config, 2.0f - 2.0f * sharp);
 
-        if (free_->empty() && !add_slot()) return false;
         const size_t slot_at = free_->front();
         free_->pop_front();
         const Slot& slot = slots_[slot_at];

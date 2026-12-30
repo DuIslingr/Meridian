@@ -974,6 +974,14 @@ C0Table c0_table_of(ShaderStage stage, const ShaderControl& c) {
     return k < 0 ? C0Table{} : C0Table{0, 0, 0x110 + 0x100 * k, 16};
 }
 
+// Whether a shader reads the size of a buffer from the console's table of them in c[0].
+static bool reads_c0_sizes(const ShaderReflection& refl, const C0Table& t) {
+    return std::any_of(refl.c0_words.begin(), refl.c0_words.end(), [&](const int w) {
+        const auto size_in = [w](int base, int n) { return w >= base && w < base + 0x10 * n && (w - base) % 0x10 == 8; };
+        return w == 0xffff || size_in(t.uniforms, t.uniform_count) || size_in(t.storage, t.storage_count);
+    });
+}
+
 int pool_binding_of(const DescriptorBinding& b) {
     if (b.nvn.source == NvnSource::SamplerPoolArray) return b.type == DescriptorType::Sampler ? int(kPoolSamplers) : -1;
     if (b.nvn.source != NvnSource::TexturePoolArray || b.type != DescriptorType::SampledImage) return -1;
@@ -1097,11 +1105,7 @@ bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<u
         if (!apply_harness(out.refl, list, &why)) return fail("resources record does not match the SPIR-V: " + why);
     }
     apply_nvn2_compute_table(out.refl, c);
-    const C0Table t = c0_table_of(out.stage, c);
-    for (const int w : out.refl.c0_words) {
-        const auto size_in = [&](int base, int n) { return w >= base && w < base + 0x10 * n && (w - base) % 0x10 == 8; };
-        out.c0_storage_table = out.c0_storage_table || w == 0xffff || size_in(t.uniforms, t.uniform_count) || size_in(t.storage, t.storage_count);
-    }
+    out.c0_storage_table = reads_c0_sizes(out.refl, c0_table_of(out.stage, c));
     return move_pool_arrays(out.spirv, out.refl, error);
 }
 
@@ -2049,6 +2053,7 @@ bool ShaderCache::reload_spirv(ShaderInfo& s, const std::string& hash) {
     }
     s.spirv = std::move(words);
     s.refl = std::move(refl);
+    s.c0_storage_table = reads_c0_sizes(s.refl, c0_table_of(s.stage, s.control));
     ++s.gen;
     NXLOG_I("nvn", "spv_hot: %s read again: %zu SPIR-V words, generation %llu", hash.c_str(), s.spirv.size(),
             static_cast<unsigned long long>(s.gen));

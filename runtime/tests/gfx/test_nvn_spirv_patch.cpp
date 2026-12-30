@@ -96,7 +96,10 @@ bool write_words(const std::string& path, const std::vector<uint32_t>& w) {
 // (0 = valid), or -1 when the file could not be written. `log` gets the start of its output.
 int run_spirv_val(const std::vector<uint32_t>& w, const std::string& tag, std::string& log) {
     std::error_code none;
-    if (!fs::exists(kSpirvVal, none)) return 0;                // not installed: the rest of the case still counts
+    if (!fs::exists(kSpirvVal, none)) {                        // the rest of the case still counts
+        nxtest::skip("spirv-val is not installed: the modules are not checked with it");
+        return 0;
+    }
     const std::string own = nxtest::own_name(tag);
     const std::string spv = own + ".spv", txt = own + ".log";
     if (!write_words(spv, w)) return -1;

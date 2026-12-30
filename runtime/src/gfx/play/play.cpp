@@ -86,6 +86,7 @@ std::atomic<DWORD> g_pump_tid{0};
 // the deltas alone - otherwise the two would toggle the capture against each other every frame.
 std::atomic<bool> g_external_mouse{false};
 std::atomic<uint64_t> g_last_pump_ms{0};
+std::atomic<bool> g_game_ended{false};       // the game asked to be ended: at the next turn of the window's thread, whatever the settings say
 void keyboard_service_at(uint64_t t);
 void keyboard_service();
 void busy_pump() {
@@ -1237,6 +1238,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
     G& st = g();
     ft::mark("main.update");
     g_last_update_ms.store(GetTickCount64(), std::memory_order_relaxed);
+    if (g_game_ended.load(std::memory_order_relaxed)) quit_now("the game ended itself");
     struct InUpdate {
         InUpdate() { t_in_update = true; }
         ~InUpdate() { t_in_update = false; }
@@ -1443,6 +1445,7 @@ void keyboard_service_at(uint64_t t) {
     if (t - last_ms < 8 || t_in_update) return;
     G& st = g();
     if (!st.started) return;
+    if (g_game_ended.load(std::memory_order_relaxed)) quit_now("the game ended itself");
     const bool swkbd = st.overlay && st.overlay->keyboard_open();
     // A game that makes no frames, in a long load or a hang: the window, its events and our menu go on from here after a quarter of a second.
     const uint64_t updated = g_last_update_ms.load(std::memory_order_relaxed);
@@ -1737,13 +1740,9 @@ bool load() {
     } else {
         NXLOG_I(kTag, "settings loaded from %s (%zu bindings)", st.path.c_str(), st.settings.bindings.size());
         if (!err.empty()) {     // the next save writes these lines anew: the player's own words stay beside it
-            std::string bad = st.path + ".bad";                 // an earlier one stays
-            bool kept = CopyFileA(st.path.c_str(), bad.c_str(), TRUE);
-            for (int i = 2; !kept && i < 100 && GetLastError() == ERROR_FILE_EXISTS; ++i) {
-                bad = st.path + ".bad" + std::to_string(i);
-                kept = CopyFileA(st.path.c_str(), bad.c_str(), TRUE);
-            }
-            NXLOG_W(kTag, "%s: left out, the rest of the file is in use%s%s", err.c_str(), kept ? "; the file as it was is kept as " : "", kept ? bad.c_str() : "");
+            const std::string kept = keep_copy_of(st.path);
+            NXLOG_W(kTag, "%s: left out, the rest of the file is in use; %s%s", err.c_str(),
+                    kept.empty() ? "no copy of the file as it was could be made" : "the file as it was is kept as ", kept.c_str());
         }
     }
     // An older controls.ini got the newer factory bindings (play_config.cpp, kDefaultAdditions): keep the old file once as .bak, then
@@ -1834,7 +1833,10 @@ bool start(const StartOptions& opt) {
     st.source = std::shared_ptr<hid::InputSource>(st.source_owner.get(), [](hid::InputSource*) {});   // owned by G
     hid::set_input_source(st.source);
     hid::set_vibration_sink(&vib_sink, nullptr);
-    services::amctl::on_exit_request([] { g_host.request_exit(); });
+    services::amctl::on_exit_request([] {
+        diag_set_exiting();
+        g_game_ended = true;
+    });
     tt::set_mouse_sink(&input::mouse_delta_add);
     tt::set_key_sink(&key_sink);
     if (st.renderer) tt::set_screenshot_provider(&screenshot_provider, nullptr);

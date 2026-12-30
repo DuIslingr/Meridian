@@ -1003,6 +1003,35 @@ NXTEST(unshared_pool_gets_results_and_captures_without_waiting) {
             if (stay.ok) vkCmdFillBuffer(f.cb, stay.buffer, stay.offset, 512, 0x44444444u);
         });
         CHECK_EQ(look(plain, 512)[7], 0x31);
+        // a result still on its way to the game's memory stays in the copy as well
+        {
+            constexpr uint64_t coming = 32 * MiB;
+            CHECK_EQ(look(coming, 512)[7], 0x11);
+            nxrt::gfx::Buffer slow;
+            CHECK(r.dev->create_buffer(512 * MiB, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::GpuOnly, &slow, "slow") == VK_SUCCESS);
+            const auto cap = gpu::mirror_capture_take();
+            const uint64_t ser = gpu::submit_frame_for_test([&, cap](gpu::Frame& f) {
+                gpu::mirror_capture_set(cap);
+                gpu::mirror_begin_submit(f, true);
+                for (uint32_t k = 0; k < 100; ++k) {
+                    vkCmdFillBuffer(f.cb, slow.buffer, 0, VK_WHOLE_SIZE, k);
+                    gpu::memory_barrier(f.cb);
+                }
+                const gpu::BufRef b = gpu::resolve_command(p->gpu_base + coming, 512, true);
+                CHECK(b.ok && b.snapped);
+                if (b.ok) vkCmdFillBuffer(f.cb, b.buffer, b.offset, 512, 0x55555555u);
+                gpu::memory_barrier(f.cb);
+                gpu::mirror_capture_end(f.cb);
+                gpu::mirror_end_submit();
+            });
+            gpu::run_on_render_thread([&] { gpu::mirror_trim(UINT64_MAX, 0); });
+            if (gpu::poll_completed() >= ser) std::printf("    the GPU was too fast for this case\n");
+            CHECK_EQ(look(coming, 512)[7], 0x55);
+            CHECK(gpu::wait_serial(ser, 5000000000ull));
+            CHECK_EQ(mem[coming + 7], 0x55);
+            gpu::finish();
+            r.dev->destroy_buffer(slow);
+        }
         uint64_t freed = 0;
         gpu::run_on_render_thread([&] { freed = gpu::mirror_trim(UINT64_MAX, 0); });
         CHECK(freed >= 8 * MiB);

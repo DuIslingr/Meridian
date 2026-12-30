@@ -156,6 +156,14 @@ public:
         return queued_frames_locked();
     }
 
+    void drop_queued() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stream_) SDL_ClearAudioStream(stream_);
+        started_ = false;                 // an empty queue is meant now, no underrun
+        last_q_ = 0;
+        drained_at_ = Clock::now();
+    }
+
     bool has_device_clock() const override { return true; }
 
     // SDL moves a stream on the system's default device along when that changes. One opened on a named device stays with it: once the device

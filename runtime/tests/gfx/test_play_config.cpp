@@ -356,6 +356,27 @@ NXTEST(input_mouse_and_wheel) {
     CHECK_EQ(input_name(down), std::string("WheelDown"));
 }
 
+// The copy of a settings file with lines that make no sense: one for each different file, whatever is there already.
+NXTEST(copies_of_a_file_beside_it) {
+    const std::filesystem::path dir = fresh_test_dir("copies");
+    const std::string path = (dir / "controls.ini").string();
+    CHECK_EQ(keep_copy_of(path), std::string());
+    write_file(path, "first");
+    CHECK_EQ(keep_copy_of(path), path + ".bad");
+    CHECK_EQ(keep_copy_of(path), path + ".bad");
+    write_file(path, "second");
+    CHECK_EQ(keep_copy_of(path), path + ".bad2");
+    write_file(path, "first");
+    CHECK_EQ(keep_copy_of(path), path + ".bad");
+    for (int i = 3; i <= 120; ++i) write_file(path + ".bad" + std::to_string(i), std::to_string(i));
+    write_file(path, "third");
+    CHECK_EQ(keep_copy_of(path), path + ".bad121");
+    std::ifstream in(path + ".bad121");
+    std::string text;
+    in >> text;
+    CHECK_EQ(text, std::string("third"));
+}
+
 NXTEST(input_unknown_names) {
     InputId id;
     CHECK(!parse_input("NoSuchKey", &id));

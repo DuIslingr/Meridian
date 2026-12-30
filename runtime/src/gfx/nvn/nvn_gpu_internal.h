@@ -406,6 +406,8 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req);
 VkImageView tex_attachment_view(Texture* t, uint32_t level, uint32_t layer, uint32_t layer_count, VkFormat view_format, bool keep_format = false);
 // The format colour attachments of this texture are rendered through (integer 32-bit formats as their float alias).
 VkFormat tex_attachment_format(Texture* t, VkFormat view_format, bool keep_format = false);
+// The Vulkan format a colour attachment in this NVN format is drawn through: with red and blue where the console has them.
+VkFormat tex_drawn_format(const FormatInfo& f);
 bool tex_is_attachment(Texture* t);          // the image can be rendered to (colour, depth or stencil attachment usage)
 // The image can be bound as a storage image (created with NVN_TEXTURE_FLAGS_IMAGE).
 bool tex_has_storage(Texture* t);

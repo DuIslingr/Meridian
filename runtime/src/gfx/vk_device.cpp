@@ -958,6 +958,9 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     // restart markers in index lists, which the console knows as well as in strips
     VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT alrs = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT};
     const bool x_lrs = add_ext(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME, &alrs);
+    // A1B5G5R5, the console's order of a 16-bit format
+    VkPhysicalDeviceMaintenance5FeaturesKHR am5 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    const bool x_m5 = add_ext(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, &am5);
     // pipelines linked from separately compiled shader parts (nvn_gpl.cpp): needs VK_KHR_pipeline_library next to the extension itself
     const bool x_gpl = has_dext(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_dext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                        add_ext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, &agpl);
@@ -1138,6 +1141,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.transform_feedback = x_tfb && atfb.transformFeedback;
     features_.multi_draw_indirect = avail.features.multiDrawIndirect;
     features_.index_type_uint8 = x_u8 && au8.indexTypeUint8;
+    features_.a1b5g5r5 = x_m5 && am5.maintenance5;
     features_.topology_list_restart = x_lrs && alrs.primitiveTopologyListRestart;
     features_.patch_list_restart = features_.topology_list_restart && alrs.primitiveTopologyPatchListRestart;
     if (features_.transform_feedback) {   // transformFeedbackQueries is a property: the primitive counters of indirect draws under feedback need it

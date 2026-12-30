@@ -338,5 +338,8 @@ std::string format_settings(const Settings& s);        // canonical text, parse_
 // left out, everything else is as the file says.
 bool load_settings(const std::string& path, Settings* out, std::string* err);
 bool save_settings(const std::string& path, const Settings& s, std::string* err);   // writes atomically (temp file + rename)
+// Keeps the file as it is now beside it, as <path>.bad, .bad2, ...: nothing is overwritten, and one with the same words is not made again.
+// The name of the copy, empty when none could be made.
+std::string keep_copy_of(const std::string& path);
 
 }  // namespace nxrt::play

@@ -82,6 +82,14 @@ bool owns_host(void* guest) {
     return false;
 }
 
+bool holds_host(const void* guest) {
+    const GuestHeader* h = static_cast<const GuestHeader*>(guest);
+    if (!h || !h->host || h->magic != guest_mark(h->host)) return false;
+    std::lock_guard<std::mutex> lk(owners().mu);
+    const auto it = owners().at.find(h->host);
+    return it != owners().at.end() && (it->second == guest || !still_names(it->second, h->host));
+}
+
 void bind_guest(void* guest, Obj* obj) {
     GuestHeader* h = static_cast<GuestHeader*>(guest);
     Obj* const old = take_owned(guest);

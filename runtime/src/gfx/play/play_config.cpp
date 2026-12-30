@@ -1157,6 +1157,27 @@ static std::string close_headers(const std::string& text) {
     return out;
 }
 
+std::string keep_copy_of(const std::string& path) {
+    namespace fs = std::filesystem;
+    const auto read = [](const std::string& p, std::string* out) {
+        std::ifstream in(p, std::ios::binary);
+        out->assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        return !in.bad() && in.is_open();
+    };
+    std::string now, before;
+    if (!read(path, &now)) return {};
+    for (int i = 1; i < 10000; ++i) {
+        const std::string name = path + ".bad" + (i > 1 ? std::to_string(i) : std::string());
+        std::error_code ec;
+        if (fs::exists(name, ec)) {
+            if (read(name, &before) && before == now) return name;
+            continue;
+        }
+        return !ec && fs::copy_file(path, name, fs::copy_options::none, ec) && !ec ? name : std::string();
+    }
+    return {};
+}
+
 bool save_settings(const std::string& path, const Settings& s, std::string* err) {
     namespace fs = std::filesystem;
     std::error_code ec;
