@@ -700,6 +700,7 @@ NXTEST(an_imported_pool_keeps_the_words_of_the_game) {
     setenv("NXRT_NVN_POOL_UNSHARED", "0", 1);
     setenv("NXRT_NVN_POOL_IMPORT_GRANULE_MB", "8", 1);
     setenv("NXRT_NVN_POOL_IMPORT_CHUNK_MB", "8", 1);
+    setenv("NXRT_NVN_POOL_MIRROR_MB", "256", 1);           // GPUs without memory of their own keep no copies unless asked to
     Rig r;
     if (!bring_up(r)) {
         CHECK(false);

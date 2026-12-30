@@ -502,7 +502,7 @@ NXTEST(hid_motion_sample_time) {
     for (int i = 0; i < 20 && !late; ++i) {              // again when this machine was too slow for a short gap
         services::hid_sample_once();
         const Clock::time_point after = Clock::now();
-        std::this_thread::sleep_for(std::chrono::milliseconds(9));
+        while (Clock::now() - after < std::chrono::milliseconds(9)) std::this_thread::yield();      // Windows sleeps in steps of 15.6 ms
         const uint64_t least = static_cast<uint64_t>(std::chrono::nanoseconds(Clock::now() - after).count());
         services::hid_sample_once();
         if (least > 15000000ull || delta() == 5000000ull) continue;

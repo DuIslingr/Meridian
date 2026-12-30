@@ -106,8 +106,8 @@ NXTEST(misc_hwopus_size_and_refusal) {
         nxsvc::Session dec = s.sub(open);           // closed at the end
         REQUIRE(dec.valid());
         const auto decode = [&](std::vector<uint8_t> packet, uint32_t room) {
-            static int16_t pcm[1920];
-            return dec.call(8, nxsvc::Args().u8(0).buf_a(packet.data(), packet.size()).buf_b(pcm, room));
+            static std::vector<int16_t> pcm(1920);      // not in the program itself: Windows loads that above the console's addresses
+            return dec.call(8, nxsvc::Args().u8(0).buf_a(packet.data(), packet.size()).buf_b(pcm.data(), room));
         };
         nxsvc::Reply good = decode({0, 0, 0, 1, 0, 0, 0, 0, 0xFC}, 3840);      // an empty CELT frame of 20 ms, stereo
         CHECK_EQ(good.result, 0u);

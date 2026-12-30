@@ -11,5 +11,5 @@ nxrt_add_game(hello EXEFS "${exefs}" MODULES main SOURCES port.cpp)
 if(NXRT_BUILD_TESTS)
   # the program checks its own result: exit code 0, or the step that failed
   add_test(NAME example_hello COMMAND hello --gfx headless --exefs "${exefs}" --log "${CMAKE_CURRENT_BINARY_DIR}/hello.log")
-  set_tests_properties(example_hello PROPERTIES TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(example_hello PROPERTIES TIMEOUT 60 LABELS gpu WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 endif()

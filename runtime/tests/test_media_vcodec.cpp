@@ -345,11 +345,16 @@ NXTEST(the_cpu_decoder_takes_over_without_a_gap) {
     std::vector<media::FfDecPicture> cpu;
     media::decode_clip_for_test(10, p, false, &cpu);
     if (cpu.empty()) { nxtest::skip("built without this decoder"); return; }
+    // A card without this codec gives a decoder too, which fails at the first picture: then the CPU has to show everything from there.
+    media::ffdec_fail_after_for_test(39);
+    std::vector<media::FfDecPicture> any;
+    media::decode_clip_for_test(10, p, true, &any);
+    const bool works = media::ffdec_fail_after_for_test(-1);
     for (const int fail : {-1, 0, 1, 10, 23, 24, 25, 39}) {
         media::ffdec_fail_after_for_test(fail);
         std::vector<media::FfDecPicture> got;
         media::decode_clip_for_test(10, p, true, &got);
-        CHECK_EQ(media::ffdec_fail_after_for_test(-1), fail >= 0);
+        CHECK_EQ(media::ffdec_fail_after_for_test(-1), works ? fail >= 0 : fail == 0);
         CHECK_EQ(got.size(), cpu.size());
         size_t same = 0;
         for (size_t i = 0; i < got.size() && i < cpu.size(); ++i) same += got[i].nv12 == cpu[i].nv12;

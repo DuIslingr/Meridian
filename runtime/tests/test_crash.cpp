@@ -353,13 +353,13 @@ NXTEST_CHILD(crash_stackoverflow) {
     return crash_test_recurse(0);
 }
 
-// The same on a game thread, which installs nothing itself, and on a fiber.
+// The same on another thread and on a fiber, which keep stack for the handler as the threads and fibers of a game do (kernel/thread.cpp, fiber_hle.cpp).
 NXTEST_CHILD(crash_stackoverflow_thread) {
     nxrt::CrashOptions o;
     child_options(argc, argv, o);
     ensure_symbols();
     nxrt::crash_install(o);
-    HANDLE h = CreateThread(nullptr, 1 << 20, [](void*) -> DWORD { return static_cast<DWORD>(crash_test_recurse(0)); }, nullptr, 0, nullptr);
+    HANDLE h = CreateThread(nullptr, 1 << 20, [](void*) -> DWORD { nxrt::crash_guard_stack(); return static_cast<DWORD>(crash_test_recurse(0)); }, nullptr, 0, nullptr);
     WaitForSingleObject(h, INFINITE);
     return 3;
 }
@@ -370,7 +370,7 @@ NXTEST_CHILD(crash_stackoverflow_fiber) {
     ensure_symbols();
     nxrt::crash_install(o);
     ConvertThreadToFiber(nullptr);
-    void* f = CreateFiber(0, [](void*) { crash_test_recurse(0); }, nullptr);
+    void* f = CreateFiber(0, [](void*) { nxrt::crash_guard_stack(); crash_test_recurse(0); }, nullptr);
     SwitchToFiber(f);
     return 3;
 }

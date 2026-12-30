@@ -19,5 +19,5 @@ add_custom_command(OUTPUT "${out}/exefs/main"
 nxrt_add_game(modules EXEFS "${out}/exefs" MODULES main NROS "${out}/romfs" SOURCES port.cpp)
 if(NXRT_BUILD_TESTS)
   add_test(NAME example_modules COMMAND modules --gfx headless --exefs "${out}/exefs" --log "${CMAKE_CURRENT_BINARY_DIR}/modules.log")
-  set_tests_properties(example_modules PROPERTIES TIMEOUT 60 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(example_modules PROPERTIES TIMEOUT 60 LABELS gpu WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 endif()

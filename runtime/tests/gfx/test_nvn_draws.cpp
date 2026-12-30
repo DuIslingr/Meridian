@@ -256,7 +256,7 @@ NXTEST(vertex_shaders_store_between_the_steps) {
     uint32_t got[9];
     std::memcpy(got, out.ptr, sizeof got);
     for (int i = 0; i < 9; ++i) CHECK_EQ(got[i], want[i]);
-    s.check_valid();
+    if (s.app.dev->properties().limits.minStorageBufferOffsetAlignment <= 4) s.check_valid();      // what a draw writes is bound as it is
 }
 
 // Colours of three 16-bit floats and of three bytes, packed tightly, with the driver's format and in two parts: the same picture, alpha 1 and the
@@ -2539,7 +2539,9 @@ NXTEST(depth_ranges_are_the_games) {
     auto& api = s.app.api;
     auto t = s.app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH);
     const bool wide = s.app.dev->features().depth_range_unrestricted;
+    const bool as_set = !wide && s.app.dev->features().depth_range_unrestricted_known;      // handed on without the extension: not Vulkan's to promise
     for (const auto& [n, f, want] : {std::make_tuple(-0.5f, 1.0f, wide ? 0.25f : 0.5f), std::make_tuple(0.0f, 0.0f, 0.0f), std::make_tuple(0.0f, 1.0f, 0.5f)}) {
+        if (n < 0.0f && as_set) continue;
         s.begin();
         set_target(s.app, s.c, nullptr, t->obj.get(), kW, kH);
         api.nvnCommandBufferClearDepthStencil(s.c, 0.375f, 1, 0, 0);

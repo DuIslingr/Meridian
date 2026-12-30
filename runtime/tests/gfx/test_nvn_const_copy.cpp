@@ -18,6 +18,7 @@ NXTEST(updated_constants_reach_the_copy) {
     if (!synth("screen.vert")) { nxtest::skip("a shader cache of this machine is configured"); return; }
     nxrt::config_set("nvn", "mirror_capture", "1");
     nxrt::config_set("nvn", "pool_unshared", "0");
+    nxrt::config_set("nvn", "pool_mirror_mb", "256");      // GPUs without memory of their own keep no copies unless asked to
     constexpr int kW = 32, kH = 16, kCell = 4;
     App app;
     REQUIRE(app.init(AppOpts()));
