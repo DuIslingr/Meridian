@@ -243,6 +243,7 @@ Rules:
 | `audio` | `limiter` | `true` | `NXRT_AUDIO_LIMITER` | `src/services/audren/Integration/HostAudioDevice.cpp` | Turns a mix that goes over full scale down for that moment instead of cutting it off (crackling in loud scenes). A mix below 95 % is not touched. |
 | `audio` | `stats_interval` | `10` | `NXRT_AUDIO_STATS_INTERVAL` | `src/services/audio_sink.cpp` | Seconds between the periodic sink stats lines in the log (queue depth average and min..max in ms, underruns, drops, frames/s the game delivered). `0`: off. |
 | `title` | `program_id` | `0x010012101468C000` | `NXRT_TITLE_PROGRAM_ID` | `src/services/common.cpp` | Title id of the game. `[process] program_id`, when set, overrides it. Also the default for `save_owner_id`. |
+| `title` | `program_index` | `-1` | `NXRT_TITLE_PROGRAM_INDEX` | `src/services/common.cpp` | Which of the title's programs runs: the low byte of the program id in main.npdm (a Switch 2 Edition is 1). A game that asks for the files of another one is told they are not there. `-1`: not known, the one asked for is taken to be it. |
 | `title` | `name` | `Metroid Prime Remastered` | `NXRT_TITLE_NAME` | `src/services/common.cpp` | Title name in the control data. |
 | `title` | `display_version` | `1.0.0` | `NXRT_TITLE_DISPLAY_VERSION` | `src/services/common.cpp` | Display version string in the control data. |
 | `title` | `supported_languages` | empty (the 13 retail languages) | `NXRT_TITLE_SUPPORTED_LANGUAGES` | `src/services/common.cpp` | Comma list of language names (e.g. `AmericanEnglish,Japanese`), or a hex or decimal mask. Empty, or a list that names no language: the default. |
@@ -551,6 +552,7 @@ movie = mf               ; mf: movies on Media Foundation, off: the library in s
 
 [title]
 program_id = 0x010012101468C000
+program_index = -1
 name = Metroid Prime Remastered
 display_version = 1.0.0
 ; supported_languages =  (empty: the 13 retail languages)

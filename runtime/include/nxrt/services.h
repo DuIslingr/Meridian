@@ -98,6 +98,8 @@ enum class Language : uint32_t {   // nn::settings::Language / set LanguageCode 
 };
 struct TitleProfile {
     uint64_t program_id = 0;                               // [title] program_id
+    int program_index = -1;                                // [title] program_index: which of the title's programs this is, the low byte of the
+                                                           // program id in main.npdm (a Switch 2 Edition is 1). -1 = not known
     std::string name;                                      // [title] name
     std::string display_version;                           // [title] display_version
     uint32_t supported_languages = 0;                      // bit n = Language n; [title] supported_languages (comma list of names, or a hex mask)

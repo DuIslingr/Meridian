@@ -263,11 +263,22 @@ NXTEST(rom_file_system_read_only) {
 // A title of several programs asks for files by program index. Only the running program's are here.
 NXTEST(rom_by_program_index) {
     Fixture f;
-    Session s = open_fsp();
-    for (uint32_t cmd : {204u, 205u}) {
-        CHECK(s.call(cmd, Args().u8(0)).ok());
-        CHECK_EQ(s.call(cmd, Args().u8(1)).result, kTargetNotFound);
+    for (int own : {0, 1}) {
+        nxrt::config_set("title", "program_index", std::to_string(own).c_str());
+        nxrt::services::profile_reload();
+        Session s = open_fsp();
+        for (uint32_t cmd : {204u, 205u}) {
+            CHECK(s.call(cmd, Args().u8(static_cast<uint8_t>(own))).ok());
+            CHECK_EQ(s.call(cmd, Args().u8(static_cast<uint8_t>(1 - own))).result, kTargetNotFound);
+        }
     }
+    nxrt::config_set("title", "program_index", "-1");       // not known: a Switch 2 Edition is program 1 while its title's id ends in 0
+    nxrt::services::profile_reload();
+    Session s = open_fsp();
+    for (uint32_t cmd : {204u, 205u})
+        for (uint8_t asked : {uint8_t{0}, uint8_t{1}}) CHECK(s.call(cmd, Args().u8(asked)).ok());
+    nxrt::config_clear();
+    nxrt::services::profile_reload();
 }
 
 NXTEST(save_in_use_is_not_deleted) {

@@ -1188,11 +1188,12 @@ std::shared_ptr<Service> make_fsp() {
         return 0;
     });
     s->add_cmd(203, "OpenPatchDataStorageByCurrentProcess", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
-    // The title's programs are numbered by the low byte of the program id. Only the running one's files are here: a sibling's are refused
-    // instead of answered with the wrong ones.
+    // Only the running program's files are here: a sibling's are refused instead of answered with the wrong ones. Where the running one's
+    // number is not known (the title's id says nothing about it), the one asked for is taken to be it.
     auto own_program = [](Request& req) {
-        const uint8_t asked = req.arg<uint8_t>(0), own = static_cast<uint8_t>(program_id_now());
-        if (asked != own) NXLOG_W("fs", "the game asks for the files of program %u of this title; it runs as program %u, and only that one's are here", asked, own);
+        const int asked = req.arg<uint8_t>(0), own = profile().program_index;
+        if (own < 0) return true;
+        if (asked != own) NXLOG_W("fs", "the game asks for the files of program %d of this title; it runs as program %d, and only that one's are here", asked, own);
         return asked == own;
     };
     s->add_cmd(204, "OpenDataFileSystemWithProgramIndex", [own_program, rom_file_system](Request& req, Response& rsp) -> uint32_t {
