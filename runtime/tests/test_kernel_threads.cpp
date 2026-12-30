@@ -979,8 +979,9 @@ NXTEST(sleep_ns_and_sleep_svc) {
 #if defined(__x86_64__) || defined(_M_X64)
 // A thread starts with the mode its FPCR says, whatever its maker's is, and a mode host code leaves in an SVC is put back after it.
 namespace {
-std::atomic<uint32_t> g_csr_start, g_csr_after, g_csr_fz;
+std::atomic<uint32_t> g_csr_start, g_csr_after, g_csr_fz, g_fpsr_start;
 void fn_fp_mode(::Ctx* c) {
+    g_fpsr_start = static_cast<uint32_t>(nx_get_fpsr(c));
     g_csr_start = _mm_getcsr() & 0xFFC0u;
     nxrt::svc_dispatch(c, 0xF1, 0);
     g_csr_after = _mm_getcsr() & 0xFFC0u;
@@ -995,7 +996,7 @@ NXTEST(guest_thread_keeps_its_floating_point_mode) {
     begin();
     nxrt::svc_register(0xF1, [](::Ctx*) { _mm_setcsr(0x7F80u); });   // a library that leaves "round to zero"
     const uint32_t mine = _mm_getcsr();
-    _mm_setcsr(0x9FC0u);
+    _mm_setcsr(0x9FE4u);                                // with marks: a division by zero and an inexact result
     const uint32_t h = make_thread(fn_fp_mode, 0, 44, 0, "fp-mode");
     const uint32_t rc = h ? k::thread_start(h) : ~0u;
     _mm_setcsr(mine);
@@ -1004,11 +1005,13 @@ NXTEST(guest_thread_keeps_its_floating_point_mode) {
     CHECK(join_guest(h, "fp-mode"));
     nxrt::svc_register(0xF1, nullptr);
     CHECK_EQ(g_csr_start.load(), 0x1F80u);
+    CHECK_EQ(g_fpsr_start.load(), 0u);                  // those marks are none of the game's
     CHECK_EQ(g_csr_after.load(), 0x1F80u);
     CHECK_EQ(g_csr_fz.load(), 0xDFC0u);                 // RC up (2 << 13), FTZ and DAZ
-    // svcCreateThread hands the maker's mode on (XCX flushes denormals to zero)
+    // svcCreateThread hands the maker's mode on (some games flush denormals to zero), and its marks
     ::Ctx c{};
-    c.fpcr = 0x01400000u;
+    c.fpcr = 0x01400000u, c.fpsr = 0x08000000u;
+    _mm_setcsr(mine | 0x20u);
     c.x[1] = next_addr(), c.x[3] = next_stack_top(), c.x[4] = 44, c.x[5] = 0;
     nxrt::fn_register(c.x[1], fn_fp_mode);
     nxrt::svc_dispatch(&c, 0x08, 0);
@@ -1019,6 +1022,7 @@ NXTEST(guest_thread_keeps_its_floating_point_mode) {
     CHECK_EQ(k::thread_start(h2), k::kOk);
     CHECK(join_guest(h2, "fp-mode-2"));
     CHECK_EQ(g_csr_start.load(), 0xDFC0u);
+    CHECK_EQ(g_fpsr_start.load(), 0x08000010u);
     end_case();
 }
 #endif

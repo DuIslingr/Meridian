@@ -76,6 +76,7 @@ DWORD WINAPI host_thread_main(LPVOID param) {
     NXLOG_D("thread", "%s (id 0x%llx) starts at 0x%llx, core mask %llx prio %d", t->name.c_str(), (unsigned long long)t->id,
             (unsigned long long)t->entry, (unsigned long long)t->core_mask, t->prio);
     fp_mode_sync(&t->ctx, "at the thread's start", true);
+    nx_set_fpsr(&t->ctx, t->ctx.fpsr);        // and without the marks this host thread's own arithmetic, or its maker's, has left
     dispatch_call(&t->ctx, t->entry);
     NXLOG_D("thread", "%s returned from its entry function", t->name.c_str());
     finish_current(*t);
