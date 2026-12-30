@@ -119,6 +119,12 @@ void report_missing(const uint8_t* code, const uint8_t* control) {
     }
     const std::string key = missing_key(code, control);
     dump_missing(key, code, control);
+    if (const ShaderControl c = read_control(control); c.nvn2 && (c.stage == 6 || c.stage == 7)) {
+        if (first_report(key))
+            NXLOG_W("nvn", "nvnProgramSetShaders: block %s is a %s shader: mesh programs cannot be drawn yet, what this one draws is missing", key.c_str(),
+                    c.stage == 6 ? "task" : "mesh");
+        return;
+    }
     if (first_report(key)) NXLOG_W("nvn", "nvnProgramSetShaders: no translated shader for block %s; program not linked", key.c_str());
 }
 

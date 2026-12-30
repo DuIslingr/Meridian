@@ -105,7 +105,7 @@ NXTEST(patches_both_tone_maps_into_valid_modules) {
             continue;   // the checks above still run for the other shaders
         }
         const char* temp = std::getenv("TEMP");
-        const fs::path tmp = fs::path(temp ? temp : ".") / "nxrt_hdr_scene.spv";
+        const fs::path tmp = fs::path(temp ? temp : ".") / (nxtest::own_name("nxrt_hdr_scene") + ".spv");
         CHECK(write_words(tmp, out));
         const std::string cmd = std::string("\"\"") + kSpirvVal + "\" --target-env vulkan1.3 \"" + tmp.string() + "\"\"";
         CHECK_EQ(nxtest::shell(cmd), 0);

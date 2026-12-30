@@ -10,6 +10,11 @@
 #include <functional>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace nxtest {
 struct Case {
@@ -54,6 +59,15 @@ inline int shell(std::string line) {
     if (line.size() > 2 && line.compare(0, 2, "\"\"") == 0 && line.back() == '"') line = line.substr(1, line.size() - 2);
 #endif
     return std::system(line.c_str());
+}
+
+// A file name of this process alone, as two runs of the tests may go at the same time in one folder.
+inline std::string own_name(const std::string& stem) {
+#ifdef _WIN32
+    return stem + "_" + std::to_string(_getpid());
+#else
+    return stem + "_" + std::to_string(getpid());
+#endif
 }
 
 }  // namespace nxtest

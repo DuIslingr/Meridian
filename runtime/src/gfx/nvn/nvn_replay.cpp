@@ -103,7 +103,7 @@ struct GState {
     uint8_t missing_stages = 0;     // bit per stage whose bound program has a shader without a translation there
     struct Bind { uint64_t addr = 0, size = 0; };
     Bind vtx[16], ubo[6][16], ssbo[6][16], xfb[4];
-    uint64_t tex[6][64] = {};
+    uint64_t tex[6][kBoundHandles] = {};
     uint64_t img[6][16] = {};
     Ref<TexturePool> tpool;
     Ref<SamplerPool> spool;
@@ -363,6 +363,7 @@ struct BoundDynState {
     VkBool32 bias_enable = VK_FALSE;
     float bias_units = 0.0f, bias_clamp = 0.0f, bias_factor = 0.0f;
     bool bias_even = false;             // even_bias_steps() when they were set
+    float bias_steps = 0;               // bias_unit_steps() then
     bool blend_valid = false;
     float blend_color[4] = {};
     void invalidate(VkCommandBuffer new_cb = VK_NULL_HANDLE) {
@@ -676,6 +677,7 @@ bool g_depth_general = false;         // ... and the draw writes that attachment
 uint32_t g_color_general = 0;         // bit i: colour attachment i is also a storage image of this draw (image load/store to a render target)
 uint32_t g_color_feedback = 0;        // bit i: colour attachment i is sampled in-place via VK_EXT_attachment_feedback_loop_layout
 std::vector<Texture*> g_storage_bound;   // the storage images prepare_textures moved to GENERAL for this draw
+std::vector<Texture*> g_storage_written; // those of them it writes
 std::vector<Texture*> g_storage_unscale; // of those, the ones that must be unscaled ([gfx] render_scale: written, or bound to compute)
 
 // The layout the depth-stencil attachment has for a pass. A pass that only samples it can leave it read-only; one that
@@ -1197,6 +1199,12 @@ bool far_plane_draw() {
     return vs->far_plane_cached == 1 && !bias_enabled() && !writes_depth(S.stage[kFragment]);
 }
 // The game's 24-bit depth, kept by the driver as 32-bit floats.
+bool depth_24_as_float(Texture* t) {
+    const FormatInfo* f = t ? t->fmt : nullptr;
+    if (!f || (f->vk != VK_FORMAT_X8_D24_UNORM_PACK32 && f->vk != VK_FORMAT_D24_UNORM_S8_UINT)) return false;
+    const VkFormat have = tex_vk_format(t);
+    return have == VK_FORMAT_D32_SFLOAT || have == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
 bool depth_24_as_float() {
     if (P.depth_fmt != VK_FORMAT_D32_SFLOAT && P.depth_fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) return false;
     const FormatInfo* f = S.depth_tex ? S.depth_tex->fmt : nullptr;
@@ -1206,6 +1214,18 @@ bool depth_24_as_float() {
 bool even_bias_steps() {
     const auto& f = device().features();
     return f.depth_bias_control_force_unorm && vkCmdSetDepthBias2EXT && (f.depth_bias_force_unorm_always || depth_24_as_float());
+}
+
+// One unit of the game's polygon offset is two steps of a 16- or 24-bit depth: the console's driver doubles the number before it writes it to the GPU, and
+// NVIDIA's desktop driver does too. Every other one (Mesa's NVK included) takes a unit as one step. ([nvn] depth_bias_double. Sources: DXVK
+// d3d9_util.h, RPCS3 VKDraw.cpp and their measurements, nouveau's nvc0_state.c.) Of 32-bit floats a unit is the same everywhere.
+float bias_unit_steps() {
+    static const bool twice = [] {
+        const bool dflt = driver_id() != VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+        return config_get_str("nvn", "depth_bias_double", "auto") == "auto" ? dflt : config_get_bool("nvn", "depth_bias_double", dflt);
+    }();
+    const FormatInfo* f = twice && S.depth_tex ? S.depth_tex->fmt : nullptr;
+    return f && (f->vk == VK_FORMAT_D16_UNORM || f->vk == VK_FORMAT_X8_D24_UNORM_PACK32 || f->vk == VK_FORMAT_D24_UNORM_S8_UINT) ? 2.0f : 1.0f;
 }
 
 void split_maybe();   // [nvn] split_draws, defined after end_pass
@@ -1283,6 +1303,18 @@ bool end_pass(bool to_pass = false) {
 // the rest (NS1's split_draws; the present and the game's fences still see one submission, signalled by its last part).
 uint64_t g_split_since = 0;
 std::chrono::steady_clock::time_point g_split_t0{};
+void split_now() {      // between passes: what is recorded so far goes to the GPU
+    flush_pending_reports();
+    if (!split_flush(*F)) return;
+    g_split_since = 0;
+    invalidate_bound_state();
+    g_dirty = kAllDirty;      // a fresh command buffer: no bound pipeline, no descriptor sets, no dynamic state
+    g_vb_dirty_mask = 0xFFFF;
+    g_pending.clear();        // the barrier that starts the new part covers these writes
+    g_pending_image_reads = false;
+    g_pending_write_mem = false;
+    g_wm_last_addr = g_wm_last_size = 0;
+}
 void split_maybe() {
     static const int64_t n = nxrt::config_get_int("nvn", "split_draws", 0);
     static const bool force_split = nxrt::config_get_bool("nvn", "force_split_draws", false);
@@ -1295,16 +1327,39 @@ void split_maybe() {
             return;
         g_split_t0 = now;
     }
-    flush_pending_reports();
-    if (!split_flush(*F)) return;
-    g_split_since = 0;
-    invalidate_bound_state();
-    g_dirty = kAllDirty;      // a fresh command buffer: no bound pipeline, no descriptor sets, no dynamic state
-    g_vb_dirty_mask = 0xFFFF;
-    g_pending.clear();        // the barrier that starts the new part covers these writes
-    g_pending_image_reads = false;
-    g_pending_write_mem = false;
-    g_wm_last_addr = g_wm_last_size = 0;
+    split_now();
+}
+
+// nvnCommandBufferWaitEvent: the commands behind it run once the event has the value. A signal recorded before it on any queue counts at once:
+// there is one GPU queue, in order. Otherwise the processor signals, and this thread waits for that before it records on. It replays every
+// queue, so nothing else is drawn meanwhile, and a signal in a list submitted later cannot come: [nvn] event_wait_ms ends the wait, and an
+// event that ran into the limit three times is not waited for again.
+void wait_event(const P_Event& p) {
+    Event* ev = p.event;
+    if (!ev || !ev->pool || !ev->pool->base) return;
+    std::atomic_ref<uint32_t> word(*reinterpret_cast<uint32_t*>(ev->pool->base + ev->offset));
+    auto reached = [&](uint32_t v) {
+        return p.mode == NVN_EVENT_WAIT_MODE_GEQUAL_WRAP ? static_cast<int32_t>(v - p.value) >= 0 : v == p.value;
+    };
+    auto done = [&] { return reached(word.load(std::memory_order_acquire)) || (ev->shadow_valid.load() && reached(ev->shadow.load())); };
+    if (done()) return;
+    static const int64_t limit_ms = std::max<int64_t>(0, nxrt::config_get_int("nvn", "event_wait_ms", 500));
+    if (limit_ms == 0 || ev->waits_missed >= 3) return;
+    end_pass();
+    if (!mirror_capture_on() && !g_xfb_active) split_now();    // the signal may depend on what was drawn before
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= end) {
+            ++ev->waits_missed;
+            static int said = 0;
+            if (said++ < 8)
+                NXLOG_W(kTag, "a command list waits for an event to be %u, and it stayed %u for %lld ms: going on without%s", p.value, word.load(),
+                        static_cast<long long>(limit_ms), ev->waits_missed >= 3 ? " (this event is not waited for again)" : "");
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    ev->waits_missed = 0;
 }
 
 // A pass is about to use `t` as an attachment in `layout`. An earlier pass that ended without a barrier wrote it, and no layout change
@@ -1589,7 +1644,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         const VkImageLayout cl = (color_general >> i & 1u) ? VK_IMAGE_LAYOUT_GENERAL
             : ((cf >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         tex_transition(t, *F, cl);
-        tex_mark_gpu_written(t);
+        tex_mark_gpu_written(t, true);
         note_rt_cpu_readback(t, P.color[i].level, P.color[i].layer);
         VkImageView v = tex_attachment_view(t, P.color[i].level, P.color[i].layer, P.color[i].layers, P.color[i].view_format, int_outputs_wanted());
         if (!v) continue;
@@ -1618,7 +1673,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         const bool fresh = tex_layout(dt) == VK_IMAGE_LAYOUT_UNDEFINED;
         const VkImageLayout dlayout = depth_pass_layout(depth_ro, depth_general);
         tex_transition(dt, *F, dlayout);
-        if (!depth_ro) tex_mark_gpu_written(dt);
+        if (!depth_ro) tex_mark_gpu_written(dt, true);
         VkImageView v = tex_attachment_view(dt, P.depth.level, P.depth.layer, P.depth.layers, P.depth.view_format);
         if (v) {
             depth.imageView = stencil.imageView = v;
@@ -2262,12 +2317,20 @@ TexResolved resolve_texture_raw(const BindingDesc& d) {
     uint64_t handle = 0;
     if (b.nvn.source == NvnSource::SamplerBinding) {
         const int idx = b.nvn.index;
-        if (idx >= 0 && idx < 64) handle = S.tex[d.nvn_stage][idx];
+        if (idx >= 0 && idx < kBoundHandles) handle = S.tex[d.nvn_stage][idx];
     } else if (b.nvn.source == NvnSource::HandleInUniform) {
         handle = read_handle_word(d.nvn_stage, b.nvn.bank, b.nvn.word);
     } else if (b.nvn.source == NvnSource::ImageBinding) {     // NVN2 compute: the bound image read through its handle (sampler id 0)
         const int idx = b.nvn.index;
         if (idx >= 0 && idx < 16) handle = S.img[d.nvn_stage][idx];
+    }
+    if (b.nvn.smp_kind) {       // the sampler was bound apart, or stands in a word of its own
+        uint32_t s = 0;
+        if (b.nvn.smp_kind == 3) s = static_cast<uint32_t>(b.nvn.smp_word);
+        else if (b.nvn.smp_index >= 0 && b.nvn.smp_index < kBoundHandles) s = static_cast<uint32_t>(S.tex[d.nvn_stage][b.nvn.smp_index]);
+        else s = read_handle_word(d.nvn_stage, b.nvn.smp_bank, b.nvn.smp_word);
+        if (b.nvn.smp_kind != 1) s <<= 20;
+        handle = (handle & 0xfffffu) | (s & 0xfff00000u);
     }
     const uint32_t tid = handle_texture_id(handle), sid = handle_sampler_id(handle);
     if (S.tpool) {
@@ -2760,7 +2823,7 @@ VkFormat storage_view_format(const DescriptorBinding& b, const TexResolved& r) {
 
 // Makes the textures a draw samples current (uploaded, in their sampled layout) and the storage images it binds writable (GENERAL).
 // Ends the pass when it has to touch images. The depth attachment itself is left to the pass.
-void prepare_textures(const ProgLayout& pl) {
+void prepare_images(const ProgLayout& pl) {
     vol3d_prepare(pl);
     // kept from call to call (render thread; never re-entered): three heap allocations a draw otherwise
     static std::vector<Texture*> need, need_storage;
@@ -2769,6 +2832,7 @@ void prepare_textures(const ProgLayout& pl) {
     need_storage.clear();
     need_storage_rescale.clear();
     g_storage_bound.clear();
+    g_storage_written.clear();
     g_storage_unscale.clear();
     bool written_gfx = false;   // a draw (not a dispatch) writes a storage image, which stays unscaled
     uint64_t uint_samplers = 0;
@@ -2781,6 +2845,7 @@ void prepare_textures(const ProgLayout& pl) {
             const TexResolved& r = resolve_image_ref(d, tmp);
             if (!r.tex || !tex_gpu(r.tex) || !tex_has_storage(r.tex)) continue;
             g_storage_bound.push_back(r.tex);
+            if (d.shader->refl.bindings[d.index].written) g_storage_written.push_back(r.tex);
             const bool viewable = tex_view_ready(r.tex, storage_view_format(d.shader->refl.bindings[d.index], r));
             // [gfx] render_scale: an image a fragment shader only reads (imageLoad at its own pixel, XC2 NS2's decals reading the G-buffer
             // normals) keeps its scale: the translator scales imageLoad coordinates like texelFetch (TexelFetchScale), and support_for_draw
@@ -2980,9 +3045,15 @@ void prepare_textures(const ProgLayout& pl) {
         if (t->is_display && replay_hdr_highlights_kept()) tex_promote_float(t, *F, "the window");
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_GENERAL);
-        tex_mark_gpu_written(t);
     }
     gstamp("uploads/layouts");
+}
+
+void prepare_textures(const ProgLayout& pl) {
+    prepare_images(pl);
+    // after the uploads above, and also when nothing had to be prepared: each write makes the image the newest again. An image that is only read stays
+    // the processor's (Ryubing: ImageStore bindings only).
+    for (Texture* t : g_storage_written) tex_mark_gpu_written(t, true);
 }
 
 // SPIR-V ImageFormat of a storage image -> VkFormat (UNDEFINED: Unknown or unmapped).
@@ -4115,8 +4186,9 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
 // read their scales after the fragment shader's (frag_scale_count). Storage images are never scaled (tex_rescale), so images read 1.
 void support_for_draw(const ProgLayout& pl, bool compute) {
     g_draw_support = UploadAlloc();
-    if (!pl.uses_support_buffer || (render_scale() == 1.0f && !has_scaled_textures())) return;
+    if (!pl.uses_support_buffer || (render_scale() == 1.0f && !has_scaled_textures() && !pl.limits_depth_refs)) return;
     float sc[73];
+    uint32_t depth_bits[4] = {};     // limit_depth_refs
     uint64_t dirty_lo = 0;
     uint32_t dirty_hi = 0;
     int frag_count = 0;
@@ -4210,9 +4282,13 @@ void support_for_draw(const ProgLayout& pl, bool compute) {
         if (!g_fb_use.empty()) {
             if (Texture* fb = g_fb_use.find_val(tex)) tex = fb;
         }
+        const int idx = static_cast<int>(b.binding % 64u);
+        if (d.shader->refl.limits_depth_refs && depth_24_as_float(tex)) {
+            depth_bits[(is_fs || compute ? 0 : 2) + idx / 32] |= 1u << idx % 32;
+            any = true;
+        }
         float s = tex_scale(tex);
         if (s == 1.0f) continue;
-        const int idx = static_cast<int>(b.binding % 64u);
         const int slot = is_fs ? 1 + idx : (compute ? 1 + idx : 1 + frag_count + idx);
         if (slot >= 73) continue;
         if (is_fs && rt) {
@@ -4225,6 +4301,7 @@ void support_for_draw(const ProgLayout& pl, bool compute) {
     }
     if (!any) return;
     uint64_t key = 1469598103934665603ull + static_cast<uint64_t>(frag_count);
+    for (const uint32_t v : depth_bits) key = (key ^ v) * 1099511628211ull;
     key = (key ^ dirty_lo) * 1099511628211ull;
     key = (key ^ dirty_hi) * 1099511628211ull;
     auto hash_slot = [&](int slot) {
@@ -4261,6 +4338,7 @@ void support_for_draw(const ProgLayout& pl, bool compute) {
     if (dirty_hi) {
         for (int bit = 0; bit < 9; ++bit) if (dirty_hi & (1u << bit)) sb.render_scale[64 + bit][0] = sc[64 + bit];
     }
+    std::memcpy(sb.tfe_offset, depth_bits, sizeof depth_bits);
     std::memcpy(u.ptr, &sb, sizeof sb);
     g_support_scaled[key] = u;
     g_support_last_valid = true;
@@ -5002,7 +5080,7 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
         VkBool32 bias = ((mode == NVN_POLYGON_MODE_FILL && (off & NVN_POLYGON_OFFSET_ENABLE_FILL)) ||
                          (mode == NVN_POLYGON_MODE_LINE && (off & NVN_POLYGON_OFFSET_ENABLE_LINE)) ||
                          (mode == NVN_POLYGON_MODE_POINT && (off & NVN_POLYGON_OFFSET_ENABLE_POINT))) ? VK_TRUE : VK_FALSE;
-        float units = S.bias_units;
+        const float steps = bias_unit_steps(), units = S.bias_units * steps;
         float factor = S.bias_factor;
         if (!g_bound_dyn.bias_enable_valid || bias != g_bound_dyn.bias_enable) {
             vkCmdSetDepthBiasEnable(cb, bias);
@@ -5030,6 +5108,7 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
                 }
                 g_bound_dyn.bias_units = units;
                 g_bound_dyn.bias_even = even_steps;
+                g_bound_dyn.bias_steps = steps;
                 g_bound_dyn.bias_clamp = clamp;
                 g_bound_dyn.bias_factor = factor;
                 g_bound_dyn.bias_vals_valid = true;
@@ -6043,7 +6122,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     rs_mark(kRsPipe);
     if (want_ultrawide_center_ui() != g_vp_centered || far_plane_draw() != g_vp_far) g_dirty |= kDynVp;
-    if (bias_enabled() && even_bias_steps() != g_bound_dyn.bias_even) g_dirty |= kDynBias;       // another kind of depth target
+    if (bias_enabled() && (even_bias_steps() != g_bound_dyn.bias_even || bias_unit_steps() != g_bound_dyn.bias_steps)) g_dirty |= kDynBias;       // another kind of depth target
     set_dynamic_state(g_dirty, topo, indexed, index_type);
     rs_mark(kRsDyn);
     if (ubo_fast) {
@@ -8844,7 +8923,7 @@ bool bind_is_same(const RecordReader& r) {
             const uint64_t* h = reinterpret_cast<const uint64_t*>(r.blob<P_BindTextures>());
             const bool tex = r.op() == Op::BindTextures;
             for (uint32_t i = 0; i < p.count; ++i) {
-                if (p.stage >= 6 || p.first + i >= (tex ? 64u : 16u)) continue;
+                if (p.stage >= 6 || p.first + i >= (tex ? static_cast<uint32_t>(kBoundHandles) : 16u)) continue;
                 if ((tex ? S.tex[p.stage][p.first + i] : S.img[p.stage][p.first + i]) != h[i]) return false;
             }
             return true;
@@ -9069,7 +9148,7 @@ void run_list(const CmdList& list, int depth) {
                     uint64_t* dst = S.tex[p.stage];
                     for (uint32_t i = 0; i < p.count; ++i) {
                         const uint32_t k = p.first + i;
-                        if (k < 64 && dst[k] != h[i]) { same = false; dst[k] = h[i]; }
+                        if (k < static_cast<uint32_t>(kBoundHandles) && dst[k] != h[i]) { same = false; dst[k] = h[i]; }
                     }
                 }
                 if (same) { ++g_rs.binds_same; if (sb_on) break; }
@@ -9625,7 +9704,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 break;
             }
-            case Op::WaitEvent: note_unsupported("GPU-side WaitEvent"); break;
+            case Op::WaitEvent: wait_event(r.payload<P_Event>()); break;
             case Op::CallCommands: {
                 const auto& p = r.payload<P_CallCommands>();
                 const uint64_t* h = reinterpret_cast<const uint64_t*>(r.blob<P_CallCommands>());

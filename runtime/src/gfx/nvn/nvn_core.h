@@ -314,6 +314,9 @@ std::vector<Ref<Texture>> texture_registry_collect(bool (*pred)(const Texture& t
 // NVNtextureHandle = (sampler id << 20) | texture id
 constexpr uint64_t make_texture_handle(uint32_t tex_id, uint32_t sampler_id) { return (static_cast<uint64_t>(sampler_id) << 20) | (tex_id & 0xfffffu); }
 constexpr uint32_t handle_texture_id(uint64_t h) { return static_cast<uint32_t>(h & 0xfffffu); }
+// The bound handles of a stage in one list, in the order of c[2] (Op::BindTextures): 64 slots of textures with their sampler, then what the
+// game binds apart, 128 textures and 128 samplers.
+constexpr int kSepTextureSlot0 = 64, kSepSamplerSlot0 = 192, kBoundHandles = 320;
 constexpr uint32_t handle_sampler_id(uint64_t h) { return static_cast<uint32_t>((h >> 20) & 0xfffu); }
 
 // ---- programs --------------------------------------------------------------------------------------------------------------
@@ -351,6 +354,7 @@ struct Event : Obj {
     int64_t offset = 0;                     // the 32-bit event value lives in pool memory at this offset
     std::atomic<uint32_t> shadow{0};        // the value after every GPU signal recorded so far (replay thread)
     std::atomic<bool> shadow_valid{false};
+    int waits_missed = 0;                   // waits in command lists that ran into the time limit (replay thread)
 };
 
 // ---- window ----------------------------------------------------------------------------------------------------------------
@@ -388,5 +392,7 @@ struct Queue : Obj {
     uint64_t id = 0;                        // 1, 2, ...: the replay keeps one bound state per queue
     std::atomic<uint64_t> last_serial{0};   // the serial of this queue's last submission (NVN2 fence syncs)
 };
+
+std::pair<int, int> told_api_version();     // the NVN version the game is told (nvnDeviceGetInteger)
 
 }  // namespace nxrt::nvn::be

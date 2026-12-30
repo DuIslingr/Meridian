@@ -212,7 +212,7 @@ NXTEST(spirv_val_accepts_patched_output) {
         return;
     }
     const char* temp = std::getenv("TEMP");
-    const fs::path tmp = fs::path(temp ? temp : ".") / "nxrt_hdr_tm.spv";
+    const fs::path tmp = fs::path(temp ? temp : ".") / (nxtest::own_name("nxrt_hdr_tm") + ".spv");
     CHECK(write_words(tmp, out));
     // cmd.exe strips the outermost pair of quotes when the line starts with one, so the whole line is wrapped in an extra pair.
     const std::string cmd = std::string("\"\"") + kSpirvVal + "\" --target-env vulkan1.3 \"" + tmp.string() + "\"\"";

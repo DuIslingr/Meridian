@@ -81,10 +81,6 @@ const char* const kNames[] = {
     "nvnCommandBufferSetProgramSubroutines",
     "nvnCommandBufferSetTiledCacheAction",
     "nvnCommandBufferSetTiledCacheTileSize",
-    "nvnCommandBufferBindSeparateTexture",
-    "nvnCommandBufferBindSeparateSampler",
-    "nvnCommandBufferBindSeparateTextures",
-    "nvnCommandBufferBindSeparateSamplers",
 };
 
 // A command buffer with a null device, recording from the start unless `begin` is false. Finalized at scope exit.
@@ -171,7 +167,7 @@ constexpr uint32_t kRenderTargetsSize = 8 + static_cast<uint32_t>((sizeof(P_Rend
 
 NXTEST(all_entry_points_registered) {
     setup();
-    CHECK_EQ(sizeof(kNames) / sizeof(kNames[0]), 61u);
+    CHECK_EQ(sizeof(kNames) / sizeof(kNames[0]), 57u);
     for (const char* name : kNames) CHECK_MSG(is_implemented(name), name);
 }
 
@@ -557,14 +553,36 @@ NXTEST(no_op_functions_record_nothing) {
     abi::proc<PFNNVNCOMMANDBUFFERSETTILEDCACHETILESIZEPROC>("nvnCommandBufferSetTiledCacheTileSize")(&r.cb, 32, 32);
     abi::proc<PFNNVNCOMMANDBUFFERSETCONSERVATIVERASTERDILATEPROC>("nvnCommandBufferSetConservativeRasterDilate")(&r.cb, 0.5f);
     abi::proc<PFNNVNCOMMANDBUFFERSETSUBPIXELPRECISIONBIASPROC>("nvnCommandBufferSetSubpixelPrecisionBias")(&r.cb, 8, 8);
+    const Ref<CmdList> list = r.end();
+    expect_count(list, 0);
+}
+
+// A texture and a sampler bound apart are bindings of their own, behind the slots of the joined handles; a run past the last slot is cut.
+NXTEST(separate_textures_and_samplers) {
+    setup();
+    Recorder r;
     const NVNseparateTextureHandle tex{0x12};
     const NVNseparateSamplerHandle smp{0x34};
     abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATETEXTUREPROC>("nvnCommandBufferBindSeparateTexture")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, tex);
     abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATESAMPLERPROC>("nvnCommandBufferBindSeparateSampler")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, smp);
     abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATETEXTURESPROC>("nvnCommandBufferBindSeparateTextures")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, 1, &tex);
     abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATESAMPLERSPROC>("nvnCommandBufferBindSeparateSamplers")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, 1, &smp);
+    const NVNseparateTextureHandle two[2] = {{0x56}, {0x78}};
+    abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATETEXTURESPROC>("nvnCommandBufferBindSeparateTextures")(&r.cb, NVN_SHADER_STAGE_FRAGMENT, 127, 2, two);
+    abi::proc<PFNNVNCOMMANDBUFFERBINDSEPARATETEXTUREPROC>("nvnCommandBufferBindSeparateTexture")(&r.cb, NVN_SHADER_STAGE_FRAGMENT, 128, tex);
     const Ref<CmdList> list = r.end();
-    expect_count(list, 0);
+    expect_count(list, 5);
+    if (!list) return;
+    RecordReader rd(*list);
+    const struct { uint32_t stage, slot; uint64_t value; } want[] = {{0, 64, 0x12}, {0, 192, 0x34}, {0, 64, 0x12}, {0, 192, 0x34}, {1, 191, 0x56}};
+    for (const auto& w : want) {
+        if (!expect_op(rd, Op::BindTextures, 8 + 16 + 8)) return;
+        const auto& p = rd.payload<P_BindTextures>();
+        CHECK_EQ(p.stage, w.stage);
+        CHECK_EQ(p.first, w.slot);
+        CHECK_EQ(p.count, 1u);
+        expect_bytes(rd.blob<P_BindTextures>(), &w.value, 8);
+    }
 }
 
 NXTEST(nothing_recorded_outside_recording_or_for_null_arguments) {

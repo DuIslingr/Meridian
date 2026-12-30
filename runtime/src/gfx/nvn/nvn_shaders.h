@@ -68,7 +68,7 @@ struct ShaderControl {
     int stage = -1;               // NVN2 only: u16 +0x56 (0 vs, 1 ps, 2 gs, 3 tcs, 4 tes, 5 cs)
     // NVN2 compute only: the slot counts of the program's c[0] resource table (bytes +0xb1 uniform blocks, +0xb2 storage
     // buffers, +0xb3 textures, +0xb6 images). See apply_nvn2_compute_table.
-    uint8_t c0_ubos = 0, c0_ssbos = 0, c0_textures = 0, c0_images = 0;
+    uint8_t c0_ubos = 0, c0_ssbos = 0, c0_textures = 0, c0_images = 0, c0_sep_textures = 0, c0_sep_samplers = 0;
     // NVN2 compute only: byte +0xa9, the 32-bit words of push constant data between the 0x10-byte header and the table (0 or 28 in
     // Fortune's Weave), and u16 +0xba, the bytes of header, push data and table together.
     uint8_t c0_push_words = 0;
@@ -131,6 +131,10 @@ struct NvnMeaning {
     int sb_slot = -1;    // storage buffers: the translator's slot (order found), from the name "<stage>_s<slot>"
     int c0_offset = -1;  // storage buffers: byte offset of the descriptor in c[0]; -1 = not known (see apply_harness)
     bool default_bank = false;  // texture handle bank given by the translator as "the texture bank" (-1), i.e. c[2]
+    // A texture and a sampler the game bound apart (nvnCommandBufferBindSeparateTexture and -Sampler): the fields above name the texture's
+    // handle, these the sampler's. kind 0: none, one handle holds both; 1: the word is the sampler's handle (id in bits 20 up); 2: the
+    // word is the sampler's id; 3: smp_word itself is the id.
+    int smp_kind = 0, smp_index = -1, smp_bank = -1, smp_word = -1;
 };
 
 struct DescriptorBinding {
@@ -168,6 +172,7 @@ struct ShaderReflection {
     std::vector<uint32_t> builtins_used_in, builtins_used_out;  // built-in block members an access chain reaches (used, not only declared)
     uint32_t out_components = 0xffffffffu;   // fragment: the colour components it may store, 4 bits per Location (spirv_output_components)
     bool uses_support_buffer = false;
+    bool limits_depth_refs = false;     // patched by limit_depth_refs (nvn_spirv_depth_ref.h)
 
     const DescriptorBinding* find(uint32_t set, uint32_t binding) const;
     // Vertex: the attribute locations the shader reads. Fragment: the render targets it writes.
@@ -220,6 +225,7 @@ int pool_binding_of(const DescriptorBinding& b);    // its binding in kPoolSet; 
 // Moves the pool arrays of a module to kPoolSet: rewrites their DescriptorSet / Binding decorations, found by the translator's numbers
 // (declared_set / declared_binding, so words read again can be moved with a reflection moved before), and the reflection. False with a
 // reason when an array has a shape or length the set does not have.
+extern bool g_limit_depth_refs;      // the driver keeps 24-bit depth as floats (set before any shader is read)
 bool move_pool_arrays(std::vector<uint32_t>& spirv, ShaderReflection& refl, std::string* error = nullptr);
 
 // ---- Ryujinx's support buffer ---------------------------------------------------------------------------------------
@@ -239,7 +245,7 @@ struct SupportBuffer {
     float viewport_size[4];       // 0x0a0 width, |height|, 1, 0 (gl_FragCoord.y flip under Y negate)
     int32_t frag_scale_count[4];  // 0x0b0 x = number of fragment texture scales (vertex scales follow them)
     float render_scale[73][4];    // 0x0c0 x only: [0] render target, [1..64] textures, [65..72] images
-    int32_t tfe_offset[4];        // 0x550 transform feedback emulation (unused: no transform feedback)
+    int32_t tfe_offset[4];        // 0x550 transform feedback emulation (never on); ours: bits of the textures limit_depth_refs is for
     int32_t tfe_vertex_count[4];  // 0x560
 };
 static_assert(sizeof(SupportBuffer) == 0x570, "Ryujinx SupportBuffer is 1392 bytes");

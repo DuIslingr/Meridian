@@ -983,6 +983,36 @@ NXTEST(bc1_whole_block_of_a_level_smaller_than_one) {
     a.finalize(&tex);
 }
 
+// The surface as NVIDIA's NvRm library describes it.
+NXTEST(nvrm_surface) {
+    setup();
+    Api a;
+    Pool pool(1 << 20);
+    abi::Caller<void(const NVNtexture*, void*, void*)> get(proc_address("nvnTextureGetNvRmSurfaceNVX"));
+    if (sw1()) return;
+    for (const bool linear : {false, true}) {
+        NVNtextureBuilder bld;
+        build(a, bld, pool, NVN_TEXTURE_TARGET_2D, 100, 70, 1, 1, linear ? NVN_FORMAT_R8 : NVN_FORMAT_RGBA8, 0, linear ? NVN_TEXTURE_FLAGS_LINEAR : 0);
+        NVNtexture tex;
+        std::memset(&tex, 0, sizeof tex);
+        REQUIRE(a.init(&tex, &bld));
+        uint32_t s[0x60 / 4];
+        std::memset(s, 0xcc, sizeof s);
+        get(&tex, nullptr, s);
+        CHECK_EQ(s[0], 100u);
+        CHECK_EQ(s[1], 70u);
+        CHECK_EQ(s[2] & 0xff, linear ? 0x08u : 0x20u);          // bits per texel
+        CHECK_EQ(s[4], linear ? 1u : 3u);
+        CHECK_EQ(s[5], linear ? 128u : 448u);                   // bytes per row
+        CHECK_EQ(s[8], linear ? 0u : 0xfeu);
+        CHECK_EQ(s[13], 0x80000000u);
+        CHECK_EQ(s[14] % s[5], 0u);
+        CHECK(s[14] >= s[5] * 70);
+        CHECK_EQ(s[0x58 / 4], 0xccccccccu);                     // and not a byte more
+        a.finalize(&tex);
+    }
+}
+
 NXTEST(pitch_linear_round_trip_and_strides) {
     setup();
     Api a;

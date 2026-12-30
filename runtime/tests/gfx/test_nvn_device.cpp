@@ -211,9 +211,9 @@ NXTEST(device_handles_timestamps_and_debug_domains) {
     CHECK(P<NVNimageHandle(const NVNdevice*, int)>("nvnDeviceGetImageHandle")(&dev, 9) == 9u);
 
     const NVNseparateTextureHandle st = P<NVNseparateTextureHandle(const NVNdevice*, int)>("nvnDeviceGetSeparateTextureHandle")(&dev, 11);
-    CHECK(st.value == 11u);
+    CHECK(st.value == (1ull << 32 | 11u));
     const NVNseparateSamplerHandle ss = P<NVNseparateSamplerHandle(const NVNdevice*, int)>("nvnDeviceGetSeparateSamplerHandle")(&dev, 13);
-    CHECK(ss.value == 13u);
+    CHECK(ss.value == 13u << 20);
 
     const uint64_t t0 = P<uint64_t(const NVNdevice*)>("nvnDeviceGetCurrentTimestampInNanoseconds")(&dev);
     const uint64_t t1 = P<uint64_t(const NVNdevice*)>("nvnDeviceGetCurrentTimestampInNanoseconds")(&dev);
@@ -533,7 +533,7 @@ NXTEST(no_op_and_hook_entry_points_are_callable) {
     P<void(NVNdevice*, NVNdepthMode)>("nvnDeviceSetDepthMode")(&dev, NVN_DEPTH_MODE_NEAR_IS_ZERO);
     P<void(NVNdevice*, const char*)>("nvnDeviceSetDebugLabel")(&dev, nullptr);
     CHECK(P<NVNtextureHandle(const NVNdevice*, int)>("nvnDeviceGetTexelFetchHandle")(&dev, 4) == be::make_texture_handle(4, 0));
-    CHECK(P<NVNseparateSamplerHandle(const NVNdevice*, int)>("nvnDeviceGetSeparateSamplerHandle")(&dev, 2).value == 2u);
+    CHECK(P<NVNseparateSamplerHandle(const NVNdevice*, int)>("nvnDeviceGetSeparateSamplerHandle")(&dev, 2).value == 2u << 20);
     CHECK(P<NVNboolean(const NVNdevice*)>("nvnDeviceIsExternalDebuggerAttached")(&dev) == 0);
     P<void(NVNdevice*, void*)>("nvnLoadCProcs")(&dev, nullptr);
     P<void(NVNboolean)>("nvnSetExternalDebuggerEnabledNVX")(1);

@@ -187,6 +187,7 @@ void present_on_render_thread(Window* w, int index, bool again) {
     bool decoded = false, encoded = false;   // sRGB view of 8-bit bytes / float16 window with display-encoded highlights above 1
     {
         NXFT("present.transition");
+        tex_ensure_current(t, f);         // a picture the processor wrote itself (Ryubing: SynchronizeMemory before a present)
         tex_transition(t, f, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         // the HDR output pass encodes a scene-linear source; an 8-bit window texture is display-referred, so it is read through
         // its sRGB view there (one decode, no second gamma). The SDR path copies the bytes unchanged, as the console does.

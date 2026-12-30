@@ -910,7 +910,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkFormatProperties d24 = {}, d24s8 = {};
     vkGetPhysicalDeviceFormatProperties(physical_, VK_FORMAT_X8_D24_UNORM_PACK32, &d24);
     vkGetPhysicalDeviceFormatProperties(physical_, VK_FORMAT_D24_UNORM_S8_UINT, &d24s8);
-    const bool want_dbc = features_.depth_bias_force_unorm_always || !((d24.optimalTilingFeatures & d24s8.optimalTilingFeatures) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    features_.depth_24_missing = !((d24.optimalTilingFeatures & d24s8.optimalTilingFeatures) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    const bool want_dbc = features_.depth_bias_force_unorm_always || features_.depth_24_missing;
     const bool x_dbc = want_dbc && add_ext(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME, &adbc);
     const bool x_cbc = add_ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, &acbc);
     const bool x_eds3 = add_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, &aeds3);

@@ -639,6 +639,58 @@ ptrdiff_t nvnTextureGetMemoryOffset(const NVNtexture* texture) {
     return t ? t->b.offset : 0;
 }
 
+// The texture as NVIDIA's NvRm library describes a surface (NvRmSurface, 0x58 bytes), for film players that decode straight into it: width,
+// height, colour format at 0x08 (its codes changed with the driver, and it knows nine NVN formats), layout at 0x10 (1 rows, 3 blocks), bytes
+// per row at 0x14, the pool's nvmap handle at 0x18, the place in the pool at 0x1c, page kind at 0x20, log2 of the block height at 0x24, a
+// "size is known" bit at 0x30, the size at 0x38. Layout and codes: ScarletNX (nvn_object.c, GPL-3.0-or-later). The handle is 0: pools have none
+// here, so a player that gives it to a decoder of its own is refused there instead of reading past an unfilled struct.
+void nvnTextureGetNvRmSurfaceNVX(const NVNtexture* texture, void*, void* surface) {
+    Texture* t = tex_of(texture);
+    if (!t || !surface) return;
+    struct Code { int format; uint64_t of[3]; };      // drivers up to 53.313, up to 55.14, from 55.15
+    static constexpr Code kCodes[] = {
+        {NVN_FORMAT_R8, {0xe09200408ull, 0xf09200408ull, 0xf12400408ull}},
+        {NVN_FORMAT_RG8, {0xe08440710ull, 0xf08440710ull, 0xf10880710ull}},
+        {NVN_FORMAT_RGBA8, {0x100532120ull, 0x200532120ull, 0x200a62120ull}},
+        {NVN_FORMAT_RGBA8_SRGB, {0x100532120ull, 0x200532120ull, 0x200a62120ull}},
+        {NVN_FORMAT_RGBX8, {0x10a532120ull, 0x20a532120ull, 0x214a62120ull}},
+        {NVN_FORMAT_RGBX8_SRGB, {0x10a532120ull, 0x20a532120ull, 0x214a62120ull}},
+        {NVN_FORMAT_RGB565, {0x10a881210ull, 0x20a881210ull, 0x215101210ull}},
+        {NVN_FORMAT_BGRA8, {0x100d12120ull, 0x200d12120ull, 0x201a22120ull}},
+        {NVN_FORMAT_BGRA8_SRGB, {0x100d12120ull, 0x200d12120ull, 0x201a22120ull}},
+    };
+    const std::pair<int, int> api = be::told_api_version();
+    const int gen = api >= std::pair{55, 15} ? 2 : api >= std::pair{53, 314} ? 1 : 0;
+    uint64_t color = 0;
+    for (const Code& c : kCodes)
+        if (c.format == t->b.format) color = c.of[gen];
+    const uint32_t w = static_cast<uint32_t>(t->b.width), h = static_cast<uint32_t>(std::max(1, static_cast<int>(t->b.height)));
+    uint32_t block = 0, pitch;
+    uint64_t size;
+    if (t->block_linear) {
+        while ((1u << (block + 1)) <= t->block_height_gobs) ++block;
+        pitch = static_cast<uint32_t>((uint64_t{w} * (color & 0xff) + 7) / 8 + 63) & ~63u;
+        const uint64_t rows = 8ull << block;
+        size = pitch * ((h + rows - 1) & ~(rows - 1));
+    } else {
+        pitch = t->b.stride > 0 ? static_cast<uint32_t>(t->b.stride) : static_cast<uint32_t>((uint64_t{w} * (color & 0xff) + 7) / 8 + 31) & ~31u;   // as nvn_texture_layout.cpp
+        size = uint64_t{pitch} * h;
+    }
+    uint8_t s[0x58] = {};
+    auto put = [&](size_t at, auto v) { std::memcpy(s + at, &v, sizeof v); };
+    put(0x00, w);
+    put(0x04, h);
+    put(0x08, color);
+    put(0x10, uint32_t{t->block_linear ? 3u : 1u});
+    put(0x14, pitch);
+    put(0x1c, static_cast<uint32_t>(nvnTextureGetMemoryOffset(texture)));
+    put(0x20, uint32_t{t->block_linear ? 0xfeu : 0u});
+    put(0x24, block);
+    put(0x30, uint64_t{size ? 1ull << 63 : 0});
+    put(0x38, static_cast<uint64_t>(static_cast<uint32_t>(size)));
+    std::memcpy(surface, s, sizeof s);
+}
+
 int nvnTextureGetStorageSize(const NVNtexture* texture) {
     return static_cast<int>(storage_of(texture).size);
 }
@@ -694,6 +746,7 @@ void register_api_texture() {
     NVN_REG(nvnTextureGetStorageClass);
     NVN_REG(nvnTextureGetRawStorageClass);
     NVN_REG(nvnTextureGetViewOffset);
+    NVN2_REG(nvnTextureGetNvRmSurfaceNVX);
     NVN_REG(nvnTextureGetFlags);
     NVN_REG(nvnTextureGetTarget);
     NVN_REG(nvnTextureGetWidth);

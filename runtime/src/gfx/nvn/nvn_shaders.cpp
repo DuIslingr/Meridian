@@ -10,8 +10,10 @@
 // neither the names nor the numbers carry is the c[0] offset a storage buffer's address was loaded from; that comes
 // from the harness's results.tsv (apply_harness).
 #include "nvn_shaders.h"
+#include "nvn_core.h"
 #include "nvn_guarded.h"
 #include "nvn_spirv_blur_history.h"
+#include "nvn_spirv_depth_ref.h"
 #include "nvn_spirv_dither.h"
 #include "nvn_spirv_exact_depth.h"
 #include "nvn_spirv_menu_blur.h"
@@ -140,6 +142,8 @@ ShaderControl read_control(const uint8_t* control) {
             c.c0_ubos = control[0xb1];
             c.c0_ssbos = control[0xb2];
             c.c0_textures = control[0xb3];
+            c.c0_sep_textures = control[0xb4];
+            c.c0_sep_samplers = control[0xb5];
             c.c0_images = control[0xb6];
             c.c0_push_words = control[0xa9];
             c.c0_table_size = *reinterpret_cast<const uint16_t*>(control + 0xba);
@@ -287,7 +291,29 @@ void set_c0_offset(NvnMeaning& m, ShaderStage stage, int byte_offset) {
     if (in(base, 16)) m.source = NvnSource::StorageBuffer, m.index = (byte_offset - base) / 0x10;
 }
 
+// The slot (nvn_core.h, kBoundHandles) of a texture or sampler handle word of c[2]: with sampler from byte 0x20, separate textures from
+// 0x168, separate samplers from 0x568, 8 bytes each. The separate ones: Lichii's table (nvn_driver_layout.h), and amberlith's shader for them
+// reads slot 1 at 0x170 and 0x570.
+int bound_handle_slot(int word) {
+    if (word < 0 || word % 2) return -1;
+    if (word >= 8 && word < 8 + 2 * 32) return (word - 8) / 2;
+    if (word >= 0x168 / 4 && word < 0x568 / 4) return kSepTextureSlot0 + (word - 0x168 / 4) / 2;
+    if (word >= 0x568 / 4 && word < 0x968 / 4) return kSepSamplerSlot0 + (word - 0x568 / 4) / 2;
+    return -1;
+}
+
 void set_texture_handle(NvnMeaning& m, bool image, int bank, int word) {
+    m.smp_kind = 0;
+    if (word >= (1 << 28)) {
+        // Two handle words packed by the translator (Ryujinx's TextureHandle): the texture's word in bits 0..13, the sampler's in 14..27 and
+        // how to read it above; the banks in the low half and (plus one) the high half of the bank.
+        m.smp_kind = word >> 28;
+        m.smp_word = (word >> 14) & 0x3fff;
+        m.smp_bank = bank < 0 ? 2 : (bank >> 16) ? (bank >> 16) - 1 : bank & 0xffff;
+        m.smp_index = m.smp_kind != 3 && m.smp_bank == 2 ? bound_handle_slot(m.smp_word) : -1;
+        word &= 0x3fff;
+        if (bank >= 0) bank &= 0xffff;
+    }
     m.default_bank = bank < 0;
     m.bank = bank < 0 ? 2 : bank;
     m.word = word;
@@ -296,10 +322,9 @@ void set_texture_handle(NvnMeaning& m, bool image, int bank, int word) {
     if (m.bank == 2) {
         // c[2]: texture handle of sampler binding n at byte 0x20 + 8n (verified on every stage), images after 32
         // texture slots at 0x120 + 8n (inferred from the agl compute shaders: words 72, 74, 76).
-        int first = image ? 72 : 8;
-        if (word >= first && (word - first) % 2 == 0 && (word - first) / 2 < 32) {
+        if (image ? word >= 72 && word % 2 == 0 && word < 72 + 2 * 32 : bound_handle_slot(word) >= 0) {
             m.source = image ? NvnSource::ImageBinding : NvnSource::SamplerBinding;
-            m.index = (word - first) / 2;
+            m.index = image ? (word - 72) / 2 : bound_handle_slot(word);
         }
     } else if (m.bank >= 3 && !image) {
         m.source = NvnSource::HandleInUniform;
@@ -852,6 +877,9 @@ std::string describe_like_harness(const ShaderReflection& refl) {
             const std::string type = b.type == DescriptorType::Sampler ? "None" : sampler_type_text(b.image);   // the sampler pool array
             std::snprintf(tmp, sizeof tmp, "%s%s[c%d:%d%s]=s%ub%u", image ? "img" : "tex", type.c_str(), m.default_bank ? -1 : m.bank, m.word,
                           arr.c_str(), set, binding);
+            if (m.smp_kind)
+                std::snprintf(tmp, sizeof tmp, "%s%s[c%d:%d%s]=s%ub%u", image ? "img" : "tex", type.c_str(),
+                              m.default_bank ? -1 : m.bank | (m.smp_bank + 1) << 16, m.word | m.smp_word << 14 | m.smp_kind << 28, arr.c_str(), set, binding);
         }
         }
         if (!tmp[0]) continue;
@@ -866,7 +894,8 @@ std::string describe_like_harness(const ShaderReflection& refl) {
 namespace {
 // NVN2 compute shaders read their resources from a per-program table in c[0] (Switch 1 used 0x210/0x310 and c[2]):
 // 0x10 header bytes, 4 * control byte +0xa9 bytes of push constant data (nvnCommandBufferPushComputeConstants), then 0x10 per
-// uniform block descriptor, 0x10 per storage buffer descriptor, 8 per texture handle, 8 per image handle, slot n = NVN binding n.
+// uniform block descriptor, 0x10 per storage buffer descriptor, 8 per texture handle, 8 per separate texture and separate sampler handle
+// (counts at +0xb4 and +0xb5: Lichii, nvn_program_map.cpp), 8 per image handle, slot n = NVN binding n.
 // The counts are control bytes +0xb1/+0xb2/+0xb3/+0xb6, and the table size at u16 +0xba equals
 // 0x10 + 4 * push words + 0x10 * (ubos + ssbos) + 8 * (textures + images) in all 3,142 compute blocks of Pokopia's corpus (no push
 // words there) and all 118 of Fortune's Weave's (28 push words in 38 of them, whose storage buffer and texture words the translated code
@@ -876,10 +905,16 @@ namespace {
 void apply_nvn2_compute_table(ShaderReflection& refl, const ShaderControl& c) {
     if (!c.nvn2 || c.stage != 5) return;
     const int ub0 = 0x10 + 4 * c.c0_push_words, sb0 = ub0 + 0x10 * c.c0_ubos, tex0 = sb0 + 0x10 * c.c0_ssbos;
-    const int img0 = tex0 + 8 * c.c0_textures, end = img0 + 8 * c.c0_images;
+    const int sep0 = tex0 + 8 * c.c0_textures, smp0 = sep0 + 8 * c.c0_sep_textures;
+    const int img0 = smp0 + 8 * c.c0_sep_samplers, end = img0 + 8 * c.c0_images;
+    auto slot_of = [&](int off) {      // the bound handle a word of the table holds (kBoundHandles), or -1
+        if (off < tex0 || off >= img0 || off % 8) return -1;
+        return off < sep0 ? (off - tex0) / 8 : off < smp0 ? kSepTextureSlot0 + (off - sep0) / 8 : kSepSamplerSlot0 + (off - smp0) / 8;
+    };
     for (DescriptorBinding& b : refl.bindings) {
         NvnMeaning& m = b.nvn;
         if (m.source == NvnSource::TexturePoolArray || m.source == NvnSource::SamplerPoolArray) continue;
+        if (m.smp_kind && m.smp_kind != 3 && m.smp_bank == 0) m.smp_index = slot_of(m.smp_word * 4);
         if (b.type == DescriptorType::StorageBuffer) {
             const int off = m.c0_offset;
             if (off < ub0 || off >= tex0 || off % 0x10) continue;
@@ -895,10 +930,9 @@ void apply_nvn2_compute_table(ShaderReflection& refl, const ShaderControl& c) {
                 m.index = (off - img0) / 8;
                 continue;
             }
-            const int base = image ? img0 : tex0, limit = image ? end : img0;
-            if (off < base || off >= limit || off % 8) continue;
+            if (image ? off < img0 || off >= end || off % 8 : slot_of(off) < 0) continue;
             m.source = image ? NvnSource::ImageBinding : NvnSource::SamplerBinding;
-            m.index = (off - base) / 8;
+            m.index = image ? (off - img0) / 8 : slot_of(off);
         }
     }
 }
@@ -911,6 +945,8 @@ int pool_binding_of(const DescriptorBinding& b) {
     if (s.arrayed || s.ms || s.component != ScalarType::Float) return -1;
     return s.dim == 1 ? int(kPoolTex2D) : s.dim == 3 ? int(kPoolTexCube) : -1;
 }
+
+bool g_limit_depth_refs = false;
 
 bool move_pool_arrays(std::vector<uint32_t>& w, ShaderReflection& refl, std::string* error) {
     // Changes to what a shader does, each off unless the game or the player asks for it. From Aionios Native (Puddz, GPL-3.0).
@@ -925,6 +961,11 @@ bool move_pool_arrays(std::vector<uint32_t>& w, ShaderReflection& refl, std::str
     if (fine_dither && refl.stage == ShaderStage::Fragment && finer())
         for (DescriptorBinding& b : refl.bindings)
             if (b.nvn.source == NvnSource::SupportBuffer) b.used = true;   // declared by every translated shader, read by this one from now on
+    if (g_limit_depth_refs && nxrt::nvn::limit_depth_refs(w)) {
+        refl.limits_depth_refs = true;
+        for (DescriptorBinding& b : refl.bindings)
+            if (b.nvn.source == NvnSource::SupportBuffer) b.used = true;
+    }
     static const float history = static_cast<float>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "blur_history", 1), 1, 60));
     if (history > 1.0f && refl.stage == ShaderStage::Fragment) nxrt::nvn::blur_history(w, history);
     static const bool menu_blur = nxrt::config_get_bool("nvn", "smooth_menu_blur", false);

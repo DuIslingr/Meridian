@@ -99,6 +99,7 @@ struct TexGpu {
     std::list<TexGpu*>::iterator same_it;
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
     uint64_t drawn_order = 0;                           // counts up with every GPU write of any texture (tex_drop_covered)
+    uint64_t whole_order = 0;                           // the drawn_order of the last write that may have covered all of it (a pass or a shader, not a copy)
     uint32_t used_at = 0;                               // present it was last drawn into, bound or copied at
     uint32_t drawn_at = 0, drawn_run = 0;               // present of the last GPU write, and how many presents in a row had one (tex_drawn_steadily)
     float scale = 1.0f;                                 // resolution scale: base is the NVN size times this ([gfx] render_scale, render targets only)
@@ -2875,7 +2876,7 @@ void tex_mark_copied(Texture* t) {
     g->up_hashed = g->untiled = false;           // the bytes it was loaded from are not what it shows any more
 }
 
-void tex_mark_gpu_written(Texture* t) {
+void tex_mark_gpu_written(Texture* t, bool whole) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
     if (t->vpool) t->gpu_newest.store(true);
@@ -2886,6 +2887,7 @@ void tex_mark_gpu_written(Texture* t) {
     }
     g->gpu_written = true;
     tex_note_newest(g);
+    if (whole) g->whole_order = g->drawn_order;
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
 }
 
@@ -3330,8 +3332,8 @@ void same_free_oldest() {
 }  // namespace
 
 // Memory runs short. Games lay many short-lived targets over the same memory and often never finalize the old texture objects. When targets drawn later
-// cover every byte of one, its picture is gone on the console, so its image goes here too: the next use makes it again from the storage, like the first.
-// Only images nobody has used for `idle` presents. (Idea and waiting times: Lichii, nvn_storage.cpp.) Returns the bytes given back.
+// cover every byte of one, its picture is gone on the console, so its image goes here too: the next use makes it again, like the first. Only targets with one
+// level and one layer count as cover: of the others a part may have been drawn. And only images nobody has used for `idle` presents. (Idea and waiting times: Lichii, nvn_storage.cpp.) Returns the bytes given back.
 uint64_t tex_drop_covered(uint32_t idle) {
     struct Drawn { uintptr_t from, to; Texture* t; };
     const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
@@ -3345,10 +3347,12 @@ uint64_t tex_drop_covered(uint32_t idle) {
         // not shared with another object, and no kind of image that is more than its storage
         if (g->refs != 1 || !g->borrowers.empty() || g->sparse || g->scale != 1.0f || g->same_listed || g->same_shared || d.t->vpool || shape_of(*d.t).samples > 1 ||
             now - g->used_at < idle) continue;
+        // a pool array shows it without a bind to go by, and would make it again
+        if (!d.t->destroyed.load(std::memory_order_relaxed) && pool_shows(d.t)) continue;
         uintptr_t at = d.from;
         for (const Drawn& n : drawn) {
             if (n.from > at || at >= d.to) break;               // a gap (they are in order), or done
-            if (n.to > at && n.t->gpu != g && n.t->gpu->drawn_order > g->drawn_order) at = n.to;
+            if (n.to > at && n.t->gpu != g && n.t->gpu->whole_order > g->drawn_order && n.t->levels <= 1 && n.t->layers <= 1 && n.t->b.depth <= 1) at = n.to;
         }
         if (at >= d.to) covered.push_back(d.t);
     }
@@ -3357,8 +3361,8 @@ uint64_t tex_drop_covered(uint32_t idle) {
         TexGpu* g = t->gpu;
         bytes += t->storage_size;
         t->gpu = nullptr;
-        tex_destroy(g);
         pool_texture_remade(t);
+        destroy_texture_gpu(g);                                 // a submission still running may read it
     }
     static int logged = 0;
     if (bytes && logged++ < 20) NXLOG_I(kTag, "memory is short: %zu render targets that newer ones cover are gone (%.1f MiB)", covered.size(), bytes / 1048576.0);

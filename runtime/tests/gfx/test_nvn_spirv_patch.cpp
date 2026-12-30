@@ -76,11 +76,7 @@ bool write_words(const std::string& path, const std::vector<uint32_t>& w) {
 // Runs spirv-val --target-env vulkan1.3 on the words (through a temp file in the working directory). Returns its exit code
 // (0 = valid), or -1 when the file could not be written. `log` gets the start of its output.
 int run_spirv_val(const std::vector<uint32_t>& w, const std::string& tag, std::string& log) {
-#ifdef _WIN32
-    const std::string own = tag + "_" + std::to_string(_getpid());
-#else
-    const std::string own = tag + "_" + std::to_string(getpid());       // two runs of the tests at the same time
-#endif
+    const std::string own = nxtest::own_name(tag);
     const std::string spv = own + ".spv", txt = own + ".log";
     if (!write_words(spv, w)) return -1;
     const std::string cmd = std::string(kSpirvVal) + " --target-env vulkan1.3 " + spv + " > " + txt + " 2>&1";

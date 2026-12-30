@@ -1851,6 +1851,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     if (g) return g->dev == &dev;
     auto* gp = new Gpu();
     gp->dev = &dev;
+    g_limit_depth_refs = dev.features().depth_24_missing || nxrt::config_get_bool("nvn", "depth_format_d32", false);
     dev.set_memory_relief(&relieve_memory);
     extras::temporal_set_retire([](std::function<void()> fn) { defer_destroy(std::move(fn)); });
     gp->rend = rend;

@@ -47,7 +47,7 @@ bool valid(const std::vector<uint32_t>& w) {
     std::error_code ec;
     if (!fs::is_regular_file(kSpirvVal, ec)) return true;
     const char* temp = std::getenv("TEMP");
-    const fs::path tmp = fs::path(temp ? temp : ".") / "nxrt_blur_history.spv";
+    const fs::path tmp = fs::path(temp ? temp : ".") / (nxtest::own_name("nxrt_blur_history") + ".spv");
     {
         std::ofstream f(tmp, std::ios::binary);
         f.write(reinterpret_cast<const char*>(w.data()), static_cast<std::streamsize>(w.size() * 4));

@@ -361,11 +361,12 @@ void tex_transition(Texture* t, Frame& f, VkImageLayout layout);
 void pool_note_layout(Texture* t, VkImageLayout layout);
 // nvn_pipeline.cpp: t's image and views were remade (tex_rescale) or released: the pool arrays write the ids it sits at again.
 void pool_texture_remade(Texture* t);
+bool pool_shows(const Texture* t);        // registered in a texture pool that a bindless shader used lately
 VkImageLayout tex_layout(Texture* t);
 // The texture has been (or is about to be) written by the GPU: no more uploads from memory until the CPU writes it.
 void tex_before_gpu_copy(Texture* t);      // before a copy into it: an image shared by content (tex_same) becomes its own
 uint64_t tex_drop_kept();                  // frees the images kept for textures that move (tex_same); returns their bytes
-void tex_mark_gpu_written(Texture* t);
+void tex_mark_gpu_written(Texture* t, bool whole = false);   // whole: the write may have covered all of it
 // The GPU has been writing it in each of the last few presents. False: what is drawn into it now may never be drawn again.
 bool tex_drawn_steadily(Texture* t);
 void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level);   // a sparse texture: bind the mapped tiles a copy writes

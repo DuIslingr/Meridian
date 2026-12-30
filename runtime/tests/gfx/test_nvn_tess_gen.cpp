@@ -36,7 +36,7 @@ bool have_spirv_val() {
 }
 
 int run_val(const std::vector<uint32_t>& w, const std::string& tag, std::string& log) {
-    const std::string spv = tag + ".spv", txt = tag + ".log";
+    const std::string own = nxtest::own_name(tag), spv = own + ".spv", txt = own + ".log";
     {
         std::ofstream f(spv, std::ios::binary);
         f.write(reinterpret_cast<const char*>(w.data()), std::streamsize(w.size() * 4));

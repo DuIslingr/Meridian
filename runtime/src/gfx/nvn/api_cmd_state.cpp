@@ -82,14 +82,14 @@ void emit_buffer(NVNcommandBuffer* c, uint32_t kind, uint32_t stage, int index, 
 }
 
 // Texture or image handles: stage, first slot, then the 64-bit handles as blob.
-void emit_handles(NVNcommandBuffer* c, Op op, NVNshaderStage stage, int first, int count, const uint64_t* handles) {
+void emit_handles(NVNcommandBuffer* c, Op op, NVNshaderStage stage, int first, int count, const uint64_t* handles, bool note = true) {
     if (count <= 0 || !handles) return;
     CommandBuffer* cb = cb_of(c);
     if (!cb || !cb->recording || !cb->rec) return;
     const P_BindTextures p{static_cast<uint32_t>(stage), static_cast<uint32_t>(first), static_cast<uint32_t>(count), 0};
     const uint32_t bytes = static_cast<uint32_t>(count) * 8u;
     cb->rec->emit(op, p, handles, bytes);
-    if (op == Op::BindTextures && cb->tpool && g_tex_prep_on.load(std::memory_order_relaxed))
+    if (note && op == Op::BindTextures && cb->tpool && g_tex_prep_on.load(std::memory_order_relaxed))
         textures_note_bound(cb->tpool, handles, count);
 }
 
@@ -344,17 +344,33 @@ void nvnCommandBufferSetShaderScratchMemory(NVNcommandBuffer*, const NVNmemoryPo
 void nvnCommandBufferSetProgramSubroutines(NVNcommandBuffer*, NVNprogram*, NVNshaderStage, const int, const int, const int*) {}
 void nvnCommandBufferSetTiledCacheAction(NVNcommandBuffer*, NVNtiledCacheAction) {}
 void nvnCommandBufferSetTiledCacheTileSize(NVNcommandBuffer*, int, int) {}
-// Separate texture and sampler handles are not recorded: where the console's driver puts them in the constants the shaders read (c[2]) is not
-// known, so a shader's pair of handles cannot be told from its bindings. Said once, since such a draw samples nothing.
-void note_separate_bind(int stage, int slot, int count) {
-    static std::atomic<bool> said{false};
-    if (count > 0 && !said.exchange(true))
-        NXLOG_W("nvn", "the game binds separate textures and samplers (stage %d, slot %d, %d of them): not supported, its shaders sample nothing there", stage, slot, count);
+// Textures and samplers bound apart: further slots of the same list (nvn_core.h, kBoundHandles). A shader's pair of them is put together when
+// it is resolved (NvnMeaning::smp_kind).
+void bind_separate(NVNcommandBuffer* c, NVNshaderStage stage, int slot0, int limit, int first, int count, const uint64_t* handles) {
+    if (first < 0 || count <= 0 || first >= limit) return;
+    emit_handles(c, Op::BindTextures, stage, slot0 + first, std::min(count, limit - first), handles, slot0 == kSepTextureSlot0);
 }
-void nvnCommandBufferBindSeparateTexture(NVNcommandBuffer*, NVNshaderStage stage, int slot, NVNseparateTextureHandle) { note_separate_bind(stage, slot, 1); }
-void nvnCommandBufferBindSeparateSampler(NVNcommandBuffer*, NVNshaderStage stage, int slot, NVNseparateSamplerHandle) { note_separate_bind(stage, slot, 1); }
-void nvnCommandBufferBindSeparateTextures(NVNcommandBuffer*, NVNshaderStage stage, int first, int count, const NVNseparateTextureHandle*) { note_separate_bind(stage, first, count); }
-void nvnCommandBufferBindSeparateSamplers(NVNcommandBuffer*, NVNshaderStage stage, int first, int count, const NVNseparateSamplerHandle*) { note_separate_bind(stage, first, count); }
+static_assert(sizeof(NVNseparateTextureHandle) == 8 && sizeof(NVNseparateSamplerHandle) == 8);
+constexpr int kSepTextures = kSepSamplerSlot0 - kSepTextureSlot0, kSepSamplers = kBoundHandles - kSepSamplerSlot0;
+void nvnCommandBufferBindSeparateTextures(NVNcommandBuffer* c, NVNshaderStage stage, int first, int count, const NVNseparateTextureHandle* h) {
+    bind_separate(c, stage, kSepTextureSlot0, kSepTextures, first, count, reinterpret_cast<const uint64_t*>(h));
+}
+void nvnCommandBufferBindSeparateSamplers(NVNcommandBuffer* c, NVNshaderStage stage, int first, int count, const NVNseparateSamplerHandle* h) {
+    bind_separate(c, stage, kSepSamplerSlot0, kSepSamplers, first, count, reinterpret_cast<const uint64_t*>(h));
+}
+void nvnCommandBufferBindSeparateTexture(NVNcommandBuffer* c, NVNshaderStage stage, int slot, NVNseparateTextureHandle h) {
+    nvnCommandBufferBindSeparateTextures(c, stage, slot, 1, &h);
+}
+void nvnCommandBufferBindSeparateSampler(NVNcommandBuffer* c, NVNshaderStage stage, int slot, NVNseparateSamplerHandle h) {
+    nvnCommandBufferBindSeparateSamplers(c, stage, slot, 1, &h);
+}
+// deferred: read at record time, as the other deferred binds above
+void nvnCommandBufferBindSeparateTexturesDeferred(NVNcommandBuffer* c, NVNshaderStage stage, int first, int count, const NVNseparateTextureHandle* h) {
+    nvnCommandBufferBindSeparateTextures(c, stage, first, count, h);
+}
+void nvnCommandBufferBindSeparateSamplersDeferred(NVNcommandBuffer* c, NVNshaderStage stage, int first, int count, const NVNseparateSamplerHandle* h) {
+    nvnCommandBufferBindSeparateSamplers(c, stage, first, count, h);
+}
 
 }  // namespace
 
@@ -428,6 +444,8 @@ void register_api_cmd_state() {
     NVN_REG(nvnCommandBufferBindSeparateSampler);
     NVN_REG(nvnCommandBufferBindSeparateTextures);
     NVN_REG(nvnCommandBufferBindSeparateSamplers);
+    NVN2_REG(nvnCommandBufferBindSeparateTexturesDeferred);
+    NVN2_REG(nvnCommandBufferBindSeparateSamplersDeferred);
 }
 
 }  // namespace nxrt::nvn

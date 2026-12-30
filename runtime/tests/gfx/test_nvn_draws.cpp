@@ -2,6 +2,7 @@
 // Draws through the NVN entry points with small authored shaders (synth_shader.h), read back with CopyTextureToBuffer. Validation must report nothing.
 #include <atomic>
 #include <cstdio>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <thread>
@@ -392,6 +393,95 @@ static std::vector<uint8_t> sample(Scene& s, int format, const void* value, size
     return s.read(t->obj.get(), 16);
 }
 
+// A texture and a sampler bound apart, slot 1 of each; slot 0 holds others. Past the edge the repeating sampler gives the left texel.
+NXTEST(texture_and_sampler_bound_apart) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "separate.frag"));
+    auto& api = s.app.api;
+    decltype(s.app.make_texture_2d(NVN_FORMAT_RGBA8, 2, 2)) tex[2] = {s.app.make_texture_2d(NVN_FORMAT_RGBA8, 2, 2), s.app.make_texture_2d(NVN_FORMAT_RGBA8, 2, 2)};
+    NVNseparateTextureHandle th[2];
+    NVNseparateSamplerHandle sh[2];
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t texels[4] = {0xff000040u + i, 0xff008000u + i, 0xff000040u + i, 0xff008000u + i};
+        const NVNcopyRegion all{0, 0, 0, 2, 2, 1};
+        api.nvnTextureWriteTexels(tex[i]->obj.get(), nullptr, &all, texels);
+        const int id = s.app.make_sampler([&](NVNsamplerBuilder& b) {
+            api.nvnSamplerBuilderSetMinMagFilter(&b, NVN_MIN_FILTER_NEAREST, NVN_MAG_FILTER_NEAREST);
+            const NVNwrapMode w = i ? NVN_WRAP_MODE_REPEAT : NVN_WRAP_MODE_CLAMP_TO_EDGE;
+            api.nvnSamplerBuilderSetWrapMode(&b, w, w, w);
+        });
+        th[i] = api.nvnDeviceGetSeparateTextureHandle(s.app.device.get(), tex[i]->id);
+        sh[i] = api.nvnDeviceGetSeparateSamplerHandle(s.app.device.get(), id);
+        CHECK_EQ(th[i].value, 1ull << 32 | static_cast<uint32_t>(tex[i]->id));
+        CHECK_EQ(sh[i].value, static_cast<uint64_t>(id) << 20);
+    }
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    for (int way = 0; way < 2; ++way) {
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        if (way) {
+            api.nvnCommandBufferBindSeparateTextures(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, 2, th);
+            api.nvnCommandBufferBindSeparateSamplers(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, 2, sh);
+        } else {
+            api.nvnCommandBufferBindSeparateTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 1, th[1]);
+            api.nvnCommandBufferBindSeparateSampler(s.c, NVN_SHADER_STAGE_FRAGMENT, 1, sh[1]);
+        }
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        CHECK_EQ(count_other(s.read(t->obj.get()), 0xff000041u), size_t{0});
+    }
+    s.check_valid();
+}
+
+// Commands behind an event wait until the processor signals it. A signal that never comes costs the time limit, not the game.
+NXTEST(commands_wait_for_an_event) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    const App::Buf mem = s.app.make_buffer(256);
+    NVNeventBuilder eb;
+    std::memset(&eb, 0, sizeof eb);
+    api.nvnEventBuilderSetDefaults(&eb);
+    api.nvnEventBuilderSetStorage(&eb, s.app.pool_main->obj.get(), mem.ptr - s.app.pool_main->base());
+    alignas(8) NVNevent ev;
+    alignas(8) NVNsync sync;
+    REQUIRE(api.nvnEventInitialize(&ev, &eb));
+    REQUIRE(api.nvnSyncInitialize(&sync, s.app.device.get()));
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    for (const bool wrap : {false, true}) {
+        api.nvnEventSignal(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 7);
+        s.begin();
+        api.nvnCommandBufferWaitEvent(s.c, &ev, wrap ? NVN_EVENT_WAIT_MODE_GEQUAL_WRAP : NVN_EVENT_WAIT_MODE_EQUAL, 9);
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        s.app.end_and_submit(*s.cb);
+        api.nvnQueueFenceSync(s.app.queue.get(), &sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        api.nvnQueueFlush(s.app.queue.get());
+        CHECK_EQ(static_cast<int>(api.nvnSyncWait(&sync, 50000000ull)), static_cast<int>(NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED));
+        api.nvnEventSignal(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, wrap ? 12 : 9);
+        const int r = api.nvnSyncWait(&sync, 300000000ull);      // well before the limit
+        CHECK(r == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+    }
+    // the GPU's own signal, earlier in the same commands; then one that never comes
+    s.begin();
+    api.nvnCommandBufferSignalEvent(s.c, &ev, NVN_EVENT_SIGNAL_MODE_ADD, NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, 3);
+    api.nvnCommandBufferWaitEvent(s.c, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 15);
+    const auto t0 = std::chrono::steady_clock::now();
+    s.app.end_and_submit(*s.cb);
+    s.app.finish();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(300));
+    CHECK_EQ(api.nvnEventGetValue(&ev), 15u);
+    s.begin();
+    api.nvnCommandBufferWaitEvent(s.c, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 99);
+    s.app.end_and_submit(*s.cb);
+    s.app.finish();
+    api.nvnSyncFinalize(&sync);
+    api.nvnEventFinalize(&ev);
+    s.check_valid();
+}
+
 // A sampler with a comparison, used by a shader that only samples: the console returns the texel.
 NXTEST(plain_sample_through_a_comparing_sampler) {
     NEED_SYNTH();
@@ -405,6 +495,38 @@ NXTEST(plain_sample_through_a_comparing_sampler) {
     float got;
     std::memcpy(&got, px.data(), 4);
     CHECK_EQ(got, 0.25f);
+    s.check_valid();
+}
+
+// A reference depth outside 0..1 in a shadow lookup: limited for a 24-bit depth texture, also where the driver keeps that as floats, and not for real floats.
+NXTEST(shadow_references_past_the_far_plane) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "shadow_ref.frag"));
+    auto& api = s.app.api;
+    for (const auto func : {NVN_COMPARE_FUNC_LEQUAL, NVN_COMPARE_FUNC_GEQUAL}) {
+        const bool less = func == NVN_COMPARE_FUNC_LEQUAL;
+        const int smp = s.app.make_sampler([&](NVNsamplerBuilder& b) { api.nvnSamplerBuilderSetCompare(&b, NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE, func); });
+        for (const auto format : {NVN_FORMAT_DEPTH24, NVN_FORMAT_DEPTH32F, NVN_FORMAT_DEPTH24_STENCIL8, NVN_FORMAT_DEPTH16}) {
+            auto d = s.app.make_texture_2d(format, 16, 16);
+            auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+            REQUIRE(d != nullptr && t != nullptr);
+            for (const float ref : {less ? 1.5f : -0.5f, less ? -0.5f : 1.5f}) {        // past the cleared depth, and well before it
+                s.begin();
+                set_target(s.app, s.c, nullptr, d->obj.get(), 16, 16);
+                api.nvnCommandBufferClearDepthStencil(s.c, less ? 1.0f : 0.0f, 1, 0, 0);
+                api.nvnCommandBufferBarrier(s.c, NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+                set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+                s.color(ref, 0, 0, 0);
+                api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, s.app.texture_handle(d->id, smp));
+                api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+                const bool lit = format != NVN_FORMAT_DEPTH32F || (ref < 0) == less;
+                const uint32_t got = texel(s.read(t->obj.get()), 5, 5);
+                CHECK_EQ(got, lit ? 0xffffffffu : 0xff000000u);
+                if (got != (lit ? 0xffffffffu : 0xff000000u)) std::printf("    format %d, reference %g\n", static_cast<int>(format), ref);
+            }
+        }
+    }
     s.check_valid();
 }
 
@@ -1616,8 +1738,9 @@ NXTEST(polygon_offset_steps_of_24_bits) {
     REQUIRE(s.init("attr.vert", "varying.frag"));       // z 0.5, w 1
     auto& api = s.app.api;
     api.nvnDeviceSetDepthMode(s.app.device.get(), NVN_DEPTH_MODE_NEAR_IS_ZERO);
-    for (const float z : {0.75f, 0.1f, 0.001f}) {
-        auto d = s.app.make_texture_2d(NVN_FORMAT_DEPTH24, kW, kH);
+    for (const auto& [format, z] : {std::pair{NVN_FORMAT_DEPTH24, 0.75f}, {NVN_FORMAT_DEPTH24, 0.1f}, {NVN_FORMAT_DEPTH24, 0.001f}, {NVN_FORMAT_DEPTH16, 0.1f}}) {
+        const bool d16 = format == NVN_FORMAT_DEPTH16;
+        auto d = s.app.make_texture_2d(format, kW, kH);
         REQUIRE(d != nullptr);
         s.begin();
         set_target(s.app, s.c, nullptr, d->obj.get(), kW, kH);
@@ -1646,10 +1769,12 @@ NXTEST(polygon_offset_steps_of_24_bits) {
         api.nvnCommandBufferBindVertexStreamState(s.c, 1, &st);
         api.nvnCommandBufferBindVertexBuffer(s.c, 0, p.address, sizeof pos);
         api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
-        const auto px = s.read(d->obj.get());
-        const double steps = (texel(px, 5, 5) & 0xffffff) - z * 16777215.0;
-        std::printf("    depth %g: moved by %.1f steps of 1024\n", z, steps);
-        CHECK(steps > 1020 && steps < 1028);
+        const auto px = s.read(d->obj.get(), d16 ? 2 : 4);
+        uint16_t half;
+        std::memcpy(&half, &px[(5 * kW + 5) * 2], 2);
+        const double steps = d16 ? half - z * 65535.0 : (texel(px, 5, 5) & 0xffffff) - z * 16777215.0;
+        std::printf("    %d bits, depth %g: moved by %.1f steps for 1024 units\n", d16 ? 16 : 24, z, steps);
+        CHECK(steps > 2042 && steps < 2054);                  // two steps a unit, as the console's driver writes it
     }
     s.check_valid();
 }
@@ -1730,6 +1855,48 @@ NXTEST(targets_that_newer_ones_cover) {
     draw(*high, 0.25f);
     CHECK_EQ(drop(), static_cast<uint64_t>(big->size));
     CHECK_EQ(drop(), 0ull);                             // the newer two stay
+    {   // one layer of an array was drawn: what lies under the others is still there
+        const size_t start = 3u << 20;
+        auto small = at(start, 64, 64, NVN_FORMAT_RGBA8);
+        REQUIRE(small != nullptr);
+        draw(*small, 1);
+        pool->bump = start;
+        NVNtexture array;
+        std::memset(&array, 0, sizeof array);
+        NVNtextureBuilder b;
+        api.nvnTextureBuilderSetDevice(&b, s.app.device.get());
+        api.nvnTextureBuilderSetDefaults(&b);
+        api.nvnTextureBuilderSetTarget(&b, NVN_TEXTURE_TARGET_2D_ARRAY);
+        api.nvnTextureBuilderSetSize3D(&b, 64, 64, 4);
+        api.nvnTextureBuilderSetFormat(&b, NVN_FORMAT_RGBA8);
+        api.nvnTextureBuilderSetStorage(&b, pool->obj.get(), static_cast<ptrdiff_t>(start));
+        REQUIRE(api.nvnTextureInitialize(&array, &b));
+        s.begin();
+        NVNtextureView v;
+        api.nvnTextureViewSetDefaults(&v);
+        api.nvnTextureViewSetLayers(&v, 2, 1);
+        const NVNtexture* tex = &array;
+        const NVNtextureView* view = &v;
+        api.nvnCommandBufferSetRenderTargets(s.c, 1, &tex, &view, nullptr, nullptr);
+        api.nvnCommandBufferSetViewport(s.c, 0, 0, 64, 64);
+        api.nvnCommandBufferSetScissor(s.c, 0, 0, 64, 64);
+        s.color(1, 1, 0, 1);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        s.app.end_and_submit(*s.cb);
+        s.app.finish();
+        CHECK_EQ(drop(), 0ull);
+        // nor does a copy into a corner cover anything
+        auto over = at(start, 64, 64, NVN_FORMAT_RGBA8UI);
+        REQUIRE(over != nullptr);
+        const App::Buf px = s.app.make_buffer(64);
+        const NVNcopyRegion corner{0, 0, 0, 4, 4, 1};
+        s.begin();
+        api.nvnCommandBufferCopyBufferToTexture(s.c, px.address, over->obj.get(), nullptr, &corner, NVN_COPY_FLAGS_NONE);
+        s.app.end_and_submit(*s.cb);
+        s.app.finish();
+        CHECK_EQ(drop(), 0ull);
+        api.nvnTextureFinalize(&array);
+    }
     draw(*big, 1);                                      // and it can be drawn again: now it is the newest and the others go
     CHECK_EQ(drop(), static_cast<uint64_t>(low->size + high->size));
     s.begin();

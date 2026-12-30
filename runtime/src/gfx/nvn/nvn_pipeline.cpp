@@ -893,6 +893,7 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
             const DescriptorBinding& b = s->refl.bindings[i];
             if (!b.used || (b.set > 3 && b.set != kPoolSet)) continue;
             pl.uses_support_buffer |= (b.nvn.source == NvnSource::SupportBuffer);
+            pl.limits_depth_refs |= s->refl.limits_depth_refs;
             const auto k = std::make_pair(b.set, b.binding);
             auto f = index.find(k);
             if (f == index.end()) {
@@ -947,6 +948,10 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
                 pl.has_handle_in_ubo = true;
                 if (d.nvn_stage >= 0 && d.nvn_stage < 6 && db.nvn.index >= 0 && db.nvn.index < 16)
                     pl.ubo_mask[d.nvn_stage] |= static_cast<uint16_t>(1u << db.nvn.index);
+            }
+            if ((db.nvn.smp_kind == 1 || db.nvn.smp_kind == 2) && db.nvn.smp_bank >= 3 && db.nvn.smp_bank < 19 && d.nvn_stage >= 0 && d.nvn_stage < 6) {
+                pl.has_handle_in_ubo = true;        // a sampler's own handle word in a uniform block
+                pl.ubo_mask[d.nvn_stage] |= static_cast<uint16_t>(1u << (db.nvn.smp_bank - 3));
             }
             if (d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
                 const NvnSource src = db.nvn.source;
@@ -2619,6 +2624,10 @@ void pool_texture_remade(Texture* t) {
             if (x && (x == t || (g && x->gpu == g))) pool_note_change(*tp, static_cast<int>(id));
         }
     }
+}
+
+bool pool_shows(const Texture* t) {
+    return std::any_of(g_pool_res.begin(), g_pool_res.end(), [t](const std::unique_ptr<PoolRes>& r) { return r->reg.count(const_cast<Texture*>(t)) != 0; });
 }
 
 void pool_textures_to_prepare(TexturePool* tp, std::vector<Texture*>& out) {

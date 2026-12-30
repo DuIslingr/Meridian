@@ -264,13 +264,14 @@ void nvnDeviceWalkDebugDatabase(const NVNdevice*, NVNdebugObjectType, PFNNVNWALK
 
 NVNseparateTextureHandle nvnDeviceGetSeparateTextureHandle(const NVNdevice* device, int texture_id) {
     NVNseparateTextureHandle h{};
-    if (be::host_of<be::Device>(device)) h.value = static_cast<uint64_t>(static_cast<uint32_t>(texture_id));
+    // bit 32 set, as the console's driver makes it (ScarletNX, nvn_object.c); shaders read the low word
+    if (be::host_of<be::Device>(device)) h.value = static_cast<uint64_t>(static_cast<uint32_t>(texture_id)) | 1ull << 32;
     return h;
 }
 
 NVNseparateSamplerHandle nvnDeviceGetSeparateSamplerHandle(const NVNdevice* device, int sampler_id) {
     NVNseparateSamplerHandle h{};
-    if (be::host_of<be::Device>(device)) h.value = static_cast<uint64_t>(static_cast<uint32_t>(sampler_id));
+    if (be::host_of<be::Device>(device)) h.value = static_cast<uint64_t>(static_cast<uint32_t>(sampler_id)) << 20;    // where a full handle has it
     return h;
 }
 
@@ -311,6 +312,13 @@ struct GuestNvnProf {
 thread_local GuestNvnProf t_gprof;
 
 }  // namespace
+
+std::pair<int, int> be::told_api_version() {
+    int major = 0, minor = 0;
+    nvnDeviceGetInteger(nullptr, NVN_DEVICE_INFO_API_MAJOR_VERSION, &major);
+    nvnDeviceGetInteger(nullptr, NVN_DEVICE_INFO_API_MINOR_VERSION, &minor);
+    return {major, minor};
+}
 
 void gprof_note_recording(int64_t elapsed_ns, uint32_t cmds) {
     t_gprof.rec_ns += elapsed_ns;
@@ -568,6 +576,7 @@ uint32_t nvnEventGetValue(const NVNevent* event) {
 void nvnEventSignal(NVNevent* event, NVNeventSignalMode mode, uint32_t value) {
     uint32_t* w = event_word(be::host_of<be::Event>(event));
     if (!w) return;
+    be::host_of<be::Event>(event)->shadow_valid.store(false);   // the next addition by the GPU starts from this value
     std::atomic_ref<uint32_t> a(*w);
     if (mode == NVN_EVENT_SIGNAL_MODE_ADD) a.fetch_add(value, std::memory_order_release);
     else a.store(value, std::memory_order_release);

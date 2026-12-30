@@ -54,6 +54,7 @@ struct ProgLayout {
     bool has_sampler_3d = false;                // some binding is a 3D combined image sampler (vol3d_prepare skips all others in O(1))
     bool has_storage_writes = false;            // some binding is a storage buffer or storage image the program may write
     bool has_image_reads = false;               // some binding is a storage image a graphics shader only reads
+    bool limits_depth_refs = false;             // some shader has limit_depth_refs in it
     bool uses_support_buffer = false;           // some binding uses NvnSource::SupportBuffer
     bool has_set[5] = {};
     VkShaderStageFlags push_stages = 0;         // push constant range [0, push_bytes) of generated stages (ShaderInfo::push_bytes); 0 = none
