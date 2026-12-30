@@ -5,6 +5,7 @@ buffers (a performance choice for an emulator); NVN2 shaders also index arrays o
 ("LDC R37, c[0xe][R43+0x340]; TEX.SCR.B ..."), and the pool lookup is what the hardware does with any handle. Applied at
 build time by translator/Ryujinx.Graphics.Shader.csproj to a copy under the build folder. The Ryujinx code in the context
 lines is MIT.
+Second change: a texture and a sampler bound apart (two handle words) stay one binding, as Ryujinx has it for Maxwell's forms.
 --- a/Translation/Optimizations/BindlessElimination.cs
 +++ b/Translation/Optimizations/BindlessElimination.cs
 @@ -150,18 +150,7 @@
@@ -27,3 +28,69 @@ lines is MIT.
              return true;
          }
  
+@@ -217,6 +206,22 @@
+                 Operand src0 = Utils.FindLastOperation(handleCombineOp.GetSource(0), block);
+                 Operand src1 = Utils.FindLastOperation(handleCombineOp.GetSource(1), block);
+ 
++                // Ampere front end: a texture and a sampler bound apart, (textureHandle & 0xFFFFF) | (samplerId << 20), where the
++                // sampler's id is a constant buffer word or the upper bits of one.
++                if (TryGetSeparateHandles(src0, src1, block, out Operand separateTexture, out Operand separateSampler, out TextureHandleType separateType))
++                {
++                    SetHandle(
++                        resourceManager,
++                        gpuAccessor,
++                        texOp,
++                        TextureHandle.PackOffsets(separateTexture.GetCbufOffset(), separateSampler.GetCbufOffset(), separateType),
++                        TextureHandle.PackSlots(separateTexture.GetCbufSlot(), separateSampler.GetCbufSlot()),
++                        rewriteSamplerType,
++                        isImage: false);
++
++                    return true;
++                }
++
+                 // For cases where we have a constant, ensure that the constant is always
+                 // the second operand.
+                 // Since this is a commutative operation, both are fine,
+@@ -353,6 +358,42 @@
+             return false;
+         }
+ 
++        private static bool TryGetSeparateHandles(
++            Operand src0,
++            Operand src1,
++            BasicBlock block,
++            out Operand texture,
++            out Operand sampler,
++            out TextureHandleType type)
++        {
++            texture = null;
++            sampler = null;
++            type = TextureHandleType.SeparateSamplerId;
++
++            if (src0.AsgOp is not Operation maskOp || maskOp.Inst != Instruction.BitwiseAnd ||
++                src1.AsgOp is not Operation shiftOp || shiftOp.Inst != Instruction.ShiftLeft ||
++                !IsConst(maskOp.GetSource(1), 0xfffff) || !IsConst(shiftOp.GetSource(1), 20))
++            {
++                return false;
++            }
++
++            texture = Utils.FindLastOperation(maskOp.GetSource(0), block);
++            sampler = Utils.FindLastOperation(shiftOp.GetSource(0), block);
++
++            if (sampler.AsgOp is Operation idOp && idOp.Inst == Instruction.ShiftRightU32 && IsConst(idOp.GetSource(1), 20))
++            {
++                sampler = Utils.FindLastOperation(idOp.GetSource(0), block);
++                type = TextureHandleType.SeparateSamplerHandle;
++            }
++
++            return texture.Type == OperandType.ConstantBuffer && sampler.Type == OperandType.ConstantBuffer;
++        }
++
++        private static bool IsConst(Operand operand, int value)
++        {
++            return operand.Type == OperandType.Constant && operand.Value == value;
++        }
++
+         private static bool TryGetOperation(INode asgOp, out Operation outOperation)
+         {
+             if (asgOp is PhiNode phi)

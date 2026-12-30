@@ -1628,6 +1628,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
         /// TMML 0x36a, TXD 0x36d, TXQ 0x370.
         static bool IsBindlessTex(SassInst i) => (i.Lo & 0xfff) is 0x361 or 0x364 or 0x367 or 0x36a or 0x36d or 0x370;
 
+        /// The handle of a texture instruction that names URn. With bit 91 set URn holds texture and sampler; clear, URn is the texture's word
+        /// and URn+1 the sampler's id, bound apart (Lichii, ampere/translate/impl/texture.cpp; amberlith's assembler writes the same form).
+        /// Every such instruction in the games' blocks here has the bit set, but for a size query, which takes no sampler.
+        static IrOperand UrHandle(EmitterContext ctx, SassInst i, Op ur)
+        {
+            bool pair = ((i.Hi >> 27) & 1) == 0 && ur.Reg < 62 && (i.Lo & 0xfff) is (0xf60 or 0xf63 or 0xf6c);
+            if (!pair) return ctx.Copy(Src(ctx, ur));
+            return ctx.BitwiseOr(ctx.BitwiseAnd(Raw(ctx, ur, 0), Const(0xfffff)), ctx.ShiftLeft(Raw(ctx, ur, 1), Const(20)));
+        }
+
         static int CbufSlotOf(EmitterContext ctx, int bank) => bank == AmpereTextureBank ? TextureOperation.DefaultCbufSlot : bank;
 
         /// Destination registers for a 4-bit component mask: the first two enabled components go to Rd, Rd+1, the next
@@ -1718,7 +1728,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             List<IrOperand> sources = new();
             if (bindless)
             {
-                sources.Add(gprHandle ? p["h"] : ctx.Copy(Src(ctx, urHandle)));
+                sources.Add(gprHandle ? p["h"] : UrHandle(ctx, i, urHandle));
                 flags |= TextureFlags.Bindless;
             }
             for (int c = 0; c < coords; c++) sources.Add(p["c" + c]);
@@ -1783,7 +1793,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IrOperand RaN() => a >= 255 ? Const(0) : ctx.Copy(Gpr(a++));
             IrOperand RbN() => bReg >= 255 ? ConstF(0) : ctx.Copy(Gpr(bReg++));
             List<IrOperand> sources = new();
-            if (urHandle != null) sources.Add(ctx.Copy(Src(ctx, urHandle)));
+            if (urHandle != null) sources.Add(UrHandle(ctx, i, urHandle));
             for (int c = 0; c < coords; c++) sources.Add(RaN());
             bool is1DTo2D = false;
             if (Sample1DAs2D && (type & SamplerType.Mask) == SamplerType.Texture1D)
@@ -1881,7 +1891,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             IrOperand Rb(int k) => rb == null || rb.Reg >= 255 ? Const(0) : ctx.Copy(Gpr(rb.Reg + k));
             List<IrOperand> sources = new();
             TextureFlags flags = TextureFlags.Gather;
-            if (urHandle != null) { sources.Add(ctx.Copy(Src(ctx, urHandle))); flags |= TextureFlags.Bindless; }
+            if (urHandle != null) { sources.Add(UrHandle(ctx, i, urHandle)); flags |= TextureFlags.Bindless; }
             int rbk = 0;
             if (array)
             {
