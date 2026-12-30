@@ -98,6 +98,7 @@ struct TexGpu {
     bool same_listed = false, same_shared = false, same_kept = false;
     std::list<TexGpu*>::iterator same_it;
     bool gpu_written = false;                           // rendered by the GPU since the CPU last wrote the storage
+    bool rendered = false;                              // with gpu_written: by more than copies of loaded data (tex_gpu_rendered)
     uint64_t drawn_order = 0;                           // counts up with every GPU write of any texture (tex_drop_covered)
     uint64_t whole_order = 0;                           // the drawn_order of the last write that may have covered all of it (a pass or a shader, not a copy)
     uint32_t used_at = 0;                               // present it was last drawn into, bound or copied at
@@ -1877,6 +1878,11 @@ TexGpu* tex_gpu(Texture* t) {                          // asked for every textur
 
 bool tex_gpu_rendered(Texture* t) {
     TexGpu* g = tex_or_null(t);
+    return g && g->gpu_written && g->rendered;
+}
+
+bool tex_gpu_newer(Texture* t) {
+    TexGpu* g = tex_or_null(t);
     return g && g->gpu_written;
 }
 
@@ -2887,10 +2893,16 @@ void tex_mark_gpu_written(Texture* t, bool whole) {
         g->drawn_run = g->drawn_run && now - g->drawn_at <= kDrawnGap ? g->drawn_run + 1 : 1;
         g->drawn_at = now;
     }
-    g->gpu_written = true;
+    g->gpu_written = g->rendered = true;
     tex_note_newest(g);
     if (whole) g->whole_order = g->drawn_order;
     t->cpu_dirty.store(false);                   // the GPU data is the newer one until the CPU writes again
+}
+
+void tex_mark_loaded(Texture* t, Texture* from) {
+    const bool rendered = tex_gpu_rendered(t) || (from && tex_gpu_rendered(from));
+    tex_mark_gpu_written(t);
+    if (TexGpu* g = tex_or_null(t)) g->rendered = rendered;
 }
 
 VkImage tex_image(Texture* t) {

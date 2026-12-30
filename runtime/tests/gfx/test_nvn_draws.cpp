@@ -434,6 +434,47 @@ NXTEST(texture_and_sampler_bound_apart) {
     s.check_valid();
 }
 
+// A picture loaded with copies on the GPU repeats as one the processor wrote. One that was drawn into is held at its edge (rt_sampler_clamp).
+NXTEST(loaded_textures_repeat) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "separate.frag"));
+    auto& api = s.app.api;
+    const int id = s.app.make_sampler([&](NVNsamplerBuilder& b) {
+        api.nvnSamplerBuilderSetMinMagFilter(&b, NVN_MIN_FILTER_NEAREST, NVN_MAG_FILTER_NEAREST);
+        api.nvnSamplerBuilderSetWrapMode(&b, NVN_WRAP_MODE_REPEAT, NVN_WRAP_MODE_REPEAT, NVN_WRAP_MODE_REPEAT);
+    });
+    const uint32_t texels[4] = {0xff000041u, 0xff008001u, 0xff000041u, 0xff008001u};     // past the right edge: the left texel, or the right one
+    const App::Buf data = s.app.make_buffer(sizeof texels);
+    std::memcpy(data.ptr, texels, sizeof texels);
+    const NVNcopyRegion all{0, 0, 0, 2, 2, 1};
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    enum { Processor, Buffer, Texture, Drawn, DrawnThenCopied, Ways };
+    for (int way = 0; way < Ways; ++way) {
+        auto tex = s.app.make_texture_2d(NVN_FORMAT_RGBA8, 2, 2), first = s.app.make_texture_2d(NVN_FORMAT_RGBA8, 2, 2);
+        const bool copied = way == Texture || way == DrawnThenCopied;
+        auto& filled = copied ? first : tex;
+        if (way == Processor) api.nvnTextureWriteTexels(tex->obj.get(), nullptr, &all, texels);
+        s.begin();
+        if (way == Drawn || way == DrawnThenCopied) {
+            set_target(s.app, s.c, filled->obj.get(), nullptr, 2, 2);
+            api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        }
+        if (way != Processor) api.nvnCommandBufferCopyBufferToTexture(s.c, data.address, filled->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+        if (copied) api.nvnCommandBufferCopyTextureToTexture(s.c, first->obj.get(), nullptr, &all, tex->obj.get(), nullptr, &all, NVN_COPY_FLAGS_NONE);
+        api.nvnCommandBufferBarrier(s.c, NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        api.nvnCommandBufferBindSeparateTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 1, api.nvnDeviceGetSeparateTextureHandle(s.app.device.get(), tex->id));
+        api.nvnCommandBufferBindSeparateSampler(s.c, NVN_SHADER_STAGE_FRAGMENT, 1, api.nvnDeviceGetSeparateSamplerHandle(s.app.device.get(), id));
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const size_t other = count_other(s.read(t->obj.get()), way < Drawn ? 0xff000041u : 0xff008001u);
+        if (other) std::printf("    way %d\n", way);
+        CHECK_EQ(other, size_t{0});
+    }
+    s.check_valid();
+}
+
 // Commands behind an event wait until the processor signals it. A signal that never comes costs the time limit, not the game.
 NXTEST(commands_wait_for_an_event) {
     NEED_SYNTH();

@@ -300,8 +300,10 @@ struct ViewRequest {
 // the dummy). Does not upload.
 TexGpu* tex_gpu(Texture* t);
 // Was this texture rendered into by the GPU (a render target)? A sampler that wraps (REPEAT) around one reads the opposite edge
-// at the border, and the screen-space passes that do it flicker there (HANDOVER 90), so the back end clamps those.
+// at the border, and the screen-space passes that do it flicker there (HANDOVER 90), so the back end clamps those. Not one that only copies
+// filled, out of buffers or out of textures of that kind: that is how a game loads a picture, and a tiled one repeats.
 bool tex_gpu_rendered(Texture* t);
+bool tex_gpu_newer(Texture* t);         // the GPU wrote the image in any way, copies included, since the CPU last wrote the storage
 // tex_gpu for a texture about to be a render target: an image made now gets the resolution scale when the texture qualifies ([gfx]
 // render_scale). tex_gpu_scaled makes the image at a given scale (a copy of a scaled target). Both return the existing image if there is one.
 TexGpu* tex_gpu_attachment(Texture* t);
@@ -367,6 +369,7 @@ VkImageLayout tex_layout(Texture* t);
 // The texture has been (or is about to be) written by the GPU: no more uploads from memory until the CPU writes it.
 void tex_before_gpu_copy(Texture* t);      // before a copy into it: an image shared by content (tex_same) becomes its own
 uint64_t tex_drop_kept();                  // frees the images kept for textures that move (tex_same); returns their bytes
+void tex_mark_loaded(Texture* t, Texture* from);     // tex_mark_gpu_written for a copy, out of a buffer (from: null) or a texture
 void tex_mark_gpu_written(Texture* t, bool whole = false);   // whole: the write may have covered all of it
 // The GPU has been writing it in each of the last few presents. False: what is drawn into it now may never be drawn again.
 bool tex_drawn_steadily(Texture* t);

@@ -8812,10 +8812,10 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         tev(t, "copy_buffer_to_texture", address, p.has_view ? 1 : 0);
         for (uint32_t i = 0; i < (volume ? 1u : cd); ++i) tex_sparse_before_copy(t, c.imageSubresource.baseArrayLayer + i, s.level);
-        const bool stored = t->vpool && !convert && !tex_gpu_rendered(t) && !flip_y && !flip_z &&
+        const bool stored = t->vpool && !convert && !tex_gpu_newer(t) && !flip_y && !flip_z &&
                             store_copied(t, s.level, c.imageSubresource.baseArrayLayer, r, volume, cw, ch, cd, br.buffer, base, stride, slice_stride);
         if (stored) tex_mark_copied(t);
-        else tex_mark_gpu_written(t);
+        else tex_mark_loaded(t, nullptr);
         if (convert) copy_converted();
         else vkCmdCopyBufferToImage(F->cb, br.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region_count, regions.data());
     } else {
@@ -8897,7 +8897,7 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     if (!same) tex_transition(d, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tev(d, "copy_texture_to_texture", reinterpret_cast<uint64_t>(s), 0);
     for (int32_t i = 0; i < std::max(1, d->b.target != NVN_TEXTURE_TARGET_3D ? dr.d : 1); ++i) tex_sparse_before_copy(d, d_layer + static_cast<uint32_t>(i), ds.level);
-    tex_mark_gpu_written(d);
+    tex_mark_loaded(d, s);
     const VkImageLayout sl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const VkImageLayout dl = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const VkImageAspectFlags sa = tex_aspect(s), da = tex_aspect(d);
