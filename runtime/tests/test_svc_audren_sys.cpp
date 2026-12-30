@@ -425,7 +425,13 @@ NXTEST(session_plays_pcm16_voice_to_device_sink) {
 
     // Start the renderer: frames are generated and processed every 5 ms.
     renderer->Start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto enough = [&] {
+        std::lock_guard<std::mutex> guard(capture->mutex);
+        return events[0].signals.load() >= 20 && capture->samples.size() >= static_cast<size_t>(20) * 240 * 2;
+    };
+    const auto start = std::chrono::steady_clock::now();      // about 100 ms; longer on a busy machine
+    while (!enough() && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK_MSG(std::chrono::steady_clock::now() - start > std::chrono::milliseconds(40), "20 frames of 5 ms came much too fast");
 
     // The system event is signalled once per generated frame.
     CHECK(events[0].signals.load() >= 10);
