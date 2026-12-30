@@ -499,17 +499,21 @@ NXTEST(hid_motion_sample_time) {
     services::hid_sample_once();
     CHECK_EQ(delta(), 5000000ull);
     bool late = false;
-    for (int i = 0; i < 20 && !late; ++i) {              // again when this machine was too slow for a short gap
+    int tries = 0;
+    uint64_t waited = 0, told = 0;
+    for (const Clock::time_point start = Clock::now(); !late && Clock::now() - start < std::chrono::seconds(5); ++tries) {
         services::hid_sample_once();
         const Clock::time_point after = Clock::now();
-        while (Clock::now() - after < std::chrono::milliseconds(9)) std::this_thread::yield();      // Windows sleeps in steps of 15.6 ms
+        // Neither asleep (Windows does that in steps of 15.6 ms) nor giving way (a busy Windows server may not come back for 100 ms).
+        while (Clock::now() - after < std::chrono::milliseconds(9)) {}
         const uint64_t least = static_cast<uint64_t>(std::chrono::nanoseconds(Clock::now() - after).count());
         services::hid_sample_once();
+        waited = least, told = delta();
         if (least > 15000000ull || delta() == 5000000ull) continue;
         late = true;
         CHECK(delta() >= least && delta() <= 20000000ull);
     }
-    CHECK(late);
+    CHECK_MSG(late, std::to_string(tries) + " tries; the last one waited " + std::to_string(waited) + " ns, the sample says " + std::to_string(told));
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     services::hid_sample_once();
     CHECK_EQ(delta(), 5000000ull);
