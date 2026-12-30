@@ -1042,6 +1042,54 @@ NXTEST(drawing_into_packed_formats) {
     s.check_valid();
 }
 
+// Copies between a 16-bit colour format and RGBA8, of one size and scaled, mirrored and not: red stays red whichever end the format has it at.
+NXTEST(packed_formats_keep_their_colours_in_scaled_copies) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    struct Case { const char* name; NVNformat format; uint16_t red, blue, unused; };
+    const Case cases[] = {
+        {"RGB565", NVN_FORMAT_RGB565, 0x001f, 0xf800, 0},
+        {"BGR565", NVN_FORMAT_BGR565, 0xf800, 0x001f, 0},
+        {"RGB5A1", NVN_FORMAT_RGB5A1, 0x801f, 0xfc00, 0},
+        {"BGR5A1", NVN_FORMAT_BGR5A1, 0xfc00, 0x801f, 0},
+    };
+    const float red[4] = {1, 0, 0, 1}, blue[4] = {0, 0, 1, 1};
+    const NVNcopyRegion all = {0, 0, 0, kW, kH, 1}, right = {kW / 2, 0, 0, kW / 2, kH, 1};
+    for (const Case& k : cases)
+        for (const int flags : {0, static_cast<int>(NVN_COPY_FLAGS_LINEAR_FILTER_BIT), static_cast<int>(NVN_COPY_FLAGS_MIRROR_X_BIT)})
+            for (const bool scaled : {false, true}) {
+                auto wide = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH), packed = s.app.make_texture_2d(k.format, kW, kH);
+                auto back = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+                REQUIRE(wide != nullptr && packed != nullptr && back != nullptr);
+                s.begin();                                   // left half blue, right half red
+                set_target(s.app, s.c, wide->obj.get(), nullptr, kW, kH);
+                api.nvnCommandBufferClearColor(s.c, 0, blue, NVN_CLEAR_COLOR_MASK_RGBA);
+                api.nvnCommandBufferSetScissor(s.c, kW / 2, 0, kW / 2, kH);
+                api.nvnCommandBufferClearColor(s.c, 0, red, NVN_CLEAR_COLOR_MASK_RGBA);
+                api.nvnCommandBufferSetScissor(s.c, 0, 0, kW, kH);
+                const NVNcopyRegion& from = scaled ? right : all;      // scaled: the red half over everything
+                api.nvnCommandBufferCopyTextureToTexture(s.c, wide->obj.get(), nullptr, &from, packed->obj.get(), nullptr, &all, flags);
+                const auto px = s.read(packed->obj.get(), 2);
+                s.begin();
+                api.nvnCommandBufferCopyTextureToTexture(s.c, packed->obj.get(), nullptr, &from, back->obj.get(), nullptr, &all, flags);
+                const auto rgba = s.read(back->obj.get());
+                const bool mirrored = (flags & NVN_COPY_FLAGS_MIRROR_X_BIT) != 0;
+                for (const int x : {3, kW - 4}) {
+                    const bool right_side = x > kW / 2;
+                    const uint16_t want = scaled || right_side != mirrored ? k.red : k.blue;
+                    uint16_t bits;
+                    std::memcpy(&bits, &px[static_cast<size_t>(5 * kW + x) * 2], 2);
+                    const uint32_t want32 = scaled || right_side ? 0xff0000ffu : 0xffff0000u;     // mirrored twice: as it was
+                    CHECK_EQ(bits, want);
+                    CHECK_EQ(texel(rgba, x, 5), want32);
+                    if (bits != want || texel(rgba, x, 5) != want32) std::printf("    %s, flags %d, scaled %d, x %d\n", k.name, flags, scaled, x);
+                }
+            }
+    s.check_valid();
+}
+
 // A reference depth outside 0..1 in a shadow lookup: limited for a 24-bit depth texture, also where the driver keeps that as floats, and not for real floats.
 NXTEST(shadow_references_past_the_far_plane) {
     NEED_SYNTH();

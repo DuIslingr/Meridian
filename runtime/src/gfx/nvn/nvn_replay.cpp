@@ -9446,6 +9446,61 @@ void copy_depth_color(Texture* s, const VkImageSubresourceLayers& ss, VkOffset3D
     F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
 }
 
+// Whether t's image has red and blue the other way round from its format (format_swaps_red_blue): a blit, which reads and writes images in
+// the format they were made in, then trades the two.
+bool image_swapped(Texture* t) { return t->fmt && format_swaps_red_blue(*t->fmt) && tex_vk_format(t) == t->fmt->vk; }
+
+// A blit between a texture whose image has red and blue swapped and one whose image does not: through an image in the console's own order,
+// which takes the texels bit for bit. Not for volumes. False: nothing was recorded.
+bool blit_swapped(Texture* s, VkImageLayout sl, Texture* d, VkImageLayout dl, uint32_t count, const VkImageBlit* regions, VkFilter filter) {
+    const bool from = image_swapped(s);                     // the source is the swapped one: its level is copied first and the blit reads the copy
+    Texture* t = from ? s : d;
+    const VkFormat fmt = tex_drawn_format(*t->fmt);
+    if (fmt == tex_vk_format(t) || t->b.target == NVN_TEXTURE_TARGET_3D) return false;
+    VkFormatProperties fp = {};
+    vkGetPhysicalDeviceFormatProperties(device().physical(), fmt, &fp);
+    const VkFormatFeatureFlags need = from ? VK_FORMAT_FEATURE_BLIT_SRC_BIT | (filter == VK_FILTER_LINEAR ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0)
+                                           : VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if ((fp.optimalTilingFeatures & need) != need) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        VkImageBlit b = regions[i];
+        VkImageSubresourceLayers& side = from ? b.srcSubresource : b.dstSubresource;
+        VkOffset3D* at = from ? b.srcOffsets : b.dstOffsets;
+        VkImageCopy c = {};
+        c.srcSubresource = c.dstSubresource = side;
+        VkOffset3D& off = from ? c.srcOffset : c.dstOffset;
+        if (from) {                                         // all of the level: a linear filter reads past the rectangle
+            c.extent = tex_image_extent(s, side.mipLevel);
+        } else {
+            off = {std::min(at[0].x, at[1].x), std::min(at[0].y, at[1].y), 0};
+            c.extent = {static_cast<uint32_t>(std::abs(at[1].x - at[0].x)), static_cast<uint32_t>(std::abs(at[1].y - at[0].y)), 1};
+            for (int k = 0; k < 2; ++k) at[k].x -= off.x, at[k].y -= off.y;
+        }
+        c.extent.depth = 1;
+        VkImageSubresourceLayers& own = from ? c.dstSubresource : c.srcSubresource;
+        own.mipLevel = own.baseArrayLayer = 0;
+        side = own;
+        gfx::ImageDesc id;
+        id.format = fmt;
+        id.width = c.extent.width;
+        id.height = c.extent.height;
+        id.array_layers = own.layerCount;
+        id.create_view = false;
+        id.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        id.name = "blit red-blue";
+        gfx::Image tmp;
+        if (device().create_image(id, &tmp) != VK_SUCCESS) return false;
+        image_barrier(F->cb, tmp.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, own.layerCount);
+        if (from) vkCmdCopyImage(F->cb, tex_image(s), sl, tmp.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        else vkCmdBlitImage(F->cb, tex_image(s), sl, tmp.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, filter);
+        image_barrier(F->cb, tmp.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, own.layerCount);
+        if (from) vkCmdBlitImage(F->cb, tmp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(d), dl, 1, &b, filter);
+        else vkCmdCopyImage(F->cb, tmp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(d), dl, 1, &c);
+        F->defer([tmp]() mutable { device().destroy_image(tmp); });
+    }
+    return true;
+}
+
 // Many samples to one, of depth and stencil: the first sample of each texel, in a pass that draws nothing.
 void resolve_depth(Texture* s, Texture* d) {
     const VkImageView sv = tex_attachment_view(s, 0, 0, 1, VK_FORMAT_UNDEFINED), dv = tex_attachment_view(d, 0, 0, 1, VK_FORMAT_UNDEFINED);
@@ -9619,6 +9674,13 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
                             !tex_is_depth(s) && !tex_is_depth(d) && !vk_format_is_integer(tex_vk_format(s)) && !vk_format_is_integer(tex_vk_format(d));
         const VkFilter filter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
         const uint32_t n = b.srcSubresource.layerCount;
+        const auto blit = [&](uint32_t count, const VkImageBlit* r) {
+            if (image_swapped(s) != image_swapped(d)) {
+                if (blit_swapped(s, sl, d, dl, count, r, filter)) return;
+                log_once("copy-swapped", "a scaled copy between a 16-bit format and another one has red and blue the wrong way round");
+            }
+            blit_image(*F, tex_image(s), sl, tex_image(d), dl, tex_vk_format(d), count, r, filter);
+        };
         if ((mirror & NVN_COPY_FLAGS_MIRROR_Z_BIT) && !sv && !dv && n > 1) {       // layers have no z to swap: one at a time, the last one first
             std::vector<VkImageBlit> part(n, b);
             for (uint32_t i = 0; i < n; ++i) {
@@ -9626,9 +9688,9 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
                 part[i].srcSubresource.baseArrayLayer += i;
                 part[i].dstSubresource.baseArrayLayer += n - 1 - i;
             }
-            blit_image(*F, tex_image(s), sl, tex_image(d), dl, tex_vk_format(d), n, part.data(), filter);
+            blit(n, part.data());
         } else {
-            blit_image(*F, tex_image(s), sl, tex_image(d), dl, tex_vk_format(d), 1, &b, filter);
+            blit(1, &b);
         }
     }
     draw_ring_note_blit(s, d, static_cast<uint32_t>(sr.w), static_cast<uint32_t>(sr.h),
