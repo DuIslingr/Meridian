@@ -29,6 +29,8 @@ struct FormatInfo {
 
 // Null for NVN_FORMAT_NONE, out-of-range values and values the table does not know.
 const FormatInfo* format_info(int nvn_format);
+// `vk` has red and blue the other way round than the console's format: a view that shows them changes them back.
+inline bool format_swaps_red_blue(const FormatInfo& f) { return f.nvn == NVN_FORMAT_RGB5 || f.nvn == NVN_FORMAT_RGB5A1 || f.nvn == NVN_FORMAT_RGB565; }
 // Number of formats in the table (every NVN_FORMAT_* of nvn.h except NONE and LARGE).
 int format_count();
 const FormatInfo* format_at(int index);

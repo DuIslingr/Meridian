@@ -135,15 +135,15 @@ constexpr FormatInfo kTable[] = {
      VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_UNDEFINED},
     {"RGBA8_SRGB", NVN_FORMAT_RGBA8_SRGB, 4, 1, 1, kAspectColor, 4, true, false, false, false, false, false, false, false,
      VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_UNDEFINED},
-    // Packed colour (0x39..0x40). RGB5 and RGB5A1 use the GL REV bit layout (R in the low bits, A in the top bit) of smo.
+    // Packed colour (0x39..0x40): the first letter is in the low bits. (565 and the 5-bit BGR ones were measured on the console by other projects.)
     {"RGBA4", NVN_FORMAT_RGBA4, 2, 1, 1, kAspectColor, 4, false, false, false, false, false, false, false, false,
      VK_FORMAT_A4B4G4R4_UNORM_PACK16, VK_FORMAT_UNDEFINED},
-    // RGB5 has no alpha: bit 15 is unused. Wonder maps it to A1R5G5B5, which swaps R and B against smo's layout. Unverified on hardware.
+    // With red in the low bits, 1555 needs VK_KHR_maintenance5, and 565 is optional and has no border colours of its own. Those with blue there are in
+    // every Vulkan, and views change the two back (format_swaps_red_blue). RGB5 has no alpha: bit 15 is unused.
     {"RGB5", NVN_FORMAT_RGB5, 2, 1, 1, kAspectColor, 3, false, false, false, false, false, false, false, false,
-     VK_FORMAT_A1B5G5R5_UNORM_PACK16, VK_FORMAT_UNDEFINED},
-    // Wonder maps RGB5A1 to A1R5G5B5 (R and B swapped against smo's REV layout). Unverified on hardware.
+     VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_UNDEFINED},
     {"RGB5A1", NVN_FORMAT_RGB5A1, 2, 1, 1, kAspectColor, 4, false, false, false, false, false, false, false, false,
-     VK_FORMAT_A1B5G5R5_UNORM_PACK16, VK_FORMAT_UNDEFINED},
+     VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_UNDEFINED},
     {"RGB565", NVN_FORMAT_RGB565, 2, 1, 1, kAspectColor, 3, false, false, false, false, false, false, false, false,
      VK_FORMAT_R5G6B5_UNORM_PACK16, VK_FORMAT_UNDEFINED},
     {"RGB10A2", NVN_FORMAT_RGB10A2, 4, 1, 1, kAspectColor, 4, false, false, false, false, false, false, false, false,
@@ -329,16 +329,15 @@ constexpr FormatInfo kTable[] = {
      VK_FORMAT_ASTC_12x10_SRGB_BLOCK, VK_FORMAT_UNDEFINED},
     {"RGBA_ASTC_12x12_SRGB", NVN_FORMAT_RGBA_ASTC_12x12_SRGB, 16, 12, 12, kAspectColor, 4, true, true, true, false, false, false, false, false,
      VK_FORMAT_ASTC_12x12_SRGB_BLOCK, VK_FORMAT_UNDEFINED},
-    // BGR orders (0x95..0x9C). BGR5 has no alpha bit: Wonder maps it to B5G5R5A1 (unverified). A1BGR5 follows its name order (A, B, G, R from the top).
+    // BGR orders (0x95..0x9C): blue in the low bits; A1BGR5 has its alpha there and red at the top. BGR5 has no alpha: bit 15 is unused.
     {"BGR565", NVN_FORMAT_BGR565, 2, 1, 1, kAspectColor, 3, false, false, false, false, false, false, false, false,
-     VK_FORMAT_B5G6R5_UNORM_PACK16, VK_FORMAT_UNDEFINED},
+     VK_FORMAT_R5G6B5_UNORM_PACK16, VK_FORMAT_UNDEFINED},
     {"BGR5", NVN_FORMAT_BGR5, 2, 1, 1, kAspectColor, 3, false, false, false, false, false, false, false, false,
-     VK_FORMAT_B5G5R5A1_UNORM_PACK16, VK_FORMAT_UNDEFINED},
+     VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_UNDEFINED},
     {"BGR5A1", NVN_FORMAT_BGR5A1, 2, 1, 1, kAspectColor, 4, false, false, false, false, false, false, false, false,
-     VK_FORMAT_B5G5R5A1_UNORM_PACK16, VK_FORMAT_UNDEFINED},
-    // Wonder maps A1BGR5 to A1R5G5B5; its name order (A, B, G, R) gives A1B5G5R5. Unverified on hardware.
+     VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_UNDEFINED},
     {"A1BGR5", NVN_FORMAT_A1BGR5, 2, 1, 1, kAspectColor, 4, false, false, false, false, false, false, false, false,
-     VK_FORMAT_A1B5G5R5_UNORM_PACK16, VK_FORMAT_UNDEFINED},
+     VK_FORMAT_R5G5B5A1_UNORM_PACK16, VK_FORMAT_UNDEFINED},
     {"BGRX8", NVN_FORMAT_BGRX8, 4, 1, 1, kAspectColor, 3, false, false, false, false, false, false, false, false,
      VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_UNDEFINED},
     {"BGRA8", NVN_FORMAT_BGRA8, 4, 1, 1, kAspectColor, 4, false, false, false, false, false, false, false, false,

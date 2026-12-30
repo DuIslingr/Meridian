@@ -941,6 +941,39 @@ NXTEST(array_layer_and_view_offset) {
     a.finalize(&tex);
 }
 
+// In an array z counts layers from the view's first one, and a stride of 0 is a tight one.
+NXTEST(array_regions_and_strides_of_zero) {
+    setup();
+    Api a;
+    for (const bool linear : {false, true}) {
+        Pool pool(1 << 16);
+        NVNtextureBuilder bld;
+        build(a, bld, pool, NVN_TEXTURE_TARGET_2D_ARRAY, 16, 16, 4, 1, NVN_FORMAT_RGBA8, 0, linear ? NVN_TEXTURE_FLAGS_LINEAR : 0);
+        if (linear) a.bstride(&bld, 16 * 4);
+        NVNtexture tex;
+        std::memset(&tex, 0, sizeof tex);
+        if (!a.init(&tex, &bld)) { CHECK(linear); continue; }           // no pitch-linear arrays
+        const size_t layer = 16 * 16 * 4;
+        std::vector<uint8_t> data(2 * layer), back(4 * layer);
+        fill(data, 5);
+        NVNcopyRegion two = region(0, 0, 2, 16, 16, 2), four = region(0, 0, 0, 16, 16, 4), five = region(0, 0, 3, 16, 16, 2);
+        a.write_s(&tex, nullptr, &two, data.data(), 0, 0);
+        a.read(&tex, nullptr, &four, back.data());
+        CHECK(std::all_of(back.begin(), back.begin() + 2 * static_cast<ptrdiff_t>(layer), [](uint8_t b) { return b == 0; }));
+        CHECK(std::memcmp(&back[2 * layer], data.data(), 2 * layer) == 0);
+        std::vector<uint8_t> last(layer), none(2 * layer, 0x77);
+        NVNtextureView v;
+        a.vdefaults(&v);
+        a.vlayers(&v, 1, 3);
+        NVNcopyRegion third = region(0, 0, 2, 16, 16, 1);               // layer 1 + 2
+        a.read_s(&tex, &v, &third, last.data(), 0, 0);
+        CHECK(std::memcmp(last.data(), &data[layer], layer) == 0);
+        a.read(&tex, nullptr, &five, none.data());                      // past the last layer: nothing
+        CHECK(std::all_of(none.begin(), none.end(), [](uint8_t b) { return b == 0x77; }));
+        a.finalize(&tex);
+    }
+}
+
 NXTEST(bc1_block_aligned_region) {
     setup();
     Api a;

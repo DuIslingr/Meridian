@@ -137,9 +137,12 @@ Target resolve(const NVNtexture* texture, const NVNtextureView* view) {
     return r;
 }
 
+// How many layers of an array a region names (it has its own meaning in a 3D texture).
+uint32_t region_layers(const Target& r, const NVNcopyRegion& g) { return !r.is3d() && r.L.layers > 1 && g.depth > 1 ? static_cast<uint32_t>(g.depth) : 1; }
+
 // The region lies inside the selected level, whole blocks at its edges (a 4x4 region fits a compressed texture's 2x2 level: the block is there,
-// and that is how games fill the smallest levels), and a compressed texture's region starts on a block boundary. The z range is
-// checked for 3D textures only: for arrays and cube maps the view's layer is the slice.
+// and that is how games fill the smallest levels), and a compressed texture's region starts on a block boundary. In arrays and cube maps z
+// counts layers, from the view's first one, as in copies on the GPU; textures of one layer have no use for it.
 bool region_ok(const Target& r, const NVNcopyRegion& g) {
     const TextureBuilderInfo& b = r.t->b;
     const uint64_t bw = r.L.fmt->block_w, bh = r.L.fmt->block_h;
@@ -153,6 +156,8 @@ bool region_ok(const Target& r, const NVNcopyRegion& g) {
         const uint64_t ld = std::max<uint32_t>(1u, static_cast<uint32_t>(b.depth) >> r.level);
         if (g.zoffset < 0 || g.depth <= 0) return false;
         if (static_cast<uint64_t>(g.zoffset) + static_cast<uint64_t>(g.depth) > ld) return false;
+    } else if (r.L.layers > 1) {
+        if (g.zoffset < 0 || static_cast<uint64_t>(r.layer) + static_cast<uint64_t>(g.zoffset) + region_layers(r, g) > r.L.layers) return false;
     }
     return true;
 }
@@ -161,6 +166,14 @@ bool region_ok(const Target& r, const NVNcopyRegion& g) {
 void tight_strides(const Target& r, const NVNcopyRegion& g, int64_t& row, int64_t& image) {
     row = static_cast<int64_t>(div_up(g.width, r.L.fmt->block_w)) * r.L.fmt->bytes;
     image = row * static_cast<int64_t>(div_up(g.height, r.L.fmt->block_h));
+}
+
+// A stride of 0 is a tight one, as in copies.
+void fill_strides(const Target& r, const NVNcopyRegion& g, int64_t& row, int64_t& image) {
+    int64_t tight_row = 0, tight_image = 0;
+    tight_strides(r, g, tight_row, tight_image);
+    if (!row) row = tight_row;
+    if (!image) image = row * static_cast<int64_t>(div_up(g.height, r.L.fmt->block_h));
 }
 
 // ---- block-linear texel copies: untile the level, move the region's rows, tile the level back ----------------------------
@@ -236,19 +249,25 @@ void read_linear(const Target& r, const NVNcopyRegion& g, uint8_t* dst, int64_t 
         }
 }
 
-void write_texels(const Target& r, const NVNcopyRegion& g, const uint8_t* src, int64_t row, int64_t image) {
-    if (r.L.block_linear) write_block_linear(r, g, src, row, image);
-    else write_linear(r, g, src, row, image);
+void write_texels(Target r, const NVNcopyRegion& g, const uint8_t* src, int64_t row, int64_t image) {
+    if (!r.is3d() && r.L.layers > 1) r.layer += static_cast<uint32_t>(g.zoffset);
+    for (uint32_t i = 0; i < region_layers(r, g); ++i, ++r.layer, src += image) {
+        if (r.L.block_linear) write_block_linear(r, g, src, row, image);
+        else write_linear(r, g, src, row, image);
+    }
     be::tev(r.t, "write_texels");
     be::tx_mark("tx.write", r.t);
     r.t->cpu_dirty.store(true);
     gpu::mark_texture_cpu_dirty(r.t);
 }
 
-void read_texels(const Target& r, const NVNcopyRegion& g, uint8_t* dst, int64_t row, int64_t image) {
+void read_texels(Target r, const NVNcopyRegion& g, uint8_t* dst, int64_t row, int64_t image) {
     gpu::download_texture(r.t);   // false: no GPU image to read back, the storage is read as it is
-    if (r.L.block_linear) read_block_linear(r, g, dst, row, image);
-    else read_linear(r, g, dst, row, image);
+    if (!r.is3d() && r.L.layers > 1) r.layer += static_cast<uint32_t>(g.zoffset);
+    for (uint32_t i = 0; i < region_layers(r, g); ++i, ++r.layer, dst += image) {
+        if (r.L.block_linear) read_block_linear(r, g, dst, row, image);
+        else read_linear(r, g, dst, row, image);
+    }
 }
 
 // ---- host-backed storage ------------------------------------------------------------------------------------------------------
@@ -580,7 +599,9 @@ void nvnTextureWriteTexelsStrided(const NVNtexture* texture, const NVNtextureVie
     if (!region || !data) return;
     const Target r = resolve(texture, view);
     if (!r.ok || !region_ok(r, *region)) return;
-    write_texels(r, *region, static_cast<const uint8_t*>(data), row_stride, image_stride);
+    int64_t row = row_stride, image = image_stride;
+    fill_strides(r, *region, row, image);
+    write_texels(r, *region, static_cast<const uint8_t*>(data), row, image);
 }
 
 void nvnTextureReadTexels(const NVNtexture* texture, const NVNtextureView* view, const NVNcopyRegion* region, void* out) {
@@ -597,7 +618,9 @@ void nvnTextureReadTexelsStrided(const NVNtexture* texture, const NVNtextureView
     if (!region || !out) return;
     const Target r = resolve(texture, view);
     if (!r.ok || !region_ok(r, *region)) return;
-    read_texels(r, *region, static_cast<uint8_t*>(out), row_stride, image_stride);
+    int64_t row = row_stride, image = image_stride;
+    fill_strides(r, *region, row, image);
+    read_texels(r, *region, static_cast<uint8_t*>(out), row, image);
 }
 
 // Flush: the CPU wrote the storage, so the GPU image is uploaded again before its next use (the whole texture; the region is

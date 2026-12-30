@@ -102,6 +102,7 @@ struct TexGpu {
     uint64_t drawn_order = 0;                           // counts up with every GPU write of any texture (tex_drop_covered)
     uint64_t whole_order = 0;                           // the drawn_order of the last write that may have covered all of it (a pass or a shader, not a copy)
     uint32_t used_at = 0;                               // present it was last drawn into, bound or copied at
+    uint32_t fresh_at = 0;                              // present its picture was last begun anew (tex_kept_adding)
     uint32_t drawn_at = 0, drawn_run = 0;               // present of the last GPU write, and how many presents in a row had one (tex_drawn_steadily)
     float scale = 1.0f;                                 // resolution scale: base is the NVN size times this ([gfx] render_scale, render targets only)
     bool scale_blocked = false;                         // was scaled, brought back to 1 (bound as a storage image, or paired with an unscaled target)
@@ -2869,6 +2870,15 @@ bool tex_drawn_steadily(Texture* t) {
     return g->drawn_run >= kDrawnSteady && now - g->drawn_at <= kDrawnGap;
 }
 
+void tex_note_fresh(Texture* t) {
+    if (TexGpu* g = t ? t->gpu : nullptr) g->fresh_at = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+}
+
+bool tex_kept_adding(Texture* t) {
+    const TexGpu* g = t ? t->gpu : nullptr;
+    return g && static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed)) - g->fresh_at > kDrawnGap;
+}
+
 static void tex_note_newest(TexGpu* g) {
     static uint64_t order = 0;
     g->drawn_order = ++order;
@@ -2902,6 +2912,7 @@ void tex_mark_gpu_written(Texture* t, bool whole) {
 void tex_mark_loaded(Texture* t, Texture* from) {
     const bool rendered = tex_gpu_rendered(t) || (from && tex_gpu_rendered(from));
     tex_mark_gpu_written(t);
+    tex_note_fresh(t);
     if (TexGpu* g = tex_or_null(t)) g->rendered = rendered;
 }
 
@@ -3952,6 +3963,7 @@ bool download_texture(Texture* t) {
     const uint64_t size = L.layout.linear_size;
 
     finish();   // earlier submissions must be done before the copy reads the image
+    if (!g->gpu_written) return false;           // it only shows what the storage holds, or held before the game wrote there without a flush
     gfx::Buffer rb;
     gfx::Image own;      // convert: the picture as the game made it
     run_frame_sync([&](Frame& f) {

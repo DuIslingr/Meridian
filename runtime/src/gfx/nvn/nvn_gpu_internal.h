@@ -373,6 +373,10 @@ void tex_mark_loaded(Texture* t, Texture* from);     // tex_mark_gpu_written for
 void tex_mark_gpu_written(Texture* t, bool whole = false);   // whole: the write may have covered all of it
 // The GPU has been writing it in each of the last few presents. False: what is drawn into it now may never be drawn again.
 bool tex_drawn_steadily(Texture* t);
+// The picture in t was begun anew: a clear, a copy, a first draw that does not blend. tex_kept_adding: nothing of that kind for some frames, so
+// what is blended into it now stays (paint, footprints, uncovered maps): a draw left out would be missing for good.
+void tex_note_fresh(Texture* t);
+bool tex_kept_adding(Texture* t);
 void tex_sparse_before_copy(Texture* t, uint32_t layer, uint32_t level);   // a sparse texture: bind the mapped tiles a copy writes
 VkImage tex_image(Texture* t);
 VkFormat tex_vk_format(Texture* t);

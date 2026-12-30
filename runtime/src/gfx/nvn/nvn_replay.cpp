@@ -1687,6 +1687,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         if (g_trace)
             TRACE("    pass begin: color %u t%u load %s fresh %d fmt %u level %u layer %u draws since the last pass %d", i, t->id,
                   fresh ? "CLEAR" : "LOAD", fresh ? 1 : 0, static_cast<unsigned>(P.color[i].view_format), P.color[i].level, P.color[i].layer, g_pass_draws);
+        if (fresh) tex_note_fresh(t);
         colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         P.color_fmt[i] = tex_attachment_format(t, P.color[i].view_format, int_outputs_wanted());
         if (g_trace)
@@ -1708,7 +1709,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
             depth.imageView = stencil.imageView = v;
             depth.imageLayout = stencil.imageLayout = dlayout;
             depth.loadOp = stencil.loadOp = (fresh && !depth_ro) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-            depth.storeOp = stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            depth.storeOp = stencil.storeOp = depth_ro ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;    // storing is a write
             depth.clearValue.depthStencil = {1.0f, 0};
             stencil.clearValue.depthStencil = {1.0f, 0};
             P.depth_fmt = tex_vk_format(dt);
@@ -1812,6 +1813,7 @@ bool want_ultrawide_center_ui() {
     return !is_ultrawide_fullscreen_fill();
 }
 
+extern bool g_vp_points;
 void set_viewports_and_scissors() {
     VkCommandBuffer cb = F->cb;
     VkViewport vp[16];
@@ -1947,6 +1949,7 @@ void set_viewports_and_scissors() {
         }
     }
     if (far_plane) near_z = far_z;
+    if (g_vp_points) x += 1.0f / 128, y += 1.0f / 128;      // a point on the border of four pixels is in the one right of and below it, not in the one before
     vp[i] = lower_left ? VkViewport{x, y, w, h, near_z, far_z} : VkViewport{x, y + h, w, -h, near_z, far_z};
         if (i < S.nsc) {
             sc[i] = scissor_rect(S.sc[i]);
@@ -2415,16 +2418,25 @@ ViewRequest make_request(const DescriptorBinding& b, const TexResolved& r) {
     const Texture& t = *r.tex;
     int sw[4] = {t.b.swizzle[0], t.b.swizzle[1], t.b.swizzle[2], t.b.swizzle[3]};
     int dsmode = t.b.depth_stencil_mode;
+    const FormatInfo* shown = t.fmt;
     if (r.has_view) {
         const TextureViewInfo& v = r.view;
         if (v.has_levels) { q.base_level = static_cast<uint32_t>(v.min_level); q.level_count = static_cast<uint32_t>(v.num_levels); }
         if (v.has_layers) { q.base_layer = static_cast<uint32_t>(v.min_layer); q.layer_count = static_cast<uint32_t>(v.num_layers); }
         if (v.has_format) {
             const FormatInfo* fi = format_info(v.format);
-            if (fi) q.format = fi->vk;
+            if (fi) q.format = fi->vk, shown = fi;
         }
         if (v.has_swizzle) for (int i = 0; i < 4; ++i) sw[i] = v.swizzle[i];
         if (v.has_depth_stencil_mode) dsmode = v.depth_stencil_mode;
+    }
+    if (shown && shown->aspect == kAspectColor) {
+        const bool swap = format_swaps_red_blue(*shown);
+        for (int& c : sw) {
+            if (c == NVN_TEXTURE_SWIZZLE_A && shown->channels == 3) c = NVN_TEXTURE_SWIZZLE_ONE;       // whatever the unused bits hold
+            else if (swap && c == NVN_TEXTURE_SWIZZLE_R) c = NVN_TEXTURE_SWIZZLE_B;
+            else if (swap && c == NVN_TEXTURE_SWIZZLE_B) c = NVN_TEXTURE_SWIZZLE_R;
+        }
     }
     q.swizzle.r = vk_swizzle(sw[0]);
     q.swizzle.g = vk_swizzle(sw[1]);
@@ -4075,12 +4087,18 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         // The console compares only where the shader asks for it. With a comparing sampler a plain sample is undefined in
                         // Vulkan, and AMD hardware returns 0 or 1 instead of the texel.
                         const bool drop_compare = !b.image.depth && s0.compare_mode != NVN_COMPARE_MODE_NONE;
+                        // The other way round is undefined as well; the console compares with the function the sampler has anyway.
+                        const bool add_compare = b.image.depth && s0.compare_mode == NVN_COMPARE_MODE_NONE;
                         SamplerInfo s = s0;
                         const bool new_border = border_for_view(s, vr.swizzle);
-                        if (!need_clamp && !need_int_nearest && !need_nearest && !drop_compare && !new_border && r.vk_sampler) {
+                        if (!need_clamp && !need_int_nearest && !need_nearest && !drop_compare && !add_compare && !new_border && r.vk_sampler) {
                             ii.sampler = r.vk_sampler;
                         } else {
                             if (drop_compare) s.compare_mode = NVN_COMPARE_MODE_NONE;
+                            if (add_compare) {
+                                s.compare_mode = NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE;
+                                if (!s.compare_func) s.compare_func = NVN_COMPARE_FUNC_LEQUAL;
+                            }
                             if (need_clamp) {
                                 s.wrap_s = s.wrap_t = s.wrap_r = NVN_WRAP_MODE_CLAMP_TO_EDGE;
                                 static std::unordered_set<uint64_t> s_logged_rt_clamp;
@@ -4984,9 +5002,42 @@ EffectiveDepth effective_depth(const Pass& P) {
     return e;
 }
 
+bool topology_is_list(VkPrimitiveTopology t) {
+    return t == VK_PRIMITIVE_TOPOLOGY_POINT_LIST || t == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+           t == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY || t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY || t == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+}
+
+// Restart markers: the console takes any number for one, in every primitive. Vulkan knows only the largest index of the type, and in lists only with an
+// extension. Off: no index can be one. Cut: the index list is cut up here (cut_at_restart), pieces of strips stay apart by Vulkan's own marker.
+enum class Restart : uint8_t { Off, Device, Cut };
+Restart restart_way(VkPrimitiveTopology topo, int index_type) {
+    if (!S.prim_restart) return Restart::Off;
+    const uint32_t largest = index_type == NVN_INDEX_TYPE_UNSIGNED_BYTE ? 0xffu : index_type == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 0xffffu : 0xffffffffu;
+    if (S.restart_index > largest) return Restart::Off;
+    if (S.restart_index == largest) {
+        if (!topology_is_list(topo)) return Restart::Device;
+        const gfx::DeviceFeatures& f = device().features();
+        if (topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? f.patch_list_restart : f.topology_list_restart) return Restart::Device;
+        log_once("restart-list", "restart markers are on for a list, which this driver does not know: they are not looked for");
+        return Restart::Off;
+    }
+    // Left on from 8- or 16-bit draws: there that number is only an index. Cutting every such list would cost more than it could mend.
+    if (index_type == NVN_INDEX_TYPE_UNSIGNED_INT && (S.restart_index == 0xffffu || S.restart_index == 0xffu)) {
+        log_once("restart-narrow", "a restart marker of a smaller index type is on for 32-bit indices: not looked for");
+        return Restart::Off;
+    }
+    log_once("restart-cut", "a restart marker that is not the largest index: the processor cuts these index lists");
+    return Restart::Cut;
+}
+
+bool g_vp_points = false;       // the viewports set are those of a draw of points
 void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, int index_type) {
     VkCommandBuffer cb = F->cb;
     if (g_bound_dyn.cb != cb) g_bound_dyn.invalidate(cb);
+    if (const bool points = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !S.stage[kGeometry]; points != g_vp_points) {
+        g_vp_points = points;
+        dirty |= kDynVp;
+    }
     if (dirty & kDynVp) set_viewports_and_scissors();
     const bool cull_off = cull_off_for_current_draw();
     // [nvn] cull_off_all (NXRT_NVN_CULL_OFF_ALL, default 0): rasterise every draw with both faces. The probe for "this prop is not
@@ -5055,9 +5106,8 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
         vkCmdSetPrimitiveTopology(cb, topo);
         g_topo = topo;
     }
-    const bool restart = S.prim_restart && indexed &&
-                         ((index_type == NVN_INDEX_TYPE_UNSIGNED_INT && S.restart_index == 0xffffffffu) || (index_type == NVN_INDEX_TYPE_UNSIGNED_SHORT && S.restart_index == 0xffffu) ||
-                          (index_type == NVN_INDEX_TYPE_UNSIGNED_BYTE && S.restart_index == 0xffu));
+    const Restart way = indexed ? restart_way(topo, index_type) : Restart::Off;
+    const bool restart = way == Restart::Device || (way == Restart::Cut && !topology_is_list(topo));
     if (!g_restart_valid || restart != g_restart) {
         vkCmdSetPrimitiveRestartEnable(cb, restart);
         g_restart = restart;
@@ -5970,6 +6020,9 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     // A target that is also one of the draw's storage images is written and read in GENERAL: later passes see no layout change either.
     if (g_prog_writes || g_xfb_active || g_color_general) g_pass_unsafe = true;
     if (pl->has_image_reads) g_pass_image_reads = true;
+    if (!g_pass_draws)
+        for (uint32_t i = 0; i < S.ncolor; ++i)
+            if (S.color_tex[i] && !(S.color.blend_enable_mask >> i & 1u)) tex_note_fresh(S.color_tex[i].get());
     vs_writes_note(*pl);
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
@@ -5980,7 +6033,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
         bool once = false;            // a target that is not drawn every frame: this draw is not skipped while its pipeline is built
-        for (uint32_t i = 0; i < S.ncolor && !once; ++i) once = S.color_tex[i] && !tex_drawn_steadily(S.color_tex[i].get());
+        for (uint32_t i = 0; i < S.ncolor && !once; ++i)
+            once = S.color_tex[i] && (!tex_drawn_steadily(S.color_tex[i].get()) || ((S.color.blend_enable_mask >> i & 1u) && tex_kept_adding(S.color_tex[i].get())));
         // depth: a shadow map kept for many frames, alone or beside a colour target
         if (!once && S.depth_tex && (!S.ncolor || S.ds.depth_write)) once = !tex_drawn_steadily(S.depth_tex.get());
         if (!once && S.nvp) {
@@ -6659,12 +6713,23 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
 std::vector<uint32_t> convert_prim_indices(PrimConversion conv, const std::vector<uint32_t>& in) {
     std::vector<uint32_t> idx;
     const size_t n = in.size();
+    // Both triangles of a quad have its flat colour: that of the last corner, or of the first. So they meet along the diagonal through it (which
+    // is the usual one for quads in the second case); without flat inputs the usual one stays.
+    const bool flat = S.stage[kFragment] && S.stage[kFragment]->refl.flat_inputs;
+    const bool last = flat && device().features().provoking_vertex_last && !S.provoke_first;
     switch (conv) {
         case PrimConversion::Quads:
-            for (size_t q = 0; q + 3 < n; q += 4) idx.insert(idx.end(), {in[q], in[q + 1], in[q + 2], in[q], in[q + 2], in[q + 3]});
+            for (size_t q = 0; q + 3 < n; q += 4) {
+                if (last) idx.insert(idx.end(), {in[q], in[q + 1], in[q + 3], in[q + 1], in[q + 2], in[q + 3]});
+                else idx.insert(idx.end(), {in[q], in[q + 1], in[q + 2], in[q], in[q + 2], in[q + 3]});
+            }
             break;
-        case PrimConversion::QuadStrip:
-            for (size_t q = 0; q + 3 < n; q += 2) idx.insert(idx.end(), {in[q], in[q + 1], in[q + 2], in[q + 2], in[q + 1], in[q + 3]});
+        case PrimConversion::QuadStrip:         // the corners in turn are q, q + 1, q + 3, q + 2
+            for (size_t q = 0; q + 3 < n; q += 2) {
+                if (last) idx.insert(idx.end(), {in[q], in[q + 1], in[q + 3], in[q + 2], in[q], in[q + 3]});
+                else if (flat) idx.insert(idx.end(), {in[q], in[q + 1], in[q + 3], in[q], in[q + 3], in[q + 2]});
+                else idx.insert(idx.end(), {in[q], in[q + 1], in[q + 2], in[q + 2], in[q + 1], in[q + 3]});
+            }
             break;
         case PrimConversion::Polygon:
             // its first vertex gives the flat colour whatever the mode: that one goes where the device looks
@@ -6680,6 +6745,31 @@ std::vector<uint32_t> convert_prim_indices(PrimConversion conv, const std::vecto
         default: idx = in; break;
     }
     return idx;
+}
+
+// convert_prim_indices for an index list with restart markers in it: every piece on its own. Lists come out without markers.
+std::vector<uint32_t> cut_at_restart(PrimConversion conv, const std::vector<uint32_t>& in, VkPrimitiveTopology topo, int index_type) {
+    const bool list = topology_is_list(topo);
+    if (!S.prim_restart || (!list && restart_way(topo, index_type) == Restart::Off) || std::find(in.begin(), in.end(), S.restart_index) == in.end())
+        return convert_prim_indices(conv, in);
+    const size_t each = topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST                     ? 1
+                        : topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST                    ? 2
+                        : topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST                ? 3
+                        : topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY     ? 4
+                        : topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY ? 6
+                        : topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST                   ? std::max<uint32_t>(1, S.patch_size)
+                                                                                     : 1;
+    std::vector<uint32_t> out;
+    for (auto at = in.begin(); at <= in.end();) {
+        const auto end = std::find(at, in.end(), S.restart_index);
+        std::vector<uint32_t> piece = convert_prim_indices(conv, std::vector<uint32_t>(at, end));
+        if (list) piece.resize(piece.size() / each * each);
+        if (!list && !piece.empty() && !out.empty()) out.push_back(0xffffffffu);
+        out.insert(out.end(), piece.begin(), piece.end());
+        if (end == in.end()) break;
+        at = end + 1;
+    }
+    return out;
 }
 
 // Binds an index list of 32-bit indices from the upload buffer. False: no room.
@@ -7172,7 +7262,7 @@ void do_draw_elements(const P_DrawElements& p) {
     }
     const uint32_t isz = index_size_bytes(static_cast<int>(p.type));
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
-    if (conv != PrimConversion::None || isz == 1) {
+    if (conv != PrimConversion::None || isz == 1 || restart_way(topo, static_cast<int>(p.type)) == Restart::Cut) {
         // widen to 32 bit and/or convert the primitive
         static std::vector<uint8_t> raw;
         raw.resize(static_cast<size_t>(p.count) * isz);
@@ -7198,7 +7288,7 @@ void do_draw_elements(const P_DrawElements& p) {
             for (uint32_t& v : corner) v += static_cast<uint32_t>(p.base_vertex);
             if (quad_split_draw(static_cast<uint32_t>(in.size() / 4), corner, p.base_instance)) return;
         }
-        const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
+        const std::vector<uint32_t> idx = cut_at_restart(conv, in, topo, static_cast<int>(p.type));
         if (idx.empty()) return;
         if (!bind_u32_indices(idx)) return;
         const uint32_t n = static_cast<uint32_t>(idx.size());
@@ -7276,7 +7366,7 @@ const uint8_t* cpu_view(uint64_t addr, uint64_t size) {
 // VK_EXT_index_type_uint8): each draw's arguments (and its indices) are read by the CPU and the draw is made as a direct indexed draw of
 // the converted 32-bit index list, like DrawArrays / DrawElements. That needs the arguments in memory the CPU can read: arguments a compute
 // shader or a copy wrote and no completed submission has handed back are not (skipped, logged). A multi-draw reads its count the same way.
-void draw_indirect_cpu(const P_DrawIndirect& p, PrimConversion conv, uint32_t isz, bool indexed) {
+void draw_indirect_cpu(const P_DrawIndirect& p, PrimConversion conv, VkPrimitiveTopology topo, uint32_t isz, bool indexed) {
     static bool noted = false;
     if (!noted) {
         noted = true;
@@ -7323,7 +7413,7 @@ void draw_indirect_cpu(const P_DrawIndirect& p, PrimConversion conv, uint32_t is
             for (uint32_t k = 0; k < count; ++k) in[k] = v[2] + k;
         }
         count_primitives(p.mode, count, instances);
-        const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
+        const std::vector<uint32_t> idx = indexed ? cut_at_restart(conv, in, topo, static_cast<int>(p.type)) : convert_prim_indices(conv, in);
         if (idx.empty()) continue;
         cmds[i] = {static_cast<uint32_t>(idx.size()), instances, static_cast<uint32_t>(all.size()), base_vertex, base_instance};
         all.insert(all.end(), idx.begin(), idx.end());
@@ -7359,8 +7449,9 @@ void do_draw_indirect(const P_DrawIndirect& p) {
     earlyz_refuse_indirect("an indirect draw");   // [nvn] earlyz: only the direct paths issue the pre-pass geometry
     const PrimConversion conv = prim_conversion(static_cast<int>(p.mode));
     const uint32_t isz = indexed ? index_size_bytes(static_cast<int>(p.type)) : 0;
-    if (conv != PrimConversion::None || (indexed && isz == 1 && !device().features().index_type_uint8) || (!indexed && vs_reads_base_vertex())) {
-        draw_indirect_cpu(p, conv, isz, indexed);
+    if (conv != PrimConversion::None || (indexed && isz == 1 && !device().features().index_type_uint8) || (!indexed && vs_reads_base_vertex()) ||
+        (indexed && restart_way(topo, static_cast<int>(p.type)) == Restart::Cut)) {
+        draw_indirect_cpu(p, conv, topo, isz, indexed);
         return;
     }
     // GPU path. The primitives of these draws are not known to the CPU: the primitive counters see them through a query window (ResetCounter).
@@ -7728,7 +7819,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     g_storage_copies.clear();
     // NVN2 compute c[0]: the work-group counts at 0x4 (x, y, z; the linearised group index of ee541a5d reads x and y there), the push
     // constant words from 0x10 (control +0xa9), then the resource table, whose descriptor words stay 0: storage buffers are bound at their
-    // exact address, so the translated code's base - (c[0] word & ~alignment) offset must see 0 there. Indirect counts are not known here.
+    // exact address, so the translated code's base - (c[0] word & ~alignment) offset must see 0 there.
     g_cs_c0 = UploadAlloc();
     // A Switch 1 shader finds the counts at 0x200 and nothing else there.
     if (std::any_of(cs->refl.bindings.begin(), cs->refl.bindings.end(),
@@ -7741,7 +7832,12 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
             const uint32_t groups[3] = {x, y, z};
             std::memcpy(g_cs_c0.ptr + (nvn2 ? 4 : 0x200), groups, sizeof groups);
             if (nvn2) std::memcpy(g_cs_c0.ptr + 0x10, S.push_cmp, std::min<size_t>(4u * cs->control.c0_push_words, sizeof S.push_cmp));
-            if (indirect) log_once("cs-c0-indirect", "indirect dispatch of a compute shader that reads c[0]: its work-group counts there read 0");
+            if (indirect) {                  // the card copies them from where the dispatch reads them
+                const VkBufferCopy counts = {ind.offset, g_cs_c0.offset + (nvn2 ? 4 : 0x200), sizeof groups};
+                memory_barrier(F->cb);
+                vkCmdCopyBuffer(F->cb, ind.buffer, g_cs_c0.buffer, 1, &counts);
+                memory_barrier(F->cb);
+            }
         }
     }
     if (!bind_sets(*pl, VK_PIPELINE_BIND_POINT_COMPUTE)) {
@@ -8348,6 +8444,23 @@ void forget_bound_pipeline() {
     g_restart_valid = false;
 }
 
+// A clear that has to be a draw does not count as one: the sample counter stands still meanwhile. (Its queries begin and end outside passes.)
+struct OccPause {
+    bool on;
+    explicit OccPause(bool drawn) : on(drawn && g_occ_active >= 0) {
+        if (!on) return;
+        end_pass();
+        occ_end();
+    }
+    ~OccPause() {
+        if (!on) return;
+        end_pass();
+        if (g_occ_parts.size() + 1 >= kCountSumMax) occ_fold();
+        occ_begin();
+    }
+    OccPause(const OccPause&) = delete;
+};
+
 // What a ClearDepthStencil clears: vkCmdClearAttachments has no stencil write mask, so a masked stencil clear is a draw.
 struct DepthPart {
     bool depth;
@@ -8386,7 +8499,9 @@ void do_clear_color(const P_ClearColor& p) {
     if (!S.render_enable) return;   // render enable gates clears as it gates draws (yuzu DrawManager::Clear)
     if (p.target >= 8 || !S.color_tex[p.target]) return;
     if (p.mask == 0) return;
+    const OccPause pause(p.mask != 0xf || msaa_clears_drawn(static_cast<uint32_t>(vk_sample_count(S.color_tex[p.target]->b.samples))));
     if (!ensure_pass()) return;
+    if (p.mask == 0xf) tex_note_fresh(S.color_tex[p.target].get());
     if (P.left_out >> p.target & 1u) {           // the mask does not hold for clears: it goes to the image itself
         const Target tg = make_target(S.color_tex[p.target].get(), S.color_view[p.target], S.color_has_view[p.target]);
         const VkRect2D rect = full_rect().rect;
@@ -8437,10 +8552,12 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
     TRACE("clear depth/stencil d %g (mask %d) s %d (mask %x)", p.depth, p.depth_mask, p.stencil, p.stencil_mask);
     if (!S.render_enable) return;
     if (!S.depth_tex) return;
+    const uint32_t stencil_mask = static_cast<uint32_t>(p.stencil_mask) & 0xffu;      // the plane has 8 bits
+    const OccPause pause((stencil_mask && stencil_mask != 0xff) || msaa_clears_drawn(static_cast<uint32_t>(vk_sample_count(S.depth_tex->b.samples))));
     DepthClear dc = {{p.depth, static_cast<uint32_t>(p.stencil)}, false};
     if (tex_gpu(S.depth_tex.get()) && !msaa_clears_drawn(static_cast<uint32_t>(vk_sample_count(S.depth_tex->b.samples)))) {
         const VkImageAspectFlags has = tex_aspect(S.depth_tex.get());
-        if ((p.depth_mask || !(has & VK_IMAGE_ASPECT_DEPTH_BIT)) && ((p.stencil_mask & 0xff) == 0xff || !(has & VK_IMAGE_ASPECT_STENCIL_BIT))) g_depth_clear = &dc;
+        if ((p.depth_mask || !(has & VK_IMAGE_ASPECT_DEPTH_BIT)) && (stencil_mask == 0xff || !(has & VK_IMAGE_ASPECT_STENCIL_BIT))) g_depth_clear = &dc;
     }
     const bool open = ensure_pass();
     g_depth_clear = nullptr;
@@ -8451,11 +8568,11 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
     }
     VkClearAttachment ca = {};
     if (p.depth_mask && P.depth_fmt != VK_FORMAT_S8_UINT) ca.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (p.stencil_mask && P.has_stencil) ca.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (stencil_mask && P.has_stencil) ca.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
     if (!ca.aspectMask) return;
     // As for colour: a clear covers all layers of the depth target, also when the pass has fewer, and one that is a draw reaches one layer only.
-    if (const Target tg = P.depth; !P.depth_ro && (tg.layers > P.layers || (tg.layers > 1 && p.stencil_mask && (p.stencil_mask & 0xff) != 0xff && P.has_stencil))) {
-        const DepthPart part = {(ca.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, p.depth, P.has_stencil ? static_cast<uint32_t>(p.stencil_mask) & 0xffu : 0u, static_cast<uint32_t>(p.stencil)};
+    if (const Target tg = P.depth; !P.depth_ro && (tg.layers > P.layers || (tg.layers > 1 && stencil_mask && stencil_mask != 0xff && P.has_stencil))) {
+        const DepthPart part = {(ca.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, p.depth, P.has_stencil ? stencil_mask : 0u, static_cast<uint32_t>(p.stencil)};
         const VkRect2D rect = full_rect().rect;
         const Ref<Texture> keep = Ref<Texture>::share(tg.tex);
         end_pass();
@@ -8467,19 +8584,19 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
         }
         if (!ensure_pass()) return;
     }
-    if (((p.stencil_mask && p.stencil_mask != 0xff && P.has_stencil) || msaa_clears_drawn(P.samples)) && !P.depth_ro) {
+    if (((stencil_mask && stencil_mask != 0xff && P.has_stencil) || msaa_clears_drawn(P.samples)) && !P.depth_ro) {
         // vkCmdClearAttachments has no stencil write mask: a masked stencil clear is a draw with that write mask (depth goes along)
         if (!g_mask_ready) { g_mask_ok = g_mask.init(device()); g_mask_ready = true; }
         const VkClearRect cr = full_rect();
-        if (g_mask_ok && g_mask.record_depth_stencil(F->cb, P.color_fmt, P.ncolor, P.depth_fmt, true, P.samples, p.depth_mask != 0, p.depth, p.stencil_mask,
+        if (g_mask_ok && g_mask.record_depth_stencil(F->cb, P.color_fmt, P.ncolor, P.depth_fmt, true, P.samples, p.depth_mask != 0, p.depth, stencil_mask,
                                                     static_cast<uint32_t>(p.stencil), cr.rect)) {
             static bool noted = false;
-            if (!noted && p.stencil_mask && p.stencil_mask != 0xff) { noted = true; NXLOG_I("nvn.replay", "replay: ClearDepthStencil with a partial stencil mask (first): mask %x, drawn with that stencil write mask", p.stencil_mask); }
+            if (!noted && stencil_mask && stencil_mask != 0xff) { noted = true; NXLOG_I("nvn.replay", "replay: ClearDepthStencil with a partial stencil mask (first): mask %x, drawn with that stencil write mask", p.stencil_mask); }
             counters().clears.fetch_add(1, std::memory_order_relaxed);
             forget_bound_pipeline();
             return;
         }
-        if (p.stencil_mask && p.stencil_mask != 0xff) note_unsupported("ClearDepthStencil with a partial stencil mask (the whole stencil is cleared)");
+        if (stencil_mask && stencil_mask != 0xff) note_unsupported("ClearDepthStencil with a partial stencil mask (the whole stencil is cleared)");
     }
     ca.clearValue.depthStencil = {p.depth, static_cast<uint32_t>(p.stencil)};
     VkClearRect r = full_rect();

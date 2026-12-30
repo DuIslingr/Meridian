@@ -152,6 +152,7 @@ struct DeviceFeatures {
     bool cube_arrays_break_mips = false;  // AMD cards before Vega: the small mip levels of a cube-compatible 2D array come out broken
     bool multi_draw_indirect = false;     // more than one draw per indirect call (multiDrawIndirect)
     bool index_type_uint8 = false;        // VK_EXT/KHR_index_type_uint8 (8-bit index buffers, indexTypeUint8)
+    bool topology_list_restart = false, patch_list_restart = false;   // VK_EXT_primitive_topology_list_restart: restart markers in lists too
     bool debug_labels = false;            // VK_EXT_debug_utils is enabled on the instance (command buffer labels)
     bool occlusion_query = false, occlusion_query_precise = false, pipeline_statistics_query = false;
     bool sparse_binding = false, sparse_residency_image2d = false, sparse_residency_image3d = false, sparse_residency_aliased = false;

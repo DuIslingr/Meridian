@@ -194,7 +194,7 @@ enum : uint32_t {
     OpVariable = 59, OpAccessChain = 65, OpInBoundsAccessChain = 66, OpDecorate = 71, OpMemberDecorate = 72,
 };
 enum : uint32_t {
-    DecBlock = 2, DecBufferBlock = 3, DecBuiltIn = 11, DecLocation = 30, DecComponent = 31, DecBinding = 33,
+    DecBlock = 2, DecBufferBlock = 3, DecBuiltIn = 11, DecFlat = 14, DecLocation = 30, DecComponent = 31, DecBinding = 33,
     DecDescriptorSet = 34,
 };
 enum : uint32_t {
@@ -527,6 +527,7 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
                 case DecComponent: d.component = int(lit); break;
                 case DecBuiltIn: d.builtin = int(lit); break;
                 case DecBlock: d.block = true; break;
+                case DecFlat: out.flat_inputs = true; break;
                 case DecBufferBlock: d.buffer_block = true; break;
                 }
             }

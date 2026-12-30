@@ -173,6 +173,7 @@ struct ShaderReflection {
     std::vector<uint32_t> builtins_used_in, builtins_used_out;  // built-in block members an access chain reaches (used, not only declared)
     uint32_t out_components = 0xffffffffu;   // fragment: the colour components it may store, 4 bits per Location (spirv_output_components)
     bool uses_support_buffer = false;
+    bool flat_inputs = false;           // fragment: some input is not interpolated
     bool limits_depth_refs = false;     // patched by limit_depth_refs (nvn_spirv_depth_ref.h)
 
     const DescriptorBinding* find(uint32_t set, uint32_t binding) const;
