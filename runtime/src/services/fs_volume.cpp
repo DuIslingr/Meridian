@@ -1259,6 +1259,9 @@ uint32_t Volume::Impl::prepare(bool* any) {
                 ec.message().c_str());
         return write_failure(ec);
     }
+    // By name, not as the folder happens to list them: a commit that stops half way stops at the same file everywhere. Parents stay first.
+    std::sort(dirs.begin(), dirs.end());
+    std::sort(files.begin(), files.end());
     // The names of the staged files too: a marker on disk beside a work folder that lost a file would take the old committed file for the
     // new one (apply_marker) and leave a save made of two states.
     bool named = !have_work || sync_folder(s.work);
