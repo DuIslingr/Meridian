@@ -165,6 +165,8 @@ def to_zstd(d):
                     size = len(body)
                 out += [struct.pack('<I', last | kind << 1 | size << 3)[:3], body]
             n = 4 if flags & 4 else 0             # a checksum of the content
+            if at + n > len(d):
+                raise ValueError('a ZBIC file ends too early')
             out.append(d[at:at + n])
             at += n
     except IndexError:
@@ -176,7 +178,13 @@ def decompress(d, size):
     z = to_zstd(bytes(d))
     try:
         from compression import zstd              # Python 3.14
-        out = zstd.decompress(z)
+        out = b''
+        while z and len(out) <= size:            # frame by frame, and never much more than was announced
+            one = zstd.ZstdDecompressor()
+            out += one.decompress(z, size + 1 - len(out))
+            if not one.eof:
+                raise ValueError('damaged ZBIC data: 0x%x bytes are announced, and there are more or the end is missing' % size)
+            z = one.unused_data
     except ImportError:
         try:
             import zstandard

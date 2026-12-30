@@ -8,6 +8,8 @@
 #                                  LIBRARIES they come from there: every nxmod_nro_* library in it
 #     [SITES <dir>]                sites-<module>.txt in it: the hook places and patches of a module (docs/GETTING_STARTED.md)
 #     [CONFIG <file.py>]           lifter settings of the game, seldom needed (recomp/nxrecomp/config.py)
+#     [MISSED <file>]              functions a run found missing (default: <target>_missed.txt in the build folder). The game writes that file into
+#                                  the folder it runs in: name it here when that is another one. It need not be there yet
 #     [NO_MAIN]                    the port has a main() of its own; the module tables are in nxrt/game_modules.h
 #     SOURCES <file>...)           the port's own code; one file defines `nxrt::host::Game nxrt_game()` (nxrt/host.h)
 #
@@ -16,7 +18,7 @@ include_guard(GLOBAL)
 include("${CMAKE_CURRENT_LIST_DIR}/../recomp/cmake/NxRecomp.cmake")
 
 function(nxrt_add_game target)
-  cmake_parse_arguments(A "NO_MAIN" "EXEFS;LIBRARIES;SITES;CONFIG" "MODULES;NROS;SOURCES" ${ARGN})
+  cmake_parse_arguments(A "NO_MAIN" "EXEFS;LIBRARIES;SITES;CONFIG;MISSED" "MODULES;NROS;SOURCES" ${ARGN})
   if(A_UNPARSED_ARGUMENTS)
     message(FATAL_ERROR "nxrt_add_game(${target}): unknown arguments ${A_UNPARSED_ARGUMENTS}")
   endif()
@@ -29,11 +31,14 @@ function(nxrt_add_game target)
   if(NOT TARGET nxrt_gfx)
     message(FATAL_ERROR "nxrt_add_game(${target}): the runtime was configured without its graphics half")
   endif()
-  foreach(v EXEFS LIBRARIES SITES CONFIG)      # a relative path is one of the port's folder
+  foreach(v EXEFS LIBRARIES SITES CONFIG MISSED)      # a relative path is one of the port's folder
     if(A_${v})
       cmake_path(ABSOLUTE_PATH A_${v} BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
     endif()
   endforeach()
+  if(NOT A_MISSED)
+    set(A_MISSED "${CMAKE_CURRENT_BINARY_DIR}/${target}_missed.txt")
+  endif()
   if(NOT A_MODULES)
     foreach(m rtld main subsdk0 subsdk1 subsdk2 subsdk3 subsdk4 subsdk5 subsdk6 subsdk7 subsdk8 subsdk9 sdk)
       if((A_EXEFS AND EXISTS "${A_EXEFS}/${m}") OR
@@ -122,7 +127,7 @@ function(nxrt_add_game target)
         set(config CONFIG "${A_CONFIG}")
       endif()
       nxrecomp_add_module(${target}_${m} INPUT "${input}" ${place} NAME ${m} INDEX ${index} OUTDIR "${gen}/${m}" ${sites} ${config}
-                          MISSED "${CMAKE_CURRENT_BINARY_DIR}/${target}_missed.txt")      # the game writes it beside itself
+                          MISSED "${A_MISSED}")
       # the names LIBRARIES looks for: a later build can use this folder
       set_target_properties(${target}_${m} PROPERTIES OUTPUT_NAME nxmod_${m} ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lib/${target}")
       list(APPEND libs ${target}_${m})

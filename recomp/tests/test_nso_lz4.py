@@ -100,7 +100,9 @@ class Lz4(unittest.TestCase):
         self.assertEqual(zbic.decompress(d + d, 2 * len(want)), want + want)
         with self.assertRaises(ValueError):
             zbic.decompress(d, len(want) + 1)
-        for n in (0, 3, 4, 7, 9, 200, len(d) - 5):
+        with self.assertRaises(ValueError):
+            zbic.decompress(d + d, len(want))
+        for n in (0, 3, 4, 7, 9, 200, len(d) - 5, len(d) - 1):
             with self.assertRaises(ValueError):
                 zbic.to_zstd(d[:n] or b'x')
 
