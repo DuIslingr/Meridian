@@ -536,6 +536,11 @@ bool build_host_rule(RuleImage& img, std::string& name) {
         }
     }
     if (data.empty()) {
+        if (access("/etc/localtime", F_OK) != 0) {      // no file means UTC (localtime(5)); containers often have none
+            make_utc_rule(reinterpret_cast<uint8_t*>(&img));
+            name = "UTC";
+            return true;
+        }
         if (!read_file("/etc/localtime", data)) return false;
         char link[4096];
         const ssize_t n = readlink("/etc/localtime", link, sizeof link - 1);

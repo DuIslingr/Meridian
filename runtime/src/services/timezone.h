@@ -29,7 +29,7 @@ static_assert(sizeof(CalendarAdditionalInfo) == 0x18);
 // UTC rule: no transitions, one type ("UTC", offset 0).
 void make_utc_rule(uint8_t* out /*kRuleSize bytes*/);
 // A rule for the host's Windows time zone with explicit transitions for the years 1970..2037 (falls back to the UTC rule and returns
-// false when the host zone cannot be read). *name_out receives a location name for GetDeviceLocationName ("Europe/Berlin" when the
+// false when the host zone cannot be read; a Linux without /etc/localtime is set to UTC). *name_out receives a location name for GetDeviceLocationName ("Europe/Berlin" when the
 // Windows zone maps to one, else the Windows zone id; "UTC" for the fallback).
 bool make_host_rule(uint8_t* out, std::string* name_out);
 

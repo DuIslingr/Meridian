@@ -1,4 +1,5 @@
-# Builds Meridian and runs its tests. The graphics tests use Mesa's software Vulkan driver on Linux; the Windows machines have none.
+# Builds Meridian and runs its tests. The graphics tests use Mesa's software Vulkan driver and a virtual screen on Linux;
+# the Windows machines have neither.
 name: build
 on:
   push:
@@ -20,25 +21,39 @@ jobs:
     steps:
       - run: >
           pacman -Syu --noconfirm --needed git cmake ninja clang lld llvm python python-pip ffmpeg opus libvpx dav1d libvorbis
-          vulkan-swrast vulkan-icd-loader libx11 libxext libxrandr libxcursor libxi libxss libxtst libxkbcommon wayland wayland-protocols pipewire
+          vulkan-swrast vulkan-icd-loader vulkan-validation-layers xorg-server-xvfb libx11 libxext libxrandr libxcursor libxi libxss libxtst libxkbcommon wayland wayland-protocols pipewire
           libpulse alsa-lib systemd-libs dbus
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1      # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9      # v6.1.0
         with: {path: .deps, key: "deps-${{ hashFiles('runtime/cmake/gfx_deps.cmake') }}"}
       - run: python -m venv .venv && .venv/bin/pip install -r recomp/requirements.txt
       - run: cmake --preset linux -DNX_PYTHON="$PWD/.venv/bin/python" -DNXRT_FFMPEG_SYSTEM=ON
       - run: cmake --build --preset linux
-      - run: ctest --preset linux -j 2 --timeout 300
-      - run: NXRT_TEST_PLATFORM=Switch1 ctest --preset linux -j 2 --timeout 300
+      # As an ordinary user: root may write into folders nobody may write to, which some tests rely on being refused.
+      - run: |
+          useradd -m tester
+          install -d -m 700 -o tester /home/tester/run
+          chown -R tester .
+          cat > /usr/local/bin/tests <<'END'
+          #!/bin/sh
+          exec runuser -u tester -- env HOME=/home/tester XDG_RUNTIME_DIR=/home/tester/run xvfb-run -a -s '-screen 0 1920x1080x24' ctest --preset linux -j 2 --timeout 300 "$@"
+          END
+          chmod +x /usr/local/bin/tests
+      - run: tests
+      - run: NXRT_TEST_PLATFORM=Switch1 tests
   windows:
     runs-on: windows-2025
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1      # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9      # v6.1.0
         with: {path: .deps, key: "deps-${{ hashFiles('runtime/cmake/gfx_deps.cmake') }}"}
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756      # v1.13.0
         with: {arch: x64}
+      # Visual Studio's headers want a Clang at least as new as the one it brings; the machine's own LLVM is older and comes first in PATH.
+      - shell: bash
+        run: cygpath -w "$VCINSTALLDIR/Tools/Llvm/x64/bin" >> "$GITHUB_PATH"
+      - run: clang-cl --version
       - shell: bash
         run: python -m venv .venv && .venv/Scripts/pip install -r recomp/requirements.txt
       - shell: bash
