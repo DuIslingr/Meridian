@@ -55,7 +55,7 @@ std::string g_prefix;
     const char* id = game::info().id;
     std::fprintf(stderr, "%s: %s\n", *id ? id : "game", msg);
 #ifdef _WIN32
-    if (!::GetConsoleWindow()) ::MessageBoxA(nullptr, msg, game::info().title, MB_OK | MB_ICONERROR);   // started by a double click
+    if (!g_ctx.headless && !::GetConsoleWindow()) ::MessageBoxA(nullptr, msg, game::info().title, MB_OK | MB_ICONERROR);   // started by a double click
 #endif
     std::fflush(nullptr);
     std::_Exit(2);          // no destructors: the runtime's threads are still running
@@ -249,6 +249,7 @@ int run(int argc, char** argv, const Game& game) {
     g_prefix = game.env_prefix ? game.env_prefix : "";
     game.register_game();                                // before init, which reads the title's facts
     const Args args = parse(argc, argv, game);
+    g_ctx.headless = args.headless || args.prepare;
 
     InitOptions opt;
     opt.log_path = args.log.c_str();
@@ -259,7 +260,6 @@ int run(int argc, char** argv, const Game& game) {
 
     g_ctx.modules = game.modules;
     g_ctx.module_count = game.module_count;
-    g_ctx.headless = args.headless || args.prepare;
 
     // ---- graphics ----
     nvn::install();

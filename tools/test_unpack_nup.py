@@ -83,7 +83,8 @@ class Unpack(unittest.TestCase):
     def test_a_game_whose_data_is_an_addon(self):
         make(self.nup, [(1, 0, {"main": b"m"}, None), (8, 0, None, {"small": b"s"}), (9, 0, None, {"big": b"b" * 99})])
         self.assertEqual(self.run_it()[0], 0)
-        self.assertTrue(os.path.islink(os.path.join(self.out, "romfs")))
+        romfs = os.path.join(self.out, "romfs")
+        self.assertTrue(os.path.isjunction(romfs) if os.name == "nt" else os.path.islink(romfs))
         self.assertEqual(self.read("romfs", "big"), b"b" * 99)
         self.assertEqual(self.read("dlc", "%016x" % 8, "romfs", "small"), b"s")
 

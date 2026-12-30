@@ -164,7 +164,11 @@ def main(argv):
                     shown = done * 20 // total
                     print("  %3d %%" % (100 * done // total), flush=True)
         if link and a.out and a.only != "exefs" and not os.path.lexists(os.path.join(a.out, "romfs")):
-            os.symlink(link, os.path.join(a.out, "romfs"))
+            if os.name == "nt":      # there a link needs rights that players seldom have, a junction none
+                import _winapi
+                _winapi.CreateJunction(os.path.abspath(os.path.join(a.out, link)), os.path.join(a.out, "romfs"))
+            else:
+                os.symlink(link, os.path.join(a.out, "romfs"))
     except Bad as e:
         print("ERROR: %s" % e, file=sys.stderr)
         return 1
