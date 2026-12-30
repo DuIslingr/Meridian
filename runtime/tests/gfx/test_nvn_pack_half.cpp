@@ -235,17 +235,20 @@ NXTEST(sines_and_cosines_near_the_true_ones) {
     std::vector<uint32_t> a = v, b = v;
     run(*d, plain, a);
     run(*d, exact, b);
+    bool finite[2] = {true, true};                                        // max() below passes over a NaN
     double worst[2] = {}, near_zero = 0;                                  // absolute; the sine of small angles against the angle
     for (int which = 0; which < 2; ++which)
         for (size_t i = 0; i < xs.size(); ++i) {
             float got[2];
             std::memcpy(got, &(which ? b : a)[4 * i + 1], 8);
+            finite[which] = finite[which] && std::isfinite(got[0]) && std::isfinite(got[1]);
             const double x = xs[i];
             worst[which] = std::max({worst[which], std::fabs(got[0] - std::sin(x)), std::fabs(got[1] - std::cos(x))});
             if (which && std::fabs(x) < 0.01 && std::fabs(x) > 1e-30) near_zero = std::max(near_zero, std::fabs(got[0] - std::sin(x)) / std::fabs(x));
         }
     std::printf("    worst error: the driver's %.2g, the rewritten %.2g; near zero, against the angle, %.2g\n", worst[0], worst[1], near_zero);
     // cos = 1 - 2 sin^2 of the half angle takes the rounding of the sine four times near half a turn (about 6.3e-7), and gives exactly 1 for no angle.
+    CHECK(finite[1]);
     CHECK(worst[1] < 8e-7);
     for (size_t i = 0; i < xs.size(); ++i)
         if (xs[i] == 0) {

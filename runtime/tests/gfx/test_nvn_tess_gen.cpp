@@ -97,8 +97,9 @@ NXTEST(validates) {
             const std::vector<uint32_t> w = tessgen::passthrough_tcs(tessgen::match(c.vs, c.tes_pv), c.tes_patch, c.vertices, cull_member ? 7 : 8,
                                                                      cull_member ? 1 : 0, c.clip, c.cull);
             std::string log;
-            const int rc = run_val(w, c.tag, log);
-            CHECK_MSG(rc == 0, std::string(c.tag) + ": " + log);
+            const std::string tag = std::string(c.tag) + (cull_member ? "_member" : "");
+            const int rc = run_val(w, tag, log);
+            CHECK_MSG(rc == 0, tag + ": " + log);
         }
     }
 }

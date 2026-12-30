@@ -57,7 +57,8 @@ NXTEST(steps_across_the_cut) {
     for (uint32_t seed = 1; seed <= 6; ++seed) random_steps(seed, 60);
 }
 
-// A shader that finds its buffers by address reads to the end of the pool, across the cut, what the dispatch before it wrote.
+// A shader that finds its buffers by address reads to the end of the pool, across the cut, what the dispatch before it wrote. The cut is in the first
+// 256 words of the second buffer, which every dispatch reaches; the others lie before and behind it in turn.
 void chain_by_address(int rounds) {
     if (!synth("add_by_address.comp")) { nxtest::skip("a shader cache of this machine is configured"); return; }
     Compute k;
@@ -67,7 +68,15 @@ void chain_by_address(int rounds) {
     auto& api = k.app.api;
     constexpr uint32_t kSteps = 6;
     std::vector<App::Buf> bufs;
-    for (uint32_t i = 0; i <= kSteps; ++i) bufs.push_back(k.words(64 * 64, 1000 * i));
+    const App::Buf big = k.app.make_buffer(48u << 20, nullptr, 1u << 20);
+    for (const int place : {-1, 0, 1, -2, 2, -3, 3}) {
+        App::Buf b = big;
+        const int64_t at = (32 << 20) - 512 + place * (16 << 10) - (big.ptr - k.app.pool_main->base());
+        b.address += static_cast<uint64_t>(at), b.ptr += at, b.size = 16 << 10;
+        for (uint32_t i = 0; i < 64 * 64; ++i) k.set(b, i, 1000 * static_cast<uint32_t>(bufs.size()) + i);
+        bufs.push_back(b);
+    }
+    REQUIRE(bufs.size() == kSteps + 1);
     for (int round = 0; round < rounds; ++round) {
         for (uint32_t i = 0; i < 64 * 64; ++i) k.set(bufs[0], i, i + static_cast<uint32_t>(round));      // the CPU writes the first one anew
         k.begin();

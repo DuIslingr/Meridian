@@ -24,8 +24,8 @@ using QueueGivenGetFn = NVNboolean (*)(const NVNqueueBuilder*, int*);
 template <class Get>
 long long given(Get get, const NVNqueueBuilder* b) {
     int v = -7;
-    if (get(b, &v)) return v;
-    return v == -7 ? -1 : -2;      // -2: it wrote without saying so
+    if (get(b, &v)) return v < 0 ? -3 : v;      // -3: "set", to no size
+    return v == -7 ? -1 : -2;                   // -2: it wrote without saying so
 }
 using QueueGetMemoryFn = void* (*)(const NVNqueueBuilder*);
 using QueueSetPriorityFn = void (*)(NVNqueueBuilder*, int);

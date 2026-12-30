@@ -619,7 +619,8 @@ NXTEST(the_closest_sampler_keeps_filter_and_wrap) {
     unused.border_color[0] = 1;                       // nothing is clamped to the border
     CHECK_EQ(sampler_distance(want, unused), 0.0f);
     const float small = std::max(sampler_distance(want, bias), sampler_distance(want, aniso));
-    CHECK(small > 0);
+    CHECK(sampler_distance(want, bias) > 0);
+    CHECK(sampler_distance(want, aniso) > 0);
     CHECK(small < sampler_distance(want, range));
     CHECK(sampler_distance(want, range) < sampler_distance(want, wrap));
     CHECK(sampler_distance(want, wrap) < sampler_distance(want, filter));

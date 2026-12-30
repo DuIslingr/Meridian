@@ -51,13 +51,24 @@ inline void print_result(const char* what, const SceneRunResult& r) {
     if (!r.validation.first_error.empty()) std::printf("      first error: %s\n", r.validation.first_error.c_str());
 }
 
-// A screenshot file of this process's own: two runs of the tests at the same time must not read each other's.
+// A screenshot file of this process's own: two runs of the tests at the same time must not read each other's. In UTF-8, as SDL takes file names.
 inline std::string shot_path(const char* name) {
-    return (std::filesystem::temp_directory_path() / ("nxrt_" + std::to_string(GetCurrentProcessId()) + "_" + name)).string();
+    const std::u8string p = (std::filesystem::temp_directory_path() / ("nxrt_" + std::to_string(GetCurrentProcessId()) + "_" + name)).u8string();
+    return {p.begin(), p.end()};
 }
+// Removes the file at the end of the test, however it ends.
+struct ShotRemover {
+    std::string path;
+    ~ShotRemover() {
+        wait_screenshot_writes();
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(std::u8string(path.begin(), path.end())), ec);
+    }
+};
 
 inline bool capture_scene(SceneRunDesc d, std::vector<uint8_t>* px, uint32_t* w, uint32_t* h, SceneRunResult* out = nullptr) {
     const std::string tmp = shot_path("capture.png");
+    const ShotRemover remover{tmp};
     d.screenshot_frame = 60;
     d.screenshot_path = tmp;
     d.frames = 61;
@@ -68,10 +79,7 @@ inline bool capture_scene(SceneRunDesc d, std::vector<uint8_t>* px, uint32_t* w,
         return false;
     }
     wait_screenshot_writes();
-    const bool ok = load_png_rgba(tmp, px, w, h);
-    std::error_code ec;
-    std::filesystem::remove(tmp, ec);
-    return ok;
+    return load_png_rgba(tmp, px, w, h);
 }
 
 inline DWORD handle_count() {

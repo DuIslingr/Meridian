@@ -21,8 +21,21 @@ constexpr size_t kPage = 0x10000;
 
 struct Request { uint64_t pool; int64_t from, at; uint64_t size; int32_t storage_class, pad; };
 
+struct FinalizeTexture {
+    App* app = nullptr;
+    void operator()(NVNtexture* t) const {
+        app->api.nvnTextureFinalize(t);
+        delete t;
+    }
+};
+using TexturePtr = std::unique_ptr<NVNtexture, FinalizeTexture>;
+
 struct Virtual {
     App app;
+    bool have_pool = false;
+    ~Virtual() {
+        if (have_pool) app.api.nvnMemoryPoolFinalize(&pool);
+    }
     NVNmemoryPool pool;
     uint64_t base = 0;
     size_t pages = 0;               // the physical pages, one after the other in the main pool
@@ -36,6 +49,7 @@ struct Virtual {
         app.api.nvnMemoryPoolBuilderSetStorage(&b, nullptr, virtual_pages * kPage);
         app.api.nvnMemoryPoolBuilderSetFlags(&b, NVN_MEMORY_POOL_FLAGS_VIRTUAL);
         if (!app.api.nvnMemoryPoolInitialize(&pool, &b)) return false;
+        have_pool = true;
         base = app.api.nvnMemoryPoolGetBufferAddress(&pool);
         pages = app.pool_main->take(physical_pages * kPage, kPage);
         std::memset(page(0), 0, physical_pages * kPage);
@@ -47,7 +61,7 @@ struct Virtual {
                         static_cast<int64_t>(at * kPage), kPage, 0, 0};
         CHECK(app.api.nvnMemoryPoolMapVirtual(&pool, 1, reinterpret_cast<const NVNmappingRequest*>(&r)) != 0);
     }
-    std::unique_ptr<NVNtexture> texture(size_t at, int w, int h, NVNformat f = NVN_FORMAT_RGBA8) {
+    TexturePtr texture(size_t at, int w, int h, NVNformat f = NVN_FORMAT_RGBA8) {
         auto t = std::make_unique<NVNtexture>();
         std::memset(t.get(), 0, sizeof(NVNtexture));
         NVNtextureBuilder b;
@@ -58,7 +72,7 @@ struct Virtual {
         app.api.nvnTextureBuilderSetFormat(&b, f);
         app.api.nvnTextureBuilderSetStorage(&b, &pool, static_cast<ptrdiff_t>(at * kPage));
         if (!app.api.nvnTextureInitialize(t.get(), &b)) return nullptr;
-        return t;
+        return TexturePtr(t.release(), {&app});
     }
     template <class Fn>
     void run(Fn&& f) {

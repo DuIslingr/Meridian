@@ -22,6 +22,7 @@ NXTEST(a_write_to_a_texture_that_cannot_be_watched_shows) {
     if (!mem::heap_exists()) REQUIRE(mem::heap_create(kHeap));
     REQUIRE(mem::heap_commit(0, 4ull << 20));
     App app;
+    nxrt::config_set("nvn", "tex_ww_async", "0");         // armed on another thread the answer below would depend on when that runs
     REQUIRE(app.init());
     auto& api = app.api;
     const auto prog = app.make_program({vs, fs});

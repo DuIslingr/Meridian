@@ -45,13 +45,20 @@ NXTEST(frames_shown_newest_first) {
     const char* kList = "_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE";
     const char* kLatest = "_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE";
     const uint64_t before = frame_history().latest();
+    // two threads present at once: each marks its own, and a mark for one long gone does nothing
+    const uint64_t a = frame_history().queued(1), b = frame_history().queued(2);
+    frame_history().shown(a, 3);
+    frame_history().shown(b - 100, 4);
+    FrameInfo two[2];
+    CHECK_EQ(call(kList, {p(two), 2, 0}), uint64_t{2});
+    CHECK(two[0].number == b && two[0].status == 1 && two[1].number == a && two[1].status == 2);
     for (int i = 1; i <= 10; ++i) {
-        frame_history().queued(100 * i);
-        if (i < 10) frame_history().shown(100 * i + 5);
+        const uint64_t frame = frame_history().queued(100 * i);
+        if (i < 10) frame_history().shown(frame, 100 * i + 5);
     }
     uint64_t n = 0;
     CHECK_EQ(call(kLatest, {p(&n), 0}), uint64_t{0});
-    CHECK_EQ(n, before + 10);
+    CHECK_EQ(n, before + 12);
     CHECK_EQ(call(kList, {0, 0, 0}), uint64_t{8});
     FrameInfo f[9];
     CHECK_EQ(call(kList, {p(f), 9, 0}), uint64_t{8});

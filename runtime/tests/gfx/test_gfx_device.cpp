@@ -419,7 +419,7 @@ NXTEST(mapped_buffers_leave_a_full_small_bar_heap_alone) {
     CHECK_EQ(vram_short(1, 0), 0u);
     const auto go = pick_idle({{0, 0, 10, 5, false}, {0, 1, 10, 30, false}, {0, 2, 10, 90, true}, {1, 0, 10, 60, false}, {1, 1, 10, 12, false}}, 15, 10);
     CHECK_EQ(go.size(), size_t{2});                                            // used 5 s ago and the only copy stay; 12 s is not needed
-    if (go.size() == 2) CHECK(go[0].pool == 1 && go[0].part == 0 && go[1].part == 1);
+    if (go.size() == 2) CHECK(go[0].pool == 1 && go[0].part == 0 && go[1].pool == 0 && go[1].part == 1);      // the oldest first, whichever pool
     CHECK(vram_tight(9000 * MB, 8000 * MB, false));
     CHECK(!ram_tight(1700 * MB, 18400 * MB, false));                              // Windows is about to make the page file larger
     CHECK(ram_tight(1000 * MB, 18400 * MB, false));

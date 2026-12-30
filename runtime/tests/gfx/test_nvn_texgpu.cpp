@@ -753,6 +753,11 @@ NXTEST(unchanged_storage_is_not_uploaded_again) {
         CHECK(false);
         return;
     }
+    if (!r.dev->features().bc) {
+        nxtest::skip("textureCompressionBC is not available on this GPU");
+        teardown(r);
+        return;
+    }
     {
         Tex x;
         CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 1, NVN_FORMAT_RGB_DXT1)));
@@ -787,6 +792,11 @@ NXTEST(moved_textures_keep_their_image) {
     Rig r;
     if (!bring_up(r)) {
         CHECK(false);
+        return;
+    }
+    if (!r.dev->features().bc) {
+        nxtest::skip("textureCompressionBC is not available on this GPU");
+        teardown(r);
         return;
     }
     {

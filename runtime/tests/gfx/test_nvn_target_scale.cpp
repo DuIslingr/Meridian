@@ -2,6 +2,9 @@
 // Render targets of one pass whose images have different scales. A target that is kept at the game's size for good (a compute shader wrote
 // it) and a depth buffer that is drawn smaller than the game's size ([upscale] render_quality at a 1440p output: 3840x2160 at 2/3) once
 // left the pass drawing at 2/3 into the full-size image: Xenoblade 3's menus came out small, in the corner, beside their own glow.
+#include <cmath>
+#include <cstdlib>
+
 #include "nvn_app.h"
 #include "nxrt/memory.h"
 
@@ -111,6 +114,8 @@ static void counts_at_scale(const char* scale, uint8_t* watched = nullptr) {
         std::memcpy(&v, rep.ptr + 16 * i, 8);
         CHECK_EQ(v, want[i]);
     }
+    CHECK(std::fabs(gpu::tex_scale(impl(*big)) - std::strtof(scale, nullptr)) < 0.02f);
+    CHECK_EQ(gpu::tex_scale(impl(*small)), 1.0f);
     std::printf("    output_scale %s: the target is drawn at %.2f, the small one at %.2f\n", scale, gpu::tex_scale(impl(*big)), gpu::tex_scale(impl(*small)));
     const auto v = app.validation();
     CHECK_EQ(v.errors, 0ull);

@@ -788,6 +788,20 @@ NXTEST(a_line_that_makes_no_sense_costs_that_line_only) {
     write_file(dir / "settings.ini", "[bindings.all]\nnothing at all\n");        // no binding left: the factory's, not none
     CHECK(load_settings(path, &s, &err));
     CHECK(s.bindings.size() == default_settings().bindings.size());
+    // a header without its end is one section with what is saved, not two
+    write_file(dir / "settings.ini", "; mine\n[timing ; note\ntap_ms = 321\nmy_own = 5\n");
+    CHECK(load_settings(path, &s, &err));
+    CHECK_EQ(s.timing.tap_ms, 321);
+    s.timing.tap_ms = 222;
+    REQUIRE_MSG(save_settings(path, s, &err), err);
+    std::ifstream in(path, std::ios::binary);
+    const std::string saved((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(saved.find("; mine\n[timing] ; note\n") != std::string::npos);
+    CHECK(saved.find("[timing") == saved.rfind("[timing") && saved.find("tap_ms") == saved.rfind("tap_ms"));
+    CHECK(saved.find("my_own = 5") != std::string::npos);
+    CHECK(load_settings(path, &s, &err));
+    CHECK(err.empty());
+    CHECK_EQ(s.timing.tap_ms, 222);
     CHECK(!parse_settings("[mouse]\nyaw = nope\n", &s, &err));                    // asked strictly it is still an error
     CHECK(err.find("line 2:") != std::string::npos);
     std::error_code ec;

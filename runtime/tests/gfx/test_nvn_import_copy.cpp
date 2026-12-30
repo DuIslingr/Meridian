@@ -15,6 +15,7 @@ constexpr size_t kWords = 4096;            // 16 KiB: 64 workgroups
 struct Imported {
     Compute k;
     void* own = nullptr;
+    bool no_watch = false;                 // why init failed: this system has no such memory
     NVNmemoryPool pool;
     uint64_t start = 0;
     size_t used = 1u << 20;
@@ -25,7 +26,7 @@ struct Imported {
         nxrt::config_set("nvn", "pool_unshared", "0");
         if (!k.init()) return false;
         own = VirtualAlloc(reinterpret_cast<void*>(nxrt::mem::alias_base() + 0x10000000), kPool, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
-        if (!own) return false;
+        if (!own) { no_watch = true; return false; }
         std::memset(&pool, 0, sizeof pool);
         NVNmemoryPoolBuilder pb;
         auto& api = k.app.api;
@@ -66,7 +67,11 @@ struct Imported {
 NXTEST(commands_and_shaders_see_each_other) {
     if (!synth("add.comp")) { nxtest::skip("a shader cache of this machine is configured"); return; }
     Imported x;
-    if (!x.init()) { nxtest::skip("no write watch in the alias region here"); return; }
+    if (!x.init()) {
+        CHECK_MSG(x.no_watch, "the device or the pool could not be made");
+        if (x.no_watch) nxtest::skip("no write watch in the alias region here");
+        return;
+    }
     auto& api = x.k.app.api;
     for (const bool bound_before : {false, true}) {       // the copy holds the pages already, or not
         const App::Buf a = x.words(1000), b = x.words(0), c = x.words(0), d = x.words(0), e = x.words(0), f = x.words(0), args = x.words(0), g = x.words(0), h = x.words(0);

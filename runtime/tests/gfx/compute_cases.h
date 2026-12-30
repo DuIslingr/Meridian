@@ -90,7 +90,7 @@ inline void compute_chain(Compute& k) {
 inline void counts_after_a_clear(Compute& k) {
     constexpr size_t kLarge = 64 * 64;
     for (const size_t words : {size_t{64}, kLarge}) {
-        const App::Buf a = k.words(kLarge), zero = k.words(kLarge);
+        const App::Buf a = k.words(kLarge), zero = k.words(kLarge), counted = k.words(kLarge);
         const int groups = static_cast<int>(words / 64);
         k.begin();
         k.add(a.address, words * 4, a.address, words * 4, 100, groups);
@@ -99,12 +99,14 @@ inline void counts_after_a_clear(Compute& k) {
         k.app.api.nvnCommandBufferClearBuffer(k.c, a.address, words * 4, 7);
         k.app.api.nvnCommandBufferBarrier(k.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT);
         k.add(a.address, words * 4, a.address, words * 4, 1, groups);
+        k.app.api.nvnCommandBufferCopyBufferToBuffer(k.c, a.address, counted.address, words * 4, NVN_COPY_FLAGS_NONE);
+        k.app.api.nvnCommandBufferBarrier(k.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT);
         k.app.api.nvnCommandBufferCopyBufferToBuffer(k.c, zero.address, a.address, 256, NVN_COPY_FLAGS_NONE);       // a[0, 64) = i
         k.app.api.nvnCommandBufferBarrier(k.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT);
         k.add(a.address, words * 4, a.address, words * 4, 1000, groups);
         k.run();
         size_t wrong = 0;
-        for (uint32_t i = 0; i < words; ++i) wrong += k.get(a, i) != (i < 64 ? i + 1000 : 1008u);
+        for (uint32_t i = 0; i < words; ++i) wrong += k.get(a, i) != (i < 64 ? i + 1000 : 1008u) || k.get(counted, i) != 8;
         CHECK_EQ(wrong, size_t{0});
         if (wrong) std::printf("    %zu words: [0] %u, [last] %u\n", words, k.get(a, 0), k.get(a, words - 1));
     }
@@ -126,6 +128,11 @@ inline void buffers_between_the_steps(Compute& k) {
         CHECK_EQ(k.get(out, 512 + at + 63), 1110 + at + 63);
         CHECK_EQ(k.get(out, 512 + at + 64 + 6), 5000u + 512 + at + 64 + 6);
         CHECK_EQ(k.get(out, 0), 5000u);
+        k.begin();                                      // one range bound twice in a dispatch, and again in the next
+        for (int i = 0; i < 2; ++i) k.add(out.address + 2048 + at * 4, 64 * 4, out.address + 2048 + at * 4, 64 * 4, 7, 1);
+        k.run();
+        CHECK_EQ(k.get(out, 512 + at), 1124 + at);
+        CHECK_EQ(k.get(out, 512 + at + 63), 1124 + at + 63);
     }
     nxrt::nvn::be::gpu::test_storage_step(0);
     CHECK_EQ(k.app.validation().errors, 0ull);

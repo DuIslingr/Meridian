@@ -188,7 +188,9 @@ NXTEST(vertex_shader_writes_over_what_a_draw_reads) {
     const float pos[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
     const uint32_t green[4] = {0xff00ff00u}, red[4] = {0xff0000ffu};
     const App::Buf p = s.app.make_buffer(sizeof pos, pos), shared = s.app.make_buffer(4096);
-    const App::Buf first = s.app.make_buffer(256, green), second = s.app.make_buffer(256, red);
+    const App::Buf first = s.app.make_buffer(256), second = s.app.make_buffer(256);
+    std::memcpy(first.ptr, green, sizeof green);
+    std::memcpy(second.ptr, red, sizeof red);
     for (const bool over : {true, false}) {
         auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
         s.begin();
@@ -222,6 +224,38 @@ NXTEST(vertex_shader_writes_over_what_a_draw_reads) {
         CHECK_EQ(count_other(s.read(t->obj.get()), 0xff00ff00u), size_t{0});
         CHECK_EQ(nxrt::nvn::backend_stats().passes - before, over ? 3ull : 2ull);
     }
+    s.check_valid();
+}
+
+namespace nxrt::nvn::be::gpu { void test_storage_step(uint32_t bytes); }
+// Draws store to places a card with a step of 256 bytes cannot bind, each over the end of the one before: in their order, and nothing beside them.
+NXTEST(vertex_shaders_store_between_the_steps) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("store.vert", "varying.frag"));
+    auto& api = s.app.api;
+    const App::Buf out = s.app.make_buffer(1024);
+    std::memset(out.ptr, 0x11, out.size);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    nxrt::nvn::be::gpu::test_storage_step(256);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    for (uint32_t i = 0; i < 3; ++i) {                // words 1 to 3, 3 to 5, 5 to 7
+        const App::Buf value = s.app.make_buffer(256);
+        const uint32_t v = 100 + i;
+        std::memcpy(value.ptr, &v, 4);
+        api.nvnCommandBufferBindUniformBuffer(s.c, NVN_SHADER_STAGE_VERTEX, 0, value.address, 256);
+        api.nvnCommandBufferBindStorageBuffer(s.c, NVN_SHADER_STAGE_VERTEX, 0, out.address + 4 + i * 8, 12);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_POINTS, 0, 3);
+        api.nvnCommandBufferBarrier(s.c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT);      // without it no order is promised
+    }
+    s.app.end_and_submit(*s.cb);
+    s.app.finish();
+    nxrt::nvn::be::gpu::test_storage_step(0);
+    const uint32_t want[9] = {0x11111111u, 100, 100, 101, 101, 102, 102, 102, 0x11111111u};
+    uint32_t got[9];
+    std::memcpy(got, out.ptr, sizeof got);
+    for (int i = 0; i < 9; ++i) CHECK_EQ(got[i], want[i]);
     s.check_valid();
 }
 
@@ -819,15 +853,15 @@ NXTEST(commands_wait_for_an_event) {
     s.begin();
     api.nvnCommandBufferSignalEvent(s.c, &ev, NVN_EVENT_SIGNAL_MODE_ADD, NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, 3);
     api.nvnCommandBufferWaitEvent(s.c, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 15);
-    const auto t0 = std::chrono::steady_clock::now();
     s.app.end_and_submit(*s.cb);
     s.app.finish();
-    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(300));
+    CHECK_EQ(nxrt::nvn::be::host_of<nxrt::nvn::be::Event>(&ev)->waits_missed, 0);      // no wait ended by its time limit
     CHECK_EQ(api.nvnEventGetValue(&ev), 15u);
     s.begin();
     api.nvnCommandBufferWaitEvent(s.c, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 99);
     s.app.end_and_submit(*s.cb);
     s.app.finish();
+    CHECK_EQ(nxrt::nvn::be::host_of<nxrt::nvn::be::Event>(&ev)->waits_missed, 1);
     api.nvnSyncFinalize(&sync);
     api.nvnEventFinalize(&ev);
     s.check_valid();
@@ -2269,7 +2303,21 @@ NXTEST(each_queue_has_its_own_state) {
     api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
     CHECK_EQ(count_other(s.read(a->obj.get()), 0xff00ff00u), size_t(0));
     held.push_back(std::move(s.cb));
+    // and also when the other one, used last, is gone
+    s.cb = s.app.make_cmdbuf();
+    s.c = s.cb->obj.get();
+    api.nvnCommandBufferBeginRecording(s.c);
+    api.nvnCommandBufferSetRenderEnable(s.c, 0);
+    submit(second.get());
+    held.push_back(std::move(s.cb));
     api.nvnQueueFinalize(second.get());
+    s.cb = s.app.make_cmdbuf();
+    s.c = s.cb->obj.get();
+    api.nvnCommandBufferBeginRecording(s.c);
+    api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    CHECK_EQ(count_other(s.read(a->obj.get()), 0xff00ff00u), size_t(0));
+    held.push_back(std::move(s.cb));
     s.begin();
     CHECK_EQ(count_other(s.read(b->obj.get()), 0xffff0000u), size_t(0));
     s.check_valid();

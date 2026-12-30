@@ -26,6 +26,7 @@ NXTEST(validation_clean_over_300_frames_offscreen) {
 NXTEST(environment_switches_force_headless_and_capture) {
     // The switches this test needs: no visible window for automated runs, a screenshot on request, both without touching code.
     const std::string shot = shot_path("env.png");
+    const ShotRemover remover{shot};
     _putenv_s("NXRT_GFX_HEADLESS", "1");
     _putenv_s("NXRT_GFX_SCREENSHOT", shot.c_str());
     _putenv_s("NXRT_GFX_SCREENSHOT_FRAME", "12");
@@ -127,6 +128,7 @@ NXTEST(same_scene_on_the_integrated_gpu) {
     uint32_t w = 0, h = 0;
     SceneRunResult r;
     const std::string tmp = shot_path("igpu.png");
+    const ShotRemover remover{tmp};
     d.screenshot_frame = 60;
     d.screenshot_path = tmp;
     d.frames = 100;
@@ -142,6 +144,7 @@ NXTEST(same_scene_on_the_integrated_gpu) {
         return;
     }
     CHECK_EQ(r.validation.errors, 0ull);
+    wait_screenshot_writes();
     REQUIRE(load_png_rgba(tmp, &px, &w, &h));
     std::vector<uint8_t> ref;
     uint32_t rw = 0, rh = 0;

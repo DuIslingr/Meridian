@@ -330,9 +330,10 @@ NXTEST(gamepad_hotplug_virtual_pad) {
 
 // The pads' own thread: SDL is only pumped for the plug events, the state comes in without it, and rumble goes out.
 namespace {
-std::atomic<int> g_rumbles{0};
+std::atomic<int> g_rumbles{0}, g_rumble_calls{0};
 std::atomic<int> g_slow_ms{0};
 bool SDLCALL count_rumble(void*, Uint16 low, Uint16) {
+    ++g_rumble_calls;
     if (g_slow_ms) SDL_Delay(static_cast<Uint32>(g_slow_ms.load()));
     if (low) ++g_rumbles;
     return true;
@@ -340,7 +341,17 @@ bool SDLCALL count_rumble(void*, Uint16 low, Uint16) {
 }  // namespace
 
 NXTEST(pad_thread_reads_and_rumbles_without_the_caller_waiting) {
-    nxrt::config_set("input", "pad_thread", "1");
+    struct Setting {
+        const bool was = nxrt::config_get_bool("input", "pad_thread",
+#ifdef _WIN32
+                                               false
+#else
+                                               true
+#endif
+        );
+        Setting() { nxrt::config_set("input", "pad_thread", "1"); }
+        ~Setting() { nxrt::config_set("input", "pad_thread", was ? "1" : "0"); }
+    } setting;
     {
         Session s;
         REQUIRE(s.ok);
@@ -373,20 +384,24 @@ NXTEST(pad_thread_reads_and_rumbles_without_the_caller_waiting) {
         CHECK(wait_for([&] { return platform::gamepad_poll(id, &raw) && !(raw.buttons & 1u); }));
 
         g_slow_ms = 300;                            // a pad that is out of reach
-        const Uint64 t0 = SDL_GetTicks();
+        g_rumble_calls = 0;
+        Uint64 t0 = SDL_GetTicks();
         CHECK(platform::gamepad_rumble(id, 1000, 0, 100));
-        SDL_Delay(20);
+        CHECK_MSG(SDL_GetTicks() - t0 < 200, "the caller waited " + std::to_string(SDL_GetTicks() - t0) + " ms for the rumble");
+        CHECK(wait_for([&] { return g_rumble_calls.load() > 0; }));
+        t0 = SDL_GetTicks();                        // the thread is in the slow call now
         for (int i = 0; i < 10; ++i) CHECK(platform::gamepad_poll(id, &raw));
         platform::pump_events(false);
         CHECK_MSG(SDL_GetTicks() - t0 < 200, "the caller waited " + std::to_string(SDL_GetTicks() - t0) + " ms for the pad");
-        CHECK(wait_for([&] { return g_rumbles.load() > 0; }));
+        CHECK(platform::gamepad_rumble(id, 2000, 0, 100));      // a pulse that is over before the thread comes to it
+        CHECK(platform::gamepad_rumble(id, 0, 0, 0));
+        CHECK(wait_for([&] { return g_rumbles.load() > 1; }));
         g_slow_ms = 0;
 
         SDL_CloseJoystick(joy);
         REQUIRE(SDL_DetachVirtualJoystick(id));
         CHECK(pump_until([&] { return !platform::gamepad_poll(id, &raw); }, 3000));
     }
-    nxrt::config_set("input", "pad_thread", "0");
 }
 
 // ---- (7) Vulkan instance extensions ---------------------------------------------------------------------------------

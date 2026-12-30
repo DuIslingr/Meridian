@@ -284,7 +284,7 @@ NXTEST(a_film_is_no_loading_screen) {
             loading += on;
             if (i > 95) late += on;
         }
-        CHECK_EQ(loading > 80, !film);
+        CHECK(film ? loading == 0 : loading > 80);
         CHECK_EQ(late, 0);
     }
 }

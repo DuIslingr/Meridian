@@ -8,6 +8,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -34,6 +36,22 @@ std::vector<uint32_t> test_shader() { return {std::begin(kDitherSpv), std::end(k
 int count_op(const std::vector<uint32_t>& w, uint32_t op) {
     int n = 0;
     for (size_t i = 5; i < w.size() && (w[i] >> 16); i += w[i] >> 16) n += (w[i] & 0xffffu) == op;
+    return n;
+}
+
+// The products one of whose factors is read from render_scale[0]: member 5 of a block, element 0.
+int products_with_scale(const std::vector<uint32_t>& w) {
+    std::map<uint32_t, uint32_t> constant;
+    std::set<uint32_t> scale_at, scale;
+    int n = 0;
+    for (size_t i = 5; i < w.size() && (w[i] >> 16); i += w[i] >> 16) {
+        const uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        const auto is = [&](uint32_t id, uint32_t v) { const auto it = constant.find(id); return it != constant.end() && it->second == v; };
+        if (op == 43 && len == 4) constant[w[i + 2]] = w[i + 3];
+        else if (op == 65 && len == 6 && is(w[i + 4], 5) && is(w[i + 5], 0)) scale_at.insert(w[i + 2]);
+        else if (op == 61 && scale_at.count(w[i + 3])) scale.insert(w[i + 2]);
+        else if (op == 133) n += scale.count(w[i + 3]) || scale.count(w[i + 4]);
+    }
     return n;
 }
 
@@ -70,6 +88,8 @@ NXTEST(both_axes_follow_the_render_scale) {
     REQUIRE(nxrt::nvn::dither_per_pixel(w));
     CHECK_EQ(count_op(w, 133), count_op(in, 133) + 2);   // one more OpFMul for .x and one for .y; .z and .w stay
     CHECK_EQ(count_op(w, 65), count_op(in, 65) + 2);     // render_scale[0] read twice
+    CHECK_EQ(products_with_scale(in), 0);
+    CHECK_EQ(products_with_scale(w), 2);
     CHECK(support_buffer_used(w));
     CHECK(valid(w));
 }
@@ -176,6 +196,8 @@ NXTEST(clip_position_pattern_follows_the_render_scale) {
     std::vector<uint32_t> out, again;
     REQUIRE(nxrt::nvn::clip_dither_per_pixel(in, out));
     CHECK(out.size() > in.size());
+    CHECK_EQ(products_with_scale(in), 0);
+    CHECK_EQ(products_with_scale(out), 2);
     CHECK(!nxrt::nvn::clip_dither_per_pixel(out, again));                     // idempotent
     CHECK(valid(out));
     // Refusals: no OpKill, no support_buffer

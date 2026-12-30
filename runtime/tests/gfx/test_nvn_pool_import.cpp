@@ -2,10 +2,12 @@
 // Pool import / destruction policy and live Vulkan external-host-memory re-import tests (issues #162, #163).
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -722,51 +724,91 @@ NXTEST(an_imported_pool_keeps_the_words_of_the_game) {
     p->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
     pool_register(p.get());
     gpu::prefetch_pool(p.get());
-    nxrt::gfx::Buffer slow, seen;
-    CHECK(r.dev->create_buffer(512 * MiB, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::GpuOnly, &slow, "slow") == VK_SUCCESS);
+    nxrt::gfx::Buffer seen;
     // The binding is in two chunks of the copies (the second from their overlap) and starts and ends inside a word.
     constexpr uint64_t at = 8 * MiB - 32768 + 2, n = 65536;
     CHECK(r.dev->create_buffer(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nxrt::gfx::MemoryUse::Readback, &seen, "seen") == VK_SUCCESS);
     const auto word = [&](uint32_t i) { return reinterpret_cast<volatile uint32_t*>(mem + at + 2) + i; };
-    const auto submit = [&](int busy, const std::function<void(gpu::Frame&)>& draws) {
+    // The GPU waits before a held submission, and with it before all later ones, until the gate has reached its number. A second thread opens the gate
+    // after two seconds, so that a wait of the runtime for the GPU in between ends as a failed test and not as a lost device.
+    VkSemaphore gate = VK_NULL_HANDLE;
+    const VkSemaphoreTypeCreateInfo gt{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+    const VkSemaphoreCreateInfo gi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &gt, 0};
+    CHECK(vkCreateSemaphore(r.dev->device(), &gi, nullptr, &gate) == VK_SUCCESS);
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    uint64_t gate_at = 0, gate_wanted = 0;                                   // opened up to / what held submissions wait for
+    bool gate_end = false, gate_late = false;
+    const auto gate_to = [&](uint64_t n) {                                   // gate_mu
+        if (n <= gate_at) return;
+        gate_at = n;
+        const VkSemaphoreSignalInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, gate, n};
+        vkSignalSemaphore(r.dev->device(), &si);
+        gate_cv.notify_all();
+    };
+    const auto open_gate = [&] {
+        std::lock_guard<std::mutex> lk(gate_mu);
+        gate_to(gate_wanted);
+    };
+    const auto shut_gate = [&] {
+        std::lock_guard<std::mutex> lk(gate_mu);
+        const uint64_t n = ++gate_wanted;
+        VkSemaphoreSubmitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        wi.semaphore = gate, wi.value = n, wi.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &wi;
+        std::lock_guard<std::mutex> ql(r.dev->queue_mutex());
+        CHECK(vkQueueSubmit2(r.dev->queue(), 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+        gate_cv.notify_all();
+    };
+    std::thread gate_keeper([&] {
+        std::unique_lock<std::mutex> lk(gate_mu);
+        while (!gate_end) {
+            if (gate_at >= gate_wanted) { gate_cv.wait(lk); continue; }
+            const uint64_t at = gate_at;
+            if (gate_cv.wait_for(lk, std::chrono::seconds(2), [&] { return gate_at > at || gate_end; })) continue;
+            gate_to(gate_wanted);
+            gate_late = true;
+        }
+    });
+    const auto submit = [&](bool held, const std::function<void(gpu::Frame&)>& draws) {
         const auto cap = gpu::mirror_capture_take();
-        return gpu::submit_frame_for_test([&, cap, busy](gpu::Frame& f) {
+        if (held) shut_gate();
+        return gpu::submit_frame_for_test([&, cap](gpu::Frame& f) {
             gpu::mirror_capture_set(cap);
             gpu::mirror_begin_submit(f, true);
-            for (int k = 0; k < busy; ++k) {
-                vkCmdFillBuffer(f.cb, slow.buffer, 0, VK_WHOLE_SIZE, static_cast<uint32_t>(k));
-                gpu::memory_barrier(f.cb);
-            }
             draws(f);
             gpu::memory_barrier(f.cb);
             gpu::mirror_capture_end(f.cb);
             gpu::mirror_end_submit();
         });
     };
-    const auto start = [&](uint32_t i, uint32_t v) {
-        return submit(12, [&, i, v](gpu::Frame& f) {
+    const auto start = [&](uint32_t i, uint32_t v, bool held) {
+        return submit(held, [&, i, v](gpu::Frame& f) {
             const gpu::BufRef b = gpu::mirror_capture_bind(p->gpu_base + at, n, true, false);
             CHECK(b.ok && b.snapped);
             if (b.ok) vkCmdFillBuffer(f.cb, b.buffer, b.offset + 2 + i * 4, 4, v);
         });
     };
     const auto look = [&](uint64_t from, uint64_t bytes) {
-        const uint64_t s = submit(0, [&](gpu::Frame& f) {
+        const uint64_t s = submit(false, [&](gpu::Frame& f) {
             const gpu::BufRef b = gpu::mirror_capture_bind(p->gpu_base + from, bytes, false, false);
             CHECK(b.ok && b.snapped);
             const VkBufferCopy c{b.offset, 0, bytes};
             if (b.ok) vkCmdCopyBuffer(f.cb, b.buffer, seen.buffer, 1, &c);
         });
+        open_gate();
         CHECK(gpu::wait_serial(s, 5000000000ull));
+        r.dev->invalidate_buffer(seen);
         return static_cast<const uint8_t*>(seen.mapped);
     };
-    CHECK(gpu::wait_serial(start(0, 0x99999999u), 5000000000ull));          // the pages are tracked
+    CHECK(gpu::wait_serial(start(0, 0x99999999u, false), 5000000000ull));          // the pages are tracked
     CHECK_EQ(*word(0), 0x99999999u);
     for (uint32_t round = 0; round < 3; ++round) {
         const uint32_t v = 0xA0000000u + round * 256;
         uint64_t s = 0;
         for (uint32_t k = 0; k < 4; ++k) {                                   // each starts while the one before still runs
-            s = start(5 + k, v + k);
+            s = start(5 + k, v + k, true);
             gpu::serial_done(s);
             *word(1000 + k) = 0xB0000000u + round * 16 + k;
             *word(9000) = 0xC0000000u + round * 16 + k;                      // the same word again and again
@@ -791,8 +833,16 @@ NXTEST(an_imported_pool_keeps_the_words_of_the_game) {
         CHECK_EQ(got, 0xC0000000u + round * 16 + 3);
     }
     CHECK(mem[at - 1] == 0x11 && mem[at + n] == 0x11 && mem[at] == 0x11 && mem[at + n - 1] == 0x11);
+    open_gate();
     gpu::finish();
-    r.dev->destroy_buffer(slow);
+    {
+        std::lock_guard<std::mutex> lk(gate_mu);
+        gate_end = true;
+        gate_cv.notify_all();
+    }
+    gate_keeper.join();
+    CHECK(!gate_late);                                                       // nothing waited for the GPU meanwhile
+    vkDestroySemaphore(r.dev->device(), gate, nullptr);
     r.dev->destroy_buffer(seen);
     pool_unregister(p.get());
     p->dead.store(true);

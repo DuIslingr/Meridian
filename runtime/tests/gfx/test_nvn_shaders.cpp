@@ -427,11 +427,11 @@ NXTEST(a_translation_that_comes_late_is_used) {
     const std::vector<std::string> f = split(split(manifest, '\n')[1], '\t');
     std::string code, ctrl;
     REQUIRE(f.size() >= 13 && read_file(fs::path(blocks) / f[11], code) && read_file(fs::path(blocks) / f[12], ctrl));
-    const fs::path root = fs::temp_directory_path() / "nxrt_test_late", dir = root / "spirv", slow = root / "slow.sh";
+    const fs::path root = fs::temp_directory_path() / nxtest::own_name("nxrt_test_late"), dir = root / "spirv", slow = root / "slow.sh", gate = root / "gate";
     std::error_code ec;
     fs::remove_all(root, ec);
     CHECK(ShaderCache::create_empty(dir.string()));
-    std::ofstream(slow) << "#!/bin/sh\nsleep 1\nexec '" << program << "' \"$@\"\n";
+    std::ofstream(slow) << "#!/bin/sh\nn=0\nwhile [ ! -e '" << gate.string() << "' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n + 1)); done\nexec '" << program << "' \"$@\"\n";
     fs::permissions(slow, fs::perms::owner_all);
     nxrt::config_set("nvn", "shader_order", "");
     nxrt::config_set("nvn", "shader_convert_wait_ms", "100");
@@ -443,6 +443,7 @@ NXTEST(a_translation_that_comes_late_is_used) {
         const uint32_t before = g_late_shaders.load();
         CHECK(ask() == nullptr);
         CHECK_EQ(c.missing(), size_t{1});
+        std::ofstream(gate) << "open";                    // only now can its answer come
         for (int i = 0; i < 300 && g_late_shaders.load() == before; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
         CHECK_EQ(g_late_shaders.load() - before, 1u);
         CHECK(ask() != nullptr);
@@ -452,12 +453,14 @@ NXTEST(a_translation_that_comes_late_is_used) {
     nxrt::config_set("nvn", "shader_convert_wait_ms", "4000");
     nxrt::config_set("nvn", "shader_order", "shader_order.txt");
     fs::remove_all(root, ec);
+#else
+    nxtest::skip("needs a shell script as the converter");
 #endif
 }
 
 // [nvn] shader_replacements: a file there stands in for the cache's own; broken ones and shaders the cache does not know are left out.
 NXTEST(a_folder_that_filled_itself_starts_again_with_another_converter) {
-    const fs::path root = fs::temp_directory_path() / "nxrt_test_self_filled", dir = root / "spirv", program = root / "converter";
+    const fs::path root = fs::temp_directory_path() / nxtest::own_name("nxrt_test_self_filled"), dir = root / "spirv", program = root / "converter";
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root, ec);

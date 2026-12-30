@@ -158,6 +158,7 @@ NXTEST(a_copy_over_the_storage_of_a_texture_shows) {
     auto& api = app.api;
     const uint64_t base = api.nvnMemoryPoolGetBufferAddress(app.pool_main->obj.get());
     for (const Shape& s : kShapes) {
+        if (!app.dev->features().bc && (s.format == NVN_FORMAT_RGBA_DXT1 || s.format == NVN_FORMAT_BPTC_UNORM)) continue;
         Made m = make(app, s);
         REQUIRE(m.L.valid);
         for (const bool used_before : {true, false}) {       // false: a second texture object, whose first use follows the copy
