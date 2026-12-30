@@ -129,6 +129,10 @@ struct DeviceFeatures {
     bool image_cube_array = false, shader_draw_parameters = false, sampler_mirror_clamp_to_edge = false;
     bool descriptor_indexing = false, host_query_reset = false;
     bool fragment_shader_interlock = false, depth_clip_control = false, depth_clip_enable = false, custom_border_color = false;
+    bool border_swizzled = false;          // a view's swizzle moves the border colour's channels too (AMD); on the console it does not
+    bool depth_clamp_control = false;      // draws name the range their depths are cut to (depth_cut_state), so it is not the viewport's
+    bool provoking_vertex_last = false;    // flat inputs can come from a primitive's last vertex, as on the console (Vulkan: the first)
+    bool provoking_vertex_per_pipeline = false;   // ... and pipelines of one pass may differ in that
     bool depth_clamp_zero_one = false;     // with the depth clamp off, a depth outside 0..1 is clamped to it (else it is undefined)
     bool depth_bias_control_force_unorm = false;   // VK_EXT_depth_bias_control (depthBiasControl + leastRepresentableValueForceUnormRepresentation)
     bool depth_bias_force_unorm_always = false;        // [nvn] depth_bias_force_unorm: for every depth format, not only 24-bit ones kept as floats

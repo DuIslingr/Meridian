@@ -33,3 +33,10 @@ NXTEST(words_past_a_storage_buffer_are_zero) {
     for (uint32_t i = 0; i < 64; ++i) CHECK_EQ(k.get(out, i), i < 16 ? i + 107 : 100u);
     CHECK_EQ(k.app.validation().errors, 0ull);
 }
+
+NXTEST(storage_buffers_between_the_steps) {
+    if (!synth("add.comp")) { nxtest::skip("a shader cache of this machine is configured"); return; }
+    Compute k;
+    REQUIRE(start(k));
+    buffers_between_the_steps(k);
+}

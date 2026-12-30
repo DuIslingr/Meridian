@@ -217,6 +217,7 @@ const char* op_name(Op op) {
     "SetRenderTargets",
     "SetCoverageModulationTable",
     "SetConservativeRaster",
+    "SetProvokingVertex",
     "DrawArrays",
     "DrawElements",
     "DrawIndirect",

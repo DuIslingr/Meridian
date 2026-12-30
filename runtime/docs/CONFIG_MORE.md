@@ -156,7 +156,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] ubo_only_rebind` | `false` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] ui_probe_from` | `0` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] uniform_address_write_mb` | `4` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
-| `[nvn] wide_depth_range` | `false` | `runtime/src/gfx/vk_device.cpp` |
+| `[nvn] wide_depth_range` | `auto` | `runtime/src/gfx/vk_device.cpp` |
 | `[nvn] wrap_repeat_clamp` | `false` | `runtime/src/gfx/nvn/nvn_enums.cpp` |
 | `[prof] sample_threads` | empty | `runtime/src/diag/sampler.cpp` |
 | `[sched] affinity` | `soft` | `runtime/src/kernel/sched.cpp` |

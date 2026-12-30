@@ -81,6 +81,10 @@ const char* const kNames[] = {
     "nvnCommandBufferSetProgramSubroutines",
     "nvnCommandBufferSetTiledCacheAction",
     "nvnCommandBufferSetTiledCacheTileSize",
+    "nvnCommandBufferBindSeparateTexture",
+    "nvnCommandBufferBindSeparateSampler",
+    "nvnCommandBufferBindSeparateTextures",
+    "nvnCommandBufferBindSeparateSamplers",
 };
 
 // A command buffer with a null device, recording from the start unless `begin` is false. Finalized at scope exit.
@@ -167,7 +171,7 @@ constexpr uint32_t kRenderTargetsSize = 8 + static_cast<uint32_t>((sizeof(P_Rend
 
 NXTEST(all_entry_points_registered) {
     setup();
-    CHECK_EQ(sizeof(kNames) / sizeof(kNames[0]), 57u);
+    CHECK_EQ(sizeof(kNames) / sizeof(kNames[0]), 61u);
     for (const char* name : kNames) CHECK_MSG(is_implemented(name), name);
 }
 

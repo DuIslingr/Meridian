@@ -121,7 +121,8 @@ struct GraphicsKey {
     uint32_t alpha_func = 0, alpha_ref = 0;
     // SetSampleMask, turned round: the samples of a multisampled target that are not written.
     uint32_t masked_samples = 0;
-    uint32_t depth_24 = 0;                      // 1: the pixel shader writes a depth for a 24-bit format that the driver keeps as floats (round_frag_depth_24)
+    uint16_t provoke_first = 0;                 // flat inputs come from the first vertex of a primitive, not the last (NVN2 can ask for it)
+    uint16_t depth_24 = 0;                      // 1: the pixel shader writes a depth for a 24-bit format that the driver keeps as floats (round_frag_depth_24)
     // The attributes from the 17th on. Last: a key without them is hashed and compared up to here, and only such keys are recorded for the prewarm.
     KeyAttr attr_more[kMaxVertexAttrs - 16] = {};
     KeyAttr& attr_at(uint32_t i) { return i < 16 ? attr[i] : attr_more[i - 16]; }
@@ -137,6 +138,11 @@ struct GraphicsKey {
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, bool must = false);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
+// Sets rs.depthClampEnable. With DeviceFeatures::depth_clamp_control every pipeline cuts its depths, to the range the draw names (dynamic state,
+// set_viewports_and_scissors); one with the game's depth clamp off keeps the clipping as well. `out` then hangs in front of rs.pNext.
+void depth_cut_state(VkPipelineRasterizationDepthClipStateCreateInfoEXT& out, bool clamp, VkPipelineRasterizationStateCreateInfo& rs);
+// Fills `out` and returns it for a rasterization state's pNext; null when the device cannot choose (then it is the first vertex).
+const void* provoking_vertex_state(VkPipelineRasterizationProvokingVertexStateCreateInfoEXT& out, bool first);
 // The colour write mask attachment `i` of the key's pipeline gets: the game's mask without the components its fragment shader never stores
 // ([nvn] out_components, default true). Worked out where the pipeline is built, so keys and the recorded key file stay as the game set them.
 uint8_t pipeline_write_mask(const GraphicsKey& key, uint32_t i);
@@ -158,7 +164,7 @@ inline void key_without_colour_state(GraphicsKey& key) {
     }
     key.logic_op_enable = key.logic_op = 0;
     key.alpha_to_coverage = key.dual_src = key.no_out = key.sdr_tone_map = 0;
-    key.alpha_func = key.alpha_ref = key.masked_samples = key.depth_24 = 0;
+    key.alpha_func = key.alpha_ref = key.masked_samples = key.depth_24 = key.provoke_first = 0;
 }
 struct StageModules { VkShaderModule m[5] = {}; };
 bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);

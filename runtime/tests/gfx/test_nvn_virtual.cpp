@@ -9,6 +9,7 @@
 #include "nvn_core.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_texture_layout.h"
+#include "synth_shader.h"
 NXTEST_GROUP(gfx_nvn_virtual)
 
 using namespace nvnapp;
@@ -26,6 +27,7 @@ struct Virtual {
     uint64_t base = 0;
     size_t pages = 0;               // the physical pages, one after the other in the main pool
     bool init(size_t virtual_pages, size_t physical_pages) {
+        synth("attr.vert");         // the shader cache is opened by the first device
         if (!app.init()) return false;
         std::memset(&pool, 0, sizeof pool);
         NVNmemoryPoolBuilder b;
@@ -201,5 +203,62 @@ NXTEST(mapping_the_same_page_again_keeps_what_was_drawn) {
     v.run([&](NVNcommandBuffer* c) { api.nvnCommandBufferCopyTextureToBuffer(c, t.get(), nullptr, &all, got.address, NVN_COPY_FLAGS_NONE); });
     std::memcpy(&px, got.ptr, 4);
     CHECK(std::memcmp(got.ptr, v.page(1), 16) == 0);
+    v.valid();
+}
+
+// Indices on both sides of the border between two pieces: the triangle that covers the target stands behind it.
+NXTEST(indices_in_two_pieces) {
+    if (!synth("attr.vert") || !synth("varying.frag")) { nxtest::skip("a shader cache of this machine is configured"); return; }
+    Virtual v;
+    REQUIRE(v.init(16, 8));
+    auto& api = v.app.api;
+    auto prog = v.app.make_program({synth("attr.vert"), synth("varying.frag")});
+    REQUIRE(prog != nullptr);
+    v.map(0, 1);
+    v.map(1, 5);
+    struct V { float x, y; uint32_t color; };
+    const V verts[4] = {{-1, -1, 0xff00ff00u}, {3, -1, 0xff00ff00u}, {-1, 3, 0xff00ff00u}, {-1, 3, 0xff00ff00u}};
+    const App::Buf vb = v.app.make_buffer(sizeof verts, verts);
+    constexpr int kW = 16, kH = 16;
+    auto t = v.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    struct Case { const char* what; NVNdrawPrimitive prim; NVNindexType type; int size, first, count; };      // `first` indices stand before the border
+    for (const Case& k : {Case{"16-bit triangles", NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 2, 3, 6},
+                          Case{"32-bit triangles", NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, 4, 3, 6},
+                          Case{"16-bit quads", NVN_DRAW_PRIMITIVE_QUADS, NVN_INDEX_TYPE_UNSIGNED_SHORT, 2, 4, 8}}) {
+        for (int i = 0; i < k.count; ++i) {
+            const uint32_t index = i < k.first ? 0 : static_cast<uint32_t>(i - k.first);
+            std::memcpy(i < k.first ? v.page(1) + kPage - static_cast<size_t>((k.first - i) * k.size) : v.page(5) + static_cast<size_t>((i - k.first) * k.size), &index, static_cast<size_t>(k.size));
+        }
+        const App::Buf out = v.app.make_buffer(kW * kH * 4);
+        v.run([&](NVNcommandBuffer* c) {
+            NVNtexture* target = t->obj.get();
+            api.nvnCommandBufferSetRenderTargets(c, 1, &target, nullptr, nullptr, nullptr);
+            api.nvnCommandBufferSetViewport(c, 0, 0, kW, kH);
+            api.nvnCommandBufferSetScissor(c, 0, 0, kW, kH);
+            default_states(v.app, c);
+            const float black[4] = {0, 0, 0, 1};
+            api.nvnCommandBufferClearColor(c, 0, black, NVN_CLEAR_COLOR_MASK_RGBA);
+            api.nvnCommandBufferBindProgram(c, prog.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+            NVNvertexAttribState a[2];
+            for (int i = 0; i < 2; ++i) {
+                api.nvnVertexAttribStateSetDefaults(&a[i]);
+                api.nvnVertexAttribStateSetFormat(&a[i], i ? NVN_FORMAT_RGBA8 : NVN_FORMAT_RG32F, i ? 8 : 0);
+            }
+            NVNvertexStreamState st;
+            api.nvnVertexStreamStateSetDefaults(&st);
+            api.nvnVertexStreamStateSetStride(&st, sizeof(V));
+            api.nvnCommandBufferBindVertexAttribState(c, 2, a);
+            api.nvnCommandBufferBindVertexStreamState(c, 1, &st);
+            api.nvnCommandBufferBindVertexBuffer(c, 0, vb.address, vb.size);
+            api.nvnCommandBufferDrawElements(c, k.prim, k.type, k.count, v.base + kPage - static_cast<size_t>(k.first * k.size));
+            api.nvnCommandBufferBarrier(c, NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+            const NVNcopyRegion all{0, 0, 0, kW, kH, 1};
+            api.nvnCommandBufferCopyTextureToBuffer(c, target, nullptr, &all, out.address, NVN_COPY_FLAGS_NONE);
+        });
+        uint32_t px;
+        std::memcpy(&px, out.ptr + (kW * 4 + 5) * 4, 4);
+        CHECK_EQ(px, 0xff00ff00u);
+        if (px != 0xff00ff00u) std::printf("    %s\n", k.what);
+    }
     v.valid();
 }

@@ -27,7 +27,7 @@ enum class Op : uint16_t {
     // fixed-function state
     SetViewports, SetScissors, SetDepthRanges, SetDepthBounds, SetStencil, SetBlendColor, SetPointSize, SetLineWidth,
     SetPolygonOffsetClamp, SetAlphaRef, SetSampleMask, SetRasterizerDiscard, SetDepthClamp, SetPrimitiveRestart,
-    SetPatchSize, SetTessLevels, SetRenderEnable, SetRenderTargets, SetCoverageModulationTable, SetConservativeRaster,
+    SetPatchSize, SetTessLevels, SetRenderEnable, SetRenderTargets, SetCoverageModulationTable, SetConservativeRaster, SetProvokingVertex,
     // work
     DrawArrays, DrawElements, DrawIndirect, DrawTexture, ClearColor, ClearDepthStencil, ClearTexture, ClearBuffer,
     CopyBufferToBuffer, CopyBufferToTexture, CopyTextureToBuffer, CopyTextureToTexture, Downsample, UpdateUniformBuffer,

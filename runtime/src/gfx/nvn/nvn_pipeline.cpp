@@ -1356,9 +1356,10 @@ const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state() {
         VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
         VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE, VK_DYNAMIC_STATE_DEPTH_BIAS,
         VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
-        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_LINE_WIDTH};
+        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_LINE_WIDTH,
+        VK_DYNAMIC_STATE_DEPTH_CLAMP_RANGE_EXT};       // the last one only with depth_clamp_control
     static const VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0,
-                                                        sizeof(dyn) / sizeof(dyn[0]), dyn};
+                                                        static_cast<uint32_t>(sizeof(dyn) / sizeof(dyn[0])) - (device().features().depth_clamp_control ? 0u : 1u), dyn};
     return &dy;
 }
 
@@ -1534,6 +1535,42 @@ template <class Info, class Create> VkResult journaled(uint64_t id, bool compute
     j.end(slot);
     return r;
 }
+
+// A pipeline the driver had no memory for. It is tried again at once, as Cemu does, and then by a later draw: kept as failed it was missing
+// until the game was started again.
+bool no_memory(VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; }
+thread_local bool t_no_memory = false;           // the last pipeline made on this thread failed that way
+template <class Make>
+VkResult with_retries(Make&& make) {
+    VkResult r = VK_SUCCESS;
+    for (int tries = 0; tries < 3; ++tries) {
+        if (tries) std::this_thread::sleep_for(std::chrono::milliseconds(tries * 5));
+        r = gfx::fault_hit(gfx::Fault::PipelineMemory) ? VK_ERROR_OUT_OF_DEVICE_MEMORY : make();
+        if (!no_memory(r)) break;
+    }
+    t_no_memory = no_memory(r);
+    return r;
+}
+std::mutex g_short_mu;
+std::unordered_map<uint64_t, uint64_t> g_short;   // key -> the present from which it may be tried again
+std::atomic<size_t> g_short_n{0};
+void failed_for_memory(uint64_t key) {
+    if (!t_no_memory) return;
+    std::lock_guard<std::mutex> lk(g_short_mu);
+    g_short[key] = counters().presents.load(std::memory_order_relaxed) + 60;
+    g_short_n = g_short.size();
+}
+// True once: the failure under this key was for lack of memory, and enough frames went by.
+bool may_try_again(uint64_t key) {
+    if (!g_short_n.load(std::memory_order_relaxed)) return false;
+    std::lock_guard<std::mutex> lk(g_short_mu);
+    const auto it = g_short.find(key);
+    if (it == g_short.end() || counters().presents.load(std::memory_order_relaxed) < it->second) return false;
+    g_short.erase(it);
+    g_short_n = g_short.size();
+    return true;
+}
+uint64_t compute_key(const ShaderInfo* cs, VkPipelineLayout layout) { return reinterpret_cast<uint64_t>(cs) * 31 ^ reinterpret_cast<uint64_t>(layout); }
 }  // namespace
 
 int compiles_at_driver_peak() { return g_at_driver_peak.load(); }
@@ -1553,7 +1590,7 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
     const uint64_t id = pipe_journal().is_open() ? pipeline_id(*gi) : 0;
     const VkResult r = journaled(id, false, info, id ? shader_names(gi->pStages, gi->stageCount) : std::string(), [&] {
         const WithModules real(dev, stages.data(), stages.size());
-        return real.ok ? vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out) : VK_ERROR_OUT_OF_HOST_MEMORY;
+        return with_retries([&] { return real.ok ? vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out) : VK_ERROR_OUT_OF_HOST_MEMORY; });
     });
     if (r == VK_SUCCESS && id && (gi->flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) {
         std::lock_guard<std::mutex> lk(g_part_id_mu);
@@ -1574,7 +1611,7 @@ VkResult create_compute_pipeline_tracked(VkDevice dev, VkPipelineCache cache, co
     h.stage(ci->stage);
     const VkResult r = journaled(h.v, true, info, shader_names(&ci->stage, 1), [&] {
         const WithModules real(dev, &info.stage, 1);
-        return real.ok ? vkCreateComputePipelines(dev, cache, 1, &info, nullptr, out) : VK_ERROR_OUT_OF_HOST_MEMORY;
+        return with_retries([&] { return real.ok ? vkCreateComputePipelines(dev, cache, 1, &info, nullptr, out) : VK_ERROR_OUT_OF_HOST_MEMORY; });
     });
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
@@ -1597,6 +1634,21 @@ void configure_guest_subgroup(VkPipelineShaderStageCreateInfo& stage,
             NXLOG_W(kTag, "cannot require guest subgroup size 32 for stage 0x%x (device support or compute workgroup limit); native size %u",
                     stage.stage, device().limits_ext().subgroup_size);
     }
+}
+
+void depth_cut_state(VkPipelineRasterizationDepthClipStateCreateInfoEXT& out, bool clamp, VkPipelineRasterizationStateCreateInfo& rs) {
+    rs.depthClampEnable = clamp ? VK_TRUE : VK_FALSE;
+    if (!device().features().depth_clamp_control) return;
+    rs.depthClampEnable = VK_TRUE;
+    out = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT, rs.pNext, 0, clamp ? VK_FALSE : VK_TRUE};
+    rs.pNext = &out;
+}
+
+const void* provoking_vertex_state(VkPipelineRasterizationProvokingVertexStateCreateInfoEXT& out, bool first) {
+    if (!device().features().provoking_vertex_last) return nullptr;
+    out = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT};
+    out.provokingVertexMode = first ? VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+    return &out;
 }
 
 uint8_t pipeline_write_mask(const GraphicsKey& key, uint32_t i) {
@@ -1648,7 +1700,10 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     if (device().features().depth_clip_control) vp.pNext = &dcc;   // viewport and scissor counts are dynamic
 
     VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    rs.depthClampEnable = key.depth_clamp ? VK_TRUE : VK_FALSE;
+    VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv;
+    rs.pNext = provoking_vertex_state(pv, key.provoke_first != 0);
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT cut;
+    depth_cut_state(cut, key.depth_clamp != 0, rs);
     rs.polygonMode = static_cast<VkPolygonMode>(key.polygon_mode);
     rs.lineWidth = 1.0f;
     rs.cullMode = VK_CULL_MODE_NONE;
@@ -1721,6 +1776,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
         NXLOG_E(kTag, "graphics pipeline failed (%d): vs %s fs %s, %u colour targets", static_cast<int>(r), key.stage[0] ? key.stage[0]->hash.c_str() : "-",
                 key.stage[1] ? key.stage[1]->hash.c_str() : "-", key.color_count);
         pipe = VK_NULL_HANDLE;
+        failed_for_memory(key.hash());
     } else {
         counters().pipelines_created.fetch_add(1);
         g_cache_dirty.store(true, std::memory_order_relaxed);
@@ -1865,7 +1921,8 @@ VkPipeline build_compute_pipeline(const ShaderInfo* cs, VkPipelineLayout layout)
     const auto t0 = std::chrono::steady_clock::now();
     const VkResult cr = create_compute_pipeline_tracked(vkdev(), g_cache, &ci, &pipe);
     if (cr != VK_SUCCESS) {
-        NXLOG_E(kTag, "compute pipeline failed for %s", cs->hash.c_str());
+        NXLOG_E(kTag, "compute pipeline failed for %s (%d)", cs->hash.c_str(), static_cast<int>(cr));
+        failed_for_memory(compute_key(cs, layout));
         return VK_NULL_HANDLE;
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1989,6 +2046,12 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, b
     auto& bucket = g_gfx[h];
     for (auto& e : bucket)
         if (e.first == key) {
+            if (!e.second && !e.alt && (!e.up || (e.up->state.load(std::memory_order_acquire) != 0 && !e.up->pipe)) && may_try_again(h)) {
+                if (e.up) g_gfx_pending.erase(e.up.get());
+                bucket.erase(bucket.begin() + (&e - bucket.data()));
+                g_gfx_keys.add(-1);
+                break;
+            }
             counters().pipeline_cache_hits.fetch_add(1, std::memory_order_relaxed);
             if (e.up && !e.second && e.up->state.load(std::memory_order_acquire) == 0 && (!gpl_frames_flowing() || must || must_run(key))) {
                 // built in the background, and the game is loading or the draw must run: build or wait for it here, like a build at the draw would
@@ -2083,7 +2146,12 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout, bool
     if (it != g_compute.end()) {
         if (it->second) return it->second;
         auto pj = g_compute_pending.find(k);
-        if (pj == g_compute_pending.end()) return VK_NULL_HANDLE;       // the build failed
+        if (pj == g_compute_pending.end()) {                            // the build failed
+            if (!may_try_again(compute_key(cs, layout.layout))) return VK_NULL_HANDLE;
+            it->second = build_compute_pipeline(cs, layout.layout);
+            if (it->second) ++g_pipeline_count;
+            return it->second;
+        }
         if (pj->second->state.load(std::memory_order_acquire) == 0) {
             if (gpl_frames_flowing() && skippable()) return VK_NULL_HANDLE;   // still building: the dispatch is skipped
             async_need(pj->second);

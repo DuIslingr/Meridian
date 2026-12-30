@@ -1890,7 +1890,8 @@ private:
 // The RADV setting ffx-vk-linux leaves to the program (its README, "Performance on RADV"): radv_disable_dcc_stores keeps DCC
 // compression off storage images, which saves FSR 4 about 0.3 ms per frame at 4K and measured the same for FSR 3 and the
 // game's own rendering. Mesa reads it when the Vulkan instance is created, so this runs before vkCreateInstance (vk_device.cpp).
-// [upscale] radv_disable_dcc_stores: auto (default) = set when ffx-vk-linux can be loaded, on = always, off = never. A value
+// [upscale] radv_disable_dcc_stores: auto (default) = set when FSR 4 is chosen and ffx-vk-linux can be loaded (it keeps the compression off
+// nearly every colour image of the game too, since most can be stored to), on = always, off = never. A value
 // already in the environment is never replaced. Other drivers ignore the variable.
 void radv_prepare_instance() {
     std::string mode = nxrt::config_get_str("upscale", "radv_disable_dcc_stores", "auto");
@@ -1901,7 +1902,7 @@ void radv_prepare_instance() {
         return;
     }
     const bool on = mode == "on" || mode == "1" || mode == "true" || mode == "yes";
-    if (!on && !open_ffx_vk_linux()) return;   // auto: only when AMD's FSR can run through ffx-vk-linux
+    if (!on && (effective_want_version().compare(0, 1, "4") != 0 || !open_ffx_vk_linux())) return;   // auto: only when FSR 4 can run through ffx-vk-linux
     setenv("radv_disable_dcc_stores", "true", 0);
     NXLOG_I(kTag, "radv_disable_dcc_stores=true set for RADV (FSR 4 through ffx-vk-linux; [upscale] radv_disable_dcc_stores = off to keep DCC stores)");
 }

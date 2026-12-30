@@ -471,6 +471,11 @@ struct Renderer::Impl {
     bool broken = false;
 
     bool recreate(uint32_t want_w, uint32_t want_h) {
+        if (VkSurfaceCapabilitiesKHR now; !headless && vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev->physical(), dev->surface(), &now) == VK_SUCCESS &&
+                                          (now.currentExtent.width == 0 || now.currentExtent.height == 0)) {
+            extent = {0, 0};        // minimised: asked again every frame, so without waiting for the GPU
+            return false;
+        }
         dev->wait_idle();
         if (fault_hit(Fault::Swapchain)) { create_error = "made to fail ([gfx] fault_inject)"; return false; }
         built_kind = live_kind();

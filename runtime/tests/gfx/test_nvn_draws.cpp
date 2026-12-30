@@ -784,6 +784,248 @@ NXTEST(an_image_by_a_handle_in_a_uniform_block) {
     s.check_valid();
 }
 
+// The driver has no memory for a pipeline: the draw is missing, and comes back some frames later.
+NXTEST(a_pipeline_without_memory_is_tried_again) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const auto draw = [&] {
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+        s.color(0, 1, 0, 1);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        return count_other(s.read(t->obj.get()), 0xff00ff00u) == 0;
+    };
+    nxrt::gfx::fault_arm(nxrt::gfx::Fault::PipelineMemory, 1, 1000);
+    CHECK(!draw());
+    nxrt::gfx::fault_disarm_all();
+    CHECK(!draw());                              // not at every draw: a failed attempt takes time
+    nxrt::nvn::be::gpu::counters().presents.fetch_add(60);
+    CHECK(draw());
+    nxrt::gfx::fault_arm(nxrt::gfx::Fault::PipelineMemory, 1, 2);     // twice, then there is room again: nothing is missing
+    auto other = s.app.make_program({synth("screen.vert"), synth("two_colors.frag")});
+    s.prog = std::move(other);
+    CHECK(draw());
+    nxrt::gfx::fault_disarm_all();
+    s.check_valid();
+}
+
+// Two draws of one feedback section with different pipelines: the second one's vertices stand behind the first one's.
+NXTEST(transform_feedback_goes_on_with_another_pipeline) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("attr.vert", "varying.frag"));
+    if (!s.app.dev->features().transform_feedback) { nxtest::skip("no transform feedback on this GPU"); return; }
+    auto& api = s.app.api;
+    std::vector<float> v;                        // position, then a colour with the number of the vertex in it
+    constexpr int kDraws = 8;
+    for (int k = 0; k < 3 * kDraws; ++k) v.insert(v.end(), {k % 3 == 1 ? 3.f : -1.f, k % 3 == 2 ? 3.f : -1.f, static_cast<float>(k), 0.f, 0.f, 1.f});
+    const App::Buf vb = s.app.make_buffer(v.size() * 4, v.data());
+    const std::vector<float> zero(1024, 0.0f);
+    const App::Buf out = s.app.make_buffer(4096, zero.data()), control = s.app.make_buffer(256);
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    NVNvertexAttribState a[2];
+    for (int i = 0; i < 2; ++i) {
+        api.nvnVertexAttribStateSetDefaults(&a[i]);
+        api.nvnVertexAttribStateSetFormat(&a[i], i ? NVN_FORMAT_RGBA32F : NVN_FORMAT_RG32F, i ? 8 : 0);
+    }
+    NVNvertexStreamState st;
+    api.nvnVertexStreamStateSetDefaults(&st);
+    api.nvnVertexStreamStateSetStride(&st, 24);
+    api.nvnCommandBufferBindVertexAttribState(s.c, 2, a);
+    api.nvnCommandBufferBindVertexStreamState(s.c, 1, &st);
+    api.nvnCommandBufferBindVertexBuffer(s.c, 0, vb.address, vb.size);
+    api.nvnCommandBufferBindTransformFeedbackBuffer(s.c, 0, out.address, out.size);
+    api.nvnCommandBufferBeginTransformFeedback(s.c, control.address);
+    for (int k = 0; k < kDraws; ++k) {
+        api.nvnCommandBufferSetDepthClamp(s.c, k & 1);       // part of the pipeline
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 3 * k, 3);
+    }
+    api.nvnCommandBufferEndTransformFeedback(s.c, control.address);
+    s.read(t->obj.get());
+    const float* f = reinterpret_cast<const float*>(out.ptr);
+    size_t wrong = 0;
+    for (int k = 0; k < 3 * kDraws; ++k) wrong += f[k * 4] != static_cast<float>(k) || f[k * 4 + 3] != 1.f;      // the one output, a vec4
+    CHECK_EQ(wrong, size_t{0});
+    s.check_valid();
+}
+
+// A flat input has the value of the primitive's last vertex, a polygon's that of its first; a Switch 2 game can choose the first for all.
+NXTEST(flat_inputs_come_from_the_last_vertex) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("flat.vert", "flat.frag"));
+    if (!s.app.dev->features().provoking_vertex_last) { nxtest::skip("no choice of the provoking vertex on this GPU"); return; }
+    auto& api = s.app.api;
+    nxrt::nvn::abi::Caller<void(NVNcommandBuffer*, int)> mode(nxrt::nvn::proc_address("nvnCommandBufferSetProvokingVertexMode"));
+    const float around[5][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}, {-1, 0}}, zigzag[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+    const uint32_t colors[5] = {0xff000001u, 0xff000002u, 0xff000003u, 0xff000004u, 0xff000005u};
+    const App::Buf pa = s.app.make_buffer(sizeof around, around), pz = s.app.make_buffer(sizeof zigzag, zigzag), c = s.app.make_buffer(sizeof colors, colors);
+    struct Case { const char* what; NVNdrawPrimitive prim; int count; bool strip; int x, y; uint32_t last, first; };      // the pixel looked at, y from the row of vertex 0
+    const Case cases[] = {
+        {"triangle", NVN_DRAW_PRIMITIVE_TRIANGLES, 3, false, kW - 2, kH / 4, 3, 1},
+        {"strip, first", NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP, 4, true, 1, 1, 3, 1},
+        {"strip, second", NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP, 4, true, kW - 2, kH - 2, 4, 2},
+        {"fan", NVN_DRAW_PRIMITIVE_TRIANGLE_FAN, 4, false, 1, kH / 2, 4, 2 + 1},
+        {"quad", NVN_DRAW_PRIMITIVE_QUADS, 4, false, 1, kH / 2, 4, 1},
+        {"polygon", NVN_DRAW_PRIMITIVE_POLYGON, 5, false, 1, kH - 3, 1, 1},
+    };
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    for (const bool first : {false, true}) {
+        if (first && !s.app.dev->features().provoking_vertex_per_pipeline) break;
+        for (const Case& k : cases) {
+            s.begin();
+            set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+            api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+            NVNpolygonState ps;
+            api.nvnPolygonStateSetDefaults(&ps);
+            api.nvnPolygonStateSetCullFace(&ps, NVN_FACE_NONE);
+            api.nvnCommandBufferBindPolygonState(s.c, &ps);
+            NVNvertexAttribState a[2];
+            NVNvertexStreamState st[2];
+            for (int i = 0; i < 2; ++i) {
+                api.nvnVertexAttribStateSetDefaults(&a[i]);
+                api.nvnVertexAttribStateSetFormat(&a[i], i ? NVN_FORMAT_RGBA8 : NVN_FORMAT_RG32F, 0);
+                api.nvnVertexAttribStateSetStreamIndex(&a[i], i);
+                api.nvnVertexStreamStateSetDefaults(&st[i]);
+                api.nvnVertexStreamStateSetStride(&st[i], i ? 4 : 8);
+            }
+            api.nvnCommandBufferBindVertexAttribState(s.c, 2, a);
+            api.nvnCommandBufferBindVertexStreamState(s.c, 2, st);
+            const App::Buf& p = k.strip ? pz : pa;
+            api.nvnCommandBufferBindVertexBuffer(s.c, 0, p.address, p.size);
+            api.nvnCommandBufferBindVertexBuffer(s.c, 1, c.address, c.size);
+            mode(s.c, first ? 0 : 1);
+            api.nvnCommandBufferDrawArrays(s.c, k.prim, 0, k.count);
+            mode(s.c, 1);
+            const auto px = s.read(t->obj.get());
+            const uint32_t want = first ? k.first : k.last, up = texel(px, k.x, k.y) & 0xff, down = texel(px, k.x, kH - 1 - k.y) & 0xff;
+            CHECK_EQ(down, want);
+            if (down != want) std::printf("    %s, %s vertex: %u (other way up %u)\n", k.what, first ? "first" : "last", down, up);
+        }
+    }
+    s.check_valid();
+}
+
+// A sampler that uses no mips still shrinks with its minification filter.
+NXTEST(shrinking_without_mips_takes_the_min_filter) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "shrink.frag"));
+    auto& api = s.app.api;
+    auto tex = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW * 2, kH * 2);
+    std::vector<uint32_t> stripes(static_cast<size_t>(kW) * 2 * kH * 2);
+    for (size_t i = 0; i < stripes.size(); ++i) stripes[i] = i & 1 ? 0xffffffffu : 0xff000000u;
+    const NVNcopyRegion all{0, 0, 0, kW * 2, kH * 2, 1};
+    api.nvnTextureWriteTexels(tex->obj.get(), nullptr, &all, stripes.data());
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    for (const bool smooth : {true, false}) {
+        const int smp = s.app.make_sampler([&](NVNsamplerBuilder& b) {
+            api.nvnSamplerBuilderSetMinMagFilter(&b, smooth ? NVN_MIN_FILTER_LINEAR : NVN_MIN_FILTER_NEAREST, smooth ? NVN_MAG_FILTER_NEAREST : NVN_MAG_FILTER_LINEAR);
+        });
+        s.begin();
+        set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+        api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, s.app.texture_handle(tex->id, smp));
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        const uint32_t got = texel(s.read(t->obj.get()), 5, 5) & 0xff;
+        std::printf("    min filter %s: %u\n", smooth ? "linear" : "nearest", got);
+        CHECK((got > 100 && got < 156) == smooth);
+    }
+    s.check_valid();
+}
+
+// The colour outside a texture comes out as the sampler has it, whatever the texture's swizzle.
+NXTEST(border_colours_are_not_swizzled) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "shrink.frag"));
+    if (!s.app.dev->features().custom_border_color) { nxtest::skip("no custom border colours on this GPU"); return; }
+    auto& api = s.app.api;
+    auto tex = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    REQUIRE(tex != nullptr);
+    NVNtextureView v;
+    api.nvnTextureViewSetDefaults(&v);
+    api.nvnTextureViewSetSwizzle(&v, NVN_TEXTURE_SWIZZLE_B, NVN_TEXTURE_SWIZZLE_R, NVN_TEXTURE_SWIZZLE_G, NVN_TEXTURE_SWIZZLE_A);
+    api.nvnTexturePoolRegisterTexture(s.app.tex_pool.get(), tex->id, tex->obj.get(), &v);
+    const std::vector<uint32_t> fill(static_cast<size_t>(kW) * kH, 0xff030201u);
+    const NVNcopyRegion all{0, 0, 0, kW, kH, 1};
+    api.nvnTextureWriteTexels(tex->obj.get(), nullptr, &all, fill.data());
+    const int smp = s.app.make_sampler([&](NVNsamplerBuilder& b) {
+        const float color[4] = {1.0f, 0.0f, 0.2f, 0.4f};
+        api.nvnSamplerBuilderSetMinMagFilter(&b, NVN_MIN_FILTER_NEAREST, NVN_MAG_FILTER_NEAREST);
+        api.nvnSamplerBuilderSetWrapMode(&b, NVN_WRAP_MODE_CLAMP_TO_BORDER, NVN_WRAP_MODE_CLAMP_TO_BORDER, NVN_WRAP_MODE_CLAMP_TO_BORDER);
+        api.nvnSamplerBuilderSetBorderColor(&b, color);
+    });
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), nullptr, kW, kH);
+    api.nvnCommandBufferBindTexture(s.c, NVN_SHADER_STAGE_FRAGMENT, 0, s.app.texture_handle(tex->id, smp));
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    const auto px = s.read(t->obj.get());
+    CHECK_EQ(texel(px, 2, 2), 0xff020103u);                 // inside: swizzled
+    CHECK_EQ(texel(px, kW - 2, kH - 2), 0x663300ffu);       // outside: 1, 0, 0.2, 0.4
+    s.check_valid();
+}
+
+// One image in both colour slots, one of them masked: the other one's colour arrives, also when the masks change places, and a clear is not masked.
+NXTEST(one_image_in_two_colour_slots) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "two_colors.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    const auto mask = [&](int off) {
+        NVNchannelMaskState m;
+        api.nvnChannelMaskStateSetDefaults(&m);
+        api.nvnChannelMaskStateSetChannelMask(&m, off, 0, 0, 0, 0);
+        api.nvnCommandBufferBindChannelMaskState(s.c, &m);
+    };
+    NVNtexture* both[2] = {t->obj.get(), t->obj.get()};
+    for (int step = 0; step < 3; ++step) {
+        s.begin();
+        api.nvnCommandBufferSetRenderTargets(s.c, 2, both, nullptr, nullptr, nullptr);
+        api.nvnCommandBufferSetViewport(s.c, 0, 0, kW, kH);
+        api.nvnCommandBufferSetScissor(s.c, 0, 0, kW, kH);
+        s.color(1, 0, 0, 1);
+        mask(0);
+        api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);            // green, from the second output
+        if (step == 1) {
+            mask(1);
+            api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);        // red, from the first
+        }
+        const float blue[4] = {0, 0, 1, 1};
+        if (step == 2) api.nvnCommandBufferClearColor(s.c, 0, blue, NVN_CLEAR_COLOR_MASK_RGBA);
+        const uint32_t want[3] = {0xff00ff00u, 0xff0000ffu, 0xffff0000u};
+        CHECK_EQ(count_other(s.read(t->obj.get()), want[step]), size_t{0});
+    }
+    s.check_valid();
+}
+
+// Depth bounds outside 0..1 let everything pass.
+NXTEST(depth_bounds_outside_the_range) {
+    NEED_SYNTH();
+    Scene s;
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
+    auto& api = s.app.api;
+    auto t = s.app.make_texture_2d(NVN_FORMAT_RGBA8, kW, kH);
+    auto d = s.app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH);
+    s.begin();
+    set_target(s.app, s.c, t->obj.get(), d->obj.get(), kW, kH);
+    api.nvnCommandBufferClearColor(s.c, 0, kBlack, NVN_CLEAR_COLOR_MASK_RGBA);
+    api.nvnCommandBufferClearDepthStencil(s.c, 1.0f, 1, 0, 0);
+    api.nvnCommandBufferSetDepthBounds(s.c, 1, -1.0f, 2.0f);
+    s.color(0, 1, 0, 1);
+    api.nvnCommandBufferDrawArrays(s.c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    api.nvnCommandBufferSetDepthBounds(s.c, 0, 0.0f, 1.0f);
+    CHECK_EQ(count_other(s.read(t->obj.get()), 0xff00ff00u), size_t{0});
+    s.check_valid();
+}
+
 // An image is drawn in its own format and sampled through the others it may be viewed in: every such view is in the list the image was made with.
 NXTEST(views_of_other_formats_are_in_the_list) {
     NEED_SYNTH();
@@ -969,9 +1211,12 @@ NXTEST(depth_outside_the_range) {
     struct { bool clamp; float n, f, depth, want; } cases[] = {
         {false, 0.0f, 1.0f, 2.0f, 1.0f},     {false, 0.0f, 1.0f, -1.0f, 0.0f},    {false, 0.25f, 0.75f, 0.875f, 0.875f},
         {false, 0.25f, 0.75f, 0.5f, 0.5f},   {true, 0.25f, 0.75f, 0.875f, 0.75f}, {true, 0.25f, 0.75f, 0.125f, 0.25f},
-        {true, 0.25f, 0.75f, 0.5f, 0.5f},
+        {true, 0.25f, 0.75f, 0.5f, 0.5f},    {false, -1.0f, 1.0f, 2.0f, 1.0f},    {false, -1.0f, 1.0f, -0.5f, 0.0f},
+        {true, -1.0f, 2.0f, 1.5f, 1.0f},     {true, -1.0f, 2.0f, -0.5f, 0.0f},    {true, 0.5f, 2.0f, 0.25f, 0.5f},
+        {false, 0.0f, 1.0f, 2.0f, 1.0f},     {true, 0.25f, 0.75f, 0.875f, 0.75f},
     };
     for (const auto& k : cases) {
+        if ((k.n < 0.0f || k.f > 1.0f) && !s.app.dev->features().depth_range_unrestricted) continue;
         s.begin();
         set_target(s.app, s.c, nullptr, t->obj.get(), kW, kH);
         api.nvnCommandBufferClearDepthStencil(s.c, 0.375f, 1, 0, 0);
@@ -1431,10 +1676,7 @@ NXTEST(integer_textures_keep_their_mip_levels) {
 NXTEST(depth_ranges_are_the_games) {
     NEED_SYNTH();
     Scene s;
-    nxrt::config_set("nvn", "wide_depth_range", "1");
-    const bool ok = s.init("screen.vert", "flat_color.frag");
-    nxrt::config_set("nvn", "wide_depth_range", "0");
-    REQUIRE(ok);
+    REQUIRE(s.init("screen.vert", "flat_color.frag"));
     auto& api = s.app.api;
     auto t = s.app.make_texture_2d(NVN_FORMAT_DEPTH32F, kW, kH);
     const bool wide = s.app.dev->features().depth_range_unrestricted;

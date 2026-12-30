@@ -276,6 +276,7 @@ void nvnCommandBufferSetSampleMask(NVNcommandBuffer* c, int mask) { emit_u32(c, 
 void nvnCommandBufferSetRasterizerDiscard(NVNcommandBuffer* c, NVNboolean enable) {
     emit_u32(c, Op::SetRasterizerDiscard, static_cast<uint32_t>(enable));
 }
+void nvnCommandBufferSetProvokingVertexMode(NVNcommandBuffer* c, int mode) { emit_u32(c, Op::SetProvokingVertex, static_cast<uint32_t>(mode)); }   // NVN2; 0 first, 1 last
 void nvnCommandBufferSetDepthClamp(NVNcommandBuffer* c, NVNboolean enable) { emit_u32(c, Op::SetDepthClamp, static_cast<uint32_t>(enable)); }
 void nvnCommandBufferSetConservativeRasterEnable(NVNcommandBuffer* c, NVNboolean enable) {
     emit_u32(c, Op::SetConservativeRaster, static_cast<uint32_t>(enable));
@@ -444,6 +445,7 @@ void register_api_cmd_state() {
     NVN_REG(nvnCommandBufferBindSeparateSampler);
     NVN_REG(nvnCommandBufferBindSeparateTextures);
     NVN_REG(nvnCommandBufferBindSeparateSamplers);
+    NVN2_REG(nvnCommandBufferSetProvokingVertexMode);
     NVN2_REG(nvnCommandBufferBindSeparateTexturesDeferred);
     NVN2_REG(nvnCommandBufferBindSeparateSamplersDeferred);
 }

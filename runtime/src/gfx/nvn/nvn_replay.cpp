@@ -130,6 +130,7 @@ struct GState {
     float bias_factor = 0, bias_units = 0, bias_clamp = 0;
     uint32_t sample_mask = 0xffffffff;
     bool rasterizer_discard = false, depth_clamp = false, prim_restart = false, render_enable = true;
+    bool provoke_first = false;     // the driver starts with the last vertex
     uint32_t restart_index = 0;
     // tessellation: nvnCommandBufferSetPatchSize (control points per patch; GL default 3) and the fixed levels of
     // nvnCommandBufferSetInner/OuterTessellationLevels (used by NVN only when the program has no control shader)
@@ -172,6 +173,7 @@ struct Pass {
     bool targets_clean = false; // true once P.color/P.depth match S (cleared on Op::SetRenderTargets / end_pass)
     bool int_outputs = false;   // int_outputs_wanted() when targets_clean was verified
     uint32_t ncolor = 0;
+    uint32_t left_out = 0;      // bit i: colour slot i is not attached (doubled_slots)
     Target color[8];
     Target depth;
     VkExtent2D extent = {0, 0};
@@ -342,6 +344,8 @@ struct BoundDynState {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     bool vp_valid = false, sc_valid = false;
     uint32_t vp_count = 0, sc_count = 0;
+    int cut_mode = -1;                  // the range depths are cut to: -1 not set, 0 the viewport's, 1 cut_range
+    VkDepthClampRangeEXT cut_range = {};
     VkViewport vp[16] = {};
     VkRect2D sc[16] = {};
     bool raster_valid = false;
@@ -371,6 +375,7 @@ struct BoundDynState {
         vp_valid = sc_valid = raster_valid = depth_valid = depth_bounds_valid = false;
         stencil_test_valid = stencil_face_valid[0] = stencil_face_valid[1] = false;
         bias_enable_valid = bias_vals_valid = blend_valid = false;
+        cut_mode = -1;
     }
 };
 BoundDynState g_bound_dyn;
@@ -1410,8 +1415,25 @@ Target make_target(Texture* t, const TextureViewInfo& v, bool has_view) {
     return tg;
 }
 
+// Colour slots that show the same part of the same image as another one and write nothing: bit i, slot i is not attached. Vulkan has no rule
+// for one image in two attachments. Breath of the Wild binds one twice and masks the first (Strato 5e8cdfda, which leaves out every masked one).
+uint32_t doubled_slots() {
+    uint32_t out = 0;
+    for (uint32_t i = 0; i + 1 < S.ncolor; ++i)
+        for (uint32_t j = i + 1; j < S.ncolor; ++j) {
+            Texture *a = S.color_tex[i].get(), *b = S.color_tex[j].get();
+            if (!a || !b || !same_image(a, b) || (out >> i & 1u) || (out >> j & 1u)) continue;
+            const Target x = make_target(a, S.color_view[i], S.color_has_view[i]), y = make_target(b, S.color_view[j], S.color_has_view[j]);
+            if (x.level != y.level || x.layer >= y.layer + y.layers || y.layer >= x.layer + x.layers) continue;
+            if (!(S.chmask.mask[i] & 0xf)) out |= 1u << i;
+            else if (!(S.chmask.mask[j] & 0xf)) out |= 1u << j;
+            else log_once("image-in-two-slots", "one image is bound to two colour slots and both are written: which one stays is up to the driver");
+        }
+    return out;
+}
+
 bool targets_match() {
-    if (P.ncolor != S.ncolor) return false;
+    if (P.ncolor != S.ncolor || P.left_out != doubled_slots()) return false;
     for (uint32_t i = 0; i < S.ncolor; ++i)
         if (!(P.color[i] == make_target(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]))) return false;
     return P.depth == make_target(S.depth_tex.get(), S.depth_view, S.depth_has_view);
@@ -1637,11 +1659,12 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         game_extent = {std::min(game_extent.width, g.width), std::min(game_extent.height, g.height)};
     };
     P.ncolor = S.ncolor;
+    P.left_out = doubled_slots();
     for (uint32_t i = 0; i < S.ncolor; ++i) {
         colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         Texture* t = S.color_tex[i].get();
         P.color[i] = make_target(t, S.color_view[i], S.color_has_view[i]);
-        if (!t || !tex_gpu(t)) continue;
+        if (!t || !tex_gpu(t) || (P.left_out >> i & 1u)) continue;
         const bool fresh = tex_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED;
         // a render target that the same draw writes through a storage image has to be GENERAL: the descriptor says
         // GENERAL (prepare_textures moves storage images there), so the attachment cannot be the colour-attachment
@@ -1916,7 +1939,7 @@ void set_viewports_and_scissors() {
     if (!device().features().depth_range_unrestricted && (std::min(near_z, far_z) < 0.0f || std::max(near_z, far_z) > 1.0f)) {
         // A driver that knows such ranges takes them without being asked for the extension too (seen on RADV); another gets a valid one.
         const bool known = device().features().depth_range_unrestricted_known;
-        log_once("depth-range", known ? "the game sets a depth range outside 0..1: [nvn] wide_depth_range = 1 asks the driver for that"
+        log_once("depth-range", known ? "the game sets a depth range outside 0..1: [nvn] wide_depth_range = true asks the driver for that"
                                       : "the game sets a depth range outside 0..1, which this driver cannot do: cut to 0..1");
         if (!known) {
             near_z = std::clamp(near_z, 0.0f, 1.0f);
@@ -2017,6 +2040,22 @@ void set_viewports_and_scissors() {
         g_bound_dyn.vp_valid = true;
         g_bound_dyn.vp_count = nvp;
         std::memcpy(g_bound_dyn.vp, vp, nvp * sizeof(VkViewport));
+    }
+    if (device().features().depth_clamp_control) {
+        // With the depth clamp the console cuts a depth to the viewport's range, without it to 0..1. One range can be named for all viewports, so the
+        // viewports' own are used unless one leaves 0..1.
+        int mode = S.depth_clamp ? 0 : 1;
+        VkDepthClampRangeEXT range = {0.0f, 1.0f};
+        for (uint32_t i = 0; i < nvp && S.depth_clamp && !mode; ++i) {
+            const float lo = std::min(vp[i].minDepth, vp[i].maxDepth), hi = std::max(vp[i].minDepth, vp[i].maxDepth);
+            if (lo < 0.0f || hi > 1.0f) mode = 1, range = {std::clamp(lo, 0.0f, 1.0f), std::clamp(hi, 0.0f, 1.0f)};
+        }
+        VkDepthClampRangeEXT& was = g_bound_dyn.cut_range;
+        if (g_bound_dyn.cut_mode != mode || (mode && (was.minDepthClamp != range.minDepthClamp || was.maxDepthClamp != range.maxDepthClamp))) {
+            vkCmdSetDepthClampRangeEXT(cb, mode ? VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT : VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT, mode ? &range : nullptr);
+            g_bound_dyn.cut_mode = mode;
+            was = range;
+        }
     }
     if (!g_bound_dyn.sc_valid || g_bound_dyn.sc_count != nvp || std::memcmp(g_bound_dyn.sc, sc, nvp * sizeof(VkRect2D)) != 0) {
         vkCmdSetScissorWithCount(cb, nvp, sc);
@@ -3635,6 +3674,48 @@ struct PushSet0 {
     bool ready = false;
 };
 
+// The console binds a storage buffer at any address, cards at multiples of their minStorageBufferOffsetAlignment (4 on AMD under Linux, 16 on NVIDIA).
+// Any other one is bound as an aligned copy; what a dispatch writes there goes back after it (storage_copies_back).
+std::atomic<uint32_t> g_storage_step_test{0};
+struct StorageCopy { VkBuffer copy, own; VkDeviceSize offset, size; };
+std::vector<StorageCopy> g_storage_copies;           // of the dispatch being recorded
+bool storage_step_ok(VkDeviceSize offset) {
+    static const VkDeviceSize step = std::max<VkDeviceSize>(1, device().properties().limits.minStorageBufferOffsetAlignment);
+    const uint32_t test = g_storage_step_test.load(std::memory_order_relaxed);
+    return (offset & ((test ? test : step) - 1)) == 0;
+}
+void storage_step_copy(VkDescriptorBufferInfo& bi, bool compute, bool written) {
+    constexpr VkDeviceSize kMost = 32u << 20;
+    if (bi.buffer == dummy_buffer() || bi.range == VK_WHOLE_SIZE || !bi.range) return;
+    const bool can = bi.range <= kMost && (compute || !written);
+    log_once(can ? "storage-step" : "storage-step-left", can ? "a storage buffer lies between the offsets this card can bind: an aligned copy is bound"
+                                                             : "a storage buffer lies between the offsets this card can bind, and is written by a draw or too large to copy: bound as it is");
+    VkCommandBuffer cb = !can ? VK_NULL_HANDLE : compute ? F->cb : F->prologue();
+    gfx::Buffer tmp;
+    if (!cb || device().create_buffer(bi.range, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                      gfx::MemoryUse::GpuOnly, &tmp, "nvn aligned ssbo") != VK_SUCCESS) return;
+    const VkBufferCopy region = {bi.offset, 0, bi.range};
+    vkCmdCopyBuffer(cb, bi.buffer, tmp.buffer, 1, &region);
+    if (compute) {
+        g_sh_copied = true;                         // do_dispatch: the barrier before the dispatch
+        if (written) g_storage_copies.push_back({tmp.buffer, bi.buffer, bi.offset, bi.range});
+    } else {
+        memory_barrier(cb);
+    }
+    bi = {tmp.buffer, 0, bi.range};
+    F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
+}
+void storage_copies_back() {
+    if (g_storage_copies.empty()) return;
+    memory_barrier(F->cb);
+    for (const StorageCopy& c : g_storage_copies) {
+        const VkBufferCopy region = {0, c.offset, c.size};
+        vkCmdCopyBuffer(F->cb, c.copy, c.own, 1, &region);
+    }
+    memory_barrier(F->cb);
+    g_storage_copies.clear();
+}
+
 VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push0 = nullptr) {
     const std::vector<uint32_t>& sidx = pl.set_binding_idx[set];
     const size_t nb = sidx.size();
@@ -3865,6 +3946,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     note_unsupported("shader buffer binding of an unknown NVN source");
                     break;
             }
+            if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !storage_step_ok(bi.offset)) storage_step_copy(bi, d.nvn_stage == kCompute, b.written);
             if (use_push0) {
                 const uint32_t pi = out_push0->count++;
                 out_push0->binfo[pi] = bi;
@@ -3986,10 +4068,11 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         // The console compares only where the shader asks for it. With a comparing sampler a plain sample is undefined in
                         // Vulkan, and AMD hardware returns 0 or 1 instead of the texel.
                         const bool drop_compare = !b.image.depth && s0.compare_mode != NVN_COMPARE_MODE_NONE;
-                        if (!need_clamp && !need_int_nearest && !need_nearest && !drop_compare && r.vk_sampler) {
+                        SamplerInfo s = s0;
+                        const bool new_border = border_for_view(s, vr.swizzle);
+                        if (!need_clamp && !need_int_nearest && !need_nearest && !drop_compare && !new_border && r.vk_sampler) {
                             ii.sampler = r.vk_sampler;
                         } else {
-                            SamplerInfo s = s0;
                             if (drop_compare) s.compare_mode = NVN_COMPARE_MODE_NONE;
                             if (need_clamp) {
                                 s.wrap_s = s.wrap_t = s.wrap_r = NVN_WRAP_MODE_CLAMP_TO_EDGE;
@@ -4718,6 +4801,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     // degenerate or edge-on (HANDOVER 23).
     if (g_wireframe_fs.matches()) key.polygon_mode = VK_POLYGON_MODE_LINE;
     if (key.polygon_mode != VK_POLYGON_MODE_FILL && !device().features().fill_mode_non_solid) key.polygon_mode = VK_POLYGON_MODE_FILL;
+    key.provoke_first = S.provoke_first && device().features().provoking_vertex_per_pipeline ? 1 : 0;
     key.depth_clamp = S.depth_clamp && device().features().depth_clamp;
     key.alpha_to_coverage = S.ms.alpha_to_coverage && S.ms.enable ? 1 : 0;
     if (P.samples > 1) key.masked_samples = ~S.sample_mask & ((1u << std::min<uint32_t>(P.samples, 16)) - 1);
@@ -5053,7 +5137,8 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
         }
         g_bound_dyn.depth_valid = true;
         if (dbt && (!g_bound_dyn.depth_bounds_valid || S.db_near != g_bound_dyn.db_near || S.db_far != g_bound_dyn.db_far)) {
-            vkCmdSetDepthBounds(cb, S.db_near, S.db_far);
+            const bool wide = device().features().depth_range_unrestricted;      // without it Vulkan takes 0..1 only
+            vkCmdSetDepthBounds(cb, wide ? S.db_near : std::clamp(S.db_near, 0.0f, 1.0f), wide ? S.db_far : std::clamp(S.db_far, 0.0f, 1.0f));
             g_bound_dyn.db_near = S.db_near;
             g_bound_dyn.db_far = S.db_far;
             g_bound_dyn.depth_bounds_valid = true;
@@ -6124,7 +6209,13 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     if (g_pipe != g_bound_pipeline) {
         RsScope rs(kRsBind);
-        xfb_end_in_pass();     // the pipeline cannot change while feedback is active; the byte counter carries the position over
+        if (g_xfb_began) {     // the pipeline cannot change while feedback is active; the byte counter carries the position over, read behind its write
+            end_pass();
+            if (!ensure_pass(g_want_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback)) return false;
+            g_pass_unsafe = true;
+            if (pl->has_image_reads) g_pass_image_reads = true;
+            vs_writes_note(*pl);
+        }
         if (!g_bound_pipeline) { g_pushed0.cb = VK_NULL_HANDLE; invalidate_bound_state(); }   // something else bound graphics state since: what set 0 holds is not known
         vkCmdBindPipeline(F->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe);
         ++g_sub_pipe_binds;
@@ -6569,7 +6660,11 @@ std::vector<uint32_t> convert_prim_indices(PrimConversion conv, const std::vecto
             for (size_t q = 0; q + 3 < n; q += 2) idx.insert(idx.end(), {in[q], in[q + 1], in[q + 2], in[q + 2], in[q + 1], in[q + 3]});
             break;
         case PrimConversion::Polygon:
-            for (size_t k = 1; k + 1 < n; ++k) idx.insert(idx.end(), {in[0], in[k], in[k + 1]});
+            // its first vertex gives the flat colour whatever the mode: that one goes where the device looks
+            for (size_t k = 1; k + 1 < n; ++k) {
+                if (device().features().provoking_vertex_last && !S.provoke_first) idx.insert(idx.end(), {in[k], in[k + 1], in[0]});
+                else idx.insert(idx.end(), {in[0], in[k], in[k + 1]});
+            }
             break;
         case PrimConversion::LineLoop:
             idx = in;
@@ -6990,6 +7085,7 @@ static int trace_attr_components(const uint8_t* p, int fmt, double out[4], const
 }
 
 const uint8_t* cpu_view(uint64_t addr, uint64_t size);   // further down
+void gather_pieces(uint64_t addr, uint64_t size, uint8_t* out);
 void do_draw_elements(const P_DrawElements& p) {
     if (!p.instance_count) return;
     count_primitives(p.mode, p.count, p.instance_count);
@@ -7074,9 +7170,13 @@ void do_draw_elements(const P_DrawElements& p) {
         static std::vector<uint8_t> raw;
         raw.resize(static_cast<size_t>(p.count) * isz);
         // Through cpu_view: indices a compute shader wrote may still be in the device copy.
-        const uint8_t* now = cpu_view(p.index_address, raw.size());
-        if (!now) log_once("index-convert-gpu", "indices that the CPU converts are in a range the GPU may still write: read as they are now");
-        guest_read(raw.data(), now ? now : host_ptr(p.index_address), raw.size());
+        if (is_virtual_address(p.index_address)) {
+            gather_pieces(p.index_address, raw.size(), raw.data());
+        } else {
+            const uint8_t* now = cpu_view(p.index_address, raw.size());
+            if (!now) log_once("index-convert-gpu", "indices that the CPU converts are in a range the GPU may still write: read as they are now");
+            guest_read(raw.data(), now ? now : host_ptr(p.index_address), raw.size());
+        }
         const uint8_t* src = raw.data();
         std::vector<uint32_t> in(p.count);
         for (uint32_t i = 0; i < p.count; ++i) {
@@ -7106,7 +7206,16 @@ void do_draw_elements(const P_DrawElements& p) {
     } else if (p.count == 0) {
         // Zero indices draw nothing; resolving 0 bytes would mean the rest of the pool.
     } else {
-        BufRef br = resolve_read(p.index_address, index_range_bytes(static_cast<int>(p.type), p.count), kReadIndex);
+        const uint64_t bytes = index_range_bytes(static_cast<int>(p.type), p.count);
+        BufRef br;
+        if (is_virtual_address(p.index_address)) {        // still one after the reader: not in one piece
+            const UploadAlloc u = F->upload(bytes, 4);
+            if (!u) return;
+            gather_pieces(p.index_address, bytes, static_cast<uint8_t*>(u.ptr));
+            br.buffer = u.buffer, br.offset = u.offset;
+        } else {
+            br = resolve_read(p.index_address, bytes, kReadIndex);
+        }
         bind_index_buffer_cached(br.buffer, br.offset, vk_index_type(static_cast<int>(p.type)));
         const uint32_t inst = p.instance_count;
         auto geo = [&] { vkCmdDrawIndexed(F->cb, p.count, inst, 0, p.base_vertex, p.base_instance); };
@@ -7122,6 +7231,20 @@ void do_draw_elements(const P_DrawElements& p) {
     g_pass_draws++;
     g_pass_verts += static_cast<uint64_t>(p.count) * p.instance_count;
     trace_snap_after_draw();
+}
+
+// `size` bytes at an address of a virtual pool that is mapped in several pieces, put together by the CPU; where nothing is mapped they are 0.
+void gather_pieces(uint64_t addr, uint64_t size, uint8_t* out) {
+    std::memset(out, 0, static_cast<size_t>(size));
+    const PoolHit hit = pool_lookup(addr);
+    if (!hit.pool || !hit.pool->is_virtual || hit.offset >= hit.pool->size) return;
+    std::vector<VirtualPiece> pieces;
+    virtual_pieces(*hit.pool, hit.offset, std::min(hit.pool->size, hit.offset + size), pieces);
+    for (const VirtualPiece& v : pieces) {
+        const uint8_t* now = cpu_view(reinterpret_cast<uint64_t>(v.ptr), v.len);
+        if (!now) log_once("gather-gpu", "indices in a virtual pool that the GPU may still write: read as they are now");
+        guest_read(out + (v.at - hit.offset), now ? now : v.ptr, static_cast<size_t>(v.len));
+    }
 }
 
 // The bytes at a GPU address as the CPU sees them, when they are current: inside a pool, and not a range a submission that has not completed
@@ -7595,6 +7718,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     g_pool_ranges.clear();
     g_shadow_uses.clear();
     g_sh_barrier = g_sh_copied = false;
+    g_storage_copies.clear();
     // NVN2 compute c[0]: the work-group counts at 0x4 (x, y, z; the linearised group index of ee541a5d reads x and y there), the push
     // constant words from 0x10 (control +0xa9), then the resource table, whose descriptor words stay 0: storage buffers are bound at their
     // exact address, so the translated code's base - (c[0] word & ~alignment) offset must see 0 there. Indirect counts are not known here.
@@ -7639,6 +7763,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
         if (gpass_on()) gstamp(("cs " + cs->hash.substr(0, 8)).c_str());
     }
     draw_ring_note_dispatch(*cs, x, y, z, indirect != 0);
+    storage_copies_back();
     shadows_after_dispatch();
     memory_barrier(F->cb);
     if (g_trace) trace_snap_after_dispatch(*cs, *pl);
@@ -8255,6 +8380,15 @@ void do_clear_color(const P_ClearColor& p) {
     if (p.target >= 8 || !S.color_tex[p.target]) return;
     if (p.mask == 0) return;
     if (!ensure_pass()) return;
+    if (P.left_out >> p.target & 1u) {           // the mask does not hold for clears: it goes to the image itself
+        const Target tg = make_target(S.color_tex[p.target].get(), S.color_view[p.target], S.color_has_view[p.target]);
+        const VkRect2D rect = full_rect().rect;
+        end_pass();
+        if (clear_texture_part(tg.tex, tg.level, tg.layer, tg.layers, rect, p.mask, p.kind, p.value, tg.view_format, false))
+            counters().clears.fetch_add(1, std::memory_order_relaxed);
+        memory_barrier(F->cb);
+        return;
+    }
     if (!P.color_fmt[p.target]) return;
     // A pass has as many layers as its smallest target, but the clear covers all layers of this one (a volume next to a depth target of one layer).
     // And a masked clear is a draw, which reaches one layer only. Both go layer by layer, outside the pass.
@@ -8430,6 +8564,10 @@ void do_clear_texture(const P_ClearTexture& p) {
             std::snprintf(v, sizeof v, "%08x %08x %08x %08x", p.value[0], p.value[1], p.value[2], p.value[3]);
         }
         TRACE("clear texture %s kind %u value %s", tex_desc(p.tex, a, sizeof a), p.kind, v);
+    }
+    if (t->fmt && (t->fmt->block_w > 1 || t->fmt->block_h > 1)) {       // Vulkan allows neither of the clears below, and drivers crash on them
+        note_unsupported("ClearTexture of a block-compressed texture: ignored");
+        return;
     }
     end_pass();
     const bool depth = tex_is_depth(t), volume = t->b.target == NVN_TEXTURE_TARGET_3D;
@@ -9057,7 +9195,7 @@ void mark_dirty(const RecordReader& r) {
             ++g_bind_gen;                            // [nvn] fb_memo: what a sampler resolves to may differ from now on
             break;
         case Op::BindVertexAttribs: case Op::BindVertexStreams: g_dirty |= kPipe | kVb; break;
-        case Op::BindBlend: case Op::BindColor: case Op::BindChannelMask: case Op::BindMultisample: case Op::SetDepthClamp: g_dirty |= kPipe; break;
+        case Op::BindBlend: case Op::BindColor: case Op::BindChannelMask: case Op::BindMultisample: case Op::SetDepthClamp: case Op::SetProvokingVertex: g_dirty |= kPipe; break;
         case Op::BindPolygon: g_dirty |= kPipe | kDynRaster | kDynBias; break;
         case Op::BindDepthStencil: case Op::SetDepthBounds: g_dirty |= kDynDepth | kDynStencil; break;
         case Op::SetViewports: case Op::SetScissors: case Op::SetDepthRanges: g_dirty |= kDynVp; break;
@@ -9299,6 +9437,7 @@ void run_list(const CmdList& list, int depth) {
                 if (check_same) { ++g_rs.binds; if (raw_same(g_raw_state[1], r.payload<P_RawState>().bytes)) { ++g_rs.binds_same; if (sb_on) break; } }
                 g_dirty |= kPipe;
                 NVNchannelMaskState st; std::memcpy(&st, r.payload<P_RawState>().bytes, sizeof st); S.chmask = decode(&st);
+                if (S.ncolor > 1) P.targets_clean = false;      // doubled_slots
                 break;
             }
             case Op::BindDepthStencil: {
@@ -9441,7 +9580,13 @@ void run_list(const CmdList& list, int depth) {
             case Op::SetDepthClamp: {
                 const bool v = r.payload<P_U32>().v != 0;
                 if (sb_on && S.depth_clamp == v) break;
-                g_dirty |= kPipe; S.depth_clamp = v;
+                g_dirty |= kPipe | kDynVp; S.depth_clamp = v;
+                break;
+            }
+            case Op::SetProvokingVertex: {
+                const bool v = r.payload<P_U32>().v == 0;
+                if (sb_on && S.provoke_first == v) break;
+                g_dirty |= kPipe; S.provoke_first = v;
                 break;
             }
             case Op::SetPrimitiveRestart: {
@@ -10466,5 +10611,6 @@ bool replay_host_bound_scissor(uint32_t* out_count, const VkRect2D** out_rects) 
     return true;
 }
 bool replay_host_occ_busy() { return g_occ_active >= 0 || (g_docc_on && g_trace); }
+void test_storage_step(uint32_t bytes) { g_storage_step_test = bytes; }       // storage buffers bound at multiples of this only (0: the card's step)
 
 }  // namespace nxrt::nvn::be::gpu

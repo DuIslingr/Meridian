@@ -1655,7 +1655,8 @@ VkSampler create_sampler(const SamplerInfo& s) {
     ci.addressModeW = wrap_mode(s.wrap_r);
     ci.mipLodBias = s.lod_bias;
     ci.minLod = mips ? std::max(0.0f, s.lod_min) : 0.0f;      // a game may ask for less than 0 or for min above max; Vulkan forbids the second
-    ci.maxLod = mips ? std::max(ci.minLod, s.lod_max) : 0.0f;
+    // No mips: the first level only. With 0 every sample would count as magnified and take magFilter; 0.25 is what the Vulkan specification gives for this.
+    ci.maxLod = mips ? std::max(ci.minLod, s.lod_max) : 0.25f;
     if (s.max_anisotropy > 1.0f && ft.sampler_anisotropy) {
         ci.anisotropyEnable = VK_TRUE;
         ci.maxAnisotropy = std::min(s.max_anisotropy, device().properties().limits.maxSamplerAnisotropy);
@@ -3282,6 +3283,34 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     bucket.emplace_back(s, v);
     last[last_next++ % 4] = {game_sampler, tune, v};
     return v;
+}
+
+bool border_for_view(SamplerInfo& s, const VkComponentMapping& swizzle) {
+    if (!device().features().border_swizzled) return false;
+    const auto border = [](int w) { return w == NVN_WRAP_MODE_CLAMP_TO_BORDER; };
+    if (!border(s.wrap_s) && !border(s.wrap_t) && !border(s.wrap_r)) return false;
+    static_assert(sizeof s.border_color == 16);
+    uint32_t was[4], now[4];                    // the bits, whatever their kind
+    std::memcpy(was, s.border_color, sizeof was);
+    std::memcpy(now, was, sizeof now);
+    const VkComponentSwizzle from[4] = {swizzle.r, swizzle.g, swizzle.b, swizzle.a};
+    bool placed[4] = {}, lost = false;
+    for (int c = 0; c < 4; ++c) {               // channel c of the result is read from channel k
+        int k = c;
+        if (from[c] == VK_COMPONENT_SWIZZLE_ZERO || from[c] == VK_COMPONENT_SWIZZLE_ONE) {
+            const uint32_t one = s.border_kind == 0 ? 0x3f800000u : 1u;
+            lost |= was[c] != (from[c] == VK_COMPONENT_SWIZZLE_ONE ? one : 0u);
+            continue;
+        }
+        if (from[c] >= VK_COMPONENT_SWIZZLE_R) k = static_cast<int>(from[c]) - VK_COMPONENT_SWIZZLE_R;
+        if (placed[k]) { lost |= now[k] != was[c]; continue; }
+        now[k] = was[c];
+        placed[k] = true;
+    }
+    if (lost) note_unsupported("a border colour that this card cannot give together with the texture's swizzle");
+    if (!std::memcmp(was, now, sizeof was)) return false;
+    std::memcpy(s.border_color, now, sizeof now);
+    return true;
 }
 
 // The finalized texture t gives up its image. A finalized texture whose pool entry stays registered is drawn through the image of a live

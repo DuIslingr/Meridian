@@ -17,6 +17,7 @@ enum class Fault : uint32_t {
     DeviceMemory,        // "device_memory": an image or a device-local buffer finds no video memory
     Swapchain,           // "swapchain": the swapchain cannot be created
     CompileCrash,        // "compile_crash": the driver crashes on a pipeline, as far as nvn_pipe_journal.h can see (the process goes on)
+    PipelineMemory,      // "pipeline_memory": the driver has no memory for a pipeline
     Count
 };
 

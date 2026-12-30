@@ -434,6 +434,9 @@ struct SamplerTuning {
 SamplerTuning sampler_tuning();
 // Sampler for the NVN sampler state (cached forever). Never null.
 VkSampler sampler_for(const SamplerInfo& s);
+// Where a view's swizzle moves the border colour's channels too (DeviceFeatures::border_swizzled): the sampler's colour with its channels placed so that
+// they come out as the game gave them. False: nothing to change. After DXVK's swizzleBorderColor (src/dxvk/dxvk_sampler.cpp, zlib).
+bool border_for_view(SamplerInfo& s, const VkComponentMapping& swizzle);
 // For tests: the sampler the replay binds for sampler `id` of a pool, from its copy of the pool. A null pool empties the replay's copies.
 VkSampler replay_pool_sampler(SamplerPool* sp, uint32_t id);
 // Buffer <-> image copies with the NVN conventions (used by the replay for CopyBufferToTexture etc.).

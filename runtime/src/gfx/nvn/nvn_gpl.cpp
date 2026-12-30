@@ -72,8 +72,8 @@ constexpr const char* kTag = "nvn.gpl";
 // The raster flags the pre-raster part is compiled with. The default is what the console API starts a draw with (fill, depth clamp on,
 // clip space as the console has it); flags that draws show later are added.
 struct RasterKey {
-    uint8_t poly = 0, clamp = 1, neg = 1, pad = 0;
-    bool operator==(const RasterKey& o) const { return poly == o.poly && clamp == o.clamp && neg == o.neg; }
+    uint8_t poly = 0, clamp = 1, neg = 1, first = 0;
+    bool operator==(const RasterKey& o) const { return poly == o.poly && clamp == o.clamp && neg == o.neg && first == o.first; }
 };
 
 struct Job {
@@ -164,7 +164,7 @@ std::string bytes_of(char tag, const T& v) {
 }
 
 // ---- keys: plain zero-initialised structs, compared as bytes ----------------------------------------------------------------------
-struct PreKey { uint64_t vs, gs, layout; uint8_t poly, clamp, neg, pad; uint32_t pad2; };
+struct PreKey { uint64_t vs, gs, layout; uint8_t poly, clamp, neg, first; uint32_t pad2; };
 struct FsKey { uint64_t fs, layout; };
 struct ViKey { uint32_t count; uint32_t pad; KeyAttr attr[kMaxVertexAttrs]; uint8_t instance[16]; uint8_t topology; uint8_t pad2[7]; };
 struct FoKey {
@@ -180,7 +180,7 @@ std::string pre_key(const StageModules& sm, const ProgLayout& pl, const RasterKe
     k.vs = module_content_id(sm.m[0]);           // by content: the parts built for the key file's stand-in shaders serve the game's own
     k.gs = sm.m[2] ? module_content_id(sm.m[2]) : 0;
     k.layout = reinterpret_cast<uint64_t>(pl.layout);
-    k.poly = r.poly; k.clamp = r.clamp; k.neg = r.neg;
+    k.poly = r.poly; k.clamp = r.clamp; k.neg = r.neg; k.first = r.first;
     return bytes_of('P', k);
 }
 
@@ -253,7 +253,10 @@ VkPipeline build_pre(VkShaderModule vs, VkShaderModule gs, const ProgLayout& pl,
     VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     if (device().features().depth_clip_control) vp.pNext = &dcc;
     VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    rs.depthClampEnable = r.clamp ? VK_TRUE : VK_FALSE;
+    VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv;
+    rs.pNext = provoking_vertex_state(pv, r.first != 0);
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT cut;
+    depth_cut_state(cut, r.clamp != 0, rs);
     rs.polygonMode = static_cast<VkPolygonMode>(r.poly);
     rs.lineWidth = 1.0f;
     rs.cullMode = VK_CULL_MODE_NONE;
@@ -802,6 +805,7 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
     r.poly = key.polygon_mode;
     r.clamp = key.depth_clamp;
     r.neg = key.depth_neg_one;
+    r.first = static_cast<uint8_t>(key.provoke_first);
     learn_raster(r);
     for (const SpvIntSlot& sl : key_int_slots(key))
         if (!sl.split && !sl.is_float) { g_pred_signed.store(sl.is_signed, std::memory_order_relaxed); break; }
@@ -947,6 +951,7 @@ RasterKey raster_of(const GraphicsKey& key) {
     r.poly = key.polygon_mode;
     r.clamp = key.depth_clamp;
     r.neg = key.depth_neg_one;
+    r.first = static_cast<uint8_t>(key.provoke_first);
     return r;
 }
 // Background thread: the four parts of a key, each unless it is built, being built or queued for a draw already.

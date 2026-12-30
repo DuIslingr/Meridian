@@ -10,6 +10,7 @@
 #include "nxrt/gauge.h"
 #include "synth_shader.h"
 
+namespace nxrt::nvn::be::gpu { void test_storage_step(uint32_t bytes); }
 namespace nvnapp {
 
 struct Compute {
@@ -107,6 +108,26 @@ inline void counts_after_a_clear(Compute& k) {
         CHECK_EQ(wrong, size_t{0});
         if (wrong) std::printf("    %zu words: [0] %u, [last] %u\n", words, k.get(a, 0), k.get(a, words - 1));
     }
+    CHECK_EQ(k.app.validation().errors, 0ull);
+}
+
+// Storage buffers at offsets that a card with a step of 256 bytes cannot bind: results land where they belong, and nothing around them changes.
+inline void buffers_between_the_steps(Compute& k) {
+    const App::Buf in = k.words(1024, 1000), out = k.words(1024, 5000);
+    nxrt::nvn::be::gpu::test_storage_step(256);
+    for (const uint32_t at : {1u, 2u, 7u}) {           // words
+        k.begin();
+        k.add(in.address + at * 4, 64 * 4, out.address + (at + 3) * 4, 64 * 4, 10, 1);
+        k.add(out.address + (at + 3) * 4, 64 * 4, out.address + 2048 + at * 4, 64 * 4, 100, 1);       // reads what the first one wrote
+        k.run();
+        CHECK_EQ(k.get(out, at + 3), 1010 + at);
+        CHECK_EQ(k.get(out, at + 3 + 63), 1010 + at + 63);
+        CHECK_EQ(k.get(out, 512 + at), 1110 + at);
+        CHECK_EQ(k.get(out, 512 + at + 63), 1110 + at + 63);
+        CHECK_EQ(k.get(out, 512 + at + 64 + 6), 5000u + 512 + at + 64 + 6);
+        CHECK_EQ(k.get(out, 0), 5000u);
+    }
+    nxrt::nvn::be::gpu::test_storage_step(0);
     CHECK_EQ(k.app.validation().errors, 0ull);
 }
 

@@ -64,3 +64,10 @@ NXTEST(buffers_by_an_address_in_a_uniform_block) {
     CHECK_EQ(changed, size_t{0});
     CHECK_EQ(k.app.validation().errors, 0ull);
 }
+
+NXTEST(storage_buffers_between_the_steps) {
+    if (!synth("add.comp")) { nxtest::skip("a shader cache of this machine is configured"); return; }
+    Compute k;
+    REQUIRE(k.init());
+    buffers_between_the_steps(k);
+}

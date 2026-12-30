@@ -226,6 +226,14 @@ void own_driver_cache() {
 #endif
 }
 
+// Two shaders that work out the same position must get the same one (a depth pass, then the colours with EQUAL). RADV promises that by itself
+// from Mesa 26.2 on; before, only to programs that set this. Newer versions and other drivers do not read it.
+void same_positions_on_radv() {
+#ifndef _WIN32
+    setenv("radv_invariant_geom", "true", 0);
+#endif
+}
+
 // A driver older than Vulkan 1.3 fails at vkCreateInstance with INCOMPATIBLE_DRIVER and nothing else, and that used to be
 // the whole message: "vkCreateInstance failed (-9)". Nothing in it says which number is wrong or what to update, so the
 // report from a player whose driver is the problem was indistinguishable from a crash. These run only after start-up has
@@ -686,7 +694,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     app.pApplicationName = desc.app_name.c_str();
     app.applicationVersion = 1;
     app.pEngineName = "nxrt";
-    app.engineVersion = 1;
+    app.engineVersion = VK_MAKE_VERSION(1, 0, 0);       // raise it with a release: drivers choose workarounds by this name and a range of versions
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
@@ -696,6 +704,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     ici.ppEnabledExtensionNames = inst_exts.data();
     ici.pNext = vfeat_ok ? static_cast<void*>(&vfeat) : (debug_utils_ ? static_cast<void*>(&dbg) : nullptr);
     own_driver_cache();
+    same_positions_on_radv();
     VkResult r = vkCreateInstance(&ici, nullptr, &instance_);
     if (r != VK_SUCCESS && !validation_ && r != VK_ERROR_OUT_OF_HOST_MEMORY && r != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
         !std::getenv("VK_LOADER_LAYERS_DISABLE")) {
@@ -889,6 +898,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDevicePresentIdFeaturesKHR apid = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
     VkPhysicalDeviceAntiLagFeaturesAMD aal = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
     VkPhysicalDevicePipelineRobustnessFeaturesEXT aprb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
+    VkPhysicalDeviceProvokingVertexFeaturesEXT apv = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
     std::vector<const char*> dev_exts;
     void* chain = nullptr;
     auto add_ext = [&](const char* name, void* feat_struct) {
@@ -905,6 +915,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_dce = add_ext(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME, &adce);
     // The console clamps a depth outside the range (written by a shader, or moved by the depth bias) to 0..1 when the depth clamp is off.
     const bool x_dcz = add_ext(VK_KHR_DEPTH_CLAMP_ZERO_ONE_EXTENSION_NAME, &adcz) || add_ext(VK_EXT_DEPTH_CLAMP_ZERO_ONE_EXTENSION_NAME, &adcz);
+    const bool x_pv = add_ext(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, &apv);
     // Opt-in only ([nvn] depth_bias_force_unorm = 1): enabling FORCE_UNORM globally broke RTX 40/50 shadow passes (#51, #54, #39).
     // Without the setting it serves the games' 24-bit depth on drivers that keep it as floats (AMD), see depth_24_as_float.
     features_.depth_bias_force_unorm_always = nxrt::config_get_bool("nvn", "depth_bias_force_unorm", false);
@@ -915,6 +926,15 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool want_dbc = features_.depth_bias_force_unorm_always || features_.depth_24_missing;
     const bool x_dbc = want_dbc && add_ext(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME, &adbc);
     const bool x_cbc = add_ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, &acbc);
+    // Only where the swizzle takes the border colour along: elsewhere the colour comes out as given, which is what the console does.
+    VkPhysicalDeviceBorderColorSwizzleFeaturesEXT abcs = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT};
+    if (has_dext(VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME) && x_cbc) {
+        VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &abcs};
+        vkGetPhysicalDeviceFeatures2(physical_, &f2);
+        features_.border_swizzled = abcs.borderColorSwizzle && abcs.borderColorSwizzleFromImage;
+        abcs.pNext = nullptr;
+        if (features_.border_swizzled) add_ext(VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME, &abcs);
+    }
     const bool x_eds3 = add_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, &aeds3);
     // Every pipeline has the states of the first extension dynamic. They are core in 1.3, but newer Mesa versions crash in RADV's shader part
     // cache when the extension's own feature is not enabled next to the third one's.
@@ -938,10 +958,28 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_gpl = has_dext(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_dext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                        add_ext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, &agpl);
     if (x_gpl) dev_exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
-    // [nvn] wide_depth_range, for a game that sets depth ranges outside 0..1 (some with 16 and 24-bit depth do). Off by default: with the extension a
-    // depth beyond 0..1 stays as it is in a float target, where the console cuts it (depthClampZeroOne has no effect then).
+    // Games set depth ranges outside 0..1 (some with 16 and 24-bit depth do). With the extension for that alone a depth beyond 0..1 stays as it is in
+    // a float target, where the console cuts it, and depthClampZeroOne has no effect. So it comes with a second one that names the range depths are cut
+    // to, as Dolphin does (0ace5f5d3d). Not on AMD's own drivers, which take that range for the viewport's (Dolphin 59e9267e3d), nor on the two NVIDIA
+    // versions that list the extension without its function. [nvn] wide_depth_range = auto | true (also without the second one) | false
+    const std::string wide_range = nxrt::config_get_str("nvn", "wide_depth_range", "auto");
+    VkPhysicalDeviceDepthClampControlFeaturesEXT adcl = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT};
     features_.depth_range_unrestricted_known = has_dext(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
-    features_.depth_range_unrestricted = features_.depth_range_unrestricted_known && nxrt::config_get_bool("nvn", "wide_depth_range", false);
+    bool cut_works = features_.depth_range_unrestricted_known && x_dce && (wide_range == "auto" || nxrt::config_get_bool("nvn", "wide_depth_range", false));
+    if (cut_works) {
+        VkPhysicalDeviceDriverProperties dr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dr};
+        vkGetPhysicalDeviceProperties2(physical_, &p2);
+        VkPhysicalDeviceDepthClampControlFeaturesEXT control = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT};
+        VkPhysicalDeviceDepthClipEnableFeaturesEXT clip = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT, has_dext(VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME) ? &control : nullptr};
+        VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &clip};
+        vkGetPhysicalDeviceFeatures2(physical_, &f2);
+        const uint32_t nv = p2.properties.driverVersion >> 22;
+        cut_works = control.depthClampControl && clip.depthClipEnable && f2.features.depthClamp && dr.driverID != VK_DRIVER_ID_AMD_PROPRIETARY && dr.driverID != VK_DRIVER_ID_AMD_OPEN_SOURCE &&
+                    !(dr.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY && (nv == 620 || nv == 621));
+    }
+    const bool x_dcl = cut_works && add_ext(VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME, &adcl);
+    features_.depth_range_unrestricted = features_.depth_range_unrestricted_known && (x_dcl || (wide_range != "auto" && nxrt::config_get_bool("nvn", "wide_depth_range", false)));
     if (features_.depth_range_unrestricted) dev_exts.push_back(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
     {   // cards before Vega: only wave64, and no conservative rasterization (as Ryujinx and Eden found; both leave the cube flag off there)
         VkPhysicalDeviceVulkan13Properties p13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
@@ -1076,6 +1114,14 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.attachment_feedback_loop_layout = x_fbl && afbl.attachmentFeedbackLoopLayout;
     features_.depth_clip_control = x_dcc && adcc.depthClipControl;
     features_.depth_clip_enable = x_dce && adce.depthClipEnable;
+    features_.provoking_vertex_last = x_pv && apv.provokingVertexLast;
+    if (features_.provoking_vertex_last) {
+        VkPhysicalDeviceProvokingVertexPropertiesEXT pvp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 pvpp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pvp};
+        vkGetPhysicalDeviceProperties2(physical_, &pvpp);
+        features_.provoking_vertex_per_pipeline = pvp.provokingVertexModePerPipeline == VK_TRUE;
+    }
+    features_.depth_clamp_control = x_dcl && adcl.depthClampControl;
     features_.depth_clamp_zero_one = x_dcz && adcz.depthClampZeroOne;
     features_.depth_bias_control_force_unorm = x_dbc && adbc.depthBiasControl && adbc.leastRepresentableValueForceUnormRepresentation;
     features_.custom_border_color = x_cbc && acbc.customBorderColors && acbc.customBorderColorWithoutFormat;
