@@ -7,7 +7,8 @@ between the Switch GPU's block-linear texture layout and plain rows, for every l
 
 - Bytes per block 1, 2, 4, 8, 12, 16; block footprints 1x1 (plain), 4x4 (BCn), 4x4 to 12x12 (ASTC).
 - Block height of level 0 from 1 to 32 GOBs and block depth from 1 to 32 (3D), both powers of two. Small mips shrink the block height
-  the way the hardware does (`gob_blocks_y` halves while the level fits in half a block); 3D mips halve the depth block once per level.
+  the way the hardware does (`gob_blocks_y` halves while the level fits in half a block); 3D mips halve the depth block once per
+  level as Ryujinx does, or with `depth_halves_fully` until it fits, as the console does (the runtime uses that).
 - Mip chains, array layers (2D), 3D textures with depth, partial GOBs at the right and bottom edges.
 - Linear buffer layout identical to Ryujinx's (levels back to back, then layers, then z, then rows padded to 4 bytes);
   `linear_stride_align = 1` gives tight rows.

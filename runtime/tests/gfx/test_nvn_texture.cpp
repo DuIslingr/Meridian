@@ -314,6 +314,20 @@ NXTEST(layout_3d_block_depth_fits_the_slices) {
     // 16 slices or more: 16 deep
     CHECK_EQ(be::compute_texture_layout(mk(NVN_TEXTURE_TARGET_3D, 16, 16, 16, 1, NVN_FORMAT_RGBA8)).layout.levels[0].gob_blocks_z, 16u);
     CHECK_EQ(be::compute_texture_layout(mk(NVN_TEXTURE_TARGET_3D, 33, 33, 33, 1, NVN_FORMAT_RGBA8)).layout.levels[0].gob_blocks_z, 16u);
+    // the limits are at 1.5 times the slices, and a small level's blocks shrink until half of one no longer covers it
+    const auto depths = [&](int d, int levels) {
+        std::vector<uint32_t> v;
+        for (const auto& lv : be::compute_texture_layout(mk(NVN_TEXTURE_TARGET_3D, 64, 64, d, levels, NVN_FORMAT_RGBA8)).layout.levels) v.push_back(lv.gob_blocks_z);
+        return v;
+    };
+    CHECK(depths(2, 1) == std::vector<uint32_t>({2}));
+    CHECK(depths(3, 1) == std::vector<uint32_t>({4}));
+    CHECK(depths(5, 1) == std::vector<uint32_t>({4}));
+    CHECK(depths(6, 1) == std::vector<uint32_t>({8}));
+    CHECK(depths(10, 1) == std::vector<uint32_t>({8}));
+    CHECK(depths(11, 1) == std::vector<uint32_t>({16}));
+    CHECK(depths(20, 5) == std::vector<uint32_t>({16, 16, 8, 2, 1}));
+    CHECK(depths(32, 6) == std::vector<uint32_t>({16, 16, 8, 4, 2, 1}));
     // a packaged layout wins: byte 0 = block height log2 (low half), block depth log2 (high half)
     b.has_packaged_layout = true;
     b.packaged_layout[0] = 0x21;

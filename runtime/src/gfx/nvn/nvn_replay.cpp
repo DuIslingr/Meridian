@@ -9683,6 +9683,11 @@ void run_list(const CmdList& list, int depth) {
                 replay_tsr_cache_clear();
                 BufRef b = resolve_command(p.address, p.size, true);
                 const uint64_t total = p.size & ~3ull;
+                if ((p.address | p.size) & 3) {
+                    static bool logged = false;
+                    if (!logged) NXLOG_W("nvn.gpu", "ClearBuffer of 0x%llx bytes at 0x%llx: not whole words, the odd bytes are left alone", static_cast<unsigned long long>(p.size), static_cast<unsigned long long>(p.address));
+                    logged = true;
+                }
                 uint64_t done = 0;
                 if (b.ok) {
                     if (total) {

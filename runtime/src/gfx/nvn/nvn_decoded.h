@@ -137,6 +137,8 @@ struct SamplerInfo {
     int reduction = 0;                                   // NVNsamplerReduction
     bool operator==(const SamplerInfo& o) const;
 };
+// How badly `b` would do where `a` is wanted; 0: the same. Comparing, filter and wrap count for most, then the level range, bias and anisotropy.
+float sampler_distance(const SamplerInfo& a, const SamplerInfo& b);
 SamplerInfo decode(const NVNsamplerBuilder* b);
 SamplerInfo decode(const NVNsampler* s);
 

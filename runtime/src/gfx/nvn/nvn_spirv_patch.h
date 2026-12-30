@@ -172,6 +172,10 @@ bool spirv_exact_pack_half(const std::vector<uint32_t>& in, std::vector<uint32_t
 // not in another that computes the same vertices, for the depth and for the colour, and an "equal" depth test between them then fails. Changes only NaNs.
 // (Found by dan4astr in a fork of jmars125's xc3-recomp, 6a96ad96f.)
 bool spirv_guard_pack_half(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+// spirv_exact_trig: every Sin and Cos of a 32-bit float becomes a call of a function that works it out with multiplications: Intel's cards before Xe3 are
+// off by far more than the console near zero (within what Vulkan allows; DXVK 74efc5e4 and 56bac6b1 found it in a game's wobbling track).
+// False (out untouched): the module has none.
+bool spirv_exact_trig(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 // spirv_fix_switch_fallthrough: fixes a Maxwell-to-SPIR-V CFG structurizer bug in switch loops where the last
 // predicated case (typically case 0: `if (!flag) { pred = (sel != 0); if (!pred) { ... } }`) unconditionally
 // falls through into the `default:` merge block (`flag = false; out0 = 0; out1 = 0; ...`), wiping the outputs

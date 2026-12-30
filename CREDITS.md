@@ -205,6 +205,30 @@ Authors: leitoga
 | [Puddz/Aionios-Native](https://github.com/Puddz/Aionios-Native) | GPL-3.0-or-later | storage buffers with bounds on Windows (idea, their measurements) |
 | [Duck912/kar-ns2-recomp](https://github.com/Duck912/kar-ns2-recomp) | GPL-3.0-or-later | dbfed22, 0d7aaeb, 0442d7c: the SDK's record of the current fiber; e671eb1: a film pool with one image per buffer |
 | [xinthefreefallxai/ObeliskChamber](https://github.com/xinthefreefallxai/ObeliskChamber) | GPL-3.0-or-later | dcca1bb0, 216d0f8f: replaced sound effects live until the frame that uses them is done, pace without a sound device (ideas) |
+| [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 5831a5fc8d: the versioned Opus decoder session of Switch 2 (`services/hwopus_session.cpp`, adapted); 1842e9f5f6: the encoding of a keyboard check; fd4e5a855c, 32ba5b4a2e: the remote memory region and its size |
+| [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 38337aa388: a new thread that matters more reads its arguments before its creator goes on; b4ce42da96: virtual pool pages mapped over others; 047de9468d: depths rounded as 24 bits hold them; 40aa593b07: skies stay on the far plane; targets that newer ones cover are given back |
+| [zortos293/Lichii](https://github.com/zortos293/Lichii) | GPL-3.0-or-later | 5f4d19d2a4, 6e289d8935, 04593ac9a6: buffers and images through a game's own uniform blocks, texture queries with a uniform handle; the table of separate texture and sampler handles |
+| [Eden](https://git.eden-emu.dev/eden-emu/eden) | GPL-3.0-or-later | `sfdnsres.cpp` (adapted): names that need no network and the console's error numbers; view formats of an image, sharing in the buffer cache (ideas) |
+| [Ryubing](https://github.com/Ryubing) | MIT | images that are only written, clears of single layers, memory brought up to date before a present, alignment of storage buffers |
+| [scarletnx/ScarletNX](https://github.com/scarletnx/ScarletNX) | GPL-3.0-or-later | the surface record of a texture, separate handle values, where Switch 1 shaders keep their tessellation settings; `sm86.sail`: matrix, atomic and sleep instructions (shader converter, written anew) |
+| Forks of ScarletNX and Lichii by Slopinator99 and djipi71 | GPL-3.0-or-later | 44e6095cad64: pages are touched before the driver imports them; fb5ee9251b, b2f42ff42b: storage addresses in uniform blocks (facts) |
+| [seedds/nxnative](https://github.com/seedds/nxnative) | MIT | 62f70c77: buffers that shaders order themselves are coherent |
+| [scarletnx/xspe](https://github.com/scarletnx/xspe) | GPL-3.0 | measured costs of submissions and clears on AMD handhelds (facts) |
+| [scarletnx/amberlith](https://github.com/scarletnx/amberlith) | GPL-3.0 | its socket cases: what loopback sockets answer (facts) |
+| [sinedgiveaways/mkw-remote-together](https://github.com/sinedgiveaways/mkw-remote-together) | MIT | 3e48ac0f: sparse pages that move; 12ff1f82, 0ed965e5: thread stacks on Windows grow by hand (ideas) |
+| swsh-recomp (fork) | MIT | 33fb92a7a4: setjmp treated like an exception (idea) |
+| [OpenSmash-Ultimate/OpenSmash-Ultimate](https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate) and its forks by hype-bros and kirby1997 | GPL-3.0 | 30674939, 84e6c0d4: freed video memory and fiber stacks; 60f3b137, 9664294d, 1970b594, 6a98439c, 5381599b: a save commit that fails keeps its files to itself (ideas) |
+| [pixl27/ProjectReLink](https://github.com/pixl27/ProjectReLink), fork of lokodoshape | GPL-3.0 | 409ac703: shader preparation minds free memory (idea) |
+| [Revivedx/SavageWindRecomp](https://github.com/Revivedx/SavageWindRecomp) (fork) | MIT | da55731240: sharing of imported memory on amdgpu |
+| [jmars125/xc3-recomp](https://github.com/jmars125/xc3-recomp), fork of dan4astr | MIT | 6a96ad96f: numbers are finished before they become halves |
+| [LittleHeadchii/Xenoblade3-Switch2-Port](https://github.com/LittleHeadchii/Xenoblade3-Switch2-Port) | GPL-3.0 | quad shuffles on Intel |
+| [DXVK](https://github.com/doitsujin/dxvk) | zlib | 74efc5e4, 56bac6b1: sines and cosines on Intel; border colours of swizzled views; memory budgets, second blend sources |
+| [Mesa](https://gitlab.freedesktop.org/mesa/mesa) | MIT | NAK, NVK, nil and RADV: encodings and meaning of shader instructions, block depth of 3D textures, provoking vertex, invariant positions, known driver faults (facts) |
+| [Dolphin](https://github.com/dolphin-emu/dolphin) | GPL-2.0-or-later | driver faults and depth clamping (facts) |
+| [Cemu](https://github.com/cemu-project/Cemu) | MPL-2.0 | pipelines tried again after memory ran out, a limit on samplers, clears that drivers get wrong (ideas) |
+| [Xenia](https://github.com/xenia-project/xenia) | BSD | issue 756: 24-bit depth on AMD cards (idea) |
+| [RPCS3](https://github.com/RPCS3/rpcs3) | GPL-2.0: ideas only, no code | driver faults, minimised windows, border colours |
+| Skyline and Strato | facts only, no code | answers of btm:u and bt, one image in two slots, depth bounds, the smallest level range |
 | yuzu's SDL driver | GPL-2.0-or-later | which axes of a pad's motion sensors are which on the console (facts) |
 
 ## Ideas, without code

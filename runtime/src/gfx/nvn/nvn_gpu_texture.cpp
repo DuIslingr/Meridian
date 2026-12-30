@@ -1506,6 +1506,7 @@ int dummy_index(VkImageViewType type) {
 
 struct Shared {
     std::map<uint64_t, std::vector<std::pair<SamplerInfo, VkSampler>>> samplers;
+    std::map<uint64_t, std::vector<std::pair<SamplerInfo, VkSampler>>> sampler_stand_ins;      // the VkSampler is one of `samplers`
     VkSampler dummy_sampler = VK_NULL_HANDLE;
     Dummy color[6];
     Dummy sint[6], uint[6];
@@ -3255,6 +3256,21 @@ struct SamplerLast { SamplerInfo in; SamplerTuning tune; VkSampler out = VK_NULL
 static SamplerLast g_sampler_last[4];
 static unsigned g_sampler_last_next = 0;
 
+uint32_t test_sampler_limit = 0;      // tests: instead of the device's
+
+// The sampler most like s of those there are, for a device that allows no more (4000 on many): what is left to differ is the bias, the level range or
+// the anisotropy, sooner than the wrap or the filter.
+VkSampler closest_sampler(const SamplerInfo& s) {
+    VkSampler best = VK_NULL_HANDLE;
+    float least = 0;
+    for (const auto& kv : g_sh.samplers)
+        for (const auto& [o, vk] : kv.second) {
+            const float off = sampler_distance(s, o);
+            if (!best || off < least) best = vk, least = off;
+        }
+    return best;
+}
+
 VkSampler sampler_for(const SamplerInfo& game_sampler) {
     SamplerLast* last = g_sampler_last;
     unsigned& last_next = g_sampler_last_next;
@@ -3278,8 +3294,21 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
             last[last_next++ % 4] = {game_sampler, tune, e.second};
             return e.second;
         }
-    const VkSampler v = create_sampler(s);
-    if (v == VK_NULL_HANDLE) return dummy_sampler();
+    // A few are left for the runtime's own passes.
+    const uint32_t limit = test_sampler_limit ? test_sampler_limit : device().properties().limits.maxSamplerAllocationCount;
+    auto& stand_ins = g_sh.sampler_stand_ins[sampler_hash(s)];
+    for (const auto& e : stand_ins)
+        if (e.first == s) return e.second;
+    VkSampler v = vk_gauge_samplers().get() + 64 < static_cast<int64_t>(limit) ? create_sampler(s) : VK_NULL_HANDLE;
+    if (v == VK_NULL_HANDLE) {
+        static bool logged = false;
+        if (!logged) NXLOG_W("nvn.tex", "no more samplers can be made (the device allows %u): the closest there is stands in", limit);
+        logged = true;
+        v = closest_sampler(s);
+        if (v == VK_NULL_HANDLE) return dummy_sampler();
+        stand_ins.emplace_back(s, v);
+        return v;
+    }
     bucket.emplace_back(s, v);
     last[last_next++ % 4] = {game_sampler, tune, v};
     return v;
@@ -3486,6 +3515,7 @@ void tex_shutdown() {
     for (auto& kv : g_sh.samplers)
         for (auto& e : kv.second) { vkDestroySampler(vkdev(), e.second, nullptr); vk_gauge_samplers().sub(1); }
     g_sh.samplers.clear();
+    g_sh.sampler_stand_ins.clear();
     for (SamplerLast& l : g_sampler_last) l = SamplerLast();
     if (g_sh.dummy_sampler != VK_NULL_HANDLE) { vkDestroySampler(vkdev(), g_sh.dummy_sampler, nullptr); vk_gauge_samplers().sub(1); }
     for (auto& kv : g_sh.storage) {

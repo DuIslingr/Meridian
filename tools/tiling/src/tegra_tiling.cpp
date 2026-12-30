@@ -98,7 +98,9 @@ Layout compute_layout(const TextureDesc& d) {
         lv.blocks_y = (uint32_t)div_up(lv.height, d.block_h);
         // the block height halves while the level fits in half a block (cumulative); depth likewise, from level 1 on
         while (lv.blocks_y <= (mgy >> 1) * kGobRows && mgy != 1) mgy >>= 1;
-        if (l > 0)
+        if (d.depth_halves_fully)
+            while (lv.depth <= (mgz >> 1) && mgz != 1) mgz >>= 1;
+        else if (l > 0)
             if (lv.depth <= (mgz >> 1) && mgz != 1) mgz >>= 1;  // Ryujinx halves the depth block once per level, not in a loop
         lv.gob_blocks_y = mgy;
         lv.gob_blocks_z = mgz;

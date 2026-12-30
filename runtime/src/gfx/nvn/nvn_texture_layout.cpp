@@ -59,11 +59,11 @@ PackedShape nvn2_packed_shape(const TextureBuilderInfo& b) {
 }
 
 
-// Block depth in GOBs of a 3D texture's level 0 without a packaged layout: the smallest power of two covering the slices, at most 16.
+// Block depth in GOBs of a 3D texture's level 0 without a packaged layout: by 1.5 times the slices, as the block height, so 5, 9 and 10 slices get less
+// than would cover them. Read in NVIDIA's library in the games; nil.rs in Mesa has the same limits.
 uint32_t volume_block_depth(uint32_t depth) {
-    uint32_t gz = 1;
-    while (gz < depth && gz < 16) gz <<= 1;
-    return gz;
+    const uint32_t d = depth + depth / 2;
+    return d >= 16 ? 16 : d >= 8 ? 8 : d >= 4 ? 4 : d >= 2 ? 2 : 1;
 }
 
 }  // namespace
@@ -211,6 +211,7 @@ TexLayout compute_texture_layout(const TextureBuilderInfo& b) {
     // (NVN 3.5.0, Maxwell shaders - Xenoblade 2's Switch 2 Edition) still writes Tegra X1 GOB order:
     // [nvn] gob_switch1 = 1 keeps that order (a 16x16x16 RGBX8 LUT comes out smooth instead of scrambled).
     static const bool gob_switch1 = nxrt::config_get_bool("nvn", "gob_switch1", false);
+    ds.depth_halves_fully = true;
     ds.gob_switch2 = nxrt::game::info().platform == nxrt::game::Platform::Switch2 && !gob_switch1;
     int tile[3] = {0, 0, 0};
     if (is3d && (b.flags & NVN_TEXTURE_FLAGS_SPARSE) && sparse_tile_shape(b.target, out.fmt, tile) && tile[2] <= 16 && tile[1] / static_cast<int>(bh) >= 8) {

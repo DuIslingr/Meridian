@@ -531,6 +531,10 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const Sh
     std::vector<uint32_t> with_exact_half;
     if (exact_half && spirv_exact_pack_half(*code, with_exact_half)) code = &with_exact_half;
     else if (!exact_half && of.stage == ShaderStage::Vertex && device().properties().vendorID == 0x1002 && spirv_guard_pack_half(*code, with_exact_half)) code = &with_exact_half;
+    // [nvn] exact_trig (default: Intel): sine and cosine worked out by the shader (spirv_exact_trig).
+    static const bool exact_trig = config_get_bool("nvn", "exact_trig", device().properties().vendorID == 0x8086);
+    std::vector<uint32_t> with_exact_trig;
+    if (exact_trig && spirv_exact_trig(*code, with_exact_trig)) code = &with_exact_trig;
     // [nvn] flush_denormals (default true): 32-bit floats too small for a normal number are 0, as the console's shaders are built to
     // (spirv_flush_denormals). Not on Qualcomm's driver, which says it can and then fails to build pipelines (xspe, ScarletNX).
     static const bool flush_denormals = config_get_bool("nvn", "flush_denormals", true) && [] {

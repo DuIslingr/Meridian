@@ -1015,6 +1015,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         driver = {dp.driverID, p2.properties.deviceName, driver_version_of(dp.driverID, p2.properties.driverVersion, dp.driverInfo, windows)};
         for (const char* note : driver_notes(driver)) NXLOG_W(kTag, "this graphics driver (%s %s) has a known fault: %s", dp.driverName, dp.driverInfo, note);
     }
+    features_.dedicated_targets = wants_dedicated_targets(driver);
     // [gfx] feedback_loop_layout: auto = where the driver is known to be fine with it
     const std::string fbl_mode = config_get_str("gfx", "feedback_loop_layout", "auto");
     const bool x_fbl = (fbl_mode == "auto" ? feedback_layout_trusted(driver) : config_get_bool("gfx", "feedback_loop_layout", true)) &&
@@ -1535,6 +1536,10 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     VmaAllocationCreateInfo ai = {};
     ai.usage = VMA_MEMORY_USAGE_AUTO;
     if (stream_tex_pool_ && is_stream_texture(ci)) ai.pool = stream_tex_pool_;
+    // About 4 MB and up; there are few of those, and a device allows some thousand allocations.
+    else if (features_.dedicated_targets && d.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
+             uint64_t{d.width} * d.height * d.depth * d.array_layers * d.samples >= 1u << 20)
+        ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     Image img;
     VkImage handle = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;

@@ -40,6 +40,7 @@ NXTEST_GROUP(gfx_nvn_texgpu)
 namespace nxrt::nvn::be::gpu {
 // Frees the samplers, dummy views and dummy images (defined in nvn_gpu_texture.cpp). Render thread, no texture alive.
 void tex_shutdown();
+extern uint32_t test_sampler_limit;
 }  // namespace nxrt::nvn::be::gpu
 
 using namespace nxrt;
@@ -235,6 +236,30 @@ NXTEST(upload_readback_rgba8_levels) {
 }
 
 // ---- 2: other uncompressed and block formats, bit exact ------------------------------------------------------------------
+// A device that allows no more samplers: the closest one stands in, and shutting down frees each once.
+NXTEST(sampler_limit_gives_the_closest) {
+    Rig r;
+    REQUIRE(bring_up(r));
+    SamplerInfo linear, nearest;
+    linear.min_filter = NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR;
+    linear.mag_filter = NVN_MAG_FILTER_LINEAR;
+    nearest.min_filter = NVN_MIN_FILTER_NEAREST;
+    nearest.mag_filter = NVN_MAG_FILTER_NEAREST;
+    const VkSampler l = gpu::sampler_for(linear), n = gpu::sampler_for(nearest);
+    CHECK(l != VK_NULL_HANDLE && n != VK_NULL_HANDLE && l != n);
+    gpu::test_sampler_limit = 1;
+    for (int i = 1; i <= 8; ++i) {
+        SamplerInfo a = linear, b = nearest;
+        a.lod_bias = b.lod_bias = static_cast<float>(i) / 8;
+        for (int twice = 0; twice < 2; ++twice) {
+            CHECK(gpu::sampler_for(a) == l);
+            CHECK(gpu::sampler_for(b) == n);
+        }
+    }
+    gpu::test_sampler_limit = 0;
+    teardown(r);
+}
+
 NXTEST(upload_readback_formats) {
     Rig r;
     if (!bring_up(r)) {

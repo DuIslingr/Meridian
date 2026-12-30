@@ -2239,6 +2239,115 @@ bool spirv_exact_pack_half(const std::vector<uint32_t>& in, std::vector<uint32_t
     return true;
 }
 
+bool spirv_exact_trig(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        ExtInstImport = 11, ExtInst = 12, TypeBool = 20, TypeFloat = 22, TypeFunction = 33, Constant = 43, Function = 54, FunctionParameter = 55,
+        FunctionEnd = 56, FunctionCall = 57, Decorate = 71, FNegate = 127, FAdd = 129, FSub = 131, FMul = 133, Select = 169, FOrdGreaterThan = 186,
+        Label = 248, ReturnValue = 254, RoundEven = 2, FAbs = 4, FSign = 6, Sin = 13, Cos = 14, NoContraction = 42,
+    };
+    if (in.size() < 5 || in[0] != 0x07230203u) return false;
+    uint32_t glsl = 0, t_bool = 0, t_float = 0, t_fn = 0;
+    size_t first_type = 0, functions = 0;
+    std::vector<size_t> sites;
+    bool uses[2] = {};
+    for (size_t at = 5; at < in.size();) {
+        const uint32_t len = in[at] >> 16, op = in[at] & 0xffffu;
+        if (!len || at + len > in.size()) return false;
+        const uint32_t* w = &in[at];
+        if (op == ExtInstImport && len >= 6 && !std::memcmp(w + 2, "GLSL.std.450", 13)) glsl = w[1];
+        else if (op == TypeBool) t_bool = w[1];
+        else if (op == TypeFloat && len >= 3 && w[2] == 32) t_float = w[1];
+        else if (op == TypeFunction && len == 4 && t_float && w[2] == t_float && w[3] == t_float) t_fn = w[1];
+        else if (op == Function && !functions) functions = at;
+        else if (op == ExtInst && len == 6 && glsl && w[3] == glsl && (w[4] == Sin || w[4] == Cos) && w[1] == t_float) {
+            sites.push_back(at);
+            uses[w[4] == Cos] = true;
+        }
+        if (!first_type && op >= 19 && op <= 39) first_type = at;
+        at += len;
+    }
+    if (sites.empty() || !functions || !first_type) return false;
+
+    uint32_t next = in[3];
+    std::vector<uint32_t> marks, decl, fn;
+    const auto put = [](std::vector<uint32_t>& to, uint32_t op, std::initializer_list<uint32_t> args) {
+        to.push_back(static_cast<uint32_t>(args.size() + 1) << 16 | op);
+        to.insert(to.end(), args);
+    };
+    if (!t_bool) put(decl, TypeBool, {t_bool = next++});
+    if (!t_fn) put(decl, TypeFunction, {t_fn = next++, t_float, t_float});
+    std::map<uint32_t, uint32_t> consts;
+    const auto k = [&](float v) {
+        uint32_t bits;
+        std::memcpy(&bits, &v, 4);
+        uint32_t& id = consts[bits];
+        if (!id) put(decl, Constant, {t_float, id = next++, bits});
+        return id;
+    };
+    const auto f = [&](uint32_t op, uint32_t a, uint32_t b) {
+        const uint32_t id = next++;
+        put(fn, op, {t_float, id, a, b});
+        put(marks, Decorate, {id, NoContraction});
+        return id;
+    };
+    const auto ext = [&](uint32_t what, uint32_t a) {
+        const uint32_t id = next++;
+        put(fn, ExtInst, {t_float, id, glsl, what, a});
+        return id;
+    };
+    // 2 pi in three parts; the first two have few enough bits that a whole number of turns times them is exact.
+    constexpr double kTurn = 6.283185307179586;
+    constexpr float kTurn1 = 6.28125f, kTurn2 = 16234.0f / 8388608.0f;
+    constexpr float kTurn3 = static_cast<float>(kTurn - 6.28125 - 16234.0 / 8388608.0);
+    uint32_t func[2] = {};
+    for (uint32_t cosine = 0; cosine < 2; ++cosine) {
+        if (!uses[cosine]) continue;
+        func[cosine] = next++;
+        const uint32_t x = next++;
+        put(fn, Function, {t_float, func[cosine], 0u, t_fn});
+        put(fn, FunctionParameter, {t_float, x});
+        put(fn, Label, {next++});
+        const uint32_t turns = ext(RoundEven, f(FMul, x, k(static_cast<float>(1.0 / kTurn))));
+        uint32_t r = x;                             // the angle within half a turn of zero
+        for (float part : {kTurn1, kTurn2, kTurn3}) r = f(FSub, r, f(FMul, turns, k(part)));
+        if (cosine) {
+            r = f(FMul, r, k(0.5f));                // cos r = 1 - 2 sin^2(r / 2)
+        } else {                                    // past a quarter turn: sin r = sin(half a turn - r)
+            const uint32_t past = next++, folded = f(FSub, f(FMul, ext(FSign, r), k(static_cast<float>(kTurn / 2))), r), id = next++;
+            put(fn, FOrdGreaterThan, {t_bool, past, ext(FAbs, r), k(static_cast<float>(kTurn / 4))});
+            put(fn, Select, {t_float, id, past, folded, r});
+            r = id;
+        }
+        const uint32_t rr = f(FMul, r, r);          // r - r^3/3! + r^5/5! ..., good to the last bit or two up to a quarter turn
+        uint32_t sum = k(-1.0f / 39916800.0f);
+        for (float c : {1.0f / 362880.0f, -1.0f / 5040.0f, 1.0f / 120.0f, -1.0f / 6.0f}) sum = f(FAdd, f(FMul, sum, rr), k(c));
+        uint32_t s = f(FAdd, r, f(FMul, f(FMul, r, rr), sum));
+        if (cosine) s = f(FSub, k(1.0f), f(FMul, k(2.0f), f(FMul, s, s)));
+        put(fn, ReturnValue, {s});
+        put(fn, FunctionEnd, {});
+    }
+    out.clear();
+    out.reserve(in.size() + marks.size() + decl.size() + fn.size());
+    size_t from = 0;
+    const auto copy_to = [&](size_t to) {
+        out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(from), in.begin() + static_cast<std::ptrdiff_t>(to));
+        from = to;
+    };
+    copy_to(first_type);
+    out.insert(out.end(), marks.begin(), marks.end());
+    copy_to(functions);
+    out.insert(out.end(), decl.begin(), decl.end());
+    for (size_t at : sites) {
+        copy_to(at);
+        put(out, FunctionCall, {in[at + 1], in[at + 2], func[in[at + 4] == Cos], in[at + 5]});
+        from = at + 6;
+    }
+    copy_to(in.size());
+    out.insert(out.end(), fn.begin(), fn.end());
+    out[3] = next;
+    return true;
+}
+
 // From xc3-ns2-recomp (MorpheusCode117) df19901, by KazimeirzOdnowiciel (GPL-3.0).
 bool spirv_fix_switch_fallthrough(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
     enum : uint32_t {

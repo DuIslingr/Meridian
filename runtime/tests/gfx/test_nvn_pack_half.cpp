@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// spirv_exact_pack_half on the graphics card: every half float's neighbourhood against a conversion written another way.
+// Shader rewrites on the graphics card. spirv_exact_pack_half: every half float's neighbourhood against a conversion written another way.
+// spirv_exact_trig: sines and cosines against the processor's.
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -39,6 +41,45 @@ const uint32_t kPackHalf[] = {
     0x16, 0x18, 0x4003d, 0x10, 0x1c, 0x1b, 0x7004f, 0x19, 0x1d, 0x1c, 0x1c, 0x0,
     0x1, 0x4007c, 0x1f, 0x20, 0x1d, 0x6000c, 0x6, 0x21, 0x1, 0x3a, 0x20, 0x70041,
     0x23, 0x24, 0x14, 0x16, 0x17, 0x22, 0x3003e, 0x24, 0x21, 0x100fd, 0x10038,
+};
+
+//   layout(set = 0, binding = 0, std430) buffer Data { vec4 v[]; };
+//   void main() { uint i = gl_GlobalInvocationID.x; float x = v[i].x; v[i].y = sin(x); v[i].z = cos(x); }
+const uint32_t kTrig[] = {
+    0x07230203,0x00010300,0x0008000b,0x0000002a,0x00000000,0x00020011,0x00000001,0x0006000b,
+    0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
+    0x0006000f,0x00000005,0x00000004,0x6e69616d,0x00000000,0x0000000b,0x00060010,0x00000004,
+    0x00000011,0x00000040,0x00000001,0x00000001,0x00030003,0x00000002,0x000001c2,0x00040005,
+    0x00000004,0x6e69616d,0x00000000,0x00030005,0x00000008,0x00000069,0x00080005,0x0000000b,
+    0x475f6c67,0x61626f6c,0x766e496c,0x7461636f,0x496e6f69,0x00000044,0x00030005,0x00000012,
+    0x00000078,0x00040005,0x00000015,0x61746144,0x00000000,0x00040006,0x00000015,0x00000000,
+    0x00000076,0x00030005,0x00000017,0x00000000,0x00040047,0x0000000b,0x0000000b,0x0000001c,
+    0x00040047,0x00000014,0x00000006,0x00000010,0x00030047,0x00000015,0x00000002,0x00050048,
+    0x00000015,0x00000000,0x00000023,0x00000000,0x00040047,0x00000017,0x00000021,0x00000000,
+    0x00040047,0x00000017,0x00000022,0x00000000,0x00040047,0x00000029,0x0000000b,0x00000019,
+    0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,0x00040015,0x00000006,0x00000020,
+    0x00000000,0x00040020,0x00000007,0x00000007,0x00000006,0x00040017,0x00000009,0x00000006,
+    0x00000003,0x00040020,0x0000000a,0x00000001,0x00000009,0x0004003b,0x0000000a,0x0000000b,
+    0x00000001,0x0004002b,0x00000006,0x0000000c,0x00000000,0x00040020,0x0000000d,0x00000001,
+    0x00000006,0x00030016,0x00000010,0x00000020,0x00040020,0x00000011,0x00000007,0x00000010,
+    0x00040017,0x00000013,0x00000010,0x00000004,0x0003001d,0x00000014,0x00000013,0x0003001e,
+    0x00000015,0x00000014,0x00040020,0x00000016,0x0000000c,0x00000015,0x0004003b,0x00000016,
+    0x00000017,0x0000000c,0x00040015,0x00000018,0x00000020,0x00000001,0x0004002b,0x00000018,
+    0x00000019,0x00000000,0x00040020,0x0000001b,0x0000000c,0x00000010,0x0004002b,0x00000006,
+    0x00000021,0x00000001,0x0004002b,0x00000006,0x00000026,0x00000002,0x0004002b,0x00000006,
+    0x00000028,0x00000040,0x0006002c,0x00000009,0x00000029,0x00000028,0x00000021,0x00000021,
+    0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,0x00000005,0x0004003b,
+    0x00000007,0x00000008,0x00000007,0x0004003b,0x00000011,0x00000012,0x00000007,0x00050041,
+    0x0000000d,0x0000000e,0x0000000b,0x0000000c,0x0004003d,0x00000006,0x0000000f,0x0000000e,
+    0x0003003e,0x00000008,0x0000000f,0x0004003d,0x00000006,0x0000001a,0x00000008,0x00070041,
+    0x0000001b,0x0000001c,0x00000017,0x00000019,0x0000001a,0x0000000c,0x0004003d,0x00000010,
+    0x0000001d,0x0000001c,0x0003003e,0x00000012,0x0000001d,0x0004003d,0x00000006,0x0000001e,
+    0x00000008,0x0004003d,0x00000010,0x0000001f,0x00000012,0x0006000c,0x00000010,0x00000020,
+    0x00000001,0x0000000d,0x0000001f,0x00070041,0x0000001b,0x00000022,0x00000017,0x00000019,
+    0x0000001e,0x00000021,0x0003003e,0x00000022,0x00000020,0x0004003d,0x00000006,0x00000023,
+    0x00000008,0x0004003d,0x00000010,0x00000024,0x00000012,0x0006000c,0x00000010,0x00000025,
+    0x00000001,0x0000000e,0x00000024,0x00070041,0x0000001b,0x00000027,0x00000017,0x00000019,
+    0x00000023,0x00000026,0x0003003e,0x00000027,0x00000025,0x000100fd,0x00010038
 };
 
 uint32_t half_of(uint32_t bits) {
@@ -168,5 +209,49 @@ NXTEST(every_half_and_its_neighbours) {
     std::printf("    in x: %u NaN on one side only, %u one step nearer to zero, %u other\n", nan, step, more);
     std::printf("    %s: the driver's own differs for %u of %zu pairs\n", d->properties().deviceName, wrong(a, true), bits.size());
     CHECK_EQ(wrong(b, true), 0u);
+    CHECK_EQ(d->validation_stats().errors, 0u);
+}
+
+NXTEST(sines_and_cosines_near_the_true_ones) {
+    DeviceDesc desc;
+    desc.headless = 1;
+    desc.validation = 1;
+    std::string error;
+    auto d = Device::create(desc, &error);
+    REQUIRE(d);
+    std::vector<float> xs;
+    for (int i = -8192; i < 8192; ++i) {
+        xs.push_back(static_cast<float>(i) / 8192.0f * 0.01f);            // near zero
+        xs.push_back(static_cast<float>(i) / 8192.0f * 7.0f);             // a turn and a bit
+        xs.push_back(static_cast<float>(i) * 0.37f);                      // some 500 turns
+        xs.push_back(std::ldexp(1.0f, -(i & 63)) * (i & 64 ? 1.0f : -1.0f));
+    }
+    std::vector<uint32_t> v(xs.size() * 4);
+    for (size_t i = 0; i < xs.size(); ++i) std::memcpy(&v[4 * i], &xs[i], 4);
+    const std::vector<uint32_t> plain(std::begin(kTrig), std::end(kTrig));
+    std::vector<uint32_t> exact, again;
+    REQUIRE(nxrt::nvn::be::gpu::spirv_exact_trig(plain, exact));
+    CHECK(!nxrt::nvn::be::gpu::spirv_exact_trig(exact, again));
+    std::vector<uint32_t> a = v, b = v;
+    run(*d, plain, a);
+    run(*d, exact, b);
+    double worst[2] = {}, near_zero = 0;                                  // absolute; the sine of small angles against the angle
+    for (int which = 0; which < 2; ++which)
+        for (size_t i = 0; i < xs.size(); ++i) {
+            float got[2];
+            std::memcpy(got, &(which ? b : a)[4 * i + 1], 8);
+            const double x = xs[i];
+            worst[which] = std::max({worst[which], std::fabs(got[0] - std::sin(x)), std::fabs(got[1] - std::cos(x))});
+            if (which && std::fabs(x) < 0.01 && std::fabs(x) > 1e-30) near_zero = std::max(near_zero, std::fabs(got[0] - std::sin(x)) / std::fabs(x));
+        }
+    std::printf("    worst error: the driver's %.2g, the rewritten %.2g; near zero, against the angle, %.2g\n", worst[0], worst[1], near_zero);
+    // cos = 1 - 2 sin^2 of the half angle takes the rounding of the sine four times near half a turn (about 6.3e-7), and gives exactly 1 for no angle.
+    CHECK(worst[1] < 8e-7);
+    for (size_t i = 0; i < xs.size(); ++i)
+        if (xs[i] == 0) {
+            CHECK_EQ(b[4 * i + 1] & 0x7fffffffu, 0u);
+            CHECK_EQ(b[4 * i + 2], 0x3f800000u);
+        }
+    CHECK(near_zero < 2.5e-7);
     CHECK_EQ(d->validation_stats().errors, 0u);
 }

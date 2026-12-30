@@ -30,6 +30,9 @@ struct TextureDesc {
     // true: Switch 2 (T239): bits 4..8 = y0, y1, x4, y2, x5 (16-byte pieces of rows 0-3 of one 32-byte half first),
     // found on Pokopia's GT1G RGBA8 and BC7 textures (the only order of the 120 that decodes them cleanly).
     bool gob_switch2 = false;
+    // Block depth of small levels. false: Ryujinx's rule, halved at most once a level and not at level 0. true: the console's, halved until half a
+    // block no longer covers the level, level 0 included (NVIDIA's own library in the games and Mesa's nil, which is tested on the hardware, agree).
+    bool depth_halves_fully = false;
 };
 
 struct LevelLayout {

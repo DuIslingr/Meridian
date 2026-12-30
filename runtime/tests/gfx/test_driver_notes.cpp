@@ -28,6 +28,8 @@ NXTEST(notes_fit_their_drivers) {
     CHECK_EQ(n(VK_DRIVER_ID_AMD_PROPRIETARY, "AMD Radeon RX 5700 XT", driver_version(26, 6, 1)), size_t(0));
     CHECK_EQ(n(VK_DRIVER_ID_AMD_PROPRIETARY, "AMD Radeon RX 5700 XT", 0), size_t(0));         // version not known: say nothing
     CHECK_EQ(n(VK_DRIVER_ID_NVIDIA_PROPRIETARY, "NVIDIA GeForce RTX 3080", driver_version(580, 95)), size_t(0));
+    CHECK_EQ(n(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, "Intel(R) Arc(tm) A770 Graphics (DG2)", driver_version(25, 0, 2)), size_t(1));
+    CHECK_EQ(n(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, "Intel(R) Arc(tm) A770 Graphics (DG2)", driver_version(25, 0, 3)), size_t(0));
 }
 
 NXTEST(feedback_layout_only_where_it_works) {
@@ -36,6 +38,13 @@ NXTEST(feedback_layout_only_where_it_works) {
     CHECK(!feedback_layout_trusted({VK_DRIVER_ID_AMD_PROPRIETARY, "AMD Radeon RX 6600 XT", driver_version(26, 6, 4)}));
     CHECK(!feedback_layout_trusted({VK_DRIVER_ID_AMD_PROPRIETARY, "AMD Radeon RX 7900 XTX", driver_version(25, 10, 2)}));
     CHECK(feedback_layout_trusted({VK_DRIVER_ID_AMD_PROPRIETARY, "AMD Radeon RX 7900 XTX", driver_version(26, 6, 1)}));
+}
+
+NXTEST(targets_of_their_own_memory_on_rdna4) {
+    CHECK(wants_dedicated_targets({VK_DRIVER_ID_MESA_RADV, "AMD Radeon RX 9070 XT (RADV NAVI48)", driver_version(26, 3)}));
+    CHECK(wants_dedicated_targets({VK_DRIVER_ID_MESA_RADV, "AMD Radeon RX 9070 XT (RADV GFX1201)", driver_version(25, 1, 2)}));
+    CHECK(!wants_dedicated_targets({VK_DRIVER_ID_MESA_RADV, "AMD Radeon RX 7900 XTX (RADV NAVI31)", driver_version(26, 3)}));
+    CHECK(!wants_dedicated_targets({VK_DRIVER_ID_AMD_PROPRIETARY, "AMD Radeon RX 9070 XT", driver_version(26, 6, 1)}));
 }
 
 NXTEST(screen_format_is_a_plain_one) {

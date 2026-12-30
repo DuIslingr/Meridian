@@ -45,6 +45,7 @@ inline constexpr DriverNote kDriverNotes[] = {
     {VK_DRIVER_ID_MESA_RADV, "NAVI10|NAVI12|NAVI14", 0, driver_version(26, 2, 2), "random hangs; Mesa 26.2.2 or newer has the fix (until then RADV_DEBUG=nonggc helps)"},
     {VK_DRIVER_ID_MESA_RADV, "NAVI44|NAVI48|GFX1200|GFX1201", 0, driver_version(25, 0, 7), "random hangs with stencil; Mesa 25.1.2 or newer has the fix"},
     {VK_DRIVER_ID_MESA_RADV, "NAVI44|NAVI48|GFX1200|GFX1201", driver_version(25, 1), driver_version(25, 1, 2), "random hangs with stencil; Mesa 25.1.2 or newer has the fix"},
+    {VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, "", 0, driver_version(25, 0, 3), "broken geometry where a shader leaves the point size out; Mesa 25.0.3 or newer has the fix"},
     {VK_DRIVER_ID_AMD_PROPRIETARY, "", 1, driver_version(25, 11, 1), "the depth test can fail with several render targets; Adrenalin 26.6.1 or newer is advised"},
     {VK_DRIVER_ID_AMD_PROPRIETARY, "", driver_version(26, 3, 1), driver_version(26, 6, 1), "wrong depth, light and bloom; Adrenalin 26.6.1 or newer has the fix"},
     {VK_DRIVER_ID_AMD_PROPRIETARY, "RX 4|RX 5", 1, driver_version(99, 0), "primitive restart may reset the GPU on the RX 400 and 500 series"},
@@ -72,6 +73,15 @@ inline std::vector<const char*> driver_notes(const DriverIdentity& d) {
     for (const DriverNote& n : kDriverNotes)
         if (driver_note_fits(n, d)) out.push_back(n.text);
     return out;
+}
+
+// Mesa on RDNA 4: when memory runs short the kernel moves a render target out, uncompressed, and compresses it again on the way back only if its memory
+// carries the image's tiling, which only memory of its own does (radv_device_memory.c). In a shared block it stays slower until it is made again.
+inline bool wants_dedicated_targets(const DriverIdentity& d) {
+    if (d.id != VK_DRIVER_ID_MESA_RADV) return false;
+    for (const char* name : {"NAVI44", "NAVI48", "GFX1200", "GFX1201"})
+        if (d.device.find(name) != std::string::npos) return true;
+    return false;
 }
 
 // VK_EXT_attachment_feedback_loop_layout: AMD's Windows drivers 25.3 to 26.1 hung with it, and corruption is still reported for RDNA 1 and 2 (RPCS3

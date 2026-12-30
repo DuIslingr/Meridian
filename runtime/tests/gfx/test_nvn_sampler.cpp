@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // NVNsamplerBuilder and NVNsampler through the typed thunks (the sampler family, api_sampler.cpp). Every function is called
 // through abi::proc, the way a game calls it.
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -598,4 +599,29 @@ NXTEST(sampler_info_equality_is_bitwise) {
     b = SamplerInfo{};
     b.reduction = 1;
     CHECK(!(a == b));
+}
+
+NXTEST(the_closest_sampler_keeps_filter_and_wrap) {
+    SamplerInfo want;
+    want.min_filter = NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR;
+    want.mag_filter = NVN_MAG_FILTER_LINEAR;
+    want.lod_bias = -0.5f;
+    want.max_anisotropy = 8;
+    CHECK_EQ(sampler_distance(want, want), 0.0f);
+    SamplerInfo bias = want, aniso = want, range = want, wrap = want, filter = want, compare = want, unused = want;
+    bias.lod_bias = 0;
+    aniso.max_anisotropy = 1;
+    range.lod_max = 2;
+    wrap.wrap_s = NVN_WRAP_MODE_CLAMP_TO_EDGE;
+    if (wrap.wrap_s == want.wrap_s) wrap.wrap_s = NVN_WRAP_MODE_REPEAT;
+    filter.mag_filter = NVN_MAG_FILTER_NEAREST;
+    compare.compare_mode = NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE;
+    unused.border_color[0] = 1;                       // nothing is clamped to the border
+    CHECK_EQ(sampler_distance(want, unused), 0.0f);
+    const float small = std::max(sampler_distance(want, bias), sampler_distance(want, aniso));
+    CHECK(small > 0);
+    CHECK(small < sampler_distance(want, range));
+    CHECK(sampler_distance(want, range) < sampler_distance(want, wrap));
+    CHECK(sampler_distance(want, wrap) < sampler_distance(want, filter));
+    CHECK(sampler_distance(want, filter) < sampler_distance(want, compare));
 }

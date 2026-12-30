@@ -10,6 +10,8 @@
 // compare mode NONE with compare func LESS, max anisotropy 1, reduction AVERAGE, border 0 0 0 0, lod snap 0. The device pointer
 // is not a sampler parameter, so SetDefaults leaves it alone.
 // smo-recomp runtime/gfx/nvn_gl.c (GPL-3.0), layout/defaults checked, no code copied
+#include <cmath>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -195,6 +197,27 @@ SamplerInfo decode(const NVNsamplerBuilder* b) {
 }
 SamplerInfo decode(const NVNsampler* s) {
     return to_info(s ? read_params(s) : SamplerData{});
+}
+
+float sampler_distance(const SamplerInfo& a, const SamplerInfo& b) {
+    float d = 0;
+    if (a.compare_mode != b.compare_mode) d += 1e6f;
+    else if (a.compare_mode && a.compare_func != b.compare_func) d += 1e6f;
+    if (a.reduction != b.reduction) d += 3e5f;
+    d += 1e5f * static_cast<float>((a.min_filter != b.min_filter) + (a.mag_filter != b.mag_filter));
+    d += 1e4f * static_cast<float>((a.wrap_s != b.wrap_s) + (a.wrap_t != b.wrap_t) + (a.wrap_r != b.wrap_r));
+    const auto border = [](const SamplerInfo& s) {
+        const auto is = [](int w) { return w == NVN_WRAP_MODE_CLAMP_TO_BORDER; };
+        return is(s.wrap_s) || is(s.wrap_t) || is(s.wrap_r);
+    };
+    if (border(a))
+        for (int k = 0; k < 4; ++k)
+            if (!same_bits(a.border_color[k], b.border_color[k])) d += 2e3f;
+    const auto level = [](float v) { return std::clamp(v, -16.0f, 16.0f); };           // no texture has more levels
+    d += 100.0f * (std::fabs(level(a.lod_min) - level(b.lod_min)) + std::fabs(level(a.lod_max) - level(b.lod_max)));
+    d += 10.0f * std::fabs(level(a.lod_bias) - level(b.lod_bias));
+    d += std::fabs(a.max_anisotropy - b.max_anisotropy) + std::fabs(level(a.lod_snap) - level(b.lod_snap));
+    return d;
 }
 
 bool SamplerInfo::operator==(const SamplerInfo& o) const {
