@@ -96,8 +96,12 @@ void push_profile_base(ipc::Response& rsp, const Uid& u) {
     rsp.out.insert(rsp.out.end(), b, b + sizeof b);
 }
 
-// IProfile: Get (0), GetBase (1), GetImageSize (10), LoadImage (11). The picture is empty (size 0): Ryujinx embeds a stock JPEG and
-// ScarletNX draws one, this file has neither, so a game that reserves GetImageSize bytes gets none.
+constexpr uint8_t kUserPicture[] = {
+#include "user_picture.inc"
+};
+
+// IProfile: Get (0), GetBase (1), GetImageSize (10), LoadImage (11). Every user has the same plain picture, a 256x256 JPEG as the console's
+// are: some games decode it without looking at the size.
 std::shared_ptr<ipc::Service> make_profile(const Uid& u) {
     return make_iface("IProfile", [u](ipc::Service& s) {
         s.add_cmd(0, "Get", [u](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
@@ -112,7 +116,7 @@ std::shared_ptr<ipc::Service> make_profile(const Uid& u) {
             return 0;
         });
         s.add_cmd(10, "GetImageSize", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-            rsp.push<uint32_t>(0);
+            rsp.push<uint32_t>(static_cast<uint32_t>(sizeof kUserPicture));
             return 0;
         });
         // 18.0.0+: the large picture and the picture's id, which no user here has (ScarletNX 606fc0fb4)
@@ -125,8 +129,11 @@ std::shared_ptr<ipc::Service> make_profile(const Uid& u) {
             rsp.out.insert(rsp.out.end(), 16, uint8_t{0});
             return 0;
         });
-        s.add_cmd(11, "LoadImage", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-            rsp.push<uint32_t>(0);
+        s.add_cmd(11, "LoadImage", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+            const ipc::Buffer out = req.out_buf(0);
+            const uint64_t n = std::min<uint64_t>(sizeof kUserPicture, out.size);
+            buf_write(out, kUserPicture, n);
+            rsp.push<uint32_t>(static_cast<uint32_t>(n));
             return 0;
         });
     });

@@ -131,19 +131,20 @@ NXTEST(acc_profile_image_is_empty) {
     nxsvc::Reply r = s.call(5, Args().bytes(kLocalUid, 16));
     REQUIRE(r.ok() && r.move.size() == 1);
     nxsvc::Session prof = s.sub(r);
-    // GetImageSize (10): 0 (no picture; see acc.cpp)
+    // GetImageSize (10) and LoadImage (11): a whole JPEG of that size, and nothing after it
     r = prof.call(10);
     CHECK(r.ok());
-    CHECK_EQ(r.get<uint32_t>(0), 0u);
-    // LoadImage (11): reports 0 and writes nothing into the buffer
-    uint8_t image[0x100];
+    const uint32_t size = r.get<uint32_t>(0);
+    static uint8_t image[0x20000];
+    REQUIRE(size > 4 && size < sizeof image);
     std::memset(image, 0xEE, sizeof image);
     r = prof.call(11, Args().buf_b(image, sizeof image));
     CHECK(r.ok());
-    CHECK_EQ(r.get<uint32_t>(0), 0u);
-    bool untouched = true;
-    for (uint8_t b : image) untouched = untouched && b == 0xEE;
-    CHECK(untouched);
+    CHECK_EQ(r.get<uint32_t>(0), size);
+    CHECK(image[0] == 0xFF && image[1] == 0xD8 && image[size - 2] == 0xFF && image[size - 1] == 0xD9);
+    CHECK_EQ(image[size], 0xEE);
+    r = prof.call(11, Args().buf_b(image, 16));             // a smaller buffer gets what fits
+    CHECK_EQ(r.get<uint32_t>(0), 16u);
 }
 
 NXTEST(acc_get_profile_errors) {
