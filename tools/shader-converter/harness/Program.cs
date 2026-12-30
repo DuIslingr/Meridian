@@ -398,7 +398,8 @@ namespace SpirvHarness
                 if (i.Opcode is not ("TEX" or "TLD" or "TLD4" or "TXD" or "TMML")) continue;
                 string dim = i.Operands.FirstOrDefault(x => x.Kind == OperandKind.Other && x.Text is "1D" or "2D" or "3D" or "CUBE" or "ARRAY_1D" or "ARRAY_2D" or "ARRAY_CUBE")?.Text;
                 var imms = i.Operands.Where(x => x.Kind == OperandKind.Imm).ToList();
-                if (dim == null || imms.Count < 2 || i.Mods.Contains("B")) continue;
+                // with a uniform register the handle is known when it runs only
+                if (dim == null || imms.Count < 2 || i.Mods.Contains("B") || i.Operands.Any(x => x.Kind == OperandKind.UReg)) continue;
                 SamplerType shape = dim switch      // 1D textures are sampled as 2D ones
                 {
                     "3D" => SamplerType.Texture3D,

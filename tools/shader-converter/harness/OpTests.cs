@@ -327,6 +327,13 @@ namespace SpirvHarness
                         (uint)lea, (uint)(lea >> 32), (uint)back, (uint)(back >> 32));
                 Maxwell($"maxwell_lea_predicate_{name}", [.. Words64(a, b), MLea(0, 1ul << 48), MSel(1, 1)], (uint)lea, ((a << 4 & 0xffffffff) + (b & 0xffffffff)) >> 32 != 0 ? 0u : 1);
             }
+            // LEA.HI with a negated operand: its predicate is the carry, which the negation of 0 has as well
+            foreach (ulong a in new[] { 0ul, 1ul, 0x10000000ul, 0x1fffffffful })
+            {
+                uint high = (uint)(0 - (a << 4) >> 32);
+                Maxwell($"maxwell_lea_hi_predicate_{a:x}", [.. Words64(a, 0x500000000), 0x5bd8000000070000ul | 8ul << 8 | 11ul << 20 | 4ul << 28 | 9ul << 39 | 1ul << 37 | 1ul << 48, MSel(1, 1)],
+                        high + 5, a == 0 || (ulong)high + 5 > uint.MaxValue ? 0u : 1);
+            }
             // both signs of IADD: a + b + 1; the same mode of IMAD, whose .X adds the carry of the sum before it
             const ulong Po = 3ul << 48;
             ulong MImad(int d, ulong more) => 0x5a00000000070000ul | (uint)d | 8ul << 8 | 9ul << 20 | 10ul << 39 | more;

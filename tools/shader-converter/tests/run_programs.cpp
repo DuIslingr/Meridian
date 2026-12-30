@@ -192,13 +192,16 @@ int main(int argc, char** argv) {
         const VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
         VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
         VK(vkQueueWaitIdle(queue));
-        uint32_t got[4];
+        // quad_: one value of each of the four pixels. The others: every pixel has the four values.
         const bool quad = name.starts_with("quad_");
-        for (int k = 0; k < 4; ++k) std::memcpy(&got[k], static_cast<const uint32_t*>(out) + (quad ? k * 4 : k), 4);
         ++count;
-        if (std::memcmp(got, want, 16) != 0) {
+        for (int pixel = 0; pixel < (quad ? 1 : 4); ++pixel) {
+            uint32_t got[4];
+            for (int k = 0; k < 4; ++k) std::memcpy(&got[k], static_cast<const uint32_t*>(out) + (quad ? k * 4 : pixel * 4 + k), 4);
+            if (std::memcmp(got, want, 16) == 0) continue;
             ++failed;
-            std::printf("FAIL %s: %08x %08x %08x %08x, not %08x %08x %08x %08x\n", name.c_str(), got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+            std::printf("FAIL %s, pixel %d: %08x %08x %08x %08x, not %08x %08x %08x %08x\n", name.c_str(), pixel, got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+            break;
         }
     }
     std::printf("%d programs run, %d wrong\n", count, failed);

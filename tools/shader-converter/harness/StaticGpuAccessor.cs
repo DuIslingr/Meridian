@@ -92,7 +92,8 @@ namespace SpirvHarness
         /// Switch 1: the shapes, from the program's instructions (`start`: the first scheduling word).
         public void FindShapes(int start)
         {
-            foreach ((int handle, SamplerType shape) in MaxwellTextureShapes.Find(_code.AsSpan(start, (_code.Length - start) & ~7))) Shapes[(-1, handle)] = shape;
+            int end = _constSize > 0 && _constOff > start && _constOff < _code.Length ? _constOff : _code.Length;       // constants are no instructions
+            foreach ((int handle, SamplerType shape) in MaxwellTextureShapes.Find(_code.AsSpan(start, (end - start) & ~7))) Shapes[(-1, handle)] = shape;
         }
 
         /// CUDA kernels: the work group, static shared memory and stack frame come from the kernel descriptor, not a control section.

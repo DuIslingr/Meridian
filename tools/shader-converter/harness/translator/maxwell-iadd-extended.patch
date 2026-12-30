@@ -512,7 +512,7 @@ IADD.X's rule, which NAK's tests on a card have for LEA.X and IADD3.X of the nex
          }
  
          private static void EmitLeaHi(
-@@ -497,13 +693,20 @@
+@@ -497,13 +693,24 @@
              Operand srcC,
              int rd,
              bool negateA,
@@ -527,15 +527,19 @@ IADD.X's rule, which NAK's tests on a card have for LEA.X and IADD3.X of the nex
              aHigh = context.BitwiseOr(aHigh, context.ShiftLeft(srcC, Const(shift)));
  
 -            if (negateA)
++            Operand negationCarry = null;
++
 +            if (negateA && extended)
 +            {
 +                aHigh = context.BitwiseNot(aHigh);
 +            }
 +            else if (negateA)
              {
++                negationCarry = context.ICompareEqual(context.BitwiseOr(aLow, aHigh), Const(0));
++
                  // Perform 64-bit negation by doing bitwise not of the value,
                  // then adding 1 and carrying over from low to high.
-@@ -516,11 +719,7 @@
+@@ -516,11 +723,7 @@
                  aHigh = context.IAdd(aHigh, aLowCOut);
              }
  
@@ -544,11 +548,11 @@ IADD.X's rule, which NAK's tests on a card have for LEA.X and IADD3.X of the nex
 -            context.Copy(GetDest(rd), res);
 -
 -            // TODO: CC, X.
-+            EmitLeaSum(context, aHigh, srcB, rd, null, extended, writeCC, destPred);
++            EmitLeaSum(context, aHigh, srcB, rd, negationCarry, extended, writeCC, destPred);
          }
  
          public static void EmitXmad(
-@@ -643,7 +842,7 @@
+@@ -643,7 +846,7 @@
              if (extended)
              {
                  // Add with carry.
