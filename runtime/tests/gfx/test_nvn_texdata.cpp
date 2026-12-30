@@ -305,12 +305,7 @@ NXTEST(sparse_texture_prepares_from_mapped_tiles) {
     be::Ref<be::MemoryPool> vp(new be::MemoryPool());
     vp->is_virtual = true;
     vp->size = 1u << 20;
-    be::MemoryPool::VirtualMap map;
-    map.voff = 0;
-    map.size = 0x10000;
-    map.phys = be::Ref<be::MemoryPool>::share(pp.get());
-    map.poff = 0;
-    vp->vmaps.push_back(std::move(map));
+    CHECK(be::virtual_map(*vp, 0, 0x10000, pp.get(), 0));
     // the texture reads its storage through the virtual pool, not through mem
     Texture& t = *bt.tex;
     t.mem = nullptr;

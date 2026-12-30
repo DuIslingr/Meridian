@@ -346,7 +346,8 @@ bool tex_overwritten(Texture* t);
 void note_storage_write(uint64_t addr, uint64_t size, uint64_t serial);
 struct StorageWrites { uint64_t running = 0; bool lately = false; };
 StorageWrites storage_writes(uint64_t addr, uint64_t size);
-inline StorageWrites storage_writes(const Texture* t) { return t->mem ? storage_writes(reinterpret_cast<uint64_t>(t->mem), t->storage_size) : StorageWrites(); }
+StorageWrites storage_writes(const Texture* t, uint64_t at = 0, uint64_t len = ~0ull);     // of a part of its storage; through the mappings of a virtual pool
+void tex_mark_copied(Texture* t);        // a copy wrote it and the memory behind it alike
 void tex_recording_done(bool dropped);   // render thread: the commands recorded so far were submitted, or thrown away
 // tex_note_early: t was just uploaded although no draw uses it yet. tex_confirm_early, before a draw looks at cpu_dirty: hashes the storage of such
 // a texture once; true (and cpu_dirty set) when the game has written it since.

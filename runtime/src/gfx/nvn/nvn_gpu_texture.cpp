@@ -1294,6 +1294,7 @@ void sparse_update(Texture* t, TexGpu& g, Frame& f) {
 
     // A physical tile mapped at many places of the cache is the game's filler for unused slots (nothing samples them through the page
     // tables): those places stay non-resident (they read as zero) instead of each getting memory and an upload.
+    const bool writes = storage_writes(t).running != 0;
     std::vector<const uint8_t*> ptrs;
     texture_virtual_tile_ptrs(*t, ptrs);
     std::unordered_map<const uint8_t*, uint32_t> uses;
@@ -1311,7 +1312,7 @@ void sparse_update(Texture* t, TexGpu& g, Frame& f) {
             if (!p) { ++skipped_unmapped; continue; }   // not mapped: nothing to read
             if (uses[p] >= filler_min) { ++skipped_filler; continue; }
         }
-        if (done >= max_tiles || staged >= max_staged) { later.emplace_back(off, off + kGuestTile); continue; }
+        if (done >= max_tiles || staged >= max_staged || (writes && storage_writes(t, off, kGuestTile).running)) { later.emplace_back(off, off + kGuestTile); continue; }
         const uint32_t layer = static_cast<uint32_t>(off / stride);
         const uint64_t in_layer = off - static_cast<uint64_t>(layer) * stride;
         uint32_t level = 0;
@@ -1348,6 +1349,8 @@ void sparse_update(Texture* t, TexGpu& g, Frame& f) {
     for (const auto& wl : whole) {
         const uint32_t layer = wl.first, level = wl.second;
         const tegra::LevelLayout& lv = L.layout.levels[level];
+        const uint64_t at = static_cast<uint64_t>(layer) * stride + lv.tiled_offset;
+        if (writes && storage_writes(t, at, lv.tiled_size).running) { later.emplace_back(at, at + lv.tiled_size); continue; }
         lvbuf.assign(static_cast<size_t>(lv.tiled_size), 0);
         texture_read_virtual(*t, static_cast<uint64_t>(layer) * stride + lv.tiled_offset, lv.tiled_size, lvbuf.data());   // unmapped parts are zeros
         const uint32_t w = lv.blocks_x * bw, h = lv.blocks_y * bh;
@@ -2476,9 +2479,33 @@ constexpr uint64_t kLately = 8;                  // submissions
 
 // The whole texture from its storage, converted by the GPU after the commands recorded so far.
 bool tex_reload(Texture* t, TexGpu& g, Frame& f) {
-    if (!t->mem || t->vpool || g.transcoded || !g.fmt || g.format != g.fmt->vk || !(g.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return false;
+    if ((!t->mem && !t->vpool) || g.transcoded || !g.fmt || g.format != g.fmt->vk || !(g.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return false;
     const TexLayout L = compute_texture_layout(t->b);
     if (!L.valid || !L.fmt || L.levels != g.levels || L.layers != g.layers || L.storage_size > t->storage_size) return false;
+    if (t->vpool) {                              // its pieces put together, zeros where nothing is mapped
+        std::vector<VirtualPiece> parts;
+        texture_virtual_pieces(*t, 0, t->storage_size, parts);
+        gfx::Buffer whole, rows;
+        static std::vector<VkBufferImageCopy> regions;
+        if (!L.block_linear || L.storage_size > (256ull << 20) || parts.size() > 4096 ||
+            device().create_buffer((t->storage_size + 3) & ~uint64_t{3}, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::GpuOnly, &whole,
+                                   "nvn virtual texture") != VK_SUCCESS)
+            return false;
+        defer_destroy([whole]() mutable { device().destroy_buffer(whole); });
+        vkCmdFillBuffer(f.cb, whole.buffer, 0, VK_WHOLE_SIZE, 0);
+        memory_barrier(f.cb);
+        for (const VirtualPiece& p : parts) {
+            const BufRef br = resolve_storage_read(f, reinterpret_cast<uint64_t>(p.ptr), p.len);
+            if (!br.ok) return false;
+            const VkBufferCopy c = {br.offset, p.at, p.len};
+            vkCmdCopyBuffer(f.cb, br.buffer, whole.buffer, 1, &c);
+        }
+        memory_barrier(f.cb);
+        if (!storage_to_rows(f, L, whole.buffer, 0, &rows, &regions)) return false;
+        copy_regions_to_image(f, g, rows.buffer, regions);
+        defer_destroy([rows]() mutable { device().destroy_buffer(rows); });
+        return true;
+    }
     if (!L.block_linear) return L.levels == 1 && L.layers == 1 && gpu_pitch_copy(t, g, f, L);
     const BufRef br = resolve_storage_read(f, reinterpret_cast<uint64_t>(t->mem), L.storage_size);
     if (!br.ok) return false;
@@ -2533,6 +2560,22 @@ StorageWrites storage_writes(uint64_t addr, uint64_t size) {
         if (w.lo >= addr + size || addr >= w.hi) continue;
         r.lately = true;
         if (w.serial > done) r.running = std::max(r.running, w.serial);
+    }
+    return r;
+}
+
+StorageWrites storage_writes(const Texture* t, uint64_t at, uint64_t len) {
+    StorageWrites r;
+    if (g_storage_wr.empty() || at >= t->storage_size) return r;
+    len = std::min(len, t->storage_size - at);
+    if (t->mem) return storage_writes(reinterpret_cast<uint64_t>(t->mem) + at, len);
+    if (!t->vpool) return r;
+    std::vector<VirtualPiece> parts;
+    texture_virtual_pieces(*t, at, len, parts);
+    for (const VirtualPiece& p : parts) {
+        const StorageWrites w = storage_writes(reinterpret_cast<uint64_t>(p.ptr), p.len);
+        r.lately |= w.lately;
+        r.running = std::max(r.running, w.running);
     }
     return r;
 }
@@ -2593,6 +2636,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
     const StorageWrites wr = storage_writes(t);
     if (wr.lately) texprep::discard(t);          // prepared in the background, perhaps from the bytes before
     if (dirty && !wr.running && tex_unchanged(t, g)) { ++g->h_skip_uploaded; return; }
+    if (t->vpool && !g->sparse) t->gpu_newest.store(false);
     g = tex_own(t, g);
     if (!g) return;
     nxrt::HitchTimer ht_upload(nxrt::kHpRenderUpload);   // the hitch line: an upload (or its GPU untile) on the render thread
@@ -2809,9 +2853,18 @@ bool tex_drawn_steadily(Texture* t) {
     return g->drawn_run >= kDrawnSteady && now - g->drawn_at <= kDrawnGap;
 }
 
+void tex_mark_copied(Texture* t) {
+    TexGpu* g = tex_or_null(t);
+    if (!g) return;
+    ++g->h_gpu_writes;
+    g->uploaded = true;
+    g->up_hashed = g->untiled = false;           // the bytes it was loaded from are not what it shows any more
+}
+
 void tex_mark_gpu_written(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g) return;
+    if (t->vpool) t->gpu_newest.store(true);
     ++g->h_gpu_writes;
     if (const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed)); !g->drawn_run || now != g->drawn_at) {
         g->drawn_run = g->drawn_run && now - g->drawn_at <= kDrawnGap ? g->drawn_run + 1 : 1;

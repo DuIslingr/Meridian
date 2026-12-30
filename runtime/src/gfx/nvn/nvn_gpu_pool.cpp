@@ -656,6 +656,15 @@ namespace {
 // When need_import is false (mirror_capture_bind/update fast path), skips host-pointer vkAllocateMemory chunk imports completely.
 BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_out, PoolGpu** gpu_out, uint64_t* pool_off_out, bool need_import) {
     BufRef out;
+    if (is_virtual_address(gpu_address)) {
+        uint64_t avail = 0;
+        if (const uint64_t at = physical_address(gpu_address, &avail)) {
+            out = resolve_in_pool(at, std::min(size, avail), pool_out, gpu_out, pool_off_out, need_import);
+            out.avail = std::min<uint64_t>(out.avail, avail);
+            out.ok = out.ok && size <= avail;
+            return out;
+        }
+    }
     const PoolHit hit = pool_lookup(gpu_address);
     PoolGpu* pg = nullptr;
     if (hit.pool) {

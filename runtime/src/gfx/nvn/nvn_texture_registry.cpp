@@ -119,40 +119,33 @@ void mark_dirty_list(std::vector<Ref<Texture>>& hit, uint64_t a, uint64_t b) {
 }
 }  // namespace
 
-void virtual_textures_remapped(const MemoryPool* vpool, uint64_t voff, uint64_t size) {
+void virtual_textures_remapped(const MemoryPool* vpool, uint64_t voff, uint64_t size, bool moved) {
     std::vector<Ref<Texture>> hit;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (Texture* t : g_virtual)
-            if (t->vpool.get() == vpool && t->voffset < voff + size && t->voffset + t->storage_size > voff) { t->ref(); hit.emplace_back(t); }
+            if (t->vpool.get() == vpool && t->voffset < voff + size && t->voffset + t->storage_size > voff && (moved || !t->gpu_newest.load())) {
+                t->ref();
+                hit.emplace_back(t);
+            }
     }
     mark_dirty_list(hit, voff, voff + size);
 }
 
 namespace {
-// The mapped pieces of a sparse texture's range, in map order. The physical pools are kept alive by the references, so the copy or the hash can run
+// The mapped pieces of a part of a sparse texture's storage. The physical pools are kept alive by the references, so the copy or the hash can run
 // without the pool's lock (several textures of one virtual pool are prepared at the same time by the background workers).
-struct VSeg {
-    uint64_t at;                 // offset in the texture's storage
-    const uint8_t* ptr;
-    uint64_t len;
-    Ref<MemoryPool> keep;
-};
-bool virtual_segments(const Texture& t, std::vector<VSeg>& out) {
+using VSeg = VirtualPiece;       // at: offset in the texture's storage
+bool virtual_segments(const Texture& t, std::vector<VSeg>& out, uint64_t at = 0, uint64_t len = ~0ull) {
     MemoryPool* vp = t.vpool.get();
-    if (!vp || !t.storage_size) return false;
-    const uint64_t t0 = t.voffset, t1 = t.voffset + t.storage_size;
-    std::lock_guard<std::mutex> lk(vp->vmu);
-    for (const MemoryPool::VirtualMap& m : vp->vmaps) {
-        const uint64_t a = std::max(t0, m.voff), b = std::min(t1, m.voff + m.size);
-        if (a >= b || !m.phys || !m.phys->base) continue;
-        const int64_t src = m.poff + static_cast<int64_t>(a - m.voff);
-        if (src < 0 || static_cast<uint64_t>(src) + (b - a) > m.phys->size) continue;
-        out.push_back({a - t0, m.phys->base + src, b - a, m.phys});
-    }
+    if (!vp || !t.storage_size || at >= t.storage_size) return false;
+    virtual_pieces(*vp, t.voffset + at, t.voffset + at + std::min(len, t.storage_size - at), out);
+    for (VSeg& s : out) s.at -= t.voffset;
     return true;
 }
 }  // namespace
+
+bool texture_virtual_pieces(const Texture& t, uint64_t at, uint64_t len, std::vector<VirtualPiece>& out) { return virtual_segments(t, out, at, len); }
 
 bool texture_gather_virtual(const Texture& t, std::vector<uint8_t>& out) {
     std::vector<VSeg> segs;
@@ -165,22 +158,13 @@ bool texture_gather_virtual(const Texture& t, std::vector<uint8_t>& out) {
 bool texture_read_virtual(const Texture& t, uint64_t at, uint64_t len, uint8_t* dst) {
     std::memset(dst, 0, static_cast<size_t>(len));
     std::vector<VSeg> segs;
-    if (!virtual_segments(t, segs)) return false;
-    // later maps win (segments are in map order); coverage: the union of the pieces over the range
-    std::vector<std::pair<uint64_t, uint64_t>> cov;
+    if (!virtual_segments(t, segs, at, len)) return false;
+    uint64_t mapped = 0;
     for (const VSeg& s : segs) {
-        const uint64_t a = std::max(at, s.at), b = std::min(at + len, s.at + s.len);
-        if (a >= b) continue;
-        std::memcpy(dst + (a - at), s.ptr + (a - s.at), static_cast<size_t>(b - a));
-        cov.emplace_back(a, b);
+        std::memcpy(dst + (s.at - at), s.ptr, static_cast<size_t>(s.len));
+        mapped += s.len;
     }
-    std::sort(cov.begin(), cov.end());
-    uint64_t p = at;
-    for (const auto& c : cov) {
-        if (c.first > p) return false;
-        p = std::max(p, c.second);
-    }
-    return p >= at + len;
+    return mapped == len;
 }
 
 void texture_virtual_tile_ptrs(const Texture& t, std::vector<const uint8_t*>& out) {
@@ -197,7 +181,6 @@ void texture_virtual_tile_ptrs(const Texture& t, std::vector<const uint8_t*>& ou
 const uint8_t* texture_virtual_direct(const Texture& t, Ref<MemoryPool>& keep) {
     std::vector<VSeg> segs;
     if (!virtual_segments(t, segs) || segs.empty()) return nullptr;
-    // a later map over the same range wins in the gather; the direct pointer is only used when the range is one piece
     if (segs.size() != 1 || segs[0].at != 0 || segs[0].len != t.storage_size) return nullptr;
     keep = segs[0].keep;
     return segs[0].ptr;
@@ -255,16 +238,42 @@ bool film_texture_is(uint32_t id) {
     return g_film_tex.count(id) != 0;
 }
 
-void textures_gpu_wrote(uint64_t a, uint64_t size) {
+namespace {
+// Marks the parts of a sparse texture whose mapped memory lies in [a, b) (host addresses). False: none does.
+bool virtual_written(Texture& t, uint64_t a, uint64_t b) {
+    MemoryPool* vp = t.vpool.get();
+    if (!vp) return false;
+    {
+        std::lock_guard<std::mutex> vl(vp->vmu);
+        if (vp->vphys_lo >= b || vp->vphys_hi <= a) return false;
+    }
+    static thread_local std::vector<VSeg> segs;
+    segs.clear();
+    virtual_segments(t, segs);
+    bool over = false;
+    for (const VSeg& s : segs) {
+        const uint64_t p0 = reinterpret_cast<uint64_t>(s.ptr), lo = std::max(a, p0), hi = std::min(b, p0 + s.len);
+        if (lo >= hi) continue;
+        over = true;
+        std::lock_guard<std::mutex> sl(t.sparse_mu);
+        t.sparse_dirty.emplace_back(s.at + (lo - p0), s.at + (hi - p0));
+    }
+    segs.clear();
+    return over;
+}
+}  // namespace
+
+void textures_gpu_wrote(uint64_t a, uint64_t size, const Texture* by) {
     if (!size) return;
     const uint64_t b = a + size;
     std::vector<Ref<Texture>> hit;
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        for (Texture* t : g_virtual)
+            if (t != by && virtual_written(*t, a, b)) { t->ref(); hit.emplace_back(t); }
         bool any = false;
         for (uint64_t k = a >> 16; k <= (b - 1) >> 16 && !any; ++k) any = g_blocks.count(k) != 0;
-        if (!any) return;
-        for (auto it = g_by_start.lower_bound(b); it != g_by_start.begin();) {
+        if (any) for (auto it = g_by_start.lower_bound(b); it != g_by_start.begin();) {
             --it;
             Texture* t = it->second;
             const uint64_t ts = it->first, te = ts + std::max<uint64_t>(t->storage_size, 1);
@@ -274,7 +283,7 @@ void textures_gpu_wrote(uint64_t a, uint64_t size) {
     }
     for (auto& t : hit) {
         const uint64_t ts = reinterpret_cast<uint64_t>(t->mem);
-        gpu::texture_storage_written(t.get(), a <= ts && b >= ts + t->storage_size);
+        gpu::texture_storage_written(t.get(), t->mem && a <= ts && b >= ts + t->storage_size);
     }
 }
 
@@ -287,24 +296,7 @@ void textures_cpu_wrote(const void* lo, uint64_t size) {
         for (Texture* t : g_virtual) {
             MemoryPool* vp = t->vpool.get();
             if (!vp) continue;
-            std::lock_guard<std::mutex> vl(vp->vmu);
-            bool over = false;
-            for (const MemoryPool::VirtualMap& m : vp->vmaps) {
-                if (!m.phys || !m.phys->base) continue;
-                const uint64_t pa = reinterpret_cast<uint64_t>(m.phys->base) + static_cast<uint64_t>(m.poff), pb = pa + m.size;
-                if (pa >= b || pb <= a) continue;
-                if (m.voff < t->voffset + t->storage_size && m.voff + m.size > t->voffset) {
-                    over = true;
-                    // the written bytes as offsets in the texture's storage
-                    const uint64_t wa = std::max(a, pa), wb = std::min(b, pb);
-                    const uint64_t va = m.voff + (wa - pa), vb = m.voff + (wb - pa);
-                    const uint64_t lo = std::max(va, t->voffset), hi = std::min(vb, t->voffset + t->storage_size);
-                    if (lo < hi) {
-                        std::lock_guard<std::mutex> sl(t->sparse_mu);
-                        t->sparse_dirty.emplace_back(lo - t->voffset, hi - t->voffset);
-                    }
-                }
-            }
+            const bool over = virtual_written(*t, a, b);
             if (over) { t->ref(); hit.emplace_back(t); }
         }
         // textures start at or before b; a texture can start before a and reach into the range, so scan back a bounded amount

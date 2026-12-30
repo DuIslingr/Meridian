@@ -109,12 +109,13 @@ struct MemoryPool : Obj {
     // Virtual (sparse) pools: which 64 KiB tiles of the range are backed by which physical memory (nvnMemoryPoolMapVirtual). The textures
     // living in the pool read their texels from there.
     struct VirtualMap {
-        uint64_t voff = 0, size = 0;    // the mapped range of this pool
+        uint64_t size = 0;
         Ref<MemoryPool> phys;           // the physical pool
         int64_t poff = 0;               // offset in the physical pool of byte 0 of the range
     };
     std::mutex vmu;
-    std::vector<VirtualMap> vmaps;
+    std::map<uint64_t, VirtualMap> vmaps;   // by the offset in this pool; they never overlap, and neighbours that continue each other are one
+    uint64_t vphys_lo = ~0ull, vphys_hi = 0;    // host addresses anything of it was ever mapped to lie in here
     PoolGpu* gpu = nullptr;         // render thread only
     // Background import (gpu::prefetch_pool): 0 not started, 1 queued, 3 running on the importer, 2 finished (result in `prefetched`, taken by
     // the render thread), 4 taken over by the render thread while it was still queued (the importer skips it).
@@ -130,6 +131,20 @@ struct PoolHit {
 void pool_register(MemoryPool* p);
 void pool_unregister(MemoryPool* p);
 PoolHit pool_lookup(uint64_t gpu_address);          // pool is null when the address is in no pool
+// Virtual pools. virtual_map: [voff, voff + size) now shows phys at poff (null: nothing); false when it did already.
+bool virtual_map(MemoryPool& vp, uint64_t voff, uint64_t size, MemoryPool* phys, int64_t poff);
+struct VirtualPiece {
+    uint64_t at, len;               // offset in the virtual pool
+    uint8_t* ptr;
+    Ref<MemoryPool> keep;           // so that the bytes can be used without the pool's lock
+};
+void virtual_pieces(MemoryPool& vp, uint64_t lo, uint64_t hi, std::vector<VirtualPiece>& out);     // the mapped parts of [lo, hi), in order
+// GPU addresses of virtual pools are made up, from here on (no process has memory there); all others are host addresses.
+constexpr uint64_t kVirtualBase = 0x0000200000000000ull, kVirtualEnd = 0x0000400000000000ull;
+bool virtual_pool_at(uint64_t address);
+inline bool is_virtual_address(uint64_t a) { return a >= kVirtualBase && a < kVirtualEnd && virtual_pool_at(a); }
+// The memory behind an address of a virtual pool (0: nothing is mapped there), and how many bytes from there on lie in one piece.
+uint64_t physical_address(uint64_t virtual_address, uint64_t* avail);
 inline uint8_t* host_ptr(uint64_t gpu_address) { return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(gpu_address)); }
 
 // The data of an NVNbuffer (0x30 bytes in the game's memory).
@@ -187,6 +202,7 @@ struct Texture : Obj {
     std::mutex sparse_mu;
     std::vector<std::pair<uint64_t, uint64_t>> sparse_dirty;
     bool sparse_all = true;
+    std::atomic<bool> gpu_newest{false};    // of a virtual pool's texture: the GPU drew into it since its storage was loaded
 };
 
 struct TexturePool : Obj {
@@ -240,7 +256,7 @@ void texture_registry_add(Texture* t);
 void texture_registry_remove(Texture* t);
 void texture_registry_detach_gpu();   // sets Texture::gpu to null on every registered texture (the images are being freed: gpu::tex_shutdown)
 // Render thread: a command that is being recorded writes the storage of these textures as plain memory (a copy, a fill, an update).
-void textures_gpu_wrote(uint64_t addr, uint64_t size);
+void textures_gpu_wrote(uint64_t a, uint64_t size, const Texture* by = nullptr);   // by: a texture that has what was written already
 void textures_cpu_wrote(const void* lo, uint64_t size);      // marks every texture whose storage overlaps [lo, lo+size) cpu_dirty and tells the GPU layer
 size_t texture_registry_size();
 // The texture the film's pictures are converted into: recorded when it is built while a decoder is alive (api_texture.cpp),
@@ -270,8 +286,11 @@ void textures_note_bound(TexturePool* tp, const uint64_t* handles, int count);
 // nearly all of them are textures that were looked at long ago.
 extern std::atomic<uint64_t> g_tex_scan_epoch;
 extern std::atomic<bool> g_tex_prep_on;       // background texture preparation is running ([nvn] tex_prep); set by nvn_texprep.cpp when it starts
-void virtual_textures_remapped(const MemoryPool* vpool, uint64_t voff, uint64_t size);
+// moved: other memory than before. If not, only what the GPU drew into a texture itself is known to be newer than that memory, and stays.
+void virtual_textures_remapped(const MemoryPool* vpool, uint64_t voff, uint64_t size, bool moved);
 bool texture_gather_virtual(const Texture& t, std::vector<uint8_t>& out);
+// The mapped parts of [at, at + len) of its storage, in order (VirtualPiece::at: offset in the storage).
+bool texture_virtual_pieces(const Texture& t, uint64_t at, uint64_t len, std::vector<VirtualPiece>& out);
 // Copies [at, at + len) of a sparse texture's storage out of the mapped tiles into dst (unmapped bytes are zeros). Returns true when the
 // whole range is mapped.
 bool texture_read_virtual(const Texture& t, uint64_t at, uint64_t len, uint8_t* dst);

@@ -240,6 +240,22 @@ private:
     }
 };
 
+// The addresses in a command that lie in a virtual pool, replaced by the memory behind them, as long as all that the command uses of it lies in one
+// piece (what does not stays: resolve_in_pool gives such a range piece by piece).
+void addresses_to_physical(NVNbufferRange& r);
+void addresses_to_physical(P_RenderEnableCond& p);
+void addresses_to_physical(P_DrawElements& p);
+void addresses_to_physical(P_DrawIndirect& p);
+void addresses_to_physical(P_ClearBuffer& p);
+void addresses_to_physical(P_CopyBufferToBuffer& p);
+void addresses_to_physical(P_UpdateUniformBuffer& p);
+void addresses_to_physical(P_DispatchIndirect& p);
+void addresses_to_physical(P_Counter& p);
+void addresses_to_physical(P_ReportValue& p);
+void addresses_to_physical(P_DrawXfb& p);
+void addresses_to_physical(P_PushConstants& p);
+bool any_virtual_pool();
+
 // Walks the records of a list: for (RecordReader r(list); r.next(); ) { r.op(); r.payload<P>(); r.blob(); }
 class RecordReader {
 public:
@@ -250,12 +266,40 @@ public:
     }
     Op op() const { return static_cast<Op>(hdr().op); }
     template <class P>
-    const P& payload() const { return *reinterpret_cast<const P*>(cur_ + sizeof(RecHeader)); }
+    const P& payload() const {
+        const P& p = *reinterpret_cast<const P*>(cur_ + sizeof(RecHeader));
+        if constexpr (requires(P& q) { addresses_to_physical(q); }) {
+            if (any_virtual_pool()) [[unlikely]] {
+                static_assert(sizeof(P) <= sizeof own_.payload);
+                std::memcpy(own_.payload, &p, sizeof(P));
+                P& q = *reinterpret_cast<P*>(own_.payload);
+                addresses_to_physical(q);
+                return q;
+            }
+        }
+        return p;
+    }
     // The blob after a payload of type P.
     template <class P>
     const uint8_t* blob() const { return cur_ + sizeof(RecHeader) + ((sizeof(P) + 7u) & ~7u); }
+    const NVNbufferRange* ranges() const {      // of BindBuffers
+        const NVNbufferRange* r = reinterpret_cast<const NVNbufferRange*>(blob<P_BindBuffers>());
+        const uint32_t n = payload<P_BindBuffers>().count;
+        if (!any_virtual_pool() || n > kOwnRanges) return r;
+        for (uint32_t i = 0; i < n; ++i) addresses_to_physical(own_.ranges[i] = r[i]);
+        return own_.ranges;
+    }
     uint32_t size() const { return hdr().size; }
 private:
+    static constexpr uint32_t kOwnRanges = 32;
+    struct Own {                                // what addresses_to_physical changed (a copied reader makes its own)
+        Own() {}
+        Own(const Own&) {}
+        Own& operator=(const Own&) { return *this; }
+        alignas(8) uint8_t payload[64];
+        NVNbufferRange ranges[kOwnRanges];
+    };
+    mutable Own own_;
     RecHeader hdr() const { RecHeader h; std::memcpy(&h, cur_, sizeof h); return h; }
     const uint8_t* data_;
     const uint8_t* end_;

@@ -313,6 +313,59 @@ NXTEST(map_virtual_tiles_are_gathered) {
     pool_fin(&phys_pool);
 }
 
+NXTEST(many_virtual_tiles_in_any_order) {
+    constexpr uint64_t kTile = 0x10000, kTiles = 20000;
+    std::vector<uint8_t> bytes(1);                       // only addresses are compared
+    be::Ref<be::MemoryPool> a(new be::MemoryPool()), b(new be::MemoryPool()), vp(new be::MemoryPool());
+    for (be::MemoryPool* p : {a.get(), b.get()}) {
+        p->base = bytes.data();
+        p->gpu_base = addr_of(p->base);
+        p->size = kTiles * kTile;
+    }
+    b->base += 1ull << 40;
+    vp->is_virtual = true;
+    vp->size = kTiles * kTile;
+    std::vector<std::pair<be::MemoryPool*, uint64_t>> want(kTiles);        // of each tile: pool and tile in it
+    uint32_t seed = 1;
+    const auto rnd = [&seed](uint64_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 7) % n; };
+    const auto map = [&](uint64_t first, uint64_t count, be::MemoryPool* p, uint64_t from) {
+        bool differs = false;
+        for (uint64_t i = 0; i < count; ++i) {
+            const std::pair<be::MemoryPool*, uint64_t> now{p, p ? from + i : 0};
+            differs |= want[first + i] != now;
+            want[first + i] = now;
+        }
+        return be::virtual_map(*vp, first * kTile, count * kTile, p, static_cast<int64_t>(from * kTile)) == differs;
+    };
+    const auto check = [&] {
+        std::vector<be::VirtualPiece> out;
+        be::virtual_pieces(*vp, 0, vp->size, out);
+        std::vector<std::pair<be::MemoryPool*, uint64_t>> got(kTiles);
+        uint64_t end = 0;
+        for (const auto& p : out) {
+            if (p.at < end || p.at % kTile || p.len % kTile) return false;
+            end = p.at + p.len;
+            for (uint64_t i = 0; i < p.len / kTile; ++i) got[p.at / kTile + i] = {p.keep.get(), static_cast<uint64_t>(p.ptr - p.keep->base) / kTile + i};
+        }
+        return got == want;
+    };
+    std::vector<uint32_t> order(kTiles);
+    for (uint32_t i = 0; i < kTiles; ++i) order[i] = i;
+    for (uint32_t i = kTiles - 1; i; --i) std::swap(order[i], order[rnd(i + 1)]);
+    bool told = true;
+    for (uint32_t i : order) told &= map(i, 1, a.get(), i);
+    CHECK(told);
+    CHECK(check());
+    CHECK_EQ(vp->vmaps.size(), size_t(1));                  // tiles that continue each other are one piece again
+    for (int k = 0; k < 20000; ++k) {
+        const uint64_t n = 1 + rnd(40), first = rnd(kTiles - n);
+        const int what = static_cast<int>(rnd(4));
+        told &= map(first, n, what == 0 ? nullptr : what == 1 ? b.get() : a.get(), what == 3 ? first : rnd(kTiles - n));
+    }
+    CHECK(told);
+    CHECK(check());
+}
+
 NXTEST(buffer_address_map_and_flush) {
     setup();
     auto p_defaults = abi::proc<PFNNVNMEMORYPOOLBUILDERSETDEFAULTSPROC>("nvnMemoryPoolBuilderSetDefaults");

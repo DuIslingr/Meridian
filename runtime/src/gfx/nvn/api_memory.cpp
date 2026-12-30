@@ -30,7 +30,6 @@ namespace {
 
 constexpr const char* kTag = "nvn";
 constexpr uint64_t kBufferMagic = 0x4e58425546ull;      // "NXBUF"
-constexpr uint64_t kVirtualBase = 0x0000200000000000ull; // synthetic GPU range for virtual pools
 constexpr uint64_t kVirtualAlign = 64ull << 10;         // 64 KiB: the range length and its start
 constexpr uint64_t kPageSize = 4096;
 constexpr uint64_t kMaxPoolSize = 1ull << 40;           // sanity bound (keeps the synthetic range from overflowing)
@@ -223,16 +222,16 @@ struct MappingRequest {
 };
 static_assert(sizeof(MappingRequest) == 40, "NVNmappingRequest is 40 bytes");
 
-// Sparse (virtual) textures are backed by ordinary images that exist completely (the console fills tiles through copy commands, which
-// the images take as they are); the mapping of tiles to physical memory therefore needs no action. The call succeeds.
+// Textures there are ordinary or sparse images that are loaded again when their tiles are mapped to other memory. Buffer addresses in commands are
+// turned into the memory behind them when the commands run (RecordReader, resolve_in_pool).
 NVNboolean nvnMemoryPoolMapVirtual(NVNmemoryPool* pool, int count, const NVNmappingRequest* requests) {
     MemoryPool* vp = pool_of_guest(pool);
     if (!vp || count < 0 || (count > 0 && !requests)) return 0;
     static std::atomic<int> logged{0};
     const MappingRequest* r = reinterpret_cast<const MappingRequest*>(requests);
     for (int i = 0; i < count; ++i) {
-        if (r[i].virtual_offset < 0 || r[i].size == 0) continue;
-        const uint64_t v0 = static_cast<uint64_t>(r[i].virtual_offset), v1 = v0 + r[i].size;
+        if (r[i].virtual_offset < 0 || r[i].size == 0 || static_cast<uint64_t>(r[i].virtual_offset) >= vp->size) continue;
+        const uint64_t v0 = static_cast<uint64_t>(r[i].virtual_offset);
         MemoryPool* phys = host_of<MemoryPool>(reinterpret_cast<const void*>(static_cast<uintptr_t>(r[i].physical_pool)));
         if (logged.load() < 8) {
             logged.fetch_add(1);
@@ -240,27 +239,8 @@ NVNboolean nvnMemoryPoolMapVirtual(NVNmemoryPool* pool, int count, const NVNmapp
                     static_cast<unsigned long long>(r[i].size), reinterpret_cast<void*>(static_cast<uintptr_t>(r[i].physical_pool)),
                     static_cast<unsigned long long>(r[i].physical_offset), r[i].storage_class, phys ? "" : " (unmaps the range)");
         }
-        {
-            std::lock_guard<std::mutex> lk(vp->vmu);
-            // the new mapping replaces whatever covered its range
-            std::vector<MemoryPool::VirtualMap> kept;
-            for (MemoryPool::VirtualMap& m : vp->vmaps) {
-                const uint64_t m0 = m.voff, m1 = m.voff + m.size;
-                if (m1 <= v0 || m0 >= v1) { kept.push_back(std::move(m)); continue; }
-                if (m0 < v0) { MemoryPool::VirtualMap left = m; left.size = v0 - m0; kept.push_back(std::move(left)); }
-                if (m1 > v1) { MemoryPool::VirtualMap right = m; right.poff += static_cast<int64_t>(v1 - m0); right.voff = v1; right.size = m1 - v1; kept.push_back(std::move(right)); }
-            }
-            if (phys) {
-                MemoryPool::VirtualMap nm;
-                nm.voff = v0;
-                nm.size = r[i].size;
-                nm.phys = Ref<MemoryPool>::share(phys);
-                nm.poff = r[i].physical_offset;
-                kept.push_back(std::move(nm));
-            }
-            vp->vmaps = std::move(kept);
-        }
-        virtual_textures_remapped(vp, v0, r[i].size);
+        const bool moved = virtual_map(*vp, v0, r[i].size, phys, r[i].physical_offset);
+        virtual_textures_remapped(vp, v0, r[i].size, moved);
     }
     return 1;
 }

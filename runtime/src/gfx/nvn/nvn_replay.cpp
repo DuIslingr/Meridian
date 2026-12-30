@@ -54,6 +54,7 @@
 #include "nvn_viewport_fit.h"
 #include "nxrt/lowlat.h"
 #include "nvn_pipeline.h"
+#include "nvn_tex_reload.h"
 #include "extras/temporal.h"
 #include "nvn_replay_hooks.h"
 #include "vk_fault.h"
@@ -508,8 +509,21 @@ constexpr size_t kGpuWriteRing = 1024;
 GpuWrite g_gw[kGpuWriteRing];
 size_t g_gw_next = 0, g_gw_count = 0;
 uint64_t g_gw_lost_serial = 0;      // the newest serial among ranges dropped from the ring
+// Calls f(address, bytes) for each piece of memory behind [addr, addr + size) of a virtual pool; false for any other address.
+template <class Fn>
+bool for_physical(uint64_t addr, uint64_t size, Fn&& f) {
+    if (!is_virtual_address(addr)) return false;
+    while (size) {
+        uint64_t avail = 0;
+        const uint64_t p = physical_address(addr, &avail), n = p ? std::min(avail, size) : std::min<uint64_t>(65536 - (addr & 65535), size);
+        if (p) f(p, n);
+        addr += n;
+        size -= n;
+    }
+    return true;
+}
 void note_gw(uint64_t addr, uint64_t size) {
-    if (!size || !F) return;
+    if (!size || !F || for_physical(addr, size, note_gw)) return;
     GpuWrite& last = g_gw[(g_gw_next + kGpuWriteRing - 1) % kGpuWriteRing];
     if (g_gw_count && last.lo == addr && last.hi == addr + size) { last.serial = F->serial; return; }
     GpuWrite& w = g_gw[g_gw_next];
@@ -529,12 +543,13 @@ bool gw_settled(uint64_t addr, uint64_t size) {
 
 // A copy, a fill or an update writes there: textures over that memory have to show it.
 void plain_write(uint64_t addr, uint64_t size) {
-    if (size <= 16 || !F) return;                    // a report is no texture
+    if (size <= 16 || !F || for_physical(addr, size, plain_write)) return;      // a report is no texture
     note_storage_write(addr, size, F->serial);
     textures_gpu_wrote(addr, size);
 }
 
 void gpu_wrote(uint64_t addr, uint64_t size, int use) {
+    if (for_physical(addr, size, [use](uint64_t a, uint64_t n) { gpu_wrote(a, n, use); })) return;
     note_gw(addr, size);
     if (use != kWriteStorage && use != kWriteXfb) plain_write(addr, size);
     if (note_gpu_write(addr, size, use)) {
@@ -8244,6 +8259,47 @@ void do_clear_texture(const P_ClearTexture& p) {
     gstamp("clear texture");
 }
 
+// A copy into a texture of a virtual pool goes to the memory behind it as well: the game may map that memory into another texture next (it fills a
+// page through a small texture, then maps it into the large one that is drawn with). False: not done, only the image has it.
+bool store_copied(Texture* t, uint32_t level, uint32_t layer, const P_CopyRegion& r, bool volume, uint32_t w, uint32_t h, uint32_t d, VkBuffer src, VkDeviceSize offset,
+                  uint64_t row_stride, uint64_t slice_stride) {
+    const TexLayout L = compute_texture_layout(t->b);
+    if (!L.valid || !L.fmt || L.desc.bytes_per_block == 0) return false;
+    const uint32_t bw = L.desc.block_w, bh = L.desc.block_h, bpb = L.desc.bytes_per_block;
+    struct Do { StorageBox box; uint64_t offset; std::vector<VirtualPiece> mem; std::vector<StoragePart> to; std::vector<bool> own; };
+    std::vector<Do> todo;
+    for (uint32_t i = 0; i < (volume ? 1u : d); ++i) {
+        Do x;
+        x.box = {level, volume ? 0u : layer + i, static_cast<uint32_t>(r.x) / bw * bpb, static_cast<uint32_t>(r.y) / bh, volume ? static_cast<uint32_t>(r.z) : 0u,
+                 (w + bw - 1) / bw * bpb, (h + bh - 1) / bh, volume ? d : 1u};
+        x.offset = offset + i * slice_stride;
+        uint64_t lo = 0, hi = 0;
+        if (!storage_box_range(L, x.box, &lo, &hi) || !texture_virtual_pieces(*t, lo, hi - lo, x.mem)) return false;
+        for (const VirtualPiece& m : x.mem) {
+            const BufRef b = resolve_command(reinterpret_cast<uint64_t>(m.ptr), m.len, true);
+            if (!b.ok) return false;
+            x.to.push_back({m.at, m.len, b.buffer, b.offset});
+            x.own.push_back(b.snapped);
+        }
+        todo.push_back(std::move(x));
+    }
+    for (const Do& x : todo)
+        if (!rows_to_storage(*F, L, x.box, src, x.offset, row_stride, slice_stride, x.to)) return false;
+    for (const Do& x : todo)
+        for (size_t k = 0; k < x.mem.size(); ++k) {
+            const uint64_t a = reinterpret_cast<uint64_t>(x.mem[k].ptr), n = x.mem[k].len;
+            note_gw(a, n);
+            note_storage_write(a, n, F->serial);
+            textures_gpu_wrote(a, n, t);
+            if (!x.own[k] && note_gpu_write(a, n, kWriteImageCopy)) {
+                g_dirty |= kVb | kDesc;
+                g_vb_dirty_mask = 0xFFFF;
+                g_mirror_stale = true;
+            }
+        }
+    return true;
+}
+
 void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     Texture* t = p.tex;
     if (t && t->b.target == NVN_TEXTURE_TARGET_3D) {
@@ -8301,6 +8357,9 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     const uint64_t slice_bytes = stride * block_rows;
     const uint64_t slice_stride = p.image_stride > 0 ? static_cast<uint64_t>(p.image_stride) : slice_bytes;
     const uint64_t buf_bytes = slice_stride * (rd - 1) + slice_bytes;
+    uint64_t address = p.address, avail = 0;
+    if (is_virtual_address(address))             // in one piece of memory: there; in several, resolve_in_pool gives them one by one
+        if (const uint64_t at = physical_address(address, &avail); at && avail >= buf_bytes) address = at;
     // One region where Vulkan can describe the copy; one for each slice, or for each row, where it is mirrored or the strides do not divide.
     const bool flip_y = (p.flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) != 0 && block_rows > 1;
     const bool flip_z = (p.flags & NVN_COPY_FLAGS_MIRROR_Z_BIT) != 0 && rd > 1;
@@ -8332,20 +8391,20 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
             }
         }
     }
-    if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
-    BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_command(p.address, buf_bytes, true);
+    if (!to_texture) compute_out_guard(address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
+    BufRef br = to_texture ? held_or_pool(address, buf_bytes, kOutBufferRead, true) : resolve_command(address, buf_bytes, true);
     uint64_t base = br.offset;
     gfx::Buffer tmp;
     std::vector<PoolCopyRegion> copies;
     if (!br.ok) {
-        copies = plan_pool_copy(p.address, buf_bytes, br, !to_texture, [to_texture](uint64_t addr, uint64_t size) {
+        copies = plan_pool_copy(address, buf_bytes, br, !to_texture, [to_texture](uint64_t addr, uint64_t size) {
             return to_texture ? held_or_pool(addr, size, kOutBufferRead, true) : resolve_buffer(addr, size);
         });
         if (copies.empty()) {
             log_once("copy-buf-tex-unmapped", "Buffer/texture transfer skipped: incomplete pool range");
             return;
         }
-        if (device().create_buffer(buf_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        if (device().create_buffer(buf_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                    gfx::MemoryUse::GpuOnly, &tmp, "nvn cross-chunk tex copy") != VK_SUCCESS) {
             NXLOG_W(kTag, "cross-chunk texture copy buffer (%llu bytes) allocation failed", static_cast<unsigned long long>(buf_bytes));
             return;
@@ -8384,9 +8443,12 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         tex_before_gpu_copy(t);
         if (!(r.x == 0 && r.y == 0 && cw == ext.width && ch == ext.height && !convert && tex_overwritten(t))) tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        tev(t, "copy_buffer_to_texture", p.address, p.has_view ? 1 : 0);
+        tev(t, "copy_buffer_to_texture", address, p.has_view ? 1 : 0);
         for (uint32_t i = 0; i < (volume ? 1u : cd); ++i) tex_sparse_before_copy(t, c.imageSubresource.baseArrayLayer + i, s.level);
-        tex_mark_gpu_written(t);
+        const bool stored = t->vpool && !convert && !tex_gpu_rendered(t) && !flip_y && !flip_z &&
+                            store_copied(t, s.level, c.imageSubresource.baseArrayLayer, r, volume, cw, ch, cd, br.buffer, base, stride, slice_stride);
+        if (stored) tex_mark_copied(t);
+        else tex_mark_gpu_written(t);
         if (convert) copy_converted();
         else vkCmdCopyBufferToImage(F->cb, br.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region_count, regions.data());
     } else {
@@ -8399,8 +8461,8 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
             for (const auto& copy : copies)
                 vkCmdCopyBuffer(F->cb, tmp.buffer, copy.buffer, 1, &copy.region);
         }
-        if (br.snapped) { note_gw(p.address, buf_bytes); plain_write(p.address, buf_bytes); }
-        else gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
+        if (br.snapped) { note_gw(address, buf_bytes); plain_write(address, buf_bytes); }
+        else gpu_wrote(address, buf_bytes, kWriteImageCopy);
     }
     if (tmp.buffer) F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
     memory_barrier(F->cb);
@@ -8696,7 +8758,7 @@ bool bind_is_same(const RecordReader& r) {
         case Op::BindBuffers: {
             const auto& p = r.payload<P_BindBuffers>();
             if (p.kind == kBufXfb) return false;
-            const NVNbufferRange* rg = reinterpret_cast<const NVNbufferRange*>(r.blob<P_BindBuffers>());
+            const NVNbufferRange* rg = r.ranges();
             for (uint32_t i = 0; i < p.count; ++i) {
                 const uint32_t k = p.first + i;
                 const GState::Bind* b = nullptr;
@@ -8856,7 +8918,7 @@ void run_list(const CmdList& list, int depth) {
             }
             case Op::BindBuffers: {
                 const auto& p = r.payload<P_BindBuffers>();
-                const NVNbufferRange* rg = reinterpret_cast<const NVNbufferRange*>(r.blob<P_BindBuffers>());
+                const NVNbufferRange* rg = r.ranges();
                 bool same = check_same && p.kind != kBufXfb;
                 if (check_same) ++g_rs.binds;
                 if (p.kind == kBufUniform) {

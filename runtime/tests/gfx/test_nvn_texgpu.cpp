@@ -1640,12 +1640,7 @@ NXTEST(sparse_texture_segments) {
     t.voffset = 256 * 1024;
     t.storage_size = 512 * 1024;
     auto map = [&](uint64_t voff, uint64_t size, Ref<MemoryPool> phys, int64_t poff) {
-        MemoryPool::VirtualMap m;
-        m.voff = voff;
-        m.size = size;
-        m.phys = phys;
-        m.poff = poff;
-        vp->vmaps.push_back(m);
+        be::virtual_map(*vp, voff, size, phys.get(), poff);
     };
     std::vector<uint8_t> got;
     Ref<MemoryPool> keep;
