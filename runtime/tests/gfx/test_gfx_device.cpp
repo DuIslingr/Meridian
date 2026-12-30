@@ -421,6 +421,11 @@ NXTEST(mapped_buffers_leave_a_full_small_bar_heap_alone) {
     CHECK_EQ(go.size(), size_t{2});                                            // used 5 s ago and the only copy stay; 12 s is not needed
     if (go.size() == 2) CHECK(go[0].pool == 1 && go[0].part == 0 && go[1].part == 1);
     CHECK(vram_tight(9000 * MB, 8000 * MB, false));
+    CHECK(!ram_tight(1700 * MB, 18400 * MB, false));                              // Windows is about to make the page file larger
+    CHECK(ram_tight(1000 * MB, 18400 * MB, false));
+    CHECK(ram_tight(1300 * MB, 18400 * MB, true) && !ram_tight(1300 * MB, 18400 * MB, false));
+    CHECK(!ram_tight(1600 * MB, 64000 * MB, false));
+    CHECK(!ram_tight(0, 0, true));
     CHECK(!vram_tight(100 * MB, 0, true));                                       // no budget known
 }
 

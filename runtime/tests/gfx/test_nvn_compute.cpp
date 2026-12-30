@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Dispatches with the default settings: small ones work in the pool, large ones in its device-local copy.
 #include "compute_cases.h"
+#include "../../src/gfx/nvn/nvn_gpu.h"
 NXTEST_GROUP(gfx_nvn_compute)
 
 using namespace nvnapp;
@@ -98,6 +99,35 @@ NXTEST(a_storage_buffer_picked_at_run_time) {
     CHECK_EQ(Compute::get(out, 135), 5011u);
     CHECK_EQ(Compute::get(out, 136), 0u);
     CHECK_EQ(Compute::get(out, 144), 32u);
+    CHECK_EQ(k.app.validation().errors, 0ull);
+}
+
+// What a shader only reads is not written back over the CPU's newer words.
+NXTEST(a_buffer_that_is_only_read_does_not_count_as_written) {
+    if (!synth("add.comp")) { nxtest::skip("a shader cache of this machine is configured"); return; }
+    Compute k;
+    REQUIRE(k.init());
+    auto add = k.app.make_program({synth("add.comp")});
+    REQUIRE(add != nullptr);
+    auto& api = k.app.api;
+    constexpr uint32_t kWords = 65536;
+    const App::Buf in = k.words(kWords, 1000), out = k.words(kWords), plus = k.words(64, 5);
+    for (uint32_t frame = 0; frame < 6; ++frame) {
+        const uint64_t before = nxrt::nvn::be::gpu::dispatch_written_bytes();
+        auto* w = reinterpret_cast<uint32_t*>(in.ptr);
+        for (uint32_t i = 0; i < kWords; ++i) w[i] = 1000 * frame + i;
+        k.begin();
+        api.nvnCommandBufferBindProgram(k.c, add.get(), NVN_SHADER_STAGE_COMPUTE_BIT);
+        api.nvnCommandBufferBindUniformBuffer(k.c, NVN_SHADER_STAGE_COMPUTE, 0, plus.address, 256);
+        api.nvnCommandBufferBindStorageBuffer(k.c, NVN_SHADER_STAGE_COMPUTE, 0, out.address, kWords * 4);
+        api.nvnCommandBufferBindStorageBuffer(k.c, NVN_SHADER_STAGE_COMPUTE, 1, in.address, kWords * 4);
+        api.nvnCommandBufferDispatchCompute(k.c, kWords / 64, 1, 1);
+        k.run();
+        CHECK_EQ(nxrt::nvn::be::gpu::dispatch_written_bytes() - before, uint64_t{kWords} * 4);
+        CHECK_EQ(Compute::get(out, 7), 1000 * frame + 12);
+        CHECK_EQ(Compute::get(out, kWords - 1), 1000 * frame + kWords - 1 + 5);
+        CHECK_EQ(Compute::get(in, 7), 1000 * frame + 7);
+    }
     CHECK_EQ(k.app.validation().errors, 0ull);
 }
 

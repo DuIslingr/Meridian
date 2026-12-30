@@ -20,6 +20,7 @@
 
 #include "nvn_pipeline.h"
 #include "nvn_shaders.h"
+#include "nvn_spirv_needs.h"
 #include "nvn_spirv_patch.h"
 #include "test_framework.h"
 #include "project_root.h"
@@ -28,6 +29,21 @@ NXTEST_GROUP(gfx_nvn_spirv_patch)
 using namespace nxrt::nvn::be;
 namespace gpu = nxrt::nvn::be::gpu;
 namespace fs = std::filesystem;
+
+NXTEST(what_a_card_lacks_for_a_shader_is_named) {
+    std::vector<uint32_t> w = {0x07230203, 0x10500, 0, 10, 0};
+    for (const uint32_t cap : {1u, 9u, 10u, 53u, 64u, 5254u}) w.insert(w.end(), {2u << 16 | 17u, cap});
+    w.insert(w.end(), {3u << 16 | 14u, 0, 1});                // OpMemoryModel: the capabilities are over
+    w.insert(w.end(), {2u << 16 | 17u, 11u});
+    nxrt::nvn::ShaderSupport s;
+    CHECK(nxrt::nvn::spirv_missing(w, s) == "16-bit floats, 64-bit floats, transform feedback, subgroup ballots, viewport and layer from vertex shaders");
+    s.float16 = s.transform_feedback = s.viewport_layer = true;
+    s.subgroup = VK_SUBGROUP_FEATURE_BALLOT_BIT;
+    CHECK(nxrt::nvn::spirv_missing(w, s) == "64-bit floats");
+    s.f.shaderFloat64 = VK_TRUE;
+    CHECK(nxrt::nvn::spirv_missing(w, s).empty());
+    CHECK(nxrt::nvn::spirv_missing({}, s).empty());
+}
 
 namespace {
 

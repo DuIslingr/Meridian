@@ -56,6 +56,7 @@ void prewarm_program_shaders(const ShaderInfo* const stages[6]);
 void program_bound(const ShaderInfo* const stages[6]);
 // The CPU wrote texture memory (nvnMemoryPoolFlushMappedRange, nvnTextureWriteTexels ...): upload again before the next use.
 void mark_texture_cpu_dirty(Texture* t);
+uint64_t dispatch_written_bytes();                     // so far: storage buffers that count as written by dispatches
 void texture_storage_written(Texture* t, bool whole);   // render thread: a recorded command writes the texture's storage as plain memory (all of it: whole)
 // A texture is about to be sampled: it was put into a texture pool (nvnTexturePoolRegisterTexture / Image) or its handle was bound while a command
 // list was recorded (nvnCommandBufferBindTexture*). Its upload data is prepared in the background (nvn_texprep.h) if the CPU wrote it. Any thread.

@@ -57,6 +57,7 @@ environment variable `NXRT_<SECTION>_<KEY>`.
 | `[nvn] compute_direct` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] compute_prewarm` | `true` | `runtime/src/gfx/nvn/nvn_pipeline.cpp` |
 | `[nvn] compute_shadows` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
+| `[nvn] compute_ssbo_readonly` | `true` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] console_size_targets` | empty | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] cull_off_all` | `false` | `runtime/src/gfx/nvn/nvn_replay.cpp` |
 | `[nvn] debug_null_format` | empty | `runtime/src/gfx/nvn/nvn_replay.cpp` |

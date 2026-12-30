@@ -422,6 +422,18 @@ NXTEST(pipeline_cache_of_any_size_is_read_or_refused) {
     CHECK(gpu::read_pipeline_cache(get, ~0ull, &out) == CacheRead::NoMemory);
     says = 0;
     CHECK(gpu::read_pipeline_cache(get, 100, &out) == CacheRead::Failed);
+    // The file: what is there but cannot be read is not the same as no file, or the next save would put an almost empty one in its place.
+    const std::string at = (fs::temp_directory_path() / ("nxrt_cache_read_" + std::to_string(GetCurrentProcessId()))).string();
+    std::error_code ec;
+    fs::remove_all(at, ec);
+    CHECK(gpu::read_cache_file(at, 100, &out) == CacheRead::Ok && out.empty());
+    std::ofstream(at, std::ios::binary) << "12345";
+    CHECK(gpu::read_cache_file(at, 100, &out) == CacheRead::Ok && out.size() == 5);
+    CHECK(gpu::read_cache_file(at, 4, &out) == CacheRead::TooBig && out.empty());
+    fs::remove(at, ec);
+    fs::create_directory(at, ec);
+    CHECK(gpu::read_cache_file(at, 1u << 30, &out) == CacheRead::Failed && out.empty());
+    fs::remove(at, ec);
 }
 
 NXTEST(a_damaged_cache_file_stays_away_from_the_driver) {

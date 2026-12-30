@@ -1592,13 +1592,25 @@ void vram_sample() {
     if (now < due || !next_ns.compare_exchange_strong(due, now + std::chrono::steady_clock::duration(std::chrono::milliseconds(500)).count())) return;
     uint64_t used = 0, budget = 0;
     if (!device().vram_usage(&used, &budget)) return;
-    const bool was = vram_is_tight(), tight = gfx::vram_tight(used, budget, was);
-    g_vram_need.store(tight ? gfx::vram_short(used, budget) : 0, std::memory_order_relaxed);
+#ifdef _WIN32
+    constexpr bool charged = true;
+#else
+    static const bool charged = device().properties().deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;      // a card's own memory is not the PC's here
+#endif
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    const bool known = charged && GlobalMemoryStatusEx(&ms);
+    const uint64_t ram = known ? ms.ullAvailPageFile : 0, ram_all = known ? ms.ullTotalPageFile : 0;
+    static bool ram_was = false;                  // one caller at a time (next_ns)
+    ram_was = gfx::ram_tight(ram, ram_all, ram_was);
+    const bool was = vram_is_tight(), full = gfx::vram_tight(used, budget, was), tight = full || ram_was;
+    g_vram_need.store(full ? gfx::vram_short(used, budget) : ram_was ? 256ull << 20 : 0, std::memory_order_relaxed);
     if (tight == was) return;
     g_vram_tight.store(tight, std::memory_order_relaxed);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 20)
-        NXLOG_I(kTag, "video memory: %llu of %llu MiB used: pool copies %s", static_cast<unsigned long long>(used >> 20), static_cast<unsigned long long>(budget >> 20),
+        NXLOG_I(kTag, "video memory: %llu of %llu MiB used, the PC has %llu of %llu MiB left: pool copies %s", static_cast<unsigned long long>(used >> 20),
+                static_cast<unsigned long long>(budget >> 20), static_cast<unsigned long long>(ram >> 20), static_cast<unsigned long long>(ram_all >> 20),
                 tight ? "stop growing" : "may grow again");
     if (tight) reserve_drop();
 }

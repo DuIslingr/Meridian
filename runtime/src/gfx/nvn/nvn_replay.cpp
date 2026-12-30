@@ -581,6 +581,7 @@ VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 VkPrimitiveTopology g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 bool g_restart = false, g_restart_valid = false;
 uint32_t g_key_attr_count = 0;
+std::atomic<uint64_t> g_dispatch_wrote{0};       // bytes of the storage buffers that counted as written by dispatches
 std::vector<std::pair<uint64_t, uint64_t>> g_ssbo_stored;      // the storage buffers the dispatch being recorded stores to
 void shader_stored(uint64_t addr, uint64_t size) {
     if (size <= 16 || for_physical(addr, size, shader_stored)) return;
@@ -4044,8 +4045,11 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 case NvnSource::StorageBuffer:
                 case NvnSource::AddressInUniform: {
                     if (GState::Bind bind; storage_bind_of(d, bind)) {       // else the dummy buffer
-                        // a dispatch counts as writing every buffer it was given; of a range as long as the pool only what it does write
-                        const bool may_be_read_only = d.nvn_stage != kCompute || b.nvn.source == NvnSource::AddressInUniform;
+                        // [nvn] compute_ssbo_readonly off: a dispatch counts as writing every buffer it was given (of a range as long as the pool
+                        // only what it does write). What counts as written goes back to the pool whole, over what the CPU wrote there meanwhile.
+                        static const bool cs_ro = nxrt::config_get_bool("nvn", "compute_ssbo_readonly", true);
+                        const bool may_be_read_only = d.nvn_stage != kCompute || b.nvn.source == NvnSource::AddressInUniform || cs_ro;
+                        if (d.nvn_stage == kCompute && !(may_be_read_only && !b.written)) g_dispatch_wrote += bind.size;
                         if (d.nvn_stage == kCompute && b.written && b.nvn.source == NvnSource::StorageBuffer) g_ssbo_stored.emplace_back(bind.addr, bind.size);
                         BufRef br;
                         if (mirror_capture_on()) {   // [nvn] mirror_capture: reads and writes go through the pool's copy
@@ -4087,7 +4091,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             }
                         }
                         if (g_shadowing && br.ok) {                                  // before gpu_wrote: the shadow reads the pool copy while valid
-                            const BufRef sh = shadow_of(bind.addr, bi.range, br, true);
+                            const BufRef sh = shadow_of(bind.addr, bi.range, br, !(may_be_read_only && !b.written));
                             bi.buffer = sh.buffer;
                             bi.offset = sh.offset;
                         } else if (g_shadowing && bind.size) {                       // crosses the pieces of the pool: read from the pool itself, so
@@ -10639,6 +10643,8 @@ void run_list(const CmdList& list, int depth) {
 }
 
 }  // namespace
+
+uint64_t dispatch_written_bytes() { return g_dispatch_wrote.load(std::memory_order_relaxed); }
 
 // [display] unpaced_loading (default on): the limiter stops waiting while the game loads, since its loading code advances once per
 // presented frame. Loading = presented frames with fewer than 16 draws (boot's black screen draws 3: exposure, bloom, tone map; the

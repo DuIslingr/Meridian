@@ -38,6 +38,7 @@
 #include "nvn_gpu_internal.h"
 #include "nvn_spirv_demote.h"
 #include "nvn_spirv_depth24.h"
+#include "nvn_spirv_needs.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_spirv_quad_slope.h"
 #include "nvn_subgroup.h"
@@ -179,17 +180,14 @@ void ensure_cache() {
     }
     std::vector<char> data;
     if (!g_cache_path.empty()) {
-        if (FILE* f = std::fopen(g_cache_path.c_str(), "rb")) {          // one read: the file can be hundreds of MB after a shader preparation
-            std::fseek(f, 0, SEEK_END);
-            const long len = std::ftell(f);
-            std::fseek(f, 0, SEEK_SET);
-            if (len > 0 && static_cast<uint64_t>(len) > cache_max_bytes()) {
-                NXLOG_W(kTag, "%s is above [nvn] pipeline_cache_max_mb (%ld bytes): not loaded, a new one is started", g_cache_path.c_str(), len);
-            } else if (len > 0) {
-                data.resize(static_cast<size_t>(len));
-                if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
-            }
-            std::fclose(f);
+        switch (read_cache_file(g_cache_path, cache_max_bytes(), &data)) {
+            case CacheRead::Ok: break;
+            case CacheRead::TooBig: NXLOG_W(kTag, "%s is above [nvn] pipeline_cache_max_mb: not loaded, a new one is started", g_cache_path.c_str()); break;
+            case CacheRead::Failed:
+            case CacheRead::NoMemory:            // it may be whole: another start can read it, so this one must not put a small one in its place
+                g_cache_save_on.store(false, std::memory_order_relaxed);
+                NXLOG_W(kTag, "%s could not be read: it stays as it is, and what is built in this run is not saved", g_cache_path.c_str());
+                break;
         }
     }
     if (!data.empty()) {
@@ -312,6 +310,27 @@ void save_cache(int wait_ms = 300) {
 }
 
 }  // namespace
+
+CacheRead read_cache_file(const std::string& path, uint64_t max_bytes, std::vector<char>* out) {
+    out->clear();
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return ec ? CacheRead::Failed : CacheRead::Ok;
+    const uint64_t n = std::filesystem::file_size(path, ec);
+    if (ec) return CacheRead::Failed;
+    if (n > max_bytes) return CacheRead::TooBig;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return CacheRead::Failed;
+    CacheRead r = CacheRead::Ok;
+    try {
+        out->resize(static_cast<size_t>(n));          // one read: the file can be hundreds of MB after a shader preparation
+        if (n && std::fread(out->data(), 1, out->size(), f) != out->size()) r = CacheRead::Failed;
+    } catch (const std::exception&) {
+        r = CacheRead::NoMemory;
+    }
+    std::fclose(f);
+    if (r != CacheRead::Ok) *out = {};
+    return r;
+}
 
 CacheRead read_pipeline_cache(const std::function<VkResult(size_t*, void*)>& get, uint64_t max_bytes, std::vector<char>* out) {
     size_t n = 0;
@@ -443,6 +462,25 @@ EarlyTests program_early_tests(const ShaderInfo& s) {
 static bool keep_shader_modules() {
     static const bool on = config_get_bool("nvn", "keep_shader_modules", true);
     return on;
+}
+
+// What the device was made with: everything the card offers (vk_device.cpp).
+static const ShaderSupport& shader_support() {
+    static const ShaderSupport s = [] {
+        VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
+        VkPhysicalDeviceFeatures2 f = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
+        vkGetPhysicalDeviceFeatures2(device().physical(), &f);
+        const auto& d = device().features();
+        ShaderSupport out;
+        out.f = f.features;
+        out.float16 = f12.shaderFloat16, out.int64_atomics = f12.shaderBufferInt64Atomics, out.storage16 = f11.storageBuffer16BitAccess;
+        out.viewport_layer = f12.shaderOutputViewportIndex && f12.shaderOutputLayer, out.draw_parameters = f11.shaderDrawParameters;
+        out.non_uniform = f12.descriptorIndexing, out.demote = d.demote_to_helper, out.interlock = d.fragment_shader_interlock;
+        out.transform_feedback = d.transform_feedback, out.subgroup = device().limits_ext().subgroup_ops;
+        return out;
+    }();
+    return s;
 }
 
 // A module for SPIR-V words. The translator declares OpCapability Float64 in every module although no module uses a 64-bit float;
@@ -654,6 +692,10 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const Sh
         const size_t n = ZSTD_compress(packed->zstd.data(), packed->zstd.size(), code->data(), ci.codeSize, 1);
         if (ZSTD_isError(n)) packed.reset();
         else { packed->zstd.resize(n); packed->zstd.shrink_to_fit(); }
+    }
+    if (const std::string missing = spirv_missing(*code, shader_support()); !missing.empty()) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 60) NXLOG_W(kTag, "shader %s needs what this graphics card does not have (%s): it may draw wrong or not at all", what, missing.c_str());
     }
     if (packed) {
         std::lock_guard<std::mutex> lk(g_module_id_mu);

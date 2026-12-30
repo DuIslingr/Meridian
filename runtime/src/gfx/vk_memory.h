@@ -42,6 +42,14 @@ inline bool vram_tight(uint64_t used, uint64_t budget, bool was_tight) {
     return left < (was_tight ? low * 2 : low);
 }
 
+// The same for what programs may still have of the PC's memory (Windows: RAM and page file, to which AMD's driver charges video memory; Linux: the
+// available RAM). A driver that gets none ends the program. Windows makes a page file larger once nine tenths are used, so less than a sixteenth
+// is left only where it cannot. Nothing known: 0 of 0. (After Kalamar, MIT, and Inhale.)
+inline bool ram_tight(uint64_t left, uint64_t total, bool was_tight) {
+    const uint64_t low = std::min<uint64_t>(1536ull << 20, total / 16);
+    return total && left < (was_tight ? low + low / 4 : low);
+}
+
 // What to give back once it is tight: until twice that much is free again.
 inline uint64_t vram_short(uint64_t used, uint64_t budget) {
     const uint64_t want = 2 * std::clamp<uint64_t>(budget / 16, 128ull << 20, 512ull << 20), left = budget > used ? budget - used : 0;
