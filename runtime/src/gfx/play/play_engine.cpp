@@ -34,10 +34,14 @@ bool Engine::is_select(Act a) {
     return (a >= Act::SetA1 && a <= Act::SetB4) || a == Act::SetANext || a == Act::SetAPrev;
 }
 
+bool Engine::pointers_click(Ctx c, const InputId& id) const {
+    return st_.mouse.menu_cursor && (c == Ctx::Menu || c == Ctx::Map) && id.kind == InKind::Mouse && id.code == 1;
+}
+
 // The bindings that apply to one input in context c: the context's own, else those of the `all` layer. In the menu contexts the left
 // click is the menu pointer's click (when menu_cursor is on) and therefore drives no binding.
 std::vector<int> Engine::effective(Ctx c, const InputId& id) const {
-    if (st_.mouse.menu_cursor &&(c == Ctx::Menu || c == Ctx::Map) && id.kind == InKind::Mouse && id.code == 1) return {};
+    if (pointers_click(c, id)) return {};
     std::vector<int> own, all;
     for (size_t i = 0; i < st_.bindings.size(); ++i) {
         const Binding& b = st_.bindings[i];
@@ -52,6 +56,7 @@ std::vector<int> Engine::effective(Ctx c, const InputId& id) const {
 
 bool Engine::bound(const InputId& id) const {
     std::lock_guard<std::mutex> lk(mu_);
+    if (pointers_click(ctx_, id)) return false;
     return std::any_of(st_.bindings.begin(), st_.bindings.end(), [&](const Binding& b) { return b.in == id && (b.ctx == ctx_ || b.ctx == Ctx::All); });
 }
 

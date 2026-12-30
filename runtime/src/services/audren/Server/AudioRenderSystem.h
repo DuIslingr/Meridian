@@ -741,7 +741,10 @@ class AudioRenderSystem {
         std::lock_guard<std::mutex> guard(_lock);
 
         try {
-            return UpdateLocked(output, performanceOutput, input);
+            const ResultCode result = UpdateLocked(output, performanceOutput, input);
+            DropRetiredWhenStopped();
+
+            return result;
         } catch (const BadUpdate& bad) {
             ReportBadUpdate("update refused", bad);
 
@@ -750,6 +753,9 @@ class AudioRenderSystem {
     }
 
   private:
+    // No frame is made while the renderer is stopped, and none is left that could still use what updates replaced.
+    void DropRetiredWhenStopped();
+
     void ReportBadUpdate(const char* effect, const BadUpdate& bad) {
         if (_badUpdates++ < 5) {
             NXLOG_W("AudioRenderer", "%s: %s", effect, bad.what);

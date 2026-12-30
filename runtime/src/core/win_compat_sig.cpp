@@ -473,7 +473,9 @@ void handle_signal(int sig, siginfo_t* si, void* uc_) {
         return;
     }
     rec.ExceptionCode = code_for_signal(sig, si);
-    if (sig == SIGSEGV && rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && fault_is_stack_overflow(si, ctx.Rsp))
+    // Not for a guarded access (guest_word.h): an address of the game's that happens to be a guard page is "gone", and no stack ran out.
+    if (sig == SIGSEGV && rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && !nxrt::guest_word::resume_at(ctx.Rip) &&
+        fault_is_stack_overflow(si, ctx.Rsp))
         rec.ExceptionCode = EXCEPTION_STACK_OVERFLOW;   // guard-page hit: Windows spells the fault this way
     rec.ExceptionFlags = 0;
     rec.ExceptionAddress = reinterpret_cast<void*>(ctx.Rip);

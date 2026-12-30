@@ -62,6 +62,7 @@ uint64_t svc_heap_extend(uint64_t bytes);
 // [memory] app_memory_mb overrides.
 uint64_t svc_total_memory();
 uint64_t svc_remote_memory();            // [process] remote_memory_size: pages MapPhysicalMemory may take beside the total
+uint64_t svc_heap_and_physical();        // both, as they were at one moment
 uint64_t svc_physical_memory();          // what MapPhysicalMemory has mapped now
 uint64_t svc_fixed_memory();             // images and main stack: what of it the heap can't have
 

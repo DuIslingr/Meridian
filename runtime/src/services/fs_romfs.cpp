@@ -981,6 +981,13 @@ bool RomfsImage::open_image(const std::string& image_file) {
     if (!f || f->size() < kHeaderSize || !f->read(0, head, sizeof head)) return false;
     static constexpr uint8_t kWant[8] = {0x50};              // the header's own size
     if (std::memcmp(head, kWant, sizeof head) != 0) return false;
+    uint64_t at[kHeaderSize / 8] = {};                       // offset and size of the four tables, then where the files' data starts
+    if (!f->read(0, at, sizeof at)) return false;
+    for (int i = 1; i < 9; i += 2)
+        if (at[i] > f->size() || at[i + 1] > f->size() - at[i]) {
+            NXLOG_W("fs", "%s: not used, it is cut off (a table lies behind its end)", image_file.c_str());
+            return false;
+        }
     Layout L;
     L.files.push_back({host, f->size(), 0, 0, "/", nullptr});
     L.segs.push_back({0, f->size(), Segment::Kind::kFile, 0, 0});

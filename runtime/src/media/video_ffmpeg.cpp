@@ -472,6 +472,7 @@ void ffdec_flush(FfDec* d) {
     // pipeline keeps its own delayed pictures and its failure latch; both belong to the old stream.
     if (d->ctx) avcodec_flush_buffers(d->ctx);
     d->failed = false;
+    d->damaged = 0;
     if (d->frame) av_frame_unref(d->frame);
     if (d->sw) av_frame_unref(d->sw);
 }

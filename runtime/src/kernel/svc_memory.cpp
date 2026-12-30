@@ -358,14 +358,14 @@ void set_heap_size(::Ctx* c) {
         fail(c, "SetHeapSize", kernel::kOutOfMemory, size, 0, 0);
         return;
     }
-    {   // the kernel's resource limit: heap, module images and main stack must fit the physical memory it advertises (GetInfo TotalMemorySize)
+    std::lock_guard lk(g_mu);
+    if (size > heap_now()) {   // the kernel's resource limit: heap, module images and main stack must fit the physical memory it advertises (GetInfo TotalMemorySize)
         const uint64_t fixed = svc_fixed_memory() + svc_physical_memory();
         if (size + fixed > svc_total_memory()) {
             fail(c, "SetHeapSize", kernel::kOutOfMemory, size, fixed, svc_total_memory());
             return;
         }
     }
-    std::lock_guard lk(g_mu);
     if (!mem::heap_exists()) {
         if (!mem::heap_create(0)) {
             fail(c, "SetHeapSize", kernel::kOutOfMemory, size, 0, 0);
@@ -642,6 +642,25 @@ void query_memory(::Ctx* c) {
 }
 
 // ---- MapSharedMemory (0x13) / UnmapSharedMemory (0x14) ----------------------------------------------------------------------
+// The bytes [from, to) of a shared object between `mem` (which starts at `from`) and what it was before its newest mapping: a chain of
+// mappings, each of which may show only the first part of the object, and its own buffer at the end. g_mu held.
+void shared_copy(uint64_t host, uint64_t from, uint64_t to, uint64_t mem, bool store) {
+    for (uint64_t at = from; at < to;) {
+        uint64_t end = to;
+        for (auto w = g_windows.find(host); w != g_windows.end() && w->second.kind == WinKind::Shared; w = g_windows.find(host)) {
+            if (at < w->second.size) {
+                end = std::min(to, w->second.size);
+                break;
+            }
+            host = w->second.saved;
+        }
+        void* const there = reinterpret_cast<void*>(host + at);
+        void* const here = reinterpret_cast<void*>(mem + (at - from));
+        std::memcpy(store ? there : here, store ? here : there, end - at);
+        at = end;
+    }
+}
+
 // The guest picks the address in the alias region. The object's buffer is copied to it and the object then works on that view
 // (s->host = addr), so services write straight into the guest's copy. Unmap copies the view back into the object's own buffer.
 void map_shared_memory(::Ctx* c) {
@@ -670,7 +689,7 @@ void map_shared_memory(::Ctx* c) {
     if (const auto first = g_windows.find(s->host); first != g_windows.end() && first->second.kind == WinKind::Shared)
         NXLOG_W(kTag, "MapSharedMemory: %s is mapped a second time (at %llx, first at %llx); the first mapping gets no more news", s->name.c_str(), U(addr),
                 U(s->host));
-    std::memcpy(reinterpret_cast<void*>(addr), reinterpret_cast<const void*>(s->host), size);
+    shared_copy(s->host, 0, size, addr, false);
     g_windows[addr] = Window{size, WinKind::Shared, s->host};
     s->host = addr;
     mem::vm_set(addr, size, mem::kMemShared, perm);
@@ -698,14 +717,19 @@ void unmap_shared_memory(::Ctx* c) {
     auto it = g_windows.find(addr);
     // The object works on its newest mapping, and each mapping knows what it was before: the older ones are found along that way.
     auto newer = g_windows.end();
-    for (auto w = g_windows.find(s->host); w != g_windows.end() && w != it; w = g_windows.find(w->second.saved)) newer = w;
+    uint64_t covered = 0;        // how much of the object the newer ones show
+    for (auto w = g_windows.find(s->host); w != g_windows.end() && w != it; w = g_windows.find(w->second.saved)) {
+        newer = w;
+        covered = std::max(covered, w->second.size);
+    }
     const bool ours = s->host == addr || (newer != g_windows.end() && newer->second.saved == addr);
     if (it == g_windows.end() || it->second.kind != WinKind::Shared || it->second.size != size || !ours) {
         fail(c, "UnmapSharedMemory (not mapped here)", kernel::kInvalidMemoryState, addr, size, h);
         return;
     }
-    if (s->host == addr) {       // copy the view back into what the object had before, then point the object at that again
-        std::memcpy(reinterpret_cast<void*>(it->second.saved), reinterpret_cast<const void*>(addr), size);
+    // What only this view shows goes back into what the object had before; all of it when it is the newest, and the object works on that again.
+    if (covered < size) shared_copy(it->second.saved, covered, size, addr + covered, true);
+    if (s->host == addr) {
         s->host = it->second.saved;
     } else {
         newer->second.saved = it->second.saved;
@@ -1156,6 +1180,10 @@ void svc_forget_permission_locks(uint64_t addr, uint64_t size) {
         it = it->first < addr + size && it->first + it->second > addr ? g_perm_locked.erase(it) : std::next(it);
 }
 
+uint64_t svc_heap_and_physical() {
+    std::lock_guard lk(g_mu);
+    return heap_now() + svc_physical_memory();
+}
 uint64_t svc_physical_memory() { return g_phys_pages.load(std::memory_order_relaxed) * mem::kPage; }
 
 namespace kernel {

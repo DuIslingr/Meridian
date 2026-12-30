@@ -112,6 +112,11 @@ class alignas(0x10) MixInfo {
                 BehaviourInfo& behaviourInfo) {
         bool isDirty = false;
 
+        // Looked at before anything changes: an update that is refused half way would leave the count and the connections apart.
+        if (behaviourInfo.IsSplitterSupported() && parameter.destination_mix_id != Constants::UnusedMixId) {
+            edgeMatrix.Check(parameter.mix_id, parameter.destination_mix_id);
+        }
+
         Volume = parameter.volume;
         SampleRate = parameter.sample_rate;
         BufferCount = parameter.buffer_count;

@@ -21,4 +21,13 @@ inline void condition_stick(int* x, int* y, int cx, int cy, float dead_zone, flo
     *y = std::clamp(static_cast<int>(std::lround(fy * scale * 32767.0f)), -32767, 32767);
 }
 
+// Adds a second source (-1..1) to a stick: keys the built-in layout holds and keys the player bound move it together, no further than its edge.
+inline void add_to_stick(int* x, int* y, float ax, float ay) {
+    if (ax == 0 && ay == 0) return;
+    const float fx = static_cast<float>(*x) / 32767.0f + ax, fy = static_cast<float>(*y) / 32767.0f + ay;
+    const float mag = std::max(1.0f, std::sqrt(fx * fx + fy * fy));
+    *x = static_cast<int>(std::lround(fx / mag * 32767.0f));
+    *y = static_cast<int>(std::lround(fy / mag * 32767.0f));
+}
+
 }  // namespace nxrt

@@ -31,7 +31,7 @@ using nxsvc::Session;
 
 namespace {
 
-constexpr uint32_t kPathNotFound = 0x202, kPathExists = 0x402, kTargetNotFound = 0x7D402, kSdNoDevice = 0xFA202, kOutOfRange = 0x177A02;
+constexpr uint32_t kPathNotFound = 0x202, kInvalidArg = 0x2EE202, kPathExists = 0x402, kTargetNotFound = 0x7D402, kSdNoDevice = 0xFA202, kOutOfRange = 0x177A02;
 constexpr uint32_t kNoAppend = 0x307202;
 
 struct Fixture {
@@ -558,6 +558,18 @@ NXTEST(cache_storage_is_there_when_asked_for) {
     CHECK_EQ(r.get<int64_t>(8), 1ll << 18);
     CHECK(s.call(33, Args().u32(3)).ok());
     CHECK_EQ(s.call(33, Args().u32(3)).result, kTargetNotFound);
+    // The title names it by an id of its own: the same one all the same.
+    CHECK_EQ(nxrt::services::fsapi::create_cache_storage(4, 5, -1), kInvalidArg);
+    CHECK_EQ(s.call(34, Args().u32(4)).result, kTargetNotFound);
+    CHECK_EQ(nxrt::services::fsapi::create_cache_storage(4, 1 << 20, 1 << 18), 0u);
+    auto named = attr(5, 0, 0, 4);
+    const uint64_t id = 0x0100123400000000ull;
+    std::memcpy(named.data(), &id, 8);
+    CHECK(s.sub(open_save(s, named)).valid());
+    CHECK(!stdfs::exists(f.save / "app0100123400000000"));
+    CHECK_EQ(nxrt::services::fsapi::create_cache_storage(4, 1 << 19, 1 << 20), 0u);
+    CHECK_EQ(s.call(34, Args().u32(4)).get<int64_t>(0), 1ll << 20);
+    CHECK_EQ(s.call(34, Args().u32(4)).get<int64_t>(8), 1ll << 20);
     CHECK_EQ(open_save(s, attr(1, 9, 9), 4).result, kSdNoDevice);      // a player's save is not made up
 }
 
@@ -588,6 +600,11 @@ NXTEST(system_archives_can_be_mounted) {
     REQUIRE(file.valid());
     CHECK_EQ(file.call(4).get<int64_t>(0), static_cast<int64_t>(img.size()));
     CHECK_EQ(files(file), 0x28ull);
+    // One that is cut off is not used: the archive is made instead.
+    Fixture::write(f.dir / "archives" / "0100000000000811.romfs", std::string(img.begin(), img.begin() + 0x50));
+    Session cut = open(0x0100000000000811);
+    REQUIRE(cut.valid());
+    CHECK_EQ(files(cut), 0ull);
 }
 
 NXTEST(save_info_reader_for_cache_storage_only) {

@@ -565,6 +565,52 @@ NXTEST(journal_writes_after_a_failed_commit_stay_out_of_it) {
     CHECK_EQ(work_folders_of(t.p), 1);
 }
 
+// A file that stays open for writing over a commit that fails: what is written to it afterwards is in the next commit.
+NXTEST(journal_a_file_left_open_over_a_failed_commit) {
+    TempDir t("failopen");
+    Volume v(t.root("save"), true, false, 0);
+    CHECK(put(v, "/z", "z1"));
+    std::shared_ptr<VFile> f;
+    REQUIRE(v.open_file("/z", kModeRead | kModeWrite, &f) == 0);
+    block(t.p / "save" / "z");
+    CHECK(v.commit() != 0);
+    CHECK_EQ(f->write(0, "z2", 2), 0u);
+    char got[2] = {};
+    uint64_t n = 0;
+    CHECK_EQ(f->read(0, got, 2, &n), 0u);
+    CHECK_EQ(std::string(got, 2), std::string("z2"));
+    f.reset();
+    stdfs::remove_all(t.p / "save" / "z");
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(on_disk(t.p / "save" / "z"), std::string("z2"));
+}
+
+// Two saves committed together, and the second can't be decided: the first is taken back too, to what waited there before.
+NXTEST(a_commit_of_two_that_fails_late_is_taken_back) {
+    TempDir t("late");
+    auto a = std::make_shared<Volume>(t.root("a"), true, false, 0), b = std::make_shared<Volume>(t.root("b"), true, false, 0);
+    CHECK(put(*a, "/z", "a1"));
+    CHECK(put(*b, "/f", "b1"));
+    Volume::set_crash_point_for_tests(-1);
+    CHECK(Volume::commit_all({a, b}) != 0u);
+    CHECK(!stdfs::exists(t.p / "a.commit") && !stdfs::exists(t.p / "b.commit"));
+    CHECK(!stdfs::exists(t.p / "a" / "z"));
+    Volume::set_crash_point_for_tests(0);
+    block(t.p / "a" / "z");
+    CHECK(a->commit() != 0u);                   // decided, and waits
+    CHECK(put(*a, "/z", "a2", false));
+    const std::string waits = on_disk(t.p / "a.commit");
+    Volume::set_crash_point_for_tests(-1);
+    CHECK(Volume::commit_all({a, b}) != 0u);
+    Volume::set_crash_point_for_tests(0);
+    CHECK_EQ(on_disk(t.p / "a.commit"), waits);
+    CHECK_EQ(read_all(*a, "/z"), std::string("a2"));
+    stdfs::remove_all(t.p / "a" / "z");
+    CHECK_EQ(Volume::commit_all({a, b}), 0u);
+    CHECK_EQ(on_disk(t.p / "a" / "z") + on_disk(t.p / "b" / "f"), std::string("a2b1"));
+    CHECK(!stdfs::exists(t.p / "a.commit"));
+}
+
 // The next commit while the earlier one still fails has all of it: files, deletions, and a file deleted since.
 NXTEST(journal_a_commit_after_a_failed_one_has_all_of_it) {
     TempDir t("failtwice");
@@ -877,6 +923,44 @@ NXTEST(journal_torn_write_is_not_committed) {
     Volume seen(t.root("s"), true, true, 0);
     CHECK_EQ(read_all(seen, "/f"), changed);
     CHECK_EQ(read_all(seen, "/new"), std::string("2"));
+}
+
+// The missing part of a file is made good by the file's open handle after a rename, or left out by a smaller size; a write to a deleted file
+// does nothing for the new one of its name.
+NXTEST(journal_torn_file_is_made_good) {
+    TempDir t("torn3");
+    Volume v(t.root("s"), true, false, 0);
+    const std::string data(200000, 'x');
+    const auto torn = [&](const char* path) {
+        std::shared_ptr<VFile> f;
+        CHECK_EQ(v.create_file(path, 0), 0u);
+        CHECK_EQ(v.open_file(path, kModeWrite | kModeAppend, &f), 0u);
+        rlimit old{};
+        getrlimit(RLIMIT_FSIZE, &old);
+        const auto handler = std::signal(SIGXFSZ, SIG_IGN);
+        rlimit small = old;
+        small.rlim_cur = 100000;
+        setrlimit(RLIMIT_FSIZE, &small);
+        CHECK(f->write(0, data.data(), data.size()) != 0u);
+        setrlimit(RLIMIT_FSIZE, &old);
+        std::signal(SIGXFSZ, handler);
+        return f;
+    };
+    auto f = torn("/a");
+    CHECK_EQ(v.rename_file("/a", "/b"), 0u);
+    CHECK(v.commit() != 0u);
+    CHECK_EQ(f->write(100000, data.data() + 100000, 100000), 0u);
+    CHECK_EQ(v.commit(), 0u);
+    f = torn("/c");
+    CHECK_EQ(f->set_size(150000), 0u);
+    CHECK(v.commit() != 0u);
+    CHECK_EQ(f->set_size(100000), 0u);
+    CHECK_EQ(v.commit(), 0u);
+    auto gone = torn("/d");
+    CHECK_EQ(v.delete_file("/d"), 0u);
+    f = torn("/d");
+    CHECK_EQ(gone->write(0, data.data(), data.size()), 0u);
+    CHECK(v.commit() != 0u);
 }
 
 NXTEST(journal_torn_file_that_is_deleted_or_renamed) {

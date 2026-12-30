@@ -100,6 +100,9 @@ NXTEST(named_mutex_across_processes) {
     CHECK(ReleaseMutex(m));
     CHECK(!ReleaseMutex(m));
     CloseHandle(same);
+    same = CreateMutexW(nullptr, FALSE, L"Local\\nxrt_test_mutex");
+    CHECK_EQ(GetLastError(), static_cast<DWORD>(ERROR_ALREADY_EXISTS));      // one name, whichever call it comes by
+    CloseHandle(same);
     {
         Child c("hold_named_mutex");
         bool held = false;
@@ -135,6 +138,11 @@ NXTEST(file_errors_have_their_own_codes) {
     CHECK_EQ(GetLastError(), static_cast<DWORD>(ERROR_ACCESS_DENIED));
     CloseHandle(ro);
     std::filesystem::remove(p);
+}
+
+NXTEST(a_fiber_larger_than_memory_is_refused) {
+    CHECK(CreateFiberEx(0, SIZE_MAX, 0, [](void*) {}, nullptr) == nullptr);
+    CHECK_EQ(GetLastError(), static_cast<DWORD>(ERROR_NOT_ENOUGH_MEMORY));
 }
 
 NXTEST(fibers_have_room_for_deep_calls) {

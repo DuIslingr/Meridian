@@ -691,6 +691,11 @@ static SDL_Scancode vk_to_scancode(int vk) {
 
 int key_scancode(int vk) { return static_cast<int>(vk_to_scancode(vk)); }
 
+bool scancode_down(int scancode) {
+    const bool* keys = g_window ? SDL_GetKeyboardState(nullptr) : nullptr;
+    return keys && scancode > 0 && scancode < SDL_SCANCODE_COUNT && keys[scancode];
+}
+
 bool key_down(int vk) {
     // Only reads the state: this is called from the input service's thread, and SDL may only be pumped on the window's thread, which play
     // mode does (keyboard_service).

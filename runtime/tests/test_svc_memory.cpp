@@ -417,6 +417,31 @@ NXTEST(shared_memory_mapped_twice_unmaps_in_any_order) {
     }
 }
 
+// A mapping need not show the whole object: what only one of several shows is kept when it goes, and a new one shows all of it.
+NXTEST(shared_memory_mapped_in_part) {
+    setup();
+    const uint32_t h = static_cast<uint32_t>(svc(0x50, 0, 0x2000, 3, 3).x1);
+    auto s = kernel::handle_as<kernel::KSharedMemory>(h);
+    REQUIRE(s != nullptr);
+    const uint64_t host = s->host, a = mem::kAliasBase + 0x10000, b = mem::kAliasBase + 0x20000, d = mem::kAliasBase + 0x30000;
+    CHECK_EQ(svc(0x13, h, a, 0x2000, 3).rc, 0u);
+    word_at(a + 0x1000)[0] = 0x22u;
+    CHECK_EQ(svc(0x13, h, b, 0x1000, 3).rc, 0u);
+    word_at(b)[0] = 0x11u;
+    CHECK_EQ(svc(0x13, h, d, 0x2000, 3).rc, 0u);
+    CHECK_EQ(word_at(d)[0], 0x11u);
+    CHECK_EQ(word_at(d + 0x1000)[0], 0x22u);
+    word_at(d + 0x1000)[0] = 0x33u;
+    CHECK_EQ(svc(0x14, h, d, 0x2000).rc, 0u);
+    CHECK_EQ(word_at(a + 0x1000)[0], 0x33u);
+    CHECK_EQ(svc(0x14, h, a, 0x2000).rc, 0u);          // the older one first
+    CHECK_EQ(svc(0x14, h, b, 0x1000).rc, 0u);
+    CHECK_EQ(s->host, host);
+    CHECK_EQ(*reinterpret_cast<uint32_t*>(host), 0x11u);
+    CHECK_EQ(*reinterpret_cast<uint32_t*>(host + 0x1000), 0x33u);
+    teardown();
+}
+
 // libnx asks QueryMemory about a random address and maps there without a second try.
 NXTEST(shared_memory_fits_wherever_a_query_says_free) {
     setup();

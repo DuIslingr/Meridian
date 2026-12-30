@@ -126,6 +126,7 @@ HANDLE CreateFiberEx(SIZE_T stack_commit, SIZE_T stack_reserve, DWORD flags, PFI
     if (!fn) { set_errno_win(ERROR_INVALID_PARAMETER); return nullptr; }
     SIZE_T size = stack_reserve ? stack_reserve : stack_commit ? stack_commit : kDefaultFiberStack;
     if (size < 64 * 1024) size = 64 * 1024;
+    if (size > PTRDIFF_MAX) { set_errno_win(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }      // rounding it up would wrap
     auto* f = new FiberObj();
     size = (size + kGuard - 1) & ~static_cast<SIZE_T>(kGuard - 1);
     f->stack = map_stack(size);

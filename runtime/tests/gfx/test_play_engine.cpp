@@ -572,3 +572,13 @@ NXTEST(bound_inputs) {
     CHECK(key(SDL_SCANCODE_E));
     CHECK(!key(SDL_SCANCODE_W));
 }
+
+// The left click over a menu is the pointer's even when it is bound: whoever asks whether the player bound it must not swallow it.
+NXTEST(the_menu_pointers_click_is_not_bound) {
+    const play::InputId left{play::InKind::Mouse, 1}, right{play::InKind::Mouse, 3};
+    Engine e(settings_from("[mouse]\nmenu_cursor = 1\n[bindings.all]\nMouse1 = fire\nMouse3 = none\n"));
+    CHECK(!e.bound(left));          // starts in the menu
+    CHECK(e.bound(right));
+    to_gameplay(e);
+    CHECK(e.bound(left));
+}

@@ -48,6 +48,11 @@ constexpr uint64_t kStackTop = 0x7C00100000ull;    // fake guest stack top; the 
 
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+// Until this many threads are asleep in the kernel: a fixed time would be too short on a busy computer.
+void until_waiting(size_t n) {
+    for (int i = 0; i < 20000 && ks::waiting_for_test() < n; i++) sleep_ms(1);
+    CHECK_EQ(ks::waiting_for_test(), n);
+}
 uint64_t addr_of(const void* p) { return reinterpret_cast<uint64_t>(p); }
 bool slept_at_least(double ms_elapsed, double want_ms) { return ms_elapsed >= want_ms - kTimerSlackMs; }
 
@@ -761,7 +766,7 @@ NXTEST(words_on_freed_memory_are_refused) {
     std::vector<std::thread> ts;
     ts.emplace_back([&] { key_gone = ks::wait_process_wide_key(addr_of(&mutex), gone, 1, -1); });
     ts.emplace_back([&] { mutex_gone = ks::wait_process_wide_key(gone + 8, addr_of(&key), 1, -1); });
-    sleep_ms(50);
+    until_waiting(2);
     DWORD old = 0;          // not freed: another thread's memory could land there
     VirtualProtect(page, 0x10000, PAGE_NOACCESS, &old);
     CHECK_EQ(ks::signal_process_wide_key(gone, 1), ks::kInvalidCurrentMemory);       // wakes the one that waited, tells the caller
@@ -775,6 +780,28 @@ NXTEST(words_on_freed_memory_are_refused) {
     CHECK_EQ(ks::arbitrate_lock(1, gone, 2), ks::kInvalidCurrentMemory);
     CHECK_EQ(ks::arbitrate_unlock(gone), ks::kInvalidCurrentMemory);
     CHECK_EQ(ks::wait_process_wide_key(gone, addr_of(&mutex), 1, 0), ks::kInvalidCurrentMemory);
+    VirtualFree(page, 0, MEM_RELEASE);
+    end();
+}
+
+// The word of a mutex went away while two threads waited for it: letting go of it can't make one of them the owner, so both are told.
+NXTEST(a_mutex_that_goes_away_leaves_nobody_waiting) {
+    begin();
+    void* page = VirtualAlloc(nullptr, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    REQUIRE(page != nullptr);
+    const uint64_t gone = reinterpret_cast<uint64_t>(page);
+    *static_cast<uint32_t*>(page) = 0x7001 | kWaitMask;
+    std::atomic<uint32_t> rc[2] = {99, 99};
+    std::vector<std::thread> ts;
+    for (int i = 0; i < 2; i++)
+        ts.emplace_back([&, i] { rc[i] = ks::arbitrate_lock(0x7001, gone, 0x7002u + static_cast<uint32_t>(i)); });
+    until_waiting(2);
+    DWORD old = 0;
+    VirtualProtect(page, 0x10000, PAGE_NOACCESS, &old);
+    CHECK_EQ(ks::arbitrate_unlock(gone), ks::kInvalidCurrentMemory);
+    join_host("a_mutex_that_goes_away_leaves_nobody_waiting", ts);
+    CHECK_EQ(rc[0].load(), ks::kInvalidCurrentMemory);
+    CHECK_EQ(rc[1].load(), ks::kInvalidCurrentMemory);
     VirtualFree(page, 0, MEM_RELEASE);
     end();
 }
@@ -1010,16 +1037,14 @@ NXTEST(a_short_signal_reaches_every_waiter) {
     std::shared_ptr<ks::KEvent> e;
     const uint32_t h = new_event(e, false);
     for (int round = 0; round < 200; round++) {
-        std::atomic<int> in{0}, ok{0};
+        std::atomic<int> ok{0};
         std::vector<std::thread> ts;
         for (int i = 0; i < 3; i++)
             ts.emplace_back([&] {
                 int32_t idx = -1;
-                in++;
                 if (wait_sync({h}, 2000 * kMs, idx) == ks::kOk && idx == 0) ok++;
             });
-        while (in.load() < 3) std::this_thread::yield();
-        sleep_ms(2);
+        until_waiting(3);
         ks::signal_event(*e->state);
         e->state->signaled = false;
         join_host("a_short_signal_reaches_every_waiter", ts);
@@ -1037,7 +1062,7 @@ NXTEST(the_largest_timeout_waits) {
     std::shared_ptr<ks::KEvent> e;
     const uint32_t h = new_event(e, false);
     std::thread setter([&e] {
-        sleep_ms(30);
+        until_waiting(1);
         ks::signal_event(*e->state);
     });
     int32_t idx = -1;
@@ -1045,7 +1070,7 @@ NXTEST(the_largest_timeout_waits) {
     setter.join();
     alignas(4) uint32_t w = 5;
     std::thread waker([&w] {
-        sleep_ms(30);
+        until_waiting(1);
         ks::signal_to_address(addr_of(&w), 0, 0, 1);
     });
     CHECK_EQ(ks::wait_for_address(addr_of(&w), 2, 5, INT64_MAX), ks::kOk);

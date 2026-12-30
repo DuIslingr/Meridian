@@ -88,7 +88,8 @@ namespace {
 bool named_sem_available(WaitCore* w);   // count > 0, without consuming
 bool named_sem_take(WaitCore* w);        // consume one, false when none
 // wchar_t names are the "utf16ish" UTF-32 the test/launcher code hands the W APIs (defined with the module section).
-std::string utf16ish_to_utf8_path(const wchar_t* w);
+std::string utf16ish_to_utf8_path(const wchar_t* w);      // backslashes become slashes
+std::string utf16ish_to_utf8(const wchar_t* w);
 
 // ---- child processes and jobs ---------------------------------------------------------------------------------------
 // CreateProcess is fork + exec; the child's exit status is collected by waitpid the first time anybody looks at the
@@ -380,11 +381,22 @@ DWORD wc::wait_all(const HANDLE* hs, DWORD n, DWORD ms) {
             }
         }
         if (!ok) return false;
+        // What another process can take meanwhile comes first. If one of those is gone, the ones taken are given back and the wait goes on.
+        const auto core_of = [&](DWORD i) { return KindOf(hs[i]) == kHdProcess || KindOf(hs[i]) == kHdThread ? nullptr : (WaitCore*)UntagPtr(hs[i]); };
+        const auto shared = [](const WaitCore* w) { return w->named_sem || w->lock_fd >= 0; };
         for (DWORD i = 0; i < n; ++i) {
-            if (KindOf(hs[i]) == kHdProcess || KindOf(hs[i]) == kHdThread) continue;   // sticky state: nothing to consume
-            WaitCore* w = (WaitCore*)UntagPtr(hs[i]);
-            wait_core_satisfy_locked(w);
+            WaitCore* w = core_of(i);
+            if (!w || !shared(w) || wait_core_satisfy_locked(w)) continue;
+            while (i-- > 0) {
+                w = core_of(i);
+                if (!w || !shared(w)) continue;
+                if (w->named_sem) sem_post((sem_t*)w->named_sem);
+                else if (--w->depth == 0) { w->owner_tid = 0; lock_byte(w->lock_fd, 1, F_UNLCK, false); }
+            }
+            return false;
         }
+        for (DWORD i = 0; i < n; ++i)
+            if (WaitCore* w = core_of(i); w && !shared(w)) wait_core_satisfy_locked(w);      // a process or thread that ended stays so
         return true;
     };
     if (wait_poll(pred, tmo, [&] { return earliest_wake(hs, n); })) return WAIT_OBJECT_0;
@@ -485,7 +497,7 @@ static bool close_mutex_locked(WaitCore* w) {
     if (w->lock_fd >= 0) ::close(w->lock_fd);
     return true;
 }
-HANDLE CreateMutexW(void*, BOOL initial, const wchar_t* name) { return create_mutex(initial, name ? utf16ish_to_utf8_path(name) : std::string()); }
+HANDLE CreateMutexW(void*, BOOL initial, const wchar_t* name) { return create_mutex(initial, name ? utf16ish_to_utf8(name) : std::string()); }
 HANDLE CreateMutexA(void*, BOOL initial, const char* name) { return create_mutex(initial, name ? name : ""); }
 BOOL ReleaseMutex(HANDLE h) {
     WaitCore* w = Untag<WaitCore>(h, kHdMutex);
@@ -526,11 +538,24 @@ std::string posix_sem_name(const char* name) {
 }
 
 }  // namespace
-// The lock file of a named mutex: in the user's own runtime folder, else in /tmp with the user's number in its name.
+// The lock file of a named mutex: in the user's own runtime folder, else in a folder of the user's in /tmp or the home folder. Only one that
+// nobody else can write to: a file another user made first could not be opened, or would hold the lock against us.
 static std::string named_file(const char* name) {
-    const char* dir = getenv("XDG_RUNTIME_DIR");
-    if (dir && *dir == '/' && access(dir, W_OK) == 0) return std::string(dir) + posix_sem_name(name) + ".lock";
-    return "/tmp" + posix_sem_name(name) + "_" + std::to_string(getuid()) + ".lock";
+    const auto own = [](const std::string& dir) {
+        struct stat st {};
+        return lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 022) && access(dir.c_str(), W_OK) == 0;
+    };
+    const std::string file = posix_sem_name(name) + ".lock";
+    if (const char* dir = getenv("XDG_RUNTIME_DIR"); dir && *dir == '/' && own(dir)) return dir + file;
+    const std::string tmp = "/tmp/nxrt_" + std::to_string(getuid());
+    mkdir(tmp.c_str(), 0700);
+    if (own(tmp)) return tmp + file;
+    if (const char* home = getenv("HOME"); home && *home == '/') {
+        const std::string dir = std::string(home) + "/.nxrt_locks";
+        mkdir(dir.c_str(), 0700);
+        if (own(dir)) return dir + file;
+    }
+    return tmp + file;        // opening it says why it can't be had
 }
 namespace {
 
@@ -577,7 +602,7 @@ static HANDLE create_semaphore(LONG count, LONG max_count, const char* name) {
     return h;
 }
 HANDLE CreateSemaphoreW(void*, LONG count, LONG max_count, const wchar_t* name) {
-    std::string n = name ? utf16ish_to_utf8_path(name) : std::string();
+    std::string n = name ? utf16ish_to_utf8(name) : std::string();
     return create_semaphore(count, max_count, n.empty() ? nullptr : n.c_str());
 }
 HANDLE CreateSemaphoreA(void* sec, LONG count, LONG max_count, const char* name) {
@@ -596,7 +621,7 @@ HANDLE OpenSemaphoreA(DWORD, BOOL, const char* name) {
     return h;
 }
 HANDLE OpenSemaphoreW(DWORD access, BOOL inherit, const wchar_t* name) {
-    std::string n = utf16ish_to_utf8_path(name);
+    std::string n = utf16ish_to_utf8(name);
     return OpenSemaphoreA(access, inherit, n.c_str());
 }
 BOOL ReleaseSemaphore(HANDLE h, LONG release, LONG* prev) {
@@ -2131,7 +2156,7 @@ BOOL GetTimeZoneInformationForYear(WORD year, DYNAMIC_TIME_ZONE_INFORMATION*, TI
 // modules / dlopen
 // ============================================================================
 namespace {
-std::string utf16ish_to_utf8_path(const wchar_t* w) {
+std::string utf16ish_to_utf8(const wchar_t* w) {
     std::string s;
     if (!w) return s;
     char utf8[4];
@@ -2145,6 +2170,10 @@ std::string utf16ish_to_utf8_path(const wchar_t* w) {
         else { utf8[n++] = (char)(0xF0 | (c >> 18)); utf8[n++] = (char)(0x80 | ((c >> 12) & 0x3F)); utf8[n++] = (char)(0x80 | ((c >> 6) & 0x3F)); utf8[n++] = (char)(0x80 | (c & 0x3F)); }
         s.append(utf8, n);
     }
+    return s;
+}
+std::string utf16ish_to_utf8_path(const wchar_t* w) {
+    std::string s = utf16ish_to_utf8(w);
     for (char& ch : s) if (ch == '\\') ch = '/';
     return s;
 }

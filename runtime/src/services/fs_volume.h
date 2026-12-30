@@ -83,7 +83,8 @@ public:
     // full disk): the committed save stays as it is until that part is written or the file is deleted.
     uint32_t commit();
     // Commits several saves as one: every one is written out in full before the first is decided, so a full disk or a torn file in one of
-    // them leaves all of them as they were. (Deciding is one rename each: only a crash between two of those can still part them.)
+    // them leaves all of them as they were. Deciding is one rename each; when one of them fails, those before it are
+    // taken back, so only a crash between two of them can still part the saves.
     static uint32_t commit_all(std::vector<std::shared_ptr<Volume>> volumes);
     uint64_t used_bytes();                              // files in the visible tree
     uint64_t capacity() const { return capacity_; }
@@ -97,7 +98,7 @@ public:
     // Called by the constructor of a journalled volume; exposed for tests (a simulated crash between the phases).
     static void recover(const std::string& root);
     // Test hook: when set to 1 commit() stops after phase 1 (the marker is written, nothing applied); 2 stops inside phase 2 after the
-    // first applied change. The volume object is left as a crashed process would leave the folders.
+    // first applied change; -1: the second save of a commit_all() can't be decided. The volume object is left as a crashed process would leave the folders.
     static void set_crash_point_for_tests(int point);
     // Test hook: commits add "file <name>", "folder <name>" (written to disk), "decided <marker>" and "finished <marker>"; null ends it.
     static void record_disk_order_for_tests(std::vector<std::string>* out);

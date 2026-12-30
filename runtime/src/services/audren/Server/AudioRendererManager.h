@@ -380,6 +380,15 @@ inline void AudioRenderSystem::SendCommands() {
     }
 }
 
+inline void AudioRenderSystem::DropRetiredWhenStopped() {
+    if (_isActive || _manager.Processor.HasRemainingCommands(_sessionId)) {
+        return;
+    }
+
+    _effectContext.DropRetired();
+    _sinkContext.DropRetired();
+}
+
 inline RendererSystemContext AudioRenderSystem::GetContext() {
     RendererSystemContext context;
 

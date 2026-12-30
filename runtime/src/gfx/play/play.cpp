@@ -25,6 +25,7 @@
 #include <SDL3/SDL_timer.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -1013,7 +1014,7 @@ void handle_event(const input::Event& e, uint64_t now) {
             break;
         case EventType::MouseWheel: {
             if (menu_blocked) break;
-            st.ext_wheel.fetch_add(e.u.wheel.dy, std::memory_order_relaxed);
+            if (!st.engine->bound({InKind::Wheel, e.u.wheel.dy > 0 ? 1 : -1})) st.ext_wheel.fetch_add(e.u.wheel.dy, std::memory_order_relaxed);
             st.jc2_wheel_x += e.u.wheel.dx;
             st.jc2_wheel_y += e.u.wheel.dy;
             if (jc2_owns_clicks()) break;           // the wheel goes to the Joy-Con 2 mouse only
@@ -2002,11 +2003,16 @@ void publish_raw_left_stick(float x, float y) {
     st.pad_raw_ls_y.store(y, std::memory_order_relaxed);
 }
 
+static std::mutex g_ctx_mu;      // whoever says first when the game is in a menu, against the guess below
+
 bool binding_output(uint64_t now_ns, uint64_t* buttons, float* lx, float* ly, float* rx, float* ry) {
     const G& st = g();
     if (!st.started || !st.engine) return false;
     // Nobody says when this game is in a menu: the bindings of play are the ones a player means.
-    if (!st.ctx_told.load(std::memory_order_relaxed)) st.engine->set_context(Ctx::Play, now_ns);
+    if (!st.ctx_told.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lk(g_ctx_mu);
+        if (!st.ctx_told.load(std::memory_order_relaxed)) st.engine->set_context(Ctx::Play, now_ns);
+    }
     const EngineOut o = st.engine->output(now_ns);
     if (buttons) *buttons = o.buttons;
     if (lx) *lx = o.lx;
@@ -2016,6 +2022,19 @@ bool binding_output(uint64_t now_ns, uint64_t* buttons, float* lx, float* ly, fl
     return true;
 }
 
+namespace {
+// The keys a VK_ code stands for (0: no second one).
+std::array<int, 2> keys_of(int vk) {
+    switch (vk) {
+        case 0x0D: return {SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER};
+        case 0x10: return {SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT};
+        case 0x11: return {SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL};
+        case 0x12: return {SDL_SCANCODE_LALT, SDL_SCANCODE_RALT};
+        default: return {vk > 2 ? platform::key_scancode(vk) : 0, 0};
+    }
+}
+}  // namespace
+
 bool key_is_bound(int vk) {
     const G& st = g();
     if (!st.started || !st.engine) return false;
@@ -2023,11 +2042,18 @@ bool key_is_bound(int vk) {
     switch (vk) {
         case 0x01: return st.engine->bound({InKind::Mouse, 1});       // VK_LBUTTON, VK_RBUTTON
         case 0x02: return st.engine->bound({InKind::Mouse, 3});
-        case 0x10: return key(SDL_SCANCODE_LSHIFT) || key(SDL_SCANCODE_RSHIFT);
-        case 0x11: return key(SDL_SCANCODE_LCTRL) || key(SDL_SCANCODE_RCTRL);
-        case 0x12: return key(SDL_SCANCODE_LALT) || key(SDL_SCANCODE_RALT);
-        default: return key(platform::key_scancode(vk));
+        default: break;
     }
+    const std::array<int, 2> two = keys_of(vk);
+    return key(two[0]) || key(two[1]);
+}
+
+bool unbound_key_down(int vk) {
+    if (!(::GetAsyncKeyState(vk) & 0x8000)) return false;
+    if (!key_is_bound(vk)) return true;
+    for (const int scancode : keys_of(vk))
+        if (platform::scancode_down(scancode) && !g().engine->bound({InKind::Key, scancode})) return true;
+    return false;
 }
 
 uint64_t live_pad_buttons(const platform::GamepadRaw& raw) {
@@ -2117,6 +2143,7 @@ void set_external_context(int ctx) {
     if (ctx <= static_cast<int>(Ctx::All) || ctx >= static_cast<int>(Ctx::kCount)) return;
     G& st = g();
     if (!st.engine) return;
+    std::lock_guard<std::mutex> lk(g_ctx_mu);
     st.ctx_told.store(true, std::memory_order_relaxed);
     st.engine->set_context(static_cast<Ctx>(ctx), now_ns());
 }

@@ -188,6 +188,11 @@ bool unlock_mutex(uint64_t addr) {
     const bool there = store32(addr, next->wait_tag | (more ? kHandleWaitMask : 0));
     next->handed = there;
     wake_thread(*next, there ? kOk : kInvalidCurrentMemory);
+    while (!there && more-- > 0) {          // nobody holds it who could hand it on: the others get the same answer
+        KThread* const t = pick_best(g_mutex_waiters, &KThread::wait_mutex, addr);
+        remove_mutex_waiter(*t);
+        wake_thread(*t, kInvalidCurrentMemory);
+    }
     return there;
 }
 
@@ -352,8 +357,10 @@ uint32_t set_paused(KThread& t, bool pause) {
     bool moving = false;
     ++t.pauser;
     while (t.paused.load(std::memory_order_relaxed) && !t.parked && !t.blocked && !t.exited) {
+        // Read like a word of the game's: the registers are part of a fiber, which its thread may end meanwhile.
         const ::Ctx* ctx = t.active_ctx.load(std::memory_order_acquire);
-        moving = ctx && !ctx->in_import;
+        uint64_t import = 0;
+        moving = ctx && guest_word::load64(reinterpret_cast<uint64_t>(ctx) + offsetof(::Ctx, in_import), &import) && !import;
         const int64_t rem = start + (moving ? 500'000'000 : 20'000'000) - now_ns();
         if (rem <= 0) break;
         sleep_cv(t, std::min<int64_t>(rem, 1'000'000));
@@ -497,6 +504,11 @@ void sync_reset() {
 }  // namespace detail
 
 using namespace detail;
+
+size_t waiting_for_test() {
+    Guard g;
+    return g_addr_waiters.size() + g_cv_waiters.size() + g_mutex_waiters.size() + g_sync_waiters.size();
+}
 
 std::string sync_wait_report() {
     // Called from the watchdog thread while the process may be frozen: never block on the kernel lock.

@@ -318,6 +318,11 @@ class SplitterContext {
 // SplitterState::Update (declared in SplitterState.h). The C# body reads the destination ids, links the destinations and skips the
 // unknown data that follows, as in SplitterState.cs.
 inline void SplitterState::Update(SplitterContext& context, const SplitterInParameter& parameter, SequenceReader& input) {
+    // Before the links change: one that ends too early would leave them in a circle, and the next frame would never be done.
+    if (parameter.destination_count > 0 && input.Remaining() / static_cast<int64_t>(sizeof(int32_t)) < parameter.destination_count) {
+        throw BadUpdate{"a splitter's destinations are cut off"};
+    }
+
     ClearLinks();
 
     int32_t destinationCount = 0;

@@ -82,6 +82,7 @@ private:
         uint64_t pulse_until = 0;
     };
     void rebuild();                                       // eff_ and cur_ from settings_ + ctx_
+    bool pointers_click(Ctx c, const InputId& id) const;       // the left click where it is the menu pointer's
     std::vector<int> effective(Ctx c, const InputId& id) const;
     std::vector<std::array<int, 3>> effective_sig(Ctx c, const InputId& id) const;   // (act, trigger, ms) per effective binding
     void press(const InputId& id, uint64_t now);

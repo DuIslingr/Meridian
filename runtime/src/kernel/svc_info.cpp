@@ -76,7 +76,7 @@ uint64_t svc_fixed_memory() {
 namespace {
 // Guest threads started and not yet exited; never below 1 (the calling thread).
 uint64_t threads_now() { return std::max<uint64_t>(kernel::thread_count_running(), 1); }
-uint64_t used_memory() { return svc_current_heap_size() + svc_fixed_memory() + svc_physical_memory(); }
+uint64_t used_memory() { return svc_heap_and_physical() + svc_fixed_memory(); }
 
 // UserExceptionContextAddress: one committed kernel page, made on first use and again only if it has been unmapped.
 uint64_t user_exception_context() {

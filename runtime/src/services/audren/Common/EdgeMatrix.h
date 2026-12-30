@@ -70,11 +70,12 @@ public:
     // Get the total node count.
     int32_t GetNodeCount() const { return _nodeCount; }
 
-private:
+    // Throws for a node that is not there.
     void Check(int32_t source, int32_t destination) const {
         if (source < 0 || source >= _nodeCount || destination < 0 || destination >= _nodeCount) throw BadUpdate{"a mix that is not there"};
     }
 
+private:
     // Backing BitArray used for node connections.
     BitArray _storage;
 

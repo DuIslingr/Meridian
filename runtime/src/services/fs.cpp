@@ -123,7 +123,11 @@ std::string save_key(const SaveAttr& a) {
     switch (a.type) {
         case 1: k += "account/" + hex_of(a.uid, 16); break;
         case 3: k += "device"; break;
-        case 5: std::snprintf(b, sizeof b, "cache/%u", a.index); k += b; break;
+        case 5: {      // a title has only its own, whatever id it names it by: one place for making, mounting, measuring and deleting it
+            std::snprintf(b, sizeof b, "cache/%u", a.index);
+            k = k.empty() || attr_of_save(k + b)[0] == '-' ? b : k + b;      // under an id: made before this rule
+            break;
+        }
         case 0:
         case 6: std::snprintf(b, sizeof b, "system/%016llx", static_cast<unsigned long long>(a.system_id)); k += b; break;
         case 2: k += "bcat"; break;
@@ -226,6 +230,7 @@ bool save_exists(const std::string& key) {
 uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t owner) {
     const std::string key = save_key(a);
     if (save_exists(key)) return fs::rc::kPathAlreadyExists;
+    if (size < 0 || journal < 0) return fs::rc::kInvalidArgument;
     std::error_code ec;
     stdfs::create_directories(root_of(key), ec);
     if (ec) return fs::rc::kGenericFailure;
@@ -277,6 +282,9 @@ uint32_t delete_save(const std::string& key) {
 
 // Grows the stored sizes of a save (never shrinks them), and what an open file system of it reports.
 uint32_t extend_save(const std::string& key, int64_t size, int64_t journal) {
+    if (size < 0 || journal < 0) return fs::rc::kInvalidArgument;
+    static std::mutex mu;                    // two at once: the larger of both sizes stays
+    std::lock_guard<std::mutex> one(mu);
     SaveMeta m = read_meta(key);
     if (size <= m.size && journal <= m.journal && m.ok) return 0;
     m.size = std::max(m.size, size);

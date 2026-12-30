@@ -228,6 +228,26 @@ NXTEST(splitter_update_version1_rev5) {
     CHECK_EQ(context.GetDestinationCountPerStateForCompatibility(), 2);
 }
 
+// An update that ends inside the list of destinations is refused before a link changes (it used to leave a circle, and the next frame hung).
+NXTEST(splitter_update_that_is_cut_off_changes_no_link) {
+    BehaviourInfo behaviour = MakeBehaviour(BehaviourInfo::Revision5);
+    SplitterContext context;
+    std::vector<uint8_t> workBuffer;
+    std::vector<BiquadFilterState> biquadStates;
+    REQUIRE(InitSplitter(context, behaviour, 1, 2, workBuffer, biquadStates));
+    std::vector<uint8_t> whole = BuildInput(MakeHeader(1, 0), MakeSplitter(0, 48000, 2), {0, 1}, {});
+    SequenceReader good{Span<const uint8_t>(whole)};
+    CHECK(context.Update(good));
+    std::vector<uint8_t> cut = BuildInput(MakeHeader(1, 0), MakeSplitter(0, 48000, 3), {0, 0}, {});
+    cut.resize(sizeof(SplitterInParameterHeader) + sizeof(SplitterInParameter) + 2 * sizeof(int32_t));
+    SequenceReader bad{Span<const uint8_t>(cut)};
+    bool refused = false;
+    try { context.Update(bad); } catch (const BadUpdate&) { refused = true; }
+    CHECK(refused);
+    CHECK_EQ(context.GetState(0).Destination().Next().Id(), 1);
+    CHECK(context.GetState(0).Destination().Next().Next().IsNull());
+}
+
 // Derivation (C# SplitterContext.Update): the header magic is wrong, so the header is rewound and the update fails. The consumed count stays
 // at 0 (read 0x20, then Rewind(0x20)).
 NXTEST(splitter_update_rejects_bad_header_magic) {
