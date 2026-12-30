@@ -690,6 +690,8 @@ void nvnCommandBufferPopDebugGroupCompute(NVNcommandBuffer* c, uint32_t id) { po
 void nvnCommandBufferInsertDebugMarkerStatic(NVNcommandBuffer*, uint32_t, const char*) {}
 void nvnCommandBufferInsertDebugMarkerDynamic(NVNcommandBuffer*, uint32_t, const char*) {}
 void nvnCommandBufferInsertDebugMarker(NVNcommandBuffer*, const char*) {}
+void nvnCommandBufferInsertDebugMarkerGraphics(NVNcommandBuffer*, uint32_t, const char*) {}
+void nvnCommandBufferInsertDebugMarkerCompute(NVNcommandBuffer*, uint32_t, const char*) {}
 // NVN 55 names the game asks for and never calls (signatures assumed): accepted, nothing to do.
 void nvnCommandBufferInsertCheckpointStatic(NVNcommandBuffer*, uint32_t, const char*) {}
 void nvnCommandBufferInsertCheckpointDynamic(NVNcommandBuffer*, uint32_t, const char*) {}
@@ -781,6 +783,8 @@ void register_api_cmd_work() {
     NVN2_REG(nvnCommandBufferPushDebugGroupCompute);
     NVN2_REG(nvnCommandBufferPopDebugGroupGraphics);
     NVN2_REG(nvnCommandBufferPopDebugGroupCompute);
+    NVN2_REG(nvnCommandBufferInsertDebugMarkerGraphics);
+    NVN2_REG(nvnCommandBufferInsertDebugMarkerCompute);
     NVN_REG(nvnCommandBufferInsertDebugMarkerStatic);
     NVN_REG(nvnCommandBufferInsertDebugMarkerDynamic);
     NVN_REG(nvnCommandBufferInsertDebugMarker);

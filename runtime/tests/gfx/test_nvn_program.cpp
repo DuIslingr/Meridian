@@ -366,3 +366,46 @@ NXTEST(program_builder_initializes_the_program) {
     fin(&prog);
     CHECK_EQ(init(nullptr, &b), 0);
 }
+
+// The rest of NVN2's program builder: what it is told comes back, no field lies on another, and the defaults clear them all.
+NXTEST(program_builder_keeps_every_field) {
+    setup();
+    struct Builder {
+        uint8_t bytes[0x80];
+    };
+    struct Int {
+        const char* set;
+        const char* get;
+    };
+    constexpr Int ints[] = {{"nvnProgramBuilderSetMaxCallableRecursionDepth", "nvnProgramBuilderGetMaxCallableRecursionDepth"},
+                            {"nvnProgramBuilderSetMaxTraceRecursionDepth", "nvnProgramBuilderGetMaxTraceRecursionDepth"},
+                            {"nvnProgramBuilderSetProgramRayTracingFlags", "nvnProgramBuilderGetProgramRayTracingFlags"}};
+    abi::Caller<void(Builder*)> set_defaults(proc_address("nvnProgramBuilderSetDefaults"));
+    abi::Caller<void(Builder*, int, const void*)> set_hashes(proc_address("nvnProgramBuilderSetDebugDataHashes"));
+    abi::Caller<const void*(const Builder*)> get_hashes(proc_address("nvnProgramBuilderGetDebugDataHashes"));
+    abi::Caller<void(Builder*, int, const void*)> set_modules(proc_address("nvnProgramBuilderSetRayTracingModules"));
+    abi::Caller<void(Builder*, int, const NVNshaderData*)> set_shaders(proc_address("nvnProgramBuilderSetShaders"));
+    abi::Caller<int(const Builder*)> shader_count(proc_address("nvnProgramBuilderGetShaderCount"));
+    abi::Caller<const NVNshaderData*(const Builder*)> get_shaders(proc_address("nvnProgramBuilderGetShaders"));
+    Builder b;
+    std::memset(&b, 0xCD, sizeof b);
+    set_defaults(&b);
+    int hashes[2] = {}, modules[2] = {};
+    NVNshaderData d[1]{};
+    CHECK(get_hashes(&b) == nullptr);
+    set_hashes(&b, 2, hashes);
+    set_shaders(&b, 1, d);
+    for (int i = 0; i < 3; ++i) {
+        CHECK_EQ(abi::Caller<int(const Builder*)>(proc_address(ints[i].get))(&b), 0);
+        abi::Caller<void(Builder*, int)>(proc_address(ints[i].set))(&b, 11 + i);
+    }
+    set_modules(&b, 2, modules);
+    for (int i = 0; i < 3; ++i) CHECK_EQ(abi::Caller<int(const Builder*)>(proc_address(ints[i].get))(&b), 11 + i);
+    CHECK(get_hashes(&b) == hashes);
+    CHECK_EQ(shader_count(&b), 1);
+    CHECK(get_shaders(&b) == d);
+    for (size_t i = 0x64; i < sizeof b.bytes; ++i) CHECK_EQ(b.bytes[i], 0xCD);
+    set_defaults(&b);
+    CHECK(get_hashes(&b) == nullptr);
+    for (const Int& i : ints) CHECK_EQ(abi::Caller<int(const Builder*)>(proc_address(i.get))(&b), 0);
+}

@@ -162,6 +162,28 @@ NXTEST(queue_builder_defaults) {
     CHECK_EQ(static_cast<unsigned long long>(d.queue_memory_size), 0ull);
 }
 
+// NVN2's ray tracing size is kept like the others, on its own, and no queue uses any.
+NXTEST(queue_builder_keeps_the_ray_tracing_size) {
+    setup();
+    auto defaults = abi::proc<PFNNVNQUEUEBUILDERSETDEFAULTSPROC>("nvnQueueBuilderSetDefaults");
+    abi::Caller<void(NVNqueueBuilder*, size_t)> set(proc_address("nvnQueueBuilderSetRayTracingMemorySize"));
+    abi::Caller<NVNboolean(const NVNqueueBuilder*, int*)> get(proc_address("nvnQueueBuilderGetRayTracingMemorySize"));
+    abi::Caller<size_t(NVNqueue*)> used(proc_address("nvnQueueGetTotalRayTracingMemoryUsed"));
+    NVNqueueBuilder q;
+    fill(q, 0xCD);
+    defaults(&q);
+    const QueueBuilderInfo before = decode(&q);
+    int size = 0;
+    CHECK_EQ(static_cast<int>(get(&q, &size)), 0);
+    set(&q, 0x20000);
+    CHECK(get(&q, &size) != 0);
+    CHECK_EQ(size, 0x20000);
+    const QueueBuilderInfo after = decode(&q);
+    CHECK(before.command_memory == after.command_memory && before.compute_memory == after.compute_memory);
+    CHECK(before.control_memory == after.control_memory && before.flush_threshold == after.flush_threshold && before.flags == after.flags);
+    CHECK_EQ(static_cast<unsigned long long>(used(nullptr)), 0ull);
+}
+
 NXTEST(queue_builder_round_trip_and_decode) {
     setup();
     auto set_device = abi::proc<QueueSetDeviceFn>("nvnQueueBuilderSetDevice");

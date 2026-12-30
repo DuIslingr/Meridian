@@ -253,18 +253,27 @@ int nvnProgramGetSubtileSize(const NVNprogram*) { return 0; }
 // NVN2's program builder (not in the NVN1 table). nn::gfx 22.2 builds every program with SetDefaults, SetDevice, SetShaders and
 // nvnProgramInitializeFromBuilder, which replaces nvnProgramInitialize + nvnProgramSetShaders and must return 1 (Fortune's Weave main
 // 0x604CB8-0x604D40, a 0x80-byte zeroed builder on the stack). The sdk keeps the shader count and array at +0x28/+0x30
-// (docs/nvn2_abi.md); the other fields are this layout's own. The builder only holds pointers: the array is read at initialise time.
+// (docs/nvn2_abi.md), the ray tracing modules at +0x38/+0x40 and the subroutine linkage at +0x48/+0x50; the other fields are this layout's own. The builder only holds pointers: the array is read at initialise time.
 struct ProgramBuilder {
     NVNdevice* device;                  // +0x00
     int32_t sample_shading;             // +0x08
-    int32_t linkage_count;              // +0x0C
-    const void* linkage;                // +0x10
-    uint64_t reserved[2];               // +0x18
+    int32_t callable_depth;             // +0x0C
+    int32_t trace_depth;                // +0x10
+    int32_t ray_flags;                  // +0x14
+    const void* debug_hashes;           // +0x18
+    int32_t debug_hash_count;           // +0x20
+    int32_t pad0;
     int32_t shader_count;               // +0x28
-    int32_t pad;
+    int32_t pad1;
     const NVNshaderData* shaders;       // +0x30
+    int32_t module_count;               // +0x38
+    int32_t pad2;
+    const void* modules;                // +0x40
+    int32_t linkage_count;              // +0x48
+    int32_t pad3;
+    const void* linkage;                // +0x50
 };
-static_assert(sizeof(ProgramBuilder) <= 0x40, "within the bytes the game gives the builder");
+static_assert(sizeof(ProgramBuilder) <= 0x64, "within the bytes the driver's own defaults write");
 
 void nvnProgramBuilderSetDefaults(ProgramBuilder* b) {
     if (!b) return;
@@ -290,12 +299,33 @@ void nvnProgramBuilderSetSubroutineLinkage(ProgramBuilder* b, int count, const v
 }
 const void* nvnProgramBuilderGetSubroutineLinkage(const ProgramBuilder* b) { return b ? b->linkage : nullptr; }
 int nvnProgramBuilderGetSubroutineLinkageCount(const ProgramBuilder* b) { return b ? b->linkage_count : 0; }
+void nvnProgramBuilderSetDebugDataHashes(ProgramBuilder* b, int count, const void* hashes) {
+    if (!b) return;
+    b->debug_hash_count = count;
+    b->debug_hashes = hashes;
+}
+const void* nvnProgramBuilderGetDebugDataHashes(const ProgramBuilder* b) { return b ? b->debug_hashes : nullptr; }
+// Ray tracing: what a builder is told comes back from it, and a program has no ray tracing part, for which the driver answers 0 and writes nothing.
+void nvnProgramBuilderSetMaxCallableRecursionDepth(ProgramBuilder* b, int depth) { if (b) b->callable_depth = depth; }
+int nvnProgramBuilderGetMaxCallableRecursionDepth(const ProgramBuilder* b) { return b ? b->callable_depth : 0; }
+void nvnProgramBuilderSetMaxTraceRecursionDepth(ProgramBuilder* b, int depth) { if (b) b->trace_depth = depth; }
+int nvnProgramBuilderGetMaxTraceRecursionDepth(const ProgramBuilder* b) { return b ? b->trace_depth : 0; }
+void nvnProgramBuilderSetProgramRayTracingFlags(ProgramBuilder* b, int flags) { if (b) b->ray_flags = flags; }
+int nvnProgramBuilderGetProgramRayTracingFlags(const ProgramBuilder* b) { return b ? b->ray_flags : 0; }
+void nvnProgramBuilderSetRayTracingModules(ProgramBuilder* b, int count, const void* modules) {
+    if (!b) return;
+    b->module_count = count;
+    b->modules = modules;
+}
+uint64_t nvnProgramGetScratchBytesPerWarp(const NVNprogram*) { return 0; }
 
 NVNboolean nvnProgramInitializeFromBuilder(NVNprogram* program, const ProgramBuilder* b) {
     if (!program || !b) return 0;
     if (!nvnProgramInitialize(program, b->device)) return 0;
     if (b->linkage_count > 0 && first_report("subroutine-linkage"))
         NXLOG_W("nvn", "nvnProgramInitializeFromBuilder: subroutines are not supported; the linkage is ignored");
+    if (b->module_count > 0 && first_report("ray-tracing"))
+        NXLOG_W("nvn", "nvnProgramInitializeFromBuilder: ray tracing is not supported; the program's modules are ignored");
     nvnProgramSetSampleShading(program, b->sample_shading);
     return nvnProgramSetShaders(program, b->shader_count, b->shaders);
 }
@@ -322,6 +352,16 @@ void register_api_program() {
     NVN2_REG(nvnProgramBuilderSetSubroutineLinkage);
     NVN2_REG(nvnProgramBuilderGetSubroutineLinkage);
     NVN2_REG(nvnProgramBuilderGetSubroutineLinkageCount);
+    NVN2_REG(nvnProgramBuilderSetDebugDataHashes);
+    NVN2_REG(nvnProgramBuilderGetDebugDataHashes);
+    NVN2_REG(nvnProgramBuilderSetMaxCallableRecursionDepth);
+    NVN2_REG(nvnProgramBuilderGetMaxCallableRecursionDepth);
+    NVN2_REG(nvnProgramBuilderSetMaxTraceRecursionDepth);
+    NVN2_REG(nvnProgramBuilderGetMaxTraceRecursionDepth);
+    NVN2_REG(nvnProgramBuilderSetProgramRayTracingFlags);
+    NVN2_REG(nvnProgramBuilderGetProgramRayTracingFlags);
+    NVN2_REG(nvnProgramBuilderSetRayTracingModules);
+    NVN2_REG(nvnProgramGetScratchBytesPerWarp);
     NVN2_REG(nvnProgramInitializeFromBuilder);
 }
 

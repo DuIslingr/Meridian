@@ -5,8 +5,9 @@
 //
 // Layouts (byte offsets inside the guest object):
 //   NVNdeviceBuilder (0x40):       +0 flags (i32)
-//   NVNqueueBuilder (0x40):        +0 queue memory (u64), +8 its size (u64), +0x10 command memory size, +0x18 compute memory
-//                                  size, +0x20 control memory size, +0x28 command flush threshold (all u64), +0x30 flags (i32),
+//   NVNqueueBuilder (0x40):        +0 queue memory (u64), +8 its size (u64), +0x10 command memory size, +0x14 compute memory
+//                                  size, +0x18 control memory size, +0x1c command flush threshold, +0x20 ray tracing memory size
+//                                  (all u32: the getters give an int), +0x30 flags (i32),
 //                                  +0x34 queue priority (i32), +0x38 device (u64)
 //   NVNwindowBuilder (0x40):       +0 device (u64), +8 native window (u64), +0x10 four texture pointers (u64 each), +0x30 texture
 //                                  count as given (i32), +0x34 present interval (i32), +0x38 active textures (i32)
@@ -19,6 +20,7 @@
 // no code copied.
 //
 // nvnEventBuilderGetStorage and nvnWindowBuilderGetNumActiveTextures have no NVN1 signature; they follow the NVN2 driver (see each).
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -57,9 +59,9 @@ inline void zero_object_but_device(T* o, size_t device_off) {
 // ---- layout offsets -------------------------------------------------------------------------------------------------------
 constexpr size_t kDevFlags = 0;
 
-constexpr size_t kQMemory = 0x00, kQMemorySize = 0x08, kQCommand = 0x10, kQCompute = 0x18, kQControl = 0x20, kQFlush = 0x28,
+constexpr size_t kQMemory = 0x00, kQMemorySize = 0x08, kQCommand = 0x10, kQCompute = 0x14, kQControl = 0x18, kQFlush = 0x1c, kQRay = 0x20,
                  kQFlags = 0x30, kQPriority = 0x34, kQDevice = 0x38;
-constexpr uint64_t kQGiven = 1ull << 63;      // in each of the four sizes: the program set it
+constexpr uint32_t kQGiven = 1u << 31;        // in each of the five sizes: the program set it
 
 constexpr size_t kWDevice = 0x00, kWNative = 0x08, kWTextures = 0x10, kWCount = 0x30, kWInterval = 0x34, kWActive = 0x38;
 
@@ -71,7 +73,7 @@ constexpr size_t kEPool = 0x00, kEOffset = 0x08;
 
 // Defaults (smo-recomp runtime/gfx/nvn_gl.c): command memory 0x10000, compute 0x40000, control 0x4000, flush threshold 0,
 // priority 100 (normal). Window present interval 1.
-constexpr uint64_t kDefaultCommandMemory = 0x10000, kDefaultComputeMemory = 0x40000, kDefaultControlMemory = 0x4000;
+constexpr uint32_t kDefaultCommandMemory = 0x10000, kDefaultComputeMemory = 0x40000, kDefaultControlMemory = 0x4000;
 constexpr int32_t kDefaultQueuePriority = 100;
 constexpr int32_t kDefaultPresentInterval = 1;
 
@@ -98,20 +100,21 @@ NVNdevice* nvnQueueBuilderGetDevice(const NVNqueueBuilder* b) { return ptr_of<NV
 
 void nvnQueueBuilderSetDefaults(NVNqueueBuilder* b) {
     zero_object_but_device(b, kQDevice);
-    wr<uint64_t>(b, kQCommand, kDefaultCommandMemory);
-    wr<uint64_t>(b, kQCompute, kDefaultComputeMemory);
-    wr<uint64_t>(b, kQControl, kDefaultControlMemory);
-    wr<uint64_t>(b, kQFlush, 0);
+    wr<uint32_t>(b, kQCommand, kDefaultCommandMemory);
+    wr<uint32_t>(b, kQCompute, kDefaultComputeMemory);
+    wr<uint32_t>(b, kQControl, kDefaultControlMemory);
     wr<int32_t>(b, kQPriority, kDefaultQueuePriority);
 }
 void nvnQueueBuilderSetFlags(NVNqueueBuilder* b, int flags) { wr<int32_t>(b, kQFlags, flags); }
 int nvnQueueBuilderGetFlags(const NVNqueueBuilder* b) { return rd<int32_t>(b, kQFlags); }
 
-// The four sizes: a getter says whether the program set one, and only then writes it (sdk 0x5E8650..0x5E8690: builder and int*).
-void set_queue_size(NVNqueueBuilder* b, size_t off, size_t size) { wr<uint64_t>(b, off, size | kQGiven); }
-uint64_t queue_size(const NVNqueueBuilder* b, size_t off) { return rd<uint64_t>(b, off) & ~kQGiven; }
+// The five sizes: a getter says whether the program set one, and only then writes it (sdk 0x5E8650..0x5E8690: builder and int*).
+void set_queue_size(NVNqueueBuilder* b, size_t off, size_t size) {
+    wr<uint32_t>(b, off, static_cast<uint32_t>(std::min<size_t>(size, kQGiven - 1)) | kQGiven);
+}
+uint64_t queue_size(const NVNqueueBuilder* b, size_t off) { return rd<uint32_t>(b, off) & ~kQGiven; }
 NVNboolean get_queue_size(const NVNqueueBuilder* b, size_t off, int* out) {
-    if (!(rd<uint64_t>(b, off) & kQGiven)) return 0;
+    if (!(rd<uint32_t>(b, off) & kQGiven)) return 0;
     if (out) *out = static_cast<int>(queue_size(b, off));
     return 1;
 }
@@ -121,6 +124,10 @@ void nvnQueueBuilderSetComputeMemorySize(NVNqueueBuilder* b, size_t size) { set_
 NVNboolean nvnQueueBuilderGetComputeMemorySize(const NVNqueueBuilder* b, int* size) { return get_queue_size(b, kQCompute, size); }
 void nvnQueueBuilderSetControlMemorySize(NVNqueueBuilder* b, size_t size) { set_queue_size(b, kQControl, size); }
 NVNboolean nvnQueueBuilderGetControlMemorySize(const NVNqueueBuilder* b, int* size) { return get_queue_size(b, kQControl, size); }
+// NVN2; no ray is traced here, so the size is only kept.
+void nvnQueueBuilderSetRayTracingMemorySize(NVNqueueBuilder* b, size_t size) { set_queue_size(b, kQRay, size); }
+NVNboolean nvnQueueBuilderGetRayTracingMemorySize(const NVNqueueBuilder* b, int* size) { return get_queue_size(b, kQRay, size); }
+size_t nvnQueueGetTotalRayTracingMemoryUsed(NVNqueue*) { return 0; }
 
 // The command, compute and control sizes, each rounded up to 4096, added together.
 size_t nvnQueueBuilderGetQueueMemorySize(const NVNqueueBuilder* b) {
@@ -382,6 +389,9 @@ void register_api_builders() {
     NVN_REG(nvnQueueBuilderGetCommandFlushThreshold);
     NVN_REG(nvnQueueBuilderSetQueuePriority);
     NVN2_REG(nvnQueueBuilderSetPrimaryQueue);
+    NVN2_REG(nvnQueueBuilderSetRayTracingMemorySize);
+    NVN2_REG(nvnQueueBuilderGetRayTracingMemorySize);
+    NVN2_REG(nvnQueueGetTotalRayTracingMemoryUsed);
     NVN_REG(nvnQueueBuilderGetQueuePriority);
 
     NVN_REG(nvnWindowBuilderSetDevice);
