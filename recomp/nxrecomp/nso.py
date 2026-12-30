@@ -88,8 +88,11 @@ def lz4_frame(d, size):
     except (IndexError, struct.error):
         raise ValueError('damaged LZ4 frame') from None
     out = bytearray()
-    for plain, part in parts:
-        out += part if plain else lz4_part(part, out, size - len(out))
+    try:
+        for plain, part in parts:
+            out += part if plain else lz4_part(part, out, size - len(out))
+    except IndexError:
+        raise ValueError('damaged LZ4 frame: a block ends too early') from None
     if len(out) != size:
         raise ValueError(f'damaged LZ4 frame: {len(out)} bytes instead of {size}')
     return bytes(out)

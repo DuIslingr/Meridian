@@ -94,7 +94,7 @@ inline uint16_t h_recpx(uint16_t a) {
     return uint16_t((a & 0x8000) | (e ? (~e & 31) << 10 : 30u << 10));
 }
 
-// Rounding to a whole number: 'n' to nearest even, 'a' to nearest away from 0, 'p' up, 'm' down, 'z' to 0, 'i' as FPCR says.
+// Rounding to a whole number: 'n' to nearest even, 'a' to nearest away from 0, 'p' up, 'm' down, 'z' to 0, 'x' as FPCR says, 'i' the same without the "inexact" mark.
 template <char Mode>
 inline float whole(float v) {
     if constexpr (Mode == 'n') return round_even(v);
@@ -102,6 +102,7 @@ inline float whole(float v) {
     else if constexpr (Mode == 'p') return std::ceil(v);
     else if constexpr (Mode == 'm') return std::floor(v);
     else if constexpr (Mode == 'z') return std::trunc(v);
+    else if constexpr (Mode == 'i') return std::nearbyint(v);
     else return std::rint(v);
 }
 template <char Mode>

@@ -310,8 +310,12 @@ class Env:
         if not own and not any(s[0] in SETJMP_NAMES for s in syms):
             return []
         text = self.img.mem[self.text_lo - self.base:self.text_hi - self.base]
+        words = array.array('I', bytes(text[:len(text) & ~3]))
+        for a, w in self.patches.items():          # as word() has them
+            if self.text_lo <= a <= self.text_hi - 4:
+                words[(a - self.text_lo) // 4] = w
         out, known = [], {}
-        for i, w in enumerate(array.array('I', bytes(text[:len(text) & ~3]))):
+        for i, w in enumerate(words):
             if w >> 26 != 0x25:
                 continue
             a = self.text_lo + 4 * i

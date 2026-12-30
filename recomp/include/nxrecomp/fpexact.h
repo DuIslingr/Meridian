@@ -68,6 +68,15 @@ static inline int fp_flushes(void) {
 #endif
 }
 
+/* FPCR.RMode as MXCSR.RC has it: 0 nearest, 1 down, 2 up, 3 towards zero. */
+static inline unsigned fp_rounding(void) {
+#ifdef NX_X86_VEC
+    return _mm_getcsr() >> 13 & 3;
+#else
+    return 0;
+#endif
+}
+
 /* Generic implementations on (sign, biased exponent, fraction left-aligned to 52 bits). */
 static inline uint64_t fp_recpe_bits(uint64_t bits, int dbl) {
     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
@@ -125,7 +134,7 @@ static inline float rsqrte_f(float x) { uint32_t b; memcpy(&b, &x, 4); b = (uint
 static inline double rsqrte_d(double x) { uint64_t b; memcpy(&b, &x, 8); b = fp_rsqrte_bits(b, 1); memcpy(&x, &b, 8); return x; }
 
 /* FCVT between half precision (IEEE binary16, FPCR.AHP = 0) and single / double: FPConvert of the Arm manual with
- * round-to-nearest-even and FPCR.DN = 0. A NaN keeps its sign and the top bits of its payload and becomes quiet
+ * the rounding FPCR asks for and FPCR.DN = 0. A NaN keeps its sign and the top bits of its payload and becomes quiet
  * (FPConvertNaN). Done on the bit patterns, so there is one rounding and no dependence on the host's conversions. */
 static inline uint16_t fp_to_half_bits(uint64_t bits, int dbl) {
     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
@@ -142,14 +151,16 @@ static inline uint16_t fp_to_half_bits(uint64_t bits, int dbl) {
     int64_t e;
     if (exp) { m = frac | (1ull << fbits); e = exp - bias; }
     else { m = frac; e = 1 - bias; while (!(m >> fbits)) { m <<= 1; e--; } }
-    if (e > 15) return (uint16_t)(sign | 0x7c00);                                         /* overflow: infinity (round to nearest) */
+    const unsigned rc = fp_rounding();
+    const int away = rc == (sign ? 1u : 2u);                                              /* what is cut off makes the number larger */
+    const uint16_t most = (uint16_t)(sign | (rc && !away ? 0x7bff : 0x7c00));             /* overflow: infinity, or the largest number when rounding towards 0 */
+    if (e > 15) return most;
     int64_t sh = fbits - 10 + (e < -14 ? -14 - e : 0);                                    /* below 2^-14 the result is subnormal */
-    if (sh > fbits + 1) return sign;                                                      /* less than half the smallest subnormal */
+    if (sh > fbits + 1) return (uint16_t)(sign | away);                                   /* less than half the smallest subnormal */
     uint64_t q = m >> sh, rem = m & ((1ull << sh) - 1), half = 1ull << (sh - 1);
-    if (rem > half || (rem == half && (q & 1))) q++;
+    if (rc ? away && rem : rem > half || (rem == half && (q & 1))) q++;
     uint32_t r = e < -14 ? (uint32_t)q : (uint32_t)(((uint64_t)(e + 15) << 10) + (q - 0x400));   /* a carry out of the fraction moves into the exponent */
-    if (r >= 0x7c00) r = 0x7c00;
-    return (uint16_t)(sign | r);
+    return r >= 0x7c00 ? most : (uint16_t)(sign | r);
 }
 static inline uint64_t fp_from_half_bits(uint16_t h, int dbl) {
     int ebits = dbl ? 11 : 8, fbits = dbl ? 52 : 23;
@@ -396,14 +407,17 @@ static inline double fp_s2d(float x) {
 }
 
 /* To the nearest integer, ties away from zero, whatever the rounding mode is. Not round() / roundf(): clang makes an addition of them (SSE4.1 and
- * up) that follows the mode of the moment. The difference below is exact: a number with a fraction and its whole part are that close. */
+ * up) that follows the mode of the moment. The difference below is exact: a number with a fraction and its whole part are that close.
+ * A number too large for a fraction stays out of it: infinity minus infinity would mark an invalid operation in FPSR. */
 static inline float fp_round_away32(float x) {
-    float t = truncf(x);
-    return fabsf(x - t) >= 0.5f ? t + copysignf(1.0f, x) : t;
+    if (fabsf(x) >= 8388608.0f) return x;
+    float y = fabsf(x) < 8388608.0f ? x : 0.0f, t = truncf(y);
+    return fabsf(y - t) >= 0.5f ? t + copysignf(1.0f, x) : t;
 }
 static inline double fp_round_away64(double x) {
-    double t = trunc(x);
-    return fabs(x - t) >= 0.5 ? t + copysign(1.0, x) : t;
+    if (fabs(x) >= 4503599627370496.0) return x;
+    double y = fabs(x) < 4503599627370496.0 ? x : 0.0, t = trunc(y);
+    return fabs(y - t) >= 0.5 ? t + copysign(1.0, x) : t;
 }
 
 /* FRINTx: mode 0 as FPCR says (FRINTX; nx_set_fpcr), 6 the same without the "inexact" mark (FRINTI), 5 nearest-even (FRINTN), 1 nearest ties away (FRINTA),

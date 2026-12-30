@@ -148,7 +148,8 @@ class FpOps:
     def i_frintx(self, f, i, ops):               # the current rounding mode
         return self.fun(i, ops, "std::rint(a)")
 
-    i_frinti = i_frintx
+    def i_frinti(self, f, i, ops):               # the same without the "inexact" mark in FPSR
+        return self.fun(i, ops, "std::nearbyint(a)")
 
     def i_fcmp(self, f, i, ops):
         n = self.regop(i, ops[0])

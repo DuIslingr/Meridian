@@ -86,7 +86,7 @@ class XA78:
         if mn.startswith('fcvt') and len(mn) == 6 and mn[4] in 'zanpm':
             return '%s = nx::h_map<%d>(%s, nx::h_toint<%s, \'%s\', %d>);' % (d, n, a, 'int16_t' if mn[5] == 's' else 'uint16_t', mn[4], frac)
         if mn.startswith('frint') and len(mn) == 6:
-            return '%s = nx::h_map<%d>(%s, nx::h_rint<\'%s\'>);' % (d, n, a, 'i' if mn[5] == 'x' else mn[5])
+            return '%s = nx::h_map<%d>(%s, nx::h_rint<\'%s\'>);' % (d, n, a, mn[5])
         two_registers = (w & 0x9f7e0c00) == 0x0e780800 or (w & 0xdf7e0c00) == 0x5e780800
         if two_registers:
             if mn in ZERO:

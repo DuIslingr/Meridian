@@ -109,6 +109,13 @@ class Joints(unittest.TestCase):
         jumptables.resolve(env)
         self.assertEqual(env.jt, {BASE + 0x18: [BASE + 0x1c, BASE + 0x20]})
 
+    def test_a_call_of_setjmp_as_patched(self):
+        env = self.env([NOP, RET, RET], 0, 0xc)
+        env.img.symbols, env.img.symtab_is_dynamic = lambda: [('setjmp', 0, 0, 1, BASE + 8)], False
+        self.assertEqual(env._setjmp_calls(), [])
+        env.patches = {BASE: 0x94000002}                                # bl setjmp
+        self.assertEqual(env._setjmp_calls(), [BASE])
+
 
 class Missed(unittest.TestCase):
     def test_functions_a_run_found_missing(self):

@@ -85,7 +85,7 @@ class Lz4(unittest.TestCase):
         self.assertEqual(nso.lz4_frame(d + b'more', len(want)), want)
         with mock.patch.dict(sys.modules, {"lz4": None, "lz4.block": None}):
             self.assertEqual(nso.lz4_frame(d, len(want)), want)
-            for bad, size in ((d, len(want) - 1), (d, len(want) + 1), (d[:-9], len(want)), (d[:3], len(want)), (b'x' + d[1:], len(want))):
+            for bad, size in ((bytes.fromhex('04224d1860408201000000f000000000'), 15), (d, len(want) - 1), (d, len(want) + 1), (d[:-9], len(want)), (d[:3], len(want)), (b'x' + d[1:], len(want))):
                 with self.assertRaises(ValueError):
                     nso.lz4_frame(bad, size)
 

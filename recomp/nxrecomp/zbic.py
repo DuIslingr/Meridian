@@ -182,7 +182,10 @@ def decompress(d, size):
             import zstandard
         except ImportError:
             raise ValueError('this file is compressed with ZBIC: Python 3.14 or the package zstandard is needed (pip install zstandard)') from None
-        out = zstandard.ZstdDecompressor().decompress(z, max_output_size=size)
+        out = b''
+        with zstandard.ZstdDecompressor().stream_reader(z, read_across_frames=True) as r:       # decompress() stops behind the first frame
+            while len(out) <= size and (part := r.read(size + 1 - len(out))):
+                out += part
     if len(out) != size:
         raise ValueError('damaged ZBIC data: 0x%x bytes instead of 0x%x' % (len(out), size))
     return out

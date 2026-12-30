@@ -17,12 +17,18 @@ struct Row {
     const char* text;
     uint64_t v0[2], v1[2], v2[2], want[2];               // low half first; the result is in v0, or in x0 (the forms with W or X for a result)
     uint32_t fpcr = 0;
+    int flags = -1;                                      // what FPSR shows afterwards; -1: not looked at
 };
 constexpr uint32_t kUp = 1u << 22, kDown = 2u << 22, kFz = 1u << 24;       // FPCR: round up, round down; flush to zero
-#ifdef NX_X86_F16C
+#ifdef NX_X86_VEC
 constexpr uint64_t kUlp = 1;
 #else
-constexpr uint64_t kUlp = 0;                             // to half precision, rounding is to nearest (docs/GAPS.md)
+constexpr uint64_t kUlp = 0;                             // without MXCSR, rounding to half precision is to nearest
+#endif
+#ifdef NX_X86_VEC
+#define NX_HAS_FLAGS 1
+#else
+#define NX_HAS_FLAGS 0
 #endif
 static const Row kRows[] = {
     {0x4e829420, "sdot v0.4s, v1.16b, v2.16b", {0x0ull, 0x0ull}, {0x0807060504030201ull, 0x100f0e0d0c0b0a09ull}, {0xffffffffffffffffull, 0xffffffffffffffffull}, {0xffffffe6fffffff6ull, 0xffffffc6ffffffd6ull}},
@@ -96,6 +102,17 @@ static const Row kRows[] = {
     {0x1ec2c020, "scvtf h0, w1, #16", {0x0ull, 0x0ull}, {0xf7feffffull, 0x0ull}, {0x0ull, 0x0ull}, {0xe801ull, 0x0ull}},
     {0x9ec25820, "scvtf h0, x1, #42", {0x0ull, 0x0ull}, {0x0020040000000001ull, 0x0ull}, {0x0ull, 0x0ull}, {0x6801ull, 0x0ull}},
     {0x9ee30020, "ucvtf h0, x1", {0x0ull, 0x0ull}, {2049ull, 0x0ull}, {0x0ull, 0x0ull}, {0x6800ull, 0x0ull}},
+    {0x9ee30020, "ucvtf h0, x1", {0x0ull, 0x0ull}, {2049ull, 0x0ull}, {0x0ull, 0x0ull}, {0x6800ull + kUlp, 0x0ull}, kUp},
+    {0x9ee30020, "ucvtf h0, x1", {0x0ull, 0x0ull}, {2051ull, 0x0ull}, {0x0ull, 0x0ull}, {0x6802ull - kUlp, 0x0ull}, kDown},
+    {0x9ee30020, "ucvtf h0, x1", {0x0ull, 0x0ull}, {70000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x7c00ull - kUlp, 0x0ull}, kDown},
+    {0x9ee30020, "ucvtf h0, x1", {0x0ull, 0x0ull}, {70000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x7c00ull, 0x0ull}, kUp},
+    // the marks in FPSR: only FRINTX says "inexact" (0x10), and FRINTA leaves infinity alone
+    {0x1ee74020, "frintx h0, h1", {0x0ull, 0x0ull}, {0x3e00ull, 0x0ull}, {0x0ull, 0x0ull}, {0x4000ull, 0x0ull}, 0, 0x10},
+    {0x1ee7c020, "frinti h0, h1", {0x0ull, 0x0ull}, {0x3e00ull, 0x0ull}, {0x0ull, 0x0ull}, {0x4000ull, 0x0ull}, 0, 0},
+    {0x2e799820, "frintx v0.4h, v1.4h", {0x0ull, 0x0ull}, {0x3e00ull, 0x0ull}, {0x0ull, 0x0ull}, {0x4000ull, 0x0ull}, 0, 0x10},
+    {0x2ef99820, "frinti v0.4h, v1.4h", {0x0ull, 0x0ull}, {0x3e00ull, 0x0ull}, {0x0ull, 0x0ull}, {0x4000ull, 0x0ull}, 0, 0},
+    {0x1e264020, "frinta s0, s1", {0x0ull, 0x0ull}, {0x7f800000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x7f800000ull, 0x0ull}, 0, 0},
+    {0x1e664020, "frinta d0, d1", {0x0ull, 0x0ull}, {0xfff0000000000000ull, 0x0ull}, {0x0ull, 0x0ull}, {0xfff0000000000000ull, 0x0ull}, 0, 0},
     // flush to zero: a subnormal operand is a zero of its sign
     {0x5ea1d820, "frecpe s0, s1", {0x0ull, 0x0ull}, {0x80400000ull, 0x0ull}, {0x0ull, 0x0ull}, {0xff800000ull, 0x0ull}, kFz},
     {0x5ea1d820, "frecpe s0, s1", {0x0ull, 0x0ull}, {0xfec00000ull, 0x0ull}, {0x0ull, 0x0ull}, {0x80000000ull, 0x0ull}, kFz},
@@ -138,8 +155,17 @@ int main() {
         V128 want;
         memcpy(&want, r.want, 16);
         nx_set_fpcr(&c, r.fpcr);
+        nx_set_fpsr(&c, 0);
         g_steps[i++](&c);
+        const uint64_t flags = nx_get_fpsr(&c);
         nx_set_fpcr(&c, 0);
+        if (r.flags >= 0) {
+            ++g_checks;
+            if (NX_HAS_FLAGS && (flags & 0x9f) != static_cast<uint64_t>(r.flags)) {
+                ++g_failures;
+                printf("FAIL %s: FPSR %llx, not %x\n", r.text, (unsigned long long)flags, r.flags);
+            }
+        }
         if ((r.word & 0x7f20fc00) == 0x1e200000 && (r.word >> 16 & 6) != 2) c.v[0].d[0] = c.x[0];
         same(r.text, c.v[0], want);
     }
