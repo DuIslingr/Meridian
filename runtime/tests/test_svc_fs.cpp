@@ -260,25 +260,17 @@ NXTEST(rom_file_system_read_only) {
     CHECK_EQ(fsz, 1000);
 }
 
-// A title of several programs asks for files by program index. Only the running program's are here.
+// A title of several programs opens the files of each, one after the other. The unpacked game is one folder with the files of all.
 NXTEST(rom_by_program_index) {
     Fixture f;
-    for (int own : {0, 1}) {
-        nxrt::config_set("title", "program_index", std::to_string(own).c_str());
-        nxrt::services::profile_reload();
-        Session s = open_fsp();
-        for (uint32_t cmd : {204u, 205u}) {
-            CHECK(s.call(cmd, Args().u8(static_cast<uint8_t>(own))).ok());
-            CHECK_EQ(s.call(cmd, Args().u8(static_cast<uint8_t>(1 - own))).result, kTargetNotFound);
-        }
-    }
-    nxrt::config_set("title", "program_index", "-1");       // not known: a Switch 2 Edition is program 1 while its title's id ends in 0
-    nxrt::services::profile_reload();
     Session s = open_fsp();
-    for (uint32_t cmd : {204u, 205u})
-        for (uint8_t asked : {uint8_t{0}, uint8_t{1}}) CHECK(s.call(cmd, Args().u8(asked)).ok());
-    nxrt::config_clear();
-    nxrt::services::profile_reload();
+    for (uint8_t program : {uint8_t{0}, uint8_t{1}}) {
+        for (uint32_t cmd : {205u, 204u}) CHECK(s.call(cmd, Args().u8(program)).ok());
+        Session st = s.sub(s.call(205, Args().u8(program)));
+        uint64_t header = 0;
+        CHECK(st.call(0, Args().i64(0).i64(8).buf_b(&header, 8)).ok());
+        CHECK_EQ(header, 0x50u);
+    }
 }
 
 NXTEST(save_in_use_is_not_deleted) {

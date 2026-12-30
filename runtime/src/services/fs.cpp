@@ -1188,20 +1188,10 @@ std::shared_ptr<Service> make_fsp() {
         return 0;
     });
     s->add_cmd(203, "OpenPatchDataStorageByCurrentProcess", [](Request&, Response&) -> uint32_t { return fs::rc::kTargetNotFound; });
-    // Only the running program's files are here: a sibling's are refused instead of answered with the wrong ones. Where the running one's
-    // number is not known (the title's id says nothing about it), the one asked for is taken to be it.
-    auto own_program = [](Request& req) {
-        const int asked = req.arg<uint8_t>(0), own = profile().program_index;
-        if (own < 0) return true;
-        if (asked != own) NXLOG_W("fs", "the game asks for the files of program %d of this title; it runs as program %d, and only that one's are here", asked, own);
-        return asked == own;
-    };
-    s->add_cmd(204, "OpenDataFileSystemWithProgramIndex", [own_program, rom_file_system](Request& req, Response& rsp) -> uint32_t {
-        return own_program(req) ? rom_file_system(req, rsp) : fs::rc::kTargetNotFound;
-    });
-    s->add_cmd(205, "OpenDataStorageWithProgramIndex", [own_program, rom_storage](Request& req, Response& rsp) -> uint32_t {
-        return own_program(req) ? rom_storage(req, rsp) : fs::rc::kTargetNotFound;
-    });
+    // By program number: a title of several programs opens the files of each, and may stop when one is refused. An unpacked game is one folder with
+    // the files of all, so every number gets it.
+    s->add_cmd(204, "OpenDataFileSystemWithProgramIndex", rom_file_system);
+    s->add_cmd(205, "OpenDataStorageWithProgramIndex", rom_storage);
     s->add_cmd(400, "OpenDeviceOperator", [](Request&, Response& rsp) -> uint32_t {
         rsp.push_object(make_device_operator());
         return 0;
