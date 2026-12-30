@@ -49,7 +49,9 @@ namespace nxrt::media {
 //   is known to work, which is not a trade worth making when no NVIDIA machine is left here to test on.
 //   AMD keeps Vulkan Video: D3D11VA hands back mosaic frames at 4K under load on an RX 6800 XT (2026-11-21).
 //   Others get D3D11VA, the long-standing path; Intel's Vulkan Video crashes outright (igvkMedia64, #63/#87).
-std::vector<HwDecBackend> hwdec_ladder(uint32_t vendor_id) {
+// Away from Windows there is no D3D11VA and none of those drivers: Vulkan Video for every card, a card without it leaves the CPU.
+std::vector<HwDecBackend> hwdec_ladder(uint32_t vendor_id, bool windows) {
+    if (!windows) return vendor_id == 0x10DEu ? std::vector<HwDecBackend>{HwDecBackend::Vulkan, HwDecBackend::Cuda} : std::vector<HwDecBackend>{HwDecBackend::Vulkan};
     if (vendor_id == 0x10DEu) return {HwDecBackend::Vulkan, HwDecBackend::Cuda, HwDecBackend::D3D11VA};
     if (vendor_id == 0x1002u) return {HwDecBackend::Vulkan, HwDecBackend::D3D11VA};
     return {HwDecBackend::D3D11VA};
@@ -70,6 +72,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -413,7 +416,18 @@ static bool take_pictures(FfDec* d, int64_t pts, std::vector<FfDecPicture>* out)
             out->push_back(std::move(p));
             ++s_pics;
         }
-        if (out->empty() && f->format != AV_PIX_FMT_NV12 && f->format != AV_PIX_FMT_YUV420P)
+        else if ((f->format == AV_PIX_FMT_P010 || f->format == AV_PIX_FMT_YUV420P10) && f->data[0] && f->data[1]) {
+            const bool p010 = f->format == AV_PIX_FMT_P010;
+            FfDecPicture p;
+            p.w = (f->width + 1) & ~1;
+            p.h = (f->height + 1) & ~1;
+            p.pts = f->pts != AV_NOPTS_VALUE ? f->pts : pts;
+            p.nv12.resize(static_cast<size_t>(p.w) * p.h * 3 / 2);
+            high_to_nv12(p.nv12.data(), static_cast<uint32_t>(p.w), static_cast<uint32_t>(p.h), static_cast<uint32_t>(f->width), static_cast<uint32_t>(f->height),
+                         f->data[0], f->linesize[0], f->data[1], f->linesize[1], p010 ? nullptr : f->data[2], f->linesize[2], p010 ? 8 : 2);
+            out->push_back(std::move(p));
+            ++s_pics;
+        } else if (static std::atomic<int> told{0}; f->format != AV_PIX_FMT_NV12 && f->format != AV_PIX_FMT_YUV420P && told++ < 8)
             NXLOG_W(kTag, "unexpected frame format %d (%dx%d)", static_cast<int>(f->format), f->width, f->height);
         av_frame_unref(d->frame);
         if (f == d->sw) av_frame_unref(d->sw);
@@ -421,8 +435,12 @@ static bool take_pictures(FfDec* d, int64_t pts, std::vector<FfDecPicture>* out)
     return true;
 }
 
+static std::atomic<int> g_fail_after{-1};
+void ffdec_fail_after_for_test(int packets) { g_fail_after = packets; }
+
 bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::vector<FfDecPicture>* out) {
     if (!d || d->failed || !out) return false;
+    if (g_fail_after >= 0 && g_fail_after-- == 0) { d->failed = true; return false; }
     if (av_new_packet(d->pkt, static_cast<int>(size)) < 0) return false;
     std::memcpy(d->pkt->data, data, size);
     d->pkt->pts = pts;

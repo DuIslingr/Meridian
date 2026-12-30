@@ -50,6 +50,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "nxrt/abi.h"
@@ -314,6 +315,11 @@ struct Decoder {
     bool nv_tried = false;
     FfDec* ff = nullptr;      // FFmpeg's libavcodec + D3D11VA: the path the emulators use
     bool ff_tried = false;
+    // The packets since the last key frame while the hardware decodes, and how many pictures it made of them: when it fails, the CPU decoder
+    // starts there and catches up. Empty when there is no key frame yet or they got too many.
+    std::vector<std::pair<std::vector<uint8_t>, int64_t>> kept;
+    size_t kept_bytes = 0, kept_pictures = 0;
+    size_t skip_pictures = 0;            // pictures the player has had from the hardware: the CPU decoder's next ones, some of them later (it delays)
     uint32_t id = 0;
     int codec = 9;   // 8 VP8, 9 VP9, 10 AV1 (dav1d; the SDK 3.0.1 movie library decodes AV1)
     std::mutex mu;
@@ -510,7 +516,11 @@ Picture to_nv12(const vpx_image_t* img, int64_t pts) {
     p.pts = pts;
     const size_t w = p.w, h = p.h;
     p.nv12.resize(w * h + w * h / 2);
-    i420_to_nv12(p.nv12.data(), p.w, p.h, img->d_w, img->d_h,
+    if (img->fmt == VPX_IMG_FMT_I42016)
+        high_to_nv12(p.nv12.data(), p.w, p.h, img->d_w, img->d_h, img->planes[0], img->stride[0], img->planes[1], img->stride[1], img->planes[2], img->stride[2],
+                     img->bit_depth > 8 ? img->bit_depth - 8 : 0);
+    else
+        i420_to_nv12(p.nv12.data(), p.w, p.h, img->d_w, img->d_h,
                  img->planes[0], img->stride[0],
                  img->planes[1], img->stride[1],
                  img->planes[2], img->stride[2]);
@@ -765,8 +775,47 @@ void media_drain_signals(::Ctx* c) {
     }
 }
 
+// Whether a decoder can start at this packet.
+bool packet_is_key(int codec, const uint8_t* p, size_t n) {
+    if (!n) return false;
+    if (codec == 8) return !(p[0] & 1);
+    if (codec == 9) {      // frame marker 2, profile (2 bits, a third one in profile 3), show_existing_frame, frame_type 0
+        const uint32_t v = p[0], at = (v & 0x30) == 0x30 ? 1 : 0;
+        return v >> 6 == 2 && !(v >> (3 - at) & 1) && !(v >> (2 - at) & 1);
+    }
+    bool sequence = false;                       // AV1: a sequence header, then a shown key frame
+    for (size_t i = 0; i < n;) {
+        const uint32_t h = p[i], type = h >> 3 & 15;
+        i += h & 4 ? 2 : 1;
+        size_t len = i < n ? n - i : 0;
+        if (h & 2) {
+            uint64_t v = 0;
+            for (int k = 0; k < 8 && i < n; ++k) {
+                const uint8_t b = p[i++];
+                v |= static_cast<uint64_t>(b & 0x7f) << (7 * k);
+                if (!(b & 0x80)) break;
+            }
+            if (v > n - i) return false;
+            len = static_cast<size_t>(v);
+        }
+        if (type == 1) sequence = true;
+        else if ((type == 3 || type == 6) && len) return sequence && !(p[i] & 0xe0);        // show_existing_frame 0, frame_type 0
+        i += len;
+    }
+    return false;
+}
+
 namespace {
+void decode_packet(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std::vector<Picture>& out);
 void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std::vector<Picture>& out) {
+    const size_t before = out.size();
+    decode_packet(d, data, size, pts, out);
+    const size_t had = std::min(d.skip_pictures, out.size() - before);
+    if (!had) return;
+    out.erase(out.begin() + static_cast<ptrdiff_t>(before), out.begin() + static_cast<ptrdiff_t>(before + had));
+    d.skip_pictures -= had;
+}
+void decode_packet(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std::vector<Picture>& out) {
     // [media] hwdec (default on): let the GPU's decoder do VP8/VP9/AV1 when it is an NVIDIA one. It decodes 4K AV1 far
     // faster than dav1d on the CPU, which is what the DLC openings need to play in real time (2026-11-20).
     // Hardware decoding only on the worker thread: a decode in the player's own submit call blocks the player - the
@@ -790,8 +839,12 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
             else NXLOG_I("vcodec", "decoder %u: no FFmpeg hardware decoder (%s)", d.id, why.c_str());
         }
         if (d.ff) {
+            const bool key = packet_is_key(d.codec, data, size);
+            if (key || d.kept_bytes + size > (64u << 20) || d.kept.size() >= 1200) d.kept.clear(), d.kept_bytes = d.kept_pictures = 0;
+            if (key || !d.kept.empty()) d.kept.emplace_back(std::vector<uint8_t>(data, data + size), pts), d.kept_bytes += size;
             std::vector<FfDecPicture> pics;
             if (ffdec_decode(d.ff, data, size, pts, &pics)) {
+                d.kept_pictures += pics.size();
                 for (FfDecPicture& q : pics) {
                     Picture pic;
                     pic.w = static_cast<uint16_t>(q.w);
@@ -802,9 +855,17 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
                 }
                 return;
             }
-            NXLOG_W("vcodec", "decoder %u: FFmpeg hardware decode failed; falling back", d.id);
+            NXLOG_W("vcodec", "decoder %u: FFmpeg hardware decode failed; the CPU decodes from here on (%zu packets since the last key frame again)", d.id, d.kept.size());
             ffdec_destroy(d.ff);
             d.ff = nullptr;
+            const auto again = std::exchange(d.kept, {});
+            const size_t shown = std::exchange(d.kept_pictures, 0);
+            d.kept_bytes = 0;
+            if (!again.empty()) {
+                d.skip_pictures = shown;
+                for (const auto& [packet, when] : again) decode_into(d, packet.data(), packet.size(), when, out);
+                return;
+            }
         }
     }
     // NVDEC is off by default (handover 63 §232): the driver's parser rejects one-temporal-unit packets and a crash there
@@ -848,13 +909,18 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
             for (;;) {
                 Dav1dPicture pic{};
                 if (dav1d_get_picture(d.av1, &pic) < 0) break;
-                if (pic.p.bpc == 8 && pic.p.layout == DAV1D_PIXEL_LAYOUT_I420) {
+                if (pic.p.layout == DAV1D_PIXEL_LAYOUT_I420) {
                     Picture p;
                     p.w = static_cast<uint16_t>((pic.p.w + 1) & ~1u);
                     p.h = static_cast<uint16_t>((pic.p.h + 1) & ~1u);
                     p.pts = pic.m.timestamp;
                     const size_t w = p.w, h = p.h;
                     p.nv12.resize(w * h + w * h / 2);
+                    if (pic.p.bpc > 8)
+                        high_to_nv12(p.nv12.data(), p.w, p.h, static_cast<uint32_t>(pic.p.w), static_cast<uint32_t>(pic.p.h),
+                                     static_cast<const uint8_t*>(pic.data[0]), pic.stride[0], static_cast<const uint8_t*>(pic.data[1]), pic.stride[1],
+                                     static_cast<const uint8_t*>(pic.data[2]), pic.stride[1], static_cast<uint32_t>(pic.p.bpc - 8));
+                    else
                     i420_to_nv12(p.nv12.data(), p.w, p.h,
                                  static_cast<uint32_t>(pic.p.w), static_cast<uint32_t>(pic.p.h),
                                  static_cast<const uint8_t*>(pic.data[0]), pic.stride[0],
@@ -864,7 +930,7 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
                     out.push_back(std::move(p));
                     s_decoded++;
                 } else {
-                    note_error("decoder %u: AV1 picture %d bits, layout %d not handled (8-bit 4:2:0 only)", d.id, pic.p.bpc, static_cast<int>(pic.p.layout));
+                    note_error("decoder %u: AV1 picture %d bits, layout %d not handled (4:2:0 only)", d.id, pic.p.bpc, static_cast<int>(pic.p.layout));
                 }
                 dav1d_picture_unref(&pic);
             }
@@ -899,8 +965,8 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
                    vpx_codec_error_detail(&d.vpx) ? vpx_codec_error_detail(&d.vpx) : "");
     vpx_codec_iter_t it = nullptr;
     while (const vpx_image_t* img = vpx_codec_get_frame(&d.vpx, &it)) {
-        if (img->fmt != VPX_IMG_FMT_I420) {
-            note_error("decoder %u: picture format 0x%x not handled (8-bit 4:2:0 only)", d.id, img->fmt);
+        if (img->fmt != VPX_IMG_FMT_I420 && img->fmt != VPX_IMG_FMT_I42016) {
+            note_error("decoder %u: picture format 0x%x not handled (4:2:0 only)", d.id, img->fmt);
             continue;
         }
         Picture p = to_nv12(img, pts);
@@ -912,6 +978,26 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
     note_error("decoder %u: VP%d packet received but runtime was built without libvpx", d.id, d.codec);
 #endif
 }
+
+}  // namespace
+void decode_clip_for_test(int codec, const std::vector<std::vector<uint8_t>>& packets, bool hardware, std::vector<FfDecPicture>* out) {
+    Decoder d;
+    d.codec = codec;
+    d.ff_tried = !hardware;
+    std::vector<Picture> all;
+    for (size_t i = 0; i < packets.size(); ++i) decode_into(d, packets[i].data(), packets[i].size(), static_cast<int64_t>(i) * 1000, all);
+    decode_into(d, nullptr, 0, 0, all);
+    for (Picture& p : all) {
+        FfDecPicture q;
+        q.nv12 = std::move(p.nv12), q.w = p.w, q.h = p.h, q.pts = p.pts;
+        out->push_back(std::move(q));
+    }
+    vpx_close(d);
+#if NXRT_HAVE_DAV1D
+    av1_close(d);
+#endif
+}
+namespace {
 
 // ---- nn::codec handlers -----------------------------------------------------------------------------------------------------------
 void make_pref(::Ctx* c) {   // MakeDecodeImagePreference(w, h, format, mode) -> Preference via x8
@@ -1363,6 +1449,8 @@ void flush_decoder(::Ctx* c) {
 #if NXRT_HAVE_DAV1D
         av1_close(*d);   // the next packet after a flush starts at a key frame and carries the sequence header again
 #endif
+        d->kept.clear();
+        d->kept_bytes = d->kept_pictures = d->skip_pictures = 0;
         if (d->ff) ffdec_flush(d->ff);   // the hardware pipeline keeps delayed pictures of the old stream
         d->want_submit_signal = true;
     }

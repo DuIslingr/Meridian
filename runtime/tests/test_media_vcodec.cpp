@@ -5,11 +5,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "../src/media/nv12_convert.h"
 #include "../src/media/video_ffmpeg.h"
+#include "nxrt/config.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
 #include "nxrt/memory.h"
@@ -22,6 +24,8 @@ NXTEST_GROUP(media_vcodec)
 
 namespace nxrt::media {
 bool media_film_active();
+bool packet_is_key(int codec, const uint8_t* p, size_t n);
+void decode_clip_for_test(int codec, const std::vector<std::vector<uint8_t>>& packets, bool hardware, std::vector<FfDecPicture>* out);
 }
 
 using namespace nxrt;
@@ -92,20 +96,26 @@ NXTEST(hwdec_ladder_keeps_the_known_good_path_first) {
     // NVIDIA keeps Vulkan Video first: that is what ships, and it decoded 4K AV1 on the RTX 4060 laptop we could test
     // (3da072e). CUDA follows as the rescue for the cards where the second Vulkan device takes the process down
     // (#142/#152/#160, all NVIDIA), and D3D11VA is the long-standing last resort.
-    const std::vector<media::HwDecBackend> nv = media::hwdec_ladder(0x10DEu);
+    const std::vector<media::HwDecBackend> nv = media::hwdec_ladder(0x10DEu, true);
     REQUIRE(nv.size() == 3);
     CHECK(nv[0] == media::HwDecBackend::Vulkan);
     CHECK(nv[1] == media::HwDecBackend::Cuda);
     CHECK(nv[2] == media::HwDecBackend::D3D11VA);
     // AMD keeps Vulkan Video first too: D3D11VA hands back mosaic frames at 4K on an RX 6800 XT (2026-11-21).
-    const std::vector<media::HwDecBackend> amd = media::hwdec_ladder(0x1002u);
+    const std::vector<media::HwDecBackend> amd = media::hwdec_ladder(0x1002u, true);
     REQUIRE(amd.size() == 2);
     CHECK(amd[0] == media::HwDecBackend::Vulkan);
     CHECK(amd[1] == media::HwDecBackend::D3D11VA);
     // Intel and unknown vendors go straight to the long-standing path: Intel's Vulkan Video crashes (igvkMedia64, #63/#87).
-    CHECK(media::hwdec_ladder(0x8086u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
-    CHECK(media::hwdec_ladder(0x0u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
-    CHECK(media::hwdec_ladder(0x13B5u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
+    CHECK(media::hwdec_ladder(0x8086u, true) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
+    CHECK(media::hwdec_ladder(0x0u, true) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
+    CHECK(media::hwdec_ladder(0x13B5u, true) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
+    // Linux: never the Windows interface.
+    for (const uint32_t vendor : {0x10DEu, 0x1002u, 0x8086u, 0u}) {
+        const auto l = media::hwdec_ladder(vendor, false);
+        CHECK(!l.empty() && l[0] == media::HwDecBackend::Vulkan);
+        for (const auto b : l) CHECK(b != media::HwDecBackend::D3D11VA);
+    }
 }
 
 NXTEST(i420_to_nv12_matches_scalar_even_and_odd) {
@@ -273,6 +283,78 @@ NXTEST(adec_end_marker_with_empty_queues_signals_the_end_frame) {
     CHECK_EQ(af[0x10], 1);
     call_hle("_ZN5movie12AudioDecoder8FinalizeEv", {self});
     game::set_current(saved_info);
+}
+
+// 40 pictures of 256x144, a key frame every 24: a colour test picture in AV1 and VP9, with 8 and with 10 bits.
+std::vector<std::vector<uint8_t>> read_ivf(const char* name) {
+    std::vector<std::vector<uint8_t>> out;
+    FILE* f = std::fopen((std::string(NXRT_TEST_DATA_DIR) + "/" + name).c_str(), "rb");
+    if (!f) return out;
+    uint8_t head[32], frame[12];
+    if (std::fread(head, 1, sizeof head, f) == sizeof head)
+        while (std::fread(frame, 1, sizeof frame, f) == sizeof frame) {
+            uint32_t n;
+            std::memcpy(&n, frame, 4);
+            if (n > (1u << 20)) break;
+            out.emplace_back(n);
+            if (std::fread(out.back().data(), 1, n, f) != n) break;
+        }
+    std::fclose(f);
+    return out;
+}
+
+NXTEST(films_with_10_bits_show_what_8_bits_show) {
+    for (const int codec : {10, 9}) {
+        const auto p8 = read_ivf(codec == 10 ? "av1_8.ivf" : "vp9_8.ivf"), p10 = read_ivf(codec == 10 ? "av1_10.ivf" : "vp9_10.ivf");
+        REQUIRE(p8.size() >= 40 && p10.size() >= 40);
+        std::vector<media::FfDecPicture> a, b;
+        media::decode_clip_for_test(codec, p8, false, &a);
+        if (a.empty()) { nxtest::skip("built without this decoder"); return; }
+        media::decode_clip_for_test(codec, p10, false, &b);
+        CHECK_EQ(a.size(), size_t{40});
+        REQUIRE(b.size() == a.size());
+        for (const size_t i : {size_t{0}, size_t{39}}) {
+            REQUIRE(a[i].nv12.size() == b[i].nv12.size() && a[i].w == 256 && a[i].h == 144);
+            uint64_t off = 0;
+            for (size_t k = 0; k < a[i].nv12.size(); ++k) off += static_cast<uint64_t>(std::abs(a[i].nv12[k] - b[i].nv12[k]));
+            CHECK(off < a[i].nv12.size() * 8);           // coded apart, and hard: a few steps a sample (a wrong shift would be 60 and more)
+        }
+    }
+}
+
+NXTEST(key_packets_are_recognised) {
+    for (const char* name : {"av1_8.ivf", "av1_10.ivf", "vp9_8.ivf", "vp9_10.ivf"}) {
+        const auto p = read_ivf(name);
+        REQUIRE(p.size() >= 40);
+        std::vector<size_t> keys;
+        for (size_t i = 0; i < p.size(); ++i)
+            if (media::packet_is_key(name[0] == 'a' ? 10 : 9, p[i].data(), p[i].size())) keys.push_back(i);
+        CHECK(keys == (std::vector<size_t>{0, 24}));
+        CHECK(!media::packet_is_key(10, p[0].data(), 1));
+    }
+}
+
+// The hardware decoder dies in the middle: the CPU decoder gets the packets since the last key frame, and every picture comes once.
+NXTEST(the_cpu_decoder_takes_over_without_a_gap) {
+    std::string why;
+    media::FfDec* hw = media::ffdec_create(10, &why);
+    if (!hw) { nxtest::skip(("no hardware decoder: " + why).c_str()); return; }
+    media::ffdec_destroy(hw);
+    const auto p = read_ivf("av1_8.ivf");
+    REQUIRE(p.size() == 40);
+    std::vector<media::FfDecPicture> cpu;
+    media::decode_clip_for_test(10, p, false, &cpu);
+    if (cpu.empty()) { nxtest::skip("built without this decoder"); return; }
+    for (const int fail : {-1, 0, 1, 10, 23, 24, 25, 39}) {
+        media::ffdec_fail_after_for_test(fail);
+        std::vector<media::FfDecPicture> got;
+        media::decode_clip_for_test(10, p, true, &got);
+        media::ffdec_fail_after_for_test(-1);
+        CHECK_EQ(got.size(), cpu.size());
+        size_t same = 0;
+        for (size_t i = 0; i < got.size() && i < cpu.size(); ++i) same += got[i].nv12 == cpu[i].nv12;
+        CHECK_EQ(same, cpu.size());
+    }
 }
 
 NXTEST(av1_delayed_frames_drain_on_eos) {

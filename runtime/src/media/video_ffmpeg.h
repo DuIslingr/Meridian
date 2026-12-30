@@ -14,7 +14,12 @@ struct FfDec;
 // The hardware backends, and the order [media] hwdec_backend = auto tries them in on a render GPU with this vendor id.
 // Here rather than in the .cpp so the table is testable without FFmpeg, a GPU or a window.
 enum class HwDecBackend { Auto, Cuda, Vulkan, D3D11VA };
-std::vector<HwDecBackend> hwdec_ladder(uint32_t vendor_id);
+#ifdef _WIN32
+constexpr bool kOnWindows = true;
+#else
+constexpr bool kOnWindows = false;
+#endif
+std::vector<HwDecBackend> hwdec_ladder(uint32_t vendor_id, bool windows = kOnWindows);
 bool ffdec_available(std::string* why);
 bool ffdec_prewarm();                               // create the shared hardware device now; safe to call from any thread
 const char* ffdec_hw_name();                        // "CUDA (FFmpeg NVDEC)", "Vulkan Video" or "D3D11VA", for the logs
@@ -23,4 +28,5 @@ bool ffdec_decode(FfDec* d, const uint8_t* data, size_t size, int64_t pts, std::
 // Drops the decoder's internal pipeline (codec state and hardware surfaces) after a Flush: the next packet starts a new stream.
 void ffdec_flush(FfDec* d);
 void ffdec_destroy(FfDec* d);
+void ffdec_fail_after_for_test(int packets);        // the decoders fail once they took so many; negative: never
 }

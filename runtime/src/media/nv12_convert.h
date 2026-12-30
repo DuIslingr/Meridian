@@ -52,4 +52,34 @@ inline void i420_to_nv12(uint8_t* dst, uint32_t dst_w, uint32_t dst_h,
     }
 }
 
+// The same from samples of 16 bits, `shift` more than 8 of them in use at the low end (10-bit planes: 2) or, with P010's packing, 8. The strides
+// are in bytes. `pv` null: pu holds U and V in turn.
+inline void high_to_nv12(uint8_t* dst, uint32_t dst_w, uint32_t dst_h, uint32_t src_w, uint32_t src_h, const uint8_t* py, ptrdiff_t sy,
+                         const uint8_t* pu, ptrdiff_t su, const uint8_t* pv, ptrdiff_t sv, uint32_t shift) {
+    const uint32_t half = shift ? 1u << (shift - 1) : 0;
+    const auto at = [&](const uint8_t* row, uint32_t x) {
+        uint16_t v;
+        std::memcpy(&v, row + size_t{2} * x, 2);
+        const uint32_t r = (v + half) >> shift;
+        return static_cast<uint8_t>(r > 255 ? 255 : r);
+    };
+    const uint32_t uv_stride = ((dst_w + 1) / 2) * 2, cw = (src_w + 1) / 2, ch = (src_h + 1) / 2;
+    if (src_w < dst_w || src_h < dst_h) std::memset(dst, 0, static_cast<size_t>(dst_w) * dst_h + static_cast<size_t>(uv_stride) * ((dst_h + 1) / 2));
+    for (uint32_t r = 0; r < src_h; ++r) {
+        uint8_t* o = dst + static_cast<size_t>(r) * dst_w;
+        const uint8_t* y = py + static_cast<ptrdiff_t>(r) * sy;
+        for (uint32_t x = 0; x < src_w; ++x) o[x] = at(y, x);
+    }
+    uint8_t* uv = dst + static_cast<size_t>(dst_w) * dst_h;
+    for (uint32_t r = 0; r < ch; ++r) {
+        uint8_t* o = uv + static_cast<size_t>(r) * uv_stride;
+        const uint8_t* u = pu + static_cast<ptrdiff_t>(r) * su;
+        const uint8_t* v = pv ? pv + static_cast<ptrdiff_t>(r) * sv : nullptr;
+        for (uint32_t x = 0; x < cw; ++x) {
+            o[2 * x] = v ? at(u, x) : at(u, 2 * x);
+            o[2 * x + 1] = v ? at(v, x) : at(u, 2 * x + 1);
+        }
+    }
+}
+
 }  // namespace nxrt::media
