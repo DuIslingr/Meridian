@@ -316,7 +316,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     IrOperand takes = ctx.BitwiseAnd(ctx.ShiftRightU32(Const((int)o[2].ImmBits & 0xf), ctx.BitwiseAnd(SubgroupLane(ctx), Const(3))), Const(1));
                     Dst(ctx, o[0], ctx.ConditionalSelect(ctx.ICompareNotEqual(takes, Const(0)), Src(ctx, o[1]), ctx.Copy(Gpr(o[0].Reg))));
                     return;
-                case "R2UR" when o.Count > 2: throw Unsup("predicate result");
+                case "R2UR" when o.Count > 2:
+                    EmitR2urElected(ctx, prog, i);
+                    return;
                 case "MOV": case "R2UR":
                     Dst(ctx, o[0], Src(ctx, o[1]));
                     return;
@@ -2433,6 +2435,29 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         /// Value of `v` in lane `lane` (an IDX shuffle over the whole warp).
         static IrOperand ReadLane(EmitterContext ctx, IrOperand v, IrOperand lane) => ctx.Shuffle(v, lane);
+
+        /// R2UR URd, Pd, Ra: the value of the first active lane for the whole warp, and Pd true in the active lanes that are not that one (what a
+        /// loop over differing handles goes round by; Eden-NS2, ampere/translate/impl/warp_uniform.cpp). Where nothing reads Pd the program counts
+        /// on one value in every lane, as with the plain form, and the lane's own keeps a handle's way back to its constant visible.
+        static void EmitR2urElected(EmitterContext ctx, AmpereProgram prog, SassInst i)
+        {
+            IReadOnlyList<Op> o = i.Operands;
+            if (i.Pred != 7 || i.PredNeg) throw Unsup("predicate result under a predicate");   // what the lanes left out get is not known
+            IrOperand v = Src(ctx, o[2]);
+            if (!ReadsPredicate(prog, o[1].Reg))
+            {
+                Dst(ctx, o[1], Const(IrConsts.False));
+                Dst(ctx, o[0], v);
+                return;
+            }
+            IrOperand first = ctx.FindLSB(EmitBallot(ctx, Const(IrConsts.True)));
+            IrOperand value = ReadLane(ctx, v, first);
+            Dst(ctx, o[1], ctx.ICompareNotEqual(SubgroupLane(ctx), first));
+            Dst(ctx, o[0], value);
+        }
+
+        static bool ReadsPredicate(AmpereProgram prog, int reg) => prog.Insts.Any(x =>
+            !x.PredIsUniform && x.Pred == reg || x.Operands.Skip(x.DstCount).Any(s => s.Kind == OperandKind.Pred && s.Reg == reg));
 
         static void EmitReduxAmpere(EmitterContext ctx, SassInst i, IrOperand guard)
         {

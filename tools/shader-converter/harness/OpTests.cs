@@ -206,6 +206,12 @@ namespace SpirvHarness
                                       .Add("ISETP", "EQ.U32.AND", P(2), P(7), R(8), I(7), P(7));
             Test("redux_predicate", Lanes().Add("REDUX", "MAX", UR(0), R(8)).If(0).Add("REDUX", "MIN", UR(1), R(8)).If(0, true).Add("REDUX", "MIN", UR(2), R(8)).If(2).Add("REDUX", "MAX.S32", UR(3), R(8)).If(2)
                                          .Add("MOV", "", R(0), UR(0)).Add("MOV", "", R(1), UR(1)).Add("MOV", "", R(2), UR(2)).Add("MOV", "", R(3), UR(3)), 0, 1, 0xffffffff, 0x80000000);
+            // R2UR with a predicate: the first active lane's value, and true in the lanes that are not it. A loop over lanes with differing
+            // values: each round takes the first lane left; both lanes' rounds add up to their own values.
+            Code Elect() => Lanes().Add("IADD3", "", R(9), R(8), I(20), R(255));
+            Test("r2ur_elected", Elect().Word(0x00000000090073c2, 0x60000, "R2UR").Add("MOV", "", R(0), UR(0)).Add("SEL", "", R(1), I(1), I(0), P(3)).Add("REDUX", "MAX", UR(1), R(1)).Add("REDUX", "MIN", UR(2), R(1))
+                                        .Add("MOV", "", R(1), UR(1)).Add("MOV", "", R(2), UR(2)), 20, 1, 0);
+            Test("r2ur_unread_predicate", New().Set(8, 77).Word(0x00000000080073c2, 0x60000, "R2UR").Add("MOV", "", R(0), UR(0)), 77);
             Test("nanosleep", New().Set(0, 5).Word(0x0000000000007b5d, 0, "NANOSLEEP").Word(0x000000000000798f, 0, "CCTL"), 5);
             Test("flo", New().Set(8, 0xfffff0ff).Add("FLO", "", R(0), R(8)).Add("FLO", "SH", R(1), R(8)).Add("FLO", "U32", R(2), R(8)).Add("FLO", "U32.SH", R(3), R(8)), 11, 20, 31, 0);
             Test("fmnmx", New().Set(8, F(-3)).Set(9, F(2)).Set(10, F(float.NaN)).Add("FMNMX", "", R(0), R(8), R(9), P(7)).Add("FMNMX", "XORSIGN", R(1), R(8), R(8), P(7))

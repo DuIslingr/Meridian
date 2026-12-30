@@ -324,7 +324,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 case "LDL": case "STL": features |= FeatureFlags.LocalMemory; break;
                 case "LDS": case "LDSM": case "STS": case "ATOMS": features |= FeatureFlags.SharedMemory; break;
                 case "STG": case "ATOMG": case "ATOM": case "RED": case "SUST": case "SUATOM": case "SUATOM.CAS": case "SURED": features |= FeatureFlags.Store; break;
-                case "SHFL": case "REDUX": case "MATCH": case "FSWZADD": features |= FeatureFlags.Shuffle; break;
+                case "R2UR" when i.Operands.Count > 2: case "SHFL": case "REDUX": case "MATCH": case "FSWZADD": features |= FeatureFlags.Shuffle; break;
                 case "ALD": case "AST": case "IPA":
                     AttributeUses(definitions, usage, ref features, ref clip, i);
                     break;
