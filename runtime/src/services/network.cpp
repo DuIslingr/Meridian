@@ -1359,9 +1359,10 @@ std::shared_ptr<ipc::Service> make_ngc() {
         rows(s, "ngc", {
             {0, "GetContentVersion", K::U32, 1},
             {1, "Check", K::U32, 0},              // u32 mask of the checks that matched: none
+            {4, "Check2", K::U32, 0},
             {3, "Reload", K::Ok},
         });
-        cmd(s, "ngc", 2, "Mask", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+        for (uint32_t id : {2u, 5u}) cmd(s, "ngc", id, id == 2 ? "Mask" : "Mask2", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
             const ipc::Buffer in = req.in_buf(0);
             const ipc::Buffer out = req.out_buf(0);
             std::vector<uint8_t> tmp(static_cast<size_t>(in.size));

@@ -515,6 +515,9 @@ std::shared_ptr<Service> make_contents_manager() {
 // on disk wins (issue #7, 2026-11-18: with only the 0x1000 rule no package content was ever found).
 static constexpr uint64_t kAocIdOffsets[] = {kAocBaseIdOffset, 1};
 
+// The ids of an application's programs lie within 0x2000 of each other; its add-on contents are counted from the first.
+static uint64_t aoc_application(uint64_t program_id) { return program_id & ~uint64_t{0x1FFF}; }
+
 static std::string aoc_romfs_dir() { return config_get_str("aoc", "dir", "game/dlc"); }
 
 static std::string aoc_romfs_of_id(uint64_t id) {
@@ -548,15 +551,15 @@ static bool aoc_is_dir(const std::string& p) {
 // The folder of the add-on content with list index 'index': <[aoc] dir>/<16-hex data id>/romfs.
 static std::string aoc_content_romfs(uint32_t index) {
     for (uint64_t off : kAocIdOffsets) {
-        const std::string dir = aoc_romfs_of_id(profile().program_id + off + index);
+        const std::string dir = aoc_romfs_of_id(aoc_application(profile().program_id) + off + index);
         if (aoc_is_dir(dir)) return dir;
     }
-    return aoc_romfs_of_id(profile().program_id + kAocBaseIdOffset + index);
+    return aoc_romfs_of_id(aoc_application(profile().program_id) + kAocBaseIdOffset + index);
 }
 
 // The list index of a folder named after a data id, whichever base it uses; -1 when the id is not one of ours.
 static int aoc_index_of_id(uint64_t id) {
-    const uint64_t app = profile().program_id;
+    const uint64_t app = aoc_application(profile().program_id);
     for (uint64_t off : kAocIdOffsets) {
         if (id >= app + off && id - app - off < kAocBaseIdOffset) return static_cast<int>(id - app - off);
     }
@@ -568,7 +571,7 @@ static bool aoc_is_merged(uint64_t program_id, uint32_t index) {
     const game::Info& g = game::info();
     for (unsigned i = 0; i < g.merged_addon_count; i++)
         for (uint64_t off : kAocIdOffsets)
-            if (g.merged_addons[i] == program_id + off + index) return true;
+            if (g.merged_addons[i] == aoc_application(program_id) + off + index) return true;
     return false;
 }
 
@@ -711,12 +714,13 @@ std::shared_ptr<Service> make_aoc() {
             return 0;
         });
         s.add_cmd(4, "GetAddOnContentBaseIdByApplicationId", [](Request& req, Response& rsp) -> uint32_t {
-            rsp.push<uint64_t>(req.arg<uint64_t>(0) + kAocBaseIdOffset);
+            rsp.push<uint64_t>(aoc_application(req.arg<uint64_t>(0)) + kAocBaseIdOffset);
             return 0;
         });
         s.add_cmd(5, "GetAddOnContentBaseId", [](Request&, Response& rsp) -> uint32_t {
-            rsp.push<uint64_t>(profile().program_id + kAocBaseIdOffset);
-            NXLOG_I("aoc", "GetAddOnContentBaseId: 0x%016llX", static_cast<unsigned long long>(profile().program_id + kAocBaseIdOffset));
+            const uint64_t base = aoc_application(profile().program_id) + kAocBaseIdOffset;
+            rsp.push<uint64_t>(base);
+            NXLOG_I("aoc", "GetAddOnContentBaseId: 0x%016llX", static_cast<unsigned long long>(base));
             return 0;
         });
         s.add_cmd(6, "PrepareAddOnContentByApplicationId", accept("aoc", "PrepareAddOnContentByApplicationId"));

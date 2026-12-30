@@ -256,6 +256,31 @@ NXTEST(set_sys_color_set) {
     CHECK_EQ(r.get<int32_t>(0), 0);
 }
 
+// set:sys: the speaker mute (45), kiosk (47) and battery percentage (99) flags, each set by the next id; the vibration strength (35, 36)
+// and the keyboard layout (136, 137). What one session sets the other reads, and set's own GetQuestFlag (8) follows.
+NXTEST(set_sys_values_are_kept) {
+    nxsvc::Env env;
+    nxsvc::Session a = nxsvc::connect("set:sys");
+    nxsvc::Session b = nxsvc::connect("set:sys");
+    nxsvc::Session set = nxsvc::connect("set");
+    REQUIRE(a.valid() && b.valid() && set.valid());
+    for (uint32_t id : {45u, 47u, 99u}) {
+        CHECK_EQ(a.call(id).get<uint8_t>(0), 0);
+        CHECK_EQ(a.call(id + 1, nxsvc::Args().u8(1)).result, 0u);
+        CHECK_EQ(b.call(id).get<uint8_t>(0), 1);
+        if (id == 47) CHECK_EQ(set.call(8).get<uint8_t>(0), 1);
+        CHECK_EQ(a.call(id + 1, nxsvc::Args().u8(0)).result, 0u);
+        CHECK_EQ(b.call(id).get<uint8_t>(0), 0);
+    }
+    CHECK_EQ(set.call(8).get<uint8_t>(0), 0);
+    CHECK_EQ(a.call(35).get<float>(0), 1.0f);
+    CHECK_EQ(a.call(36, nxsvc::Args().f32(0.25f)).result, 0u);
+    CHECK_EQ(b.call(35).get<float>(0), 0.25f);
+    CHECK_EQ(a.call(136).get<int32_t>(0), 1);
+    CHECK_EQ(a.call(137, nxsvc::Args().i32(3)).result, 0u);
+    CHECK_EQ(b.call(136).get<int32_t>(0), 3);
+}
+
 // set:sys GetLockScreenFlag (7) and SetLockScreenFlag (8): off by default, the flag is one byte.
 NXTEST(set_sys_lock_screen_flag) {
     nxsvc::Env env;

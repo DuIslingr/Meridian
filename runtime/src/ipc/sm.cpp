@@ -2,6 +2,7 @@
 // Structure adapted from SuperMarioWonderRecomp runtime/src/ipc.cpp (MIT, Copyright (c) 2026 BelmanteGu); see THIRD_PARTY_NOTICES.md.
 // The service manager "sm:": CMIF commands 0 RegisterClient, 1 GetServiceHandle, 2 RegisterService, 3 UnregisterService, 4 DetachClient.
 // The same command ids serve as TIPC commands (message type - 16).
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -18,14 +19,12 @@ std::shared_ptr<Service> make_sm() {
         return 0;
     });
     s->add_cmd(1, "GetServiceHandle", [](Request& req, Response& rsp) -> uint32_t {
-        // The name is 8 bytes, NUL padded: read up to the first NUL.
+        // The name is 8 bytes, NUL padded; bytes after the first NUL make it no name.
         char name[9] = {};
-        for (size_t i = 0; i < 8; ++i) {
-            name[i] = static_cast<char>(req.arg<uint8_t>(i));
-            if (!name[i]) break;
-        }
+        for (size_t i = 0; i < 8; ++i) name[i] = static_cast<char>(req.arg<uint8_t>(i));
         const std::string n(name);
-        if (n.empty()) return kernel::make_result(21, 6);   // sm InvalidServiceName (0xC15)
+        const bool padded = std::all_of(name + n.size(), name + 8, [](char c) { return c == 0; });
+        if (n.empty() || !padded) return kernel::make_result(21, 6);   // sm InvalidServiceName (0xC15)
         NXLOG_I("sm", "sm: GetServiceHandle(%s)", n.c_str());
         rsp.push_object(make_service(n));                    // a move handle to the new session
         return 0;

@@ -279,6 +279,14 @@ NXTEST(sm_unregistered_service_is_a_stub) {
     CHECK_MSG(found, "service_stats does not count one unhandled command 3 for set:sys");
 }
 
+NXTEST(sm_refuses_a_name_with_bytes_after_its_end) {
+    fresh();
+    const uint32_t sm = connect("sm:");
+    Buf b;
+    CHECK_EQ(send_msg(b, sm, cmif(1, {'s', 'e', 't', 0, 'x', 0, 0, 0})), 0u);
+    CHECK_EQ(result_of(reply_of(b)), 0xC15u);
+}
+
 NXTEST(registered_service_add_returns_sum_and_constant) {
     fresh();
     const uint32_t h = get_service(connect("sm:"), "test:svc");

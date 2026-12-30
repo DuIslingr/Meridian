@@ -421,6 +421,12 @@ NXTEST(ngc_masks_nothing) {
     CHECK_EQ(r.result, 0u);                                                     // Mask: success,
     CHECK_EQ(r.get<uint32_t>(0), 0u);                                           // no word masked,
     CHECK(std::memcmp(out, "Josh", 5) == 0);                                    // the text back
+    CHECK_EQ(ngc.call(4, nxsvc::Args().buf_a(text, 5)).result, 0u);             // Check2 and Mask2 the same
+    std::memset(out, 0, sizeof out);
+    r = ngc.call(5, nxsvc::Args().buf_a(text, 5).buf_b(out, sizeof out));
+    CHECK_EQ(r.result, 0u);
+    CHECK_EQ(r.get<uint32_t>(0), 0u);
+    CHECK(std::memcmp(out, "Josh", 5) == 0);
 }
 
 NXTEST(prepo_and_notif_accept) {

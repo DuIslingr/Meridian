@@ -42,11 +42,17 @@ constexpr int32_t kAudioOutputMode2ch = 1;
 constexpr int32_t kAudioOutputMode51ch = 2;
 
 // ---- state -----------------------------------------------------------------------------------------------------------------------
-// The state set:sys keeps for the run and that its getters report: the theme (ColorSetId: 0 Basic White, 1 Basic Black, Switchbrew)
-// and the lock screen flag (false by default). Process-wide; every session object shares it. settings_reset() puts it back.
+// The state set:sys keeps for the run and that its getters report: the theme (ColorSetId: 0 Basic White, 1 Basic Black, Switchbrew),
+// the lock screen, kiosk, battery percentage and speaker mute flags (false by default), the vibration strength (1) and the keyboard
+// layout (KeyboardLayout: 1 English (US)). Process-wide; every session object shares it. settings_reset() puts it back.
 struct State {
     std::atomic<int32_t> color_set{0};
     std::atomic<uint8_t> lock_screen{0};
+    std::atomic<uint8_t> speaker_auto_mute{0};
+    std::atomic<uint8_t> quest{0};
+    std::atomic<uint8_t> battery_percentage{0};
+    std::atomic<float> vibration_volume{1.0f};
+    std::atomic<int32_t> keyboard_layout{1};
 };
 State& state() {
     static State s;
@@ -253,7 +259,7 @@ void setup_set(ipc::Service& s) {
     for (uint32_t id : {7u, 9u})
         s.add_cmd(id, id == 7 ? "GetKeyCodeMap" : "GetKeyCodeMap2", [](ipc::Request& req, ipc::Response&) -> uint32_t { return put_key_code_map(req); });
     s.add_cmd(8, "GetQuestFlag", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-        rsp.push<uint8_t>(0);   // not a kiosk unit (Ryujinx answers false too)
+        rsp.push<uint8_t>(state().quest.load());   // a kiosk unit: only if set:sys was told so
         return 0;
     });
     // GetFirmwareVersionForDebug (9.0.0+): the last 0x80 bytes of the GetFirmwareVersion2 data. Switchbrew gates it on the debug
@@ -276,12 +282,43 @@ void setup_set_sys(ipc::Service& s) {
     };
     s.add_cmd(3, "GetFirmwareVersion", firmware);
     s.add_cmd(4, "GetFirmwareVersion2", firmware);
-    s.add_cmd(7, "GetLockScreenFlag", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
-        rsp.push<uint8_t>(state().lock_screen.load());
+    // A getter and the setter whose id follows it (Switchbrew).
+    struct Flag {
+        uint32_t id;
+        const char* get;
+        const char* set;
+        std::atomic<uint8_t> State::*at;
+    };
+    static constexpr Flag kFlags[] = {
+        {7, "GetLockScreenFlag", "SetLockScreenFlag", &State::lock_screen},
+        {45, "GetSpeakerAutoMuteFlag", "SetSpeakerAutoMuteFlag", &State::speaker_auto_mute},
+        {47, "GetQuestFlag", "SetQuestFlag", &State::quest},
+        {99, "GetBatteryPercentageFlag", "SetBatteryPercentageFlag", &State::battery_percentage},
+    };
+    for (const Flag& f : kFlags) {
+        s.add_cmd(f.id, f.get, [at = f.at](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+            rsp.push<uint8_t>((state().*at).load());
+            return 0;
+        });
+        s.add_cmd(f.id + 1, f.set, [at = f.at](ipc::Request& req, ipc::Response&) -> uint32_t {
+            state().*at = req.arg<uint8_t>(0) ? 1 : 0;
+            return 0;
+        });
+    }
+    s.add_cmd(35, "GetVibrationMasterVolume", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+        rsp.push<float>(state().vibration_volume.load());
         return 0;
     });
-    s.add_cmd(8, "SetLockScreenFlag", [](ipc::Request& req, ipc::Response&) -> uint32_t {
-        state().lock_screen = req.arg<uint8_t>(0) ? 1 : 0;
+    s.add_cmd(36, "SetVibrationMasterVolume", [](ipc::Request& req, ipc::Response&) -> uint32_t {
+        state().vibration_volume = req.arg<float>(0);
+        return 0;
+    });
+    s.add_cmd(136, "GetKeyboardLayout", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
+        rsp.push<int32_t>(state().keyboard_layout.load());
+        return 0;
+    });
+    s.add_cmd(137, "SetKeyboardLayout", [](ipc::Request& req, ipc::Response&) -> uint32_t {
+        state().keyboard_layout = req.arg<int32_t>(0);
         return 0;
     });
     s.add_cmd(23, "GetColorSetId", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
@@ -353,6 +390,11 @@ void register_settings() {
 void settings_reset() {
     state().color_set = 0;
     state().lock_screen = 0;
+    state().speaker_auto_mute = 0;
+    state().quest = 0;
+    state().battery_percentage = 0;
+    state().vibration_volume = 1.0f;
+    state().keyboard_layout = 1;
 }
 
 }  // namespace nxrt::services

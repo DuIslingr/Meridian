@@ -465,6 +465,16 @@ std::shared_ptr<ipc::Service> make_clock(Clock kind, uint32_t perm) {
             rsp.push(c);
             return 0;
         });
+        s.add_cmd(3, "SetSystemClockContext", [kind, perm](ipc::Request& req, ipc::Response&) -> uint32_t {
+            if (!(perm & write_bit_of(kind))) return err_perm();
+            const SysCtx c = req.arg<SysCtx>(0);
+            std::lock_guard<std::mutex> lk(mu());
+            State& st = state_locked();
+            const Now n = now_of(st);
+            delta_of(st, kind) = c.offset + n.steady - n.host;
+            write_shm(st);
+            return 0;
+        });
         s.add_cmd(4, "GetOperationEventReadableHandle", [](ipc::Request&, ipc::Response& rsp) -> uint32_t {
             std::lock_guard<std::mutex> lk(mu());
             State& st = state_locked();

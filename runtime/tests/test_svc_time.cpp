@@ -141,6 +141,30 @@ NXTEST(svc_time_admin_set_current_time_then_get) {
     CHECK(abs64(network.call(0).get<int64_t>(0) - host_unix()) <= 3);
 }
 
+// SetSystemClockContext (3): refused like SetCurrentTime where the service may not write the clock; elsewhere a context taken from the clock,
+// moved by a minute, moves the clock by a minute.
+NXTEST(svc_time_set_system_clock_context) {
+    nxsvc::Env env;
+    struct Context {
+        int64_t offset, time_point;
+        uint8_t source[16];
+    };
+    for (const bool admin : {false, true}) {
+        nxsvc::Session st = nxsvc::connect(admin ? "time:a" : "time:u");
+        nxsvc::Session clock = st.sub(st.call(0));
+        REQUIRE(clock.valid());
+        const int64_t before = clock.call(0).get<int64_t>(0);
+        Context c = clock.call(2).get<Context>(0);
+        const int64_t was = c.offset;
+        c.offset += 60;
+        CHECK_EQ(clock.call(3, nxsvc::Args().put(c)).result, admin ? 0u : kPermDenied);
+        const int64_t moved = clock.call(0).get<int64_t>(0) - before;
+        CHECK(admin ? moved >= 60 && moved <= 62 : moved >= 0 && moved <= 2);
+        c.offset = was;
+        if (admin) CHECK_EQ(clock.call(3, nxsvc::Args().put(c)).result, 0u);
+    }
+}
+
 NXTEST(svc_time_network_clock_on_time_s) {
     nxsvc::Env env;
     nxsvc::Session st = nxsvc::connect("time:s");
